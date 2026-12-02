@@ -59,6 +59,7 @@ Why this skill exists: on 2026-12-01 a fresh agent on the Pi hand-wrote an adapt
 2. Logger stopped → `./diag $V obd_tool scan` again: new pending codes (P0316/P030x misfire, P0128 thermostat, P0171/P0174 lean, O2 heater P0135/P0155), Mode 06 misfire counts per cylinder. Diff against §2.
 3. Branch (reference §Reading has the full table):
    - **Coolant levelled below 80 °C** after 10+ min (or drops on a drive) → thermostat stuck open. Confirm on a drive before buying one.
+   - **Slow warm-up** (under 1.5 °C/min, levelled low, or still under 80 °C at the end), or **too hot** → **`/cooling`** (thermostat, fan, sensor and load from one warm-up + drive + parked-idle log).
    - **Lean cold AND at warm idle** → vacuum-leak path: test B (warm idle → 2,500) in `/check-engine`, then `leak_hunt`. **Lean only when cold** → a leak that seals when warm, or cold fueling; repeat on the next soak.
    - **Rich cold** → leaking injector, coolant sensor reading cold (check coolant vs intake air at key-on), purge stuck open (`/evap-leak` if purge looks wrong).
    - **Slow to closed loop** (over 2 min) → O2 heater circuit or coolant sensor; check the scan's codes.

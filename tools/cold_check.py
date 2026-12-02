@@ -98,8 +98,9 @@ def newest_cold_log(d):
     return max(hits, key=lambda p: (p.stat().st_mtime, p.name)) if hits else None
 
 
-def pick(paths):
-    """[dir] [file] in either order; dir defaults to the current directory."""
+def pick(paths, finder=None, missing=None):
+    """[dir] [file] in either order; dir defaults to the current directory. With no file, `finder(dir)`
+    picks the log (default: the newest cold-start log); `missing` is the error text ({d} = the dir)."""
     d = f = None
     for p in paths:
         q = Path(p).expanduser()
@@ -113,9 +114,9 @@ def pick(paths):
     if f is None:
         if not (d / "logs").is_dir():
             sys.exit(f"{d}: not a vehicle dir (no logs/). Pass vehicles/<slug>, <slug> or a log.csv.")
-        f = newest_cold_log(d)
+        f = (finder or newest_cold_log)(d)
         if f is None:
-            sys.exit(f"no logs/*cold*start*.csv in {d}: run `./diag <vehicle> obd_log cold_start 900 --wait "
+            sys.exit(missing.format(d=d) if missing else f"no logs/*cold*start*.csv in {d}: run `./diag <vehicle> obd_log cold_start 900 --wait "
                      f"--cue \"Logging. Start the engine.\"` first (see /cold-start)")
     if not f.exists():
         sys.exit(f"no such log: {f}")
@@ -140,6 +141,69 @@ def bank_stats(rows, closed_only=False):
                         "stft_max": max((x for x in s if x is not None), default=None),
                         "lambda": med(lam)}
     return out
+
+
+def coolant_curve(cl):
+    """Warm-up curve from [(seconds since start, coolant °C), ...] (running rows only). None when there
+    are under 30 s of data. `thermostat` is the verdict code that cooling_check shares:
+    too_hot (peak over HOT), holds (reached 85 °C and held within 3 °C over the last 3 min),
+    levelled_low (levelled off under 80 °C after 8+ min: stuck open), warming (still rising), unclear."""
+    if not cl or cl[-1][0] - cl[0][0] < 30:
+        return None
+    c_start, c_end = cl[0][1], cl[-1][1]
+    c_max = max(c for _, c in cl)
+    span = cl[-1][0] - cl[0][0]
+    cut = next((t for t, c in cl if c >= WARM), None)
+    t5 = min(300.0, cut if cut is not None else span, span)
+    c5 = next((c for t, c in cl if t >= t5), c_end)
+    rate = (c5 - c_start) / (t5 / 60) if t5 >= 60 else None
+    last3 = [c for t, c in cl if t >= cl[-1][0] - 180]
+    rise3 = (last3[-1] - last3[0]) if len(last3) > 1 else None
+    to80 = next((t for t, c in cl if c >= WARM), None)
+    to85 = next((t for t, c in cl if c >= NORMAL), None)
+    if c_max > HOT:
+        th = "too_hot"
+    elif c_max >= NORMAL and rise3 is not None and abs(rise3) <= 3 and span >= 240 and c_end >= NORMAL - 3:
+        th = "holds"
+    elif c_max < WARM and span >= 480 and rise3 is not None and rise3 <= 1:
+        th = "levelled_low"
+    elif rise3 is not None and rise3 > 1:
+        th = "warming"
+    else:
+        th = "unclear"
+    slow = rate is not None and rate < 1.5 and c_max < WARM and span >= 300
+    return {"start_C": c_start, "end_C": c_end, "max_C": c_max, "rate_C_per_min": rate and round(rate, 1),
+            "to_80C_s": to80, "to_85C_s": to85, "rise_last_3min_C": rise3, "minutes": round(span / 60, 1),
+            "thermostat": th, "slow_warmup": slow}
+
+
+def coolant_message(c):
+    """The plain-language coolant line for a coolant_curve() result."""
+    c_start, c_end, c_max, rate = c["start_C"], c["end_C"], c["max_C"], c["rate_C_per_min"]
+    msg = (f"Coolant {c_start:.0f} → {c_end:.0f} °C ({c_start * 9 / 5 + 32:.0f} → {c_end * 9 / 5 + 32:.0f} °F) "
+           f"in {c['minutes']:.1f} min")
+    if rate is not None:
+        msg += f", {rate:.1f} °C/min early on"
+    if c["to_85C_s"] is not None and c_start < NORMAL:
+        msg += f"; reached 85 °C at {c['to_85C_s'] / 60:.1f} min"
+    th = c["thermostat"]
+    if th == "too_hot":
+        msg += f". TOO HOT: peaked at {cf(c_max)}. Shut it off and let it cool; never open a hot radiator cap."
+    elif th == "holds":
+        msg += f" and held about {c_end:.0f} °C: the thermostat opens and holds normally."
+    elif th == "levelled_low":
+        msg += (f". LEVELLED OFF at about {c_max:.0f} °C, below normal (85–95 °C): thermostat likely stuck "
+                "open (P0128 territory). Confirm on a 10+ min drive (/cooling): a stuck-open one drops further at "
+                "cruise.")
+    elif th == "warming":
+        msg += (f"; still warming when the log ended, so the thermostat can't be judged yet "
+                "(at idle it can take 10–20 min to reach 85 °C; a short drive is faster).")
+    else:
+        msg += "."
+    if c["slow_warmup"]:
+        msg += (" Warm-up is slow (under 1.5 °C/min at idle): a cold day, or the thermostat open too early "
+                "(/cooling).")
+    return msg
 
 
 def is_closed(r):
@@ -290,40 +354,10 @@ def analyse(path, warm_path=None):
 
     # ---------------------------------------------------------------- coolant
     cl = [(x["since"], x.get("coolant_C")) for x in run if x.get("coolant_C") is not None]
-    if cl and cl[-1][0] - cl[0][0] >= 30:
-        c_start, c_end = cl[0][1], cl[-1][1]
-        c_max = max(c for _, c in cl)
-        span = cl[-1][0] - cl[0][0]
-        cut = next((t for t, c in cl if c >= WARM), None)
-        t5 = min(300.0, cut if cut is not None else span, span)
-        c5 = next((c for t, c in cl if t >= t5), c_end)
-        rate = (c5 - c_start) / (t5 / 60) if t5 >= 60 else None
-        last3 = [c for t, c in cl if t >= cl[-1][0] - 180]
-        rise3 = (last3[-1] - last3[0]) if len(last3) > 1 else None
-        to80 = next((t for t, c in cl if c >= WARM), None)
-        to85 = next((t for t, c in cl if c >= NORMAL), None)
-        r["coolant"] = {"start_C": c_start, "end_C": c_end, "max_C": c_max, "rate_C_per_min": rate and round(rate, 1),
-                        "to_80C_s": to80, "to_85C_s": to85, "rise_last_3min_C": rise3, "minutes": round(span / 60, 1)}
-        msg = f"Coolant {c_start:.0f} → {c_end:.0f} °C ({c_start * 9 / 5 + 32:.0f} → {c_end * 9 / 5 + 32:.0f} °F) in {span / 60:.1f} min"
-        if rate is not None:
-            msg += f", {rate:.1f} °C/min early on"
-        if to85 is not None and c_start < NORMAL:
-            msg += f"; reached 85 °C at {to85 / 60:.1f} min"
-        if c_max > HOT:
-            msg += f". TOO HOT: peaked at {cf(c_max)}. Shut it off and let it cool; never open a hot radiator cap."
-        elif c_max >= NORMAL and rise3 is not None and abs(rise3) <= 3 and span >= 240 and c_end >= NORMAL - 3:
-            msg += f" and held about {c_end:.0f} °C: the thermostat opens and holds normally."
-        elif c_max < WARM and span >= 480 and rise3 is not None and rise3 <= 1:
-            msg += (f". LEVELLED OFF at about {c_max:.0f} °C, below normal (85–95 °C): thermostat likely stuck "
-                    "open (P0128 territory). Confirm on a 10+ min drive: a stuck-open one drops further at cruise.")
-        elif rise3 is not None and rise3 > 1:
-            msg += (f"; still warming when the log ended, so the thermostat can't be judged yet "
-                    "(at idle it can take 10–20 min to reach 85 °C; a short drive is faster).")
-        else:
-            msg += "."
-        if rate is not None and rate < 1.5 and c_max < WARM and span >= 300:
-            msg += " Warm-up is slow (under 1.5 °C/min at idle): a cold day, or the thermostat open too early."
-        V.append(msg)
+    curve = coolant_curve(cl)
+    if curve:
+        r["coolant"] = curve
+        V.append(coolant_message(curve))
 
     # ---------------------------------------------------------------- closed loop
     loop = r["loop"] = {"source": None}
