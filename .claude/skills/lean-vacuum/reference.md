@@ -21,8 +21,8 @@ Supports `SKILL.md`. CLAUDE.md "Analysis rules" is the source of truth; if this 
 | Trim recovery | after a λ ≤ 0.5 dropout, an STFT reset to 0, 1.5 s+ without an STFT reading, or (no wideband) a fan/idle-up cycle | the trim restarts away from its level and drifts back over ~10–15 s, which looks like a spray: the bank sits out until λ and STFT are back within half a threshold of (or cross) their earlier baseline, max 30 s |
 | Recovery, not spray (wideband) | λ falls while an unpinned STFT rises 2+ points | dropped (taped log 14:55:21) |
 | Marks | one event per mark | a hit after the mark first; the 30 s "written late" fallback only takes hits no other mark claimed (aim-away sprays stay honest) |
-| Level shift | a "drop" lasting over 12 s (λ) or 30 s (STFT, which pulls down and decays back over ~10–15 s) | the level moved, not a spray: baseline restarts, and a mark inside that window reads MASKED (spray again), never "no response" |
-| Repeat spray | the trim comes back a full threshold from its deepest point, then drops a full threshold again | a second event, even while the trim is still below its baseline (repeats 8–10 s apart) |
+| Level shift | a "drop" lasting over 12 s (λ) or 30 s (STFT, which pulls down and decays back over ~10–15 s), timed from when it first went under the threshold | the level moved, not a spray: baseline restarts, and a mark inside that window reads MASKED (spray again), never "no response" |
+| Repeat spray | the trim comes back from its deepest point, then drops again, each by a full threshold and by at least twice the bank's normal swing at rest (10th–90th percentile) | a second event, even while the trim is still below its baseline (repeats 8–10 s apart). A trim that hunts slowly and wide (±5 every 6 s or slower) can't show a repeat that close: the mark reads MASKED (`inside_hit`); wait ~20 s between sprays |
 Baselines are the median of the last 15 s of usable rows. Rows within 25 s after a hit stay out of it, because the trim overshoots lean while it recovers.
 
 ## Test B timing

@@ -299,6 +299,39 @@ class SpraySynthetic(unittest.TestCase):
         self.assertEqual(r["marks"][4]["why"], "long_drop")
         self.assertTrue(r["long_drops"])
 
+    def hunting(self, period):
+        """The slow-trim log again, but the trim hunts ±5 points (synthetic, written to a temp dir)."""
+        sys.path.insert(0, str(FIX))
+        import make_fixtures as mf
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        mf.spray_slow_trim(tmp, amp=5, period=period)
+        return lc.analyse_spray(tmp / "2026-01-02_spray_hunt_slow.csv")
+
+    def test_hunting_trim_keeps_events_and_masks_level_step(self):
+        """A trim swinging ±5: each spray is one event (not split by the swing), the repeat 10 s later is
+        its own event, and the 60 s level step is one long_drop (MASKED), not a string of hits."""
+        for period in (1.5, 3, 4):
+            with self.subTest(period=period):
+                r = self.hunting(period)
+                self.assertEqual(len(r["events"]), 3, walls(r))
+                res = [(m["label"], m["result"]) for m in r["marks"]]
+                self.assertEqual(res, [("PCV hose", "hit"), ("booster hose", "hit"),
+                                       ("booster hose repeat", "hit"), ("throttle body", "no_response"),
+                                       ("intake boot", "masked")])
+                self.assertTrue(near(r["events"], "10:02:42", slack=2), walls(r))
+                self.assertEqual(r["marks"][4]["why"], "long_drop")
+                self.assertEqual(len(r["long_drops"]), 1)
+                self.assertFalse([e for e in r["events"] if lc.secs(e["wall"]) >= lc.secs("10:04:15")], walls(r))
+
+    def test_hunting_trim_slow_swing_repeat_reads_masked(self):
+        """Hunting ±5 once every 6 s, a repeat 10 s after a hit can't be told from the swing: it merges into
+        the first event and its mark reads MASKED (inside_hit), never "no response"."""
+        r = self.hunting(6)
+        self.assertEqual(len(r["events"]), 2, walls(r))
+        self.assertEqual([m["result"] for m in r["marks"]], ["hit", "hit", "masked", "no_response", "masked"])
+        self.assertEqual([m.get("why") for m in r["marks"]][2:], ["inside_hit", None, "long_drop"])
+
     def test_marks_hit_no_response_masked(self):
         r = lc.analyse_spray(FIX / "2026-01-01_spray_hunt_inline4.csv")   # marks file found by date
         self.assertEqual(r["banks"], ["1"])

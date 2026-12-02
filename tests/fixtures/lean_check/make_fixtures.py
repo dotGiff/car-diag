@@ -72,22 +72,24 @@ def response(tau, peak, dur):
     return -peak * tau / 2 if tau < 2 else -peak * (dur - tau) / (dur - 2)
 
 
-def spray_slow_trim():
+def spray_slow_trim(out=HERE, amp=1.5, period=2 * math.pi * 1.7):
     """One bank, no wideband, 2 rows/s, steady MAF, no fan cycles. Slow and repeated STFT responses:
     10:01:00 one long response (≥ 8 points down for ~14 s, longer than the old 12 s limit);
     10:02:30 a response and 10:02:40 a repeat spray 10 s later, while the trim is still a few points low;
-    10:03:30 a spray with no response; 10:04:20 the trim level steps down 15 points for 60 s (not a spray)."""
-    with (HERE / "2026-01-02_spray_hunt_slow.csv").open("w", newline="") as f:
+    10:03:30 a spray with no response; 10:04:20 the trim level steps down 15 points for 60 s (not a spray).
+    amp/period set the trim's normal hunting (tests write a ±5 copy to a temp dir)."""
+    out = Path(out)
+    with (out / "2026-01-02_spray_hunt_slow.csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["t_s", "wall", "rpm", "maf_gps", "stft1_pct", "ltft1_pct", "coolant_C"])
         for i in range(2 * 400):
             t = i / 2
-            stft = 12 + 1.5 * math.sin(t / 1.7)
+            stft = 12 + amp * math.sin(2 * math.pi * t / period)
             stft += response(t - 61, 20, 24) + response(t - 151, 18, 12) + response(t - 161, 18, 12)
             if 260 <= t < 320:
                 stft -= 15
             w.writerow([f"{t:.1f}", wall(t), round(720 + 8 * math.sin(t), 1), 2.4, round(stft, 1), 4.7, 91])
-    (HERE / "2026-01-02_spray_marks.txt").write_text(
+    (out / "2026-01-02_spray_marks.txt").write_text(
         "10:01:00 PCV hose\n10:02:30 booster hose\n10:02:40 booster hose repeat\n10:03:30 throttle body\n"
         "10:04:20 intake boot\n", encoding="utf-8")
 
