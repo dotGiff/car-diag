@@ -727,9 +727,6 @@ class TestReplanKeepsAnswers(Fresh):
         self.assertNotIn("issue_trans_seal", [s["id"] for s in self.sc()["inspection"]["steps"]])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestSetOverrulesPhoto(Base):
     """Owner decision on #15: `scorecard set` can't silently lift a check a photo-backed walkthrough step set to
@@ -782,16 +779,66 @@ class TestSetOverrulesPhoto(Base):
         self.assertEqual(self.check("leaks")["status"], "pass")
         self.assertNotIn("overrides", self.check("leaks"))
 
-    def test_a_later_photo_answer_reapplies(self):
-        # the override isn't a shield: a new walkthrough answer for the check re-applies the photos (worse wins)
+    def test_other_step_answer_keeps_the_override(self):
+        # a new answer on another step counts on its own; the overruled dipstick photo stays overruled
         scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mechanic says clean"])
         run(["record", str(self.d), "oil_cap", "--result", "concern", "--reason", "Light tan sludge",
              "--photo", str(PHOTOS / "towel.jpg")])
         ch = self.check("oil_condition")
-        self.assertEqual(ch["status"], "fail")
-        self.assertIn("Override:", ch["detail"])  # the hand-set base and its reason stay visible
+        self.assertEqual(ch["status"], "warn")
+        self.assertIsNone(ch["overrides"][-1]["undone"])
+        self.assertIn("Overruled by hand: ✕ Engine oil on the dipstick", ch["detail"])
+
+    def test_same_then_lift_still_refused(self):
+        # finding 1: re-stamping the check (same status by hand, no reason) doesn't open a back door
+        scorecard_cli(["set", str(self.d), "oil_condition", "fail"])
+        self.assertEqual(self.check("oil_condition")["set_by"], "manual")
         with self.assertRaises(SystemExit):
             scorecard_cli(["set", str(self.d), "oil_condition", "pass"])
+        self.assertEqual(self.check("oil_condition")["status"], "fail")
+
+    def test_other_writer_restamp_then_lift_refused(self):
+        import previsit
+        run(["record", str(self.d), "body_sides", "--result", "concern", "--reason", "Door a shade off",
+             "--photo", str(PHOTOS / "tread.jpg")])
+        sc = scorecard.load(self.d)
+        previsit.apply_facts(sc, [("accidents", "major")], "seller", "hit in the front")
+        scorecard.save(self.d, sc)
+        self.assertEqual(self.check("body_accident")["set_by"], "previsit")
+        scorecard_cli(["set", str(self.d), "body_accident", "warn"])  # not milder than the photo concern: fine
+        with self.assertRaises(SystemExit):
+            scorecard_cli(["set", str(self.d), "body_accident", "pass"])
+        self.assertEqual(self.check("body_accident")["status"], "warn")
+
+    def test_replan_keeps_the_override(self):
+        # finding 2: an override with a reason is kept; `inspection plan` adds no answer, so it can't undo it
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mechanic: oil sample clean"])
+        run(["plan", str(self.d)])
+        run(["plan", str(self.d)])
+        ch = self.check("oil_condition")
+        self.assertEqual(ch["status"], "pass")
+        self.assertIsNone(ch["overrides"][-1]["undone"])
+        self.assertTrue(ch["detail"].startswith("Override: "))
+
+    def test_new_answer_on_the_step_undoes_it(self):
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mechanic: oil sample clean"])
+        out = run(["record", str(self.d), "oil_dipstick", "--result", "fail", "--reason", "Still milky on a fresh towel",
+                   "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertIn("override undone", out)
+        ch = self.check("oil_condition")
+        self.assertEqual(ch["status"], "fail")
+        self.assertTrue(ch["overrides"][-1]["undone"])
+        self.assertEqual(ch["overrides"][-1]["undone"]["steps"], ["oil_dipstick"])
+        self.assertNotIn("Override: ", ch["detail"])
+        self.assertIn(inspection.UNDONE, ch["detail"])
+        run(["plan", str(self.d)])
+        self.assertEqual(self.check("oil_condition")["status"], "fail")
+        with self.assertRaises(SystemExit):  # the photo counts again: a new override needs a new reason
+            scorecard_cli(["set", str(self.d), "oil_condition", "pass"])
+
+    def test_pill_only_while_in_effect(self):
+        tpl = (inspection.scorecard.TEMPLATE).read_text(encoding="utf-8")
+        self.assertIn("ov && !ov.undone && (!ov.to || ov.to === c.status)", tpl)
 
 
 class TestReportScriptParses(Base):
@@ -811,3 +858,7 @@ class TestReportScriptParses(Base):
         f.write_text(js, encoding="utf-8")
         r = subprocess.run([node, "--check", str(f)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr[-400:])
+
+
+if __name__ == "__main__":
+    unittest.main()

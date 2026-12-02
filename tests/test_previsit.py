@@ -438,9 +438,6 @@ class Cli(unittest.TestCase):
             self.assertEqual((Path(td) / "scorecard.json").read_bytes(), before)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class AdmittedClear(unittest.TestCase):
     """Owner decision on #13: a seller's (or report's) admitted recent clear → "can't judge yet": provisional, a red
@@ -536,6 +533,22 @@ class AdmittedClear(unittest.TestCase):
         self.assertEqual(C(self.sc, "codes_not_cleared")["set_by"], "previsit")
         self.assertTrue(S.compute_grade(self.sc)["cant_judge"])
 
+    def test_still_before_the_drive(self):
+        # finding 3: the admitted clear is no OBD result; the "if the drive is clean" caveat stays
+        self.assertTrue(self.before["pre_drive"])
+        self.assertTrue(self.g["pre_drive"])
+        self.assertIn("Before the drive", self.g["explanation"])
+        self.assertIn("Before the drive", S.sheet_text(S.sheet_data(self.sc, self.g)) + " ".join(
+            S.sheet_html(S.sheet_data(self.sc, self.g), "t").split()))
+
+    def test_no_pass_label_as_a_problem(self):
+        # finding 4: never "Problems found: codes not recently cleared" (the passing label)
+        self.assertNotIn("codes not recently cleared", self.g["explanation"].lower())
+        self.assertNotIn("Problems found", self.g["explanation"])
+        apply(self.sc, ("mil", "on"))
+        g = S.compute_grade(self.sc)
+        self.assertIn("Problems found: check engine light on.", g["explanation"])
+
     def test_seller_cant_lift_it(self):
         apply(self.sc, ("cleared", "never"), ("cleared_days", 400))
         self.assertTrue(S.compute_grade(self.sc)["cant_judge"])
@@ -558,3 +571,7 @@ class AdmittedClear(unittest.TestCase):
         flags = handoff.red_flags(self.sc, S.compute_grade(self.sc))
         self.assertIn("can't judge yet", flags[0]["title"])
         self.assertIn("rescan", flags[0]["look"])
+
+
+if __name__ == "__main__":
+    unittest.main()

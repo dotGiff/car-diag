@@ -283,6 +283,32 @@ def walkthrough_verdict(steps, check_id):
     return ("pass" if full and all(r == "pass" for r in res) else "pending"), full
 
 
+UNDONE = "Override undone (a newer photo answer): "
+
+
+def undo_overrides(sc, check_id):
+    """A new answer on a step a `scorecard set --supersede` overruled undoes that override: the photos count again.
+    Marks it `undone`, rewrites its "Override: " detail line in the check and its base, and returns one message
+    per override undone (record prints them). A re-plan adds no answers, so it never undoes one."""
+    ch = scorecard.check_map(sc).get(check_id)
+    if not ch:
+        return []
+    steps = {s["id"]: s for s in sc["inspection"]["steps"]}
+    out = []
+    for ov in scorecard.standing_overrides(ch):
+        new = [sid for sid in ov.get("steps", []) if sid in steps
+               and len(steps[sid].get("history") or []) > (ov.get("seen") or {}).get(sid, 0)]
+        if not new:
+            continue
+        ov["undone"] = {"at": dt.datetime.now().isoformat(timespec="seconds"), "by": "walkthrough", "steps": new}
+        for holder in (ch, (sc["inspection"].get("base") or {}).get(check_id) or {}):
+            if holder.get("detail"):
+                holder["detail"] = holder["detail"].replace("Override: ", UNDONE, 1)
+        out.append(f"{check_id}: override undone (\"{ov.get('reason')}\"): a newer answer on "
+                   f"{', '.join(new)} counts again. Re-run `scorecard set ... --supersede` to overrule it again.")
+    return out
+
+
 def apply_to_check(sc, check_id):
     """Recompute one scorecard check: combine(base, walkthrough). Only checks with an answered step change.
     Orphaned steps (no longer in the plan) still count toward the check they were answered for."""
@@ -292,13 +318,18 @@ def apply_to_check(sc, check_id):
     if ch is None or not any(s["recorded_at"] for s in steps):
         return None
     base = refresh_base(sc, check_id) or {}
-    wt, full = walkthrough_verdict(steps, check_id)
+    # steps a standing `scorecard set --supersede` overruled (no new answer since) don't vote: the hand decides
+    over = [s for s in steps if scorecard.override_covers(ch, s)]
+    voting = [s for s in steps if s not in over]
+    wt, full = walkthrough_verdict(voting, check_id) if voting else ("pending", False)
     res = [s["status"] for s in steps]
     done = sum(1 for r in res if r != "not_checked")
-    flagged = [s for s in steps if s["status"] == "fail"] + [s for s in steps if s["status"] == "concern"]
+    flagged = [s for s in voting if s["status"] == "fail"] + [s for s in voting if s["status"] == "concern"]
     wt_value = scorecard.soft_lower(flagged[0]["title"]) if flagged else f"{done}/{len(steps)} checked"
-    shown = flagged or [s for s in steps if s["status"] == "pass"]
+    shown = flagged or [s for s in voting if s["status"] == "pass"]
     bits = [step_line(s) for s in shown[:3]]
+    if over:
+        bits.append("Overruled by hand: " + ", ".join(step_line(s) for s in over))
     for s in steps:
         for e, why in superseded(s):
             bits.append(f"Superseded {MARK[e['result']]} {s['title']}: {e['reason']} (replaced: {why})")
@@ -306,7 +337,7 @@ def apply_to_check(sc, check_id):
     if missing:
         bits.append("Not checked: " + ", ".join(scorecard.soft_lower(s["title"]) + (f" ({s['reason']})" if s["reason"] else "")
                                                for s in missing))
-    if not full and wt == "pending" and all(r == "pass" for r in res):
+    if not full and wt == "pending" and all(s["status"] == "pass" for s in voting) and voting:
         bits.append("Photos cover only part of this check; finish it by hand")
     by_eye = [s for s in steps if s["evidence"] == "owner" and s["status"] != "not_checked"]
     if by_eye:
@@ -490,6 +521,9 @@ def record(d, step_id, result, reason, photo_path=None, by_eye=False, supersede=
     s["status"], s["reason"], s["evidence"] = eff["result"], eff["reason"], eff["evidence"]
     s["photos"] = [ph for e in s["history"] for ph in e.get("photos") or []]
     s["recorded_at"] = entry["at"]
+    notes = undo_overrides(sc, s["check"])
+    for n in notes:
+        print(n)
     ch = apply_to_check(sc, s["check"])
     apply_to_issue(sc, s)
     scorecard.save(d, sc)

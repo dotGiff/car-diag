@@ -674,18 +674,29 @@ def cmd_init(a):
 
 
 SET_RANK = {"pass": 0, "na": 0, "pending": 1, "warn": 2, "fail": 3}
+STEP_RANK = {"concern": 2, "fail": 3}  # a walkthrough step's result as a check rank (concern → warn)
+
+
+def standing_overrides(ch):
+    """The check's `scorecard set --supersede` overrides still in effect (not undone by a newer photo answer)."""
+    return [ov for ov in ch.get("overrides") or [] if not ov.get("undone")]
+
+
+def override_covers(ch, step):
+    """True when a standing override overruled this step and the step has had no new answer since."""
+    n = len(step.get("history") or [])
+    return any(step.get("id") in ov.get("steps", []) and (ov.get("seen") or {}).get(step.get("id")) == n
+               for ov in standing_overrides(ch))
 
 
 def photo_backed(sc, ch):
-    """Walkthrough steps whose photo-backed concern/fail set this check (tools/inspection.py), or []. Only while the
-    walkthrough is the check's last writer and the check is warn/fail."""
-    if ch.get("set_by") != "walkthrough" or ch.get("status") not in ("warn", "fail"):
-        return []
+    """Walkthrough steps for this check (tools/inspection.py) whose answer is a concern/fail backed by a photo and
+    not already overruled by a standing override. Decided from the steps, not from who last wrote the check."""
     import inspection  # noqa: E402  (imports this module; loaded lazily to avoid a cycle)
     out = []
     for st in (sc.get("inspection") or {}).get("steps") or []:
-        if st.get("check") == ch["id"] and st.get("status") in ("concern", "fail") and any(
-                e.get("evidence") == "photo" and e.get("result") in ("concern", "fail") for e in inspection.window(st)):
+        if st.get("check") == ch["id"] and st.get("status") in STEP_RANK and not override_covers(ch, st) and any(
+                e.get("evidence") == "photo" and e.get("result") in STEP_RANK for e in inspection.window(st)):
             out.append(st)
     return out
 
@@ -699,17 +710,20 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         sys.exit(f"unknown check '{check_id}'. Known: " + ", ".join(C))
     ch = C[check_id]
     supersede = " ".join(str(supersede or "").split()) or None
-    steps = photo_backed(sc, ch) if SET_RANK.get(status, 0) < SET_RANK.get(ch.get("status"), 0) else []
+    steps = [st for st in photo_backed(sc, ch) if SET_RANK.get(status, 0) < STEP_RANK[st["status"]]]
+    names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in steps)
     if steps and not supersede:
-        names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in steps)
-        sys.exit(f"{check_id} is {ch['status']} from the photo walkthrough ({names}). Setting it {status} overrules "
+        worst = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
+        sys.exit(f"{check_id}: the photo walkthrough has a {worst} ({names}). Setting it {status} overrules "
                  f"a photo: add --supersede \"why\" (e.g. the mechanic found it dry on the lift), or re-answer the "
                  f"step with `inspection record ... --supersede`.")
     ov = None
     if steps:
+        mine = [st for st in (sc.get("inspection") or {}).get("steps") or [] if st.get("check") == check_id]
         ov = {"reason": supersede, "by": "manual", "at": dt.datetime.now().isoformat(timespec="seconds"),
-              "was": {k: ch.get(k) for k in ("status", "value", "set_by", "set_at")},
-              "steps": [st["id"] for st in steps]}
+              "to": status, "was": {k: ch.get(k) for k in ("status", "value", "set_by", "set_at")},
+              "steps": [st["id"] for st in steps], "seen": {st["id"]: len(st.get("history") or []) for st in mine},
+              "undone": None}
         ch.setdefault("overrides", []).append(ov)
     ch["status"] = status
     if value is not None:
@@ -717,9 +731,8 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
     if detail is not None:
         ch["detail"] = detail
     if ov:
-        was = "fail" if ov["was"]["status"] == "fail" else "concern"
-        line = (f"Override: photo walkthrough {was} ({', '.join(soft_lower(st.get('title') or st['id']) for st in steps)})"
-                f" → {status} by hand: {supersede}")
+        was = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
+        line = f"Override: photo walkthrough {was} ({names}) → {status} by hand: {supersede}"
         ch["detail"] = line + (f" · {ch['detail']}" if ch.get("detail") else "")
     stamp(ch, "manual")
     return ch, ov
@@ -804,7 +817,8 @@ def compute_grade(sc):
          "cant_judge": ([{"id": adm["id"], "value": adm.get("value"), "settled_by": "key-on scan (clear_check)"}]
                         if adm else []), "risk_reserve": 0,
          "dealbreakers": dealbreakers, "basis": "price" if good else "condition",
-         "pre_drive": all(c["status"] == "pending" for c in checks if c.get("source") == "obd"),
+         # an admitted clear (set_by previsit) is no OBD result: the car is still before its drive
+         "pre_drive": all(c["status"] == "pending" for c in checks if c.get("source") == "obd" and c is not adm),
          "note": ("The ladder is against private-party value; dealer prices typically run higher, so compare "
                   "against dealer retail too" if lst.get("seller_type") == "dealer" else None),
          "computed_at": dt.datetime.now().isoformat(timespec="seconds")}
@@ -877,7 +891,9 @@ def explain(sc, g):
     if unpriced:
         parts.append("Not priced in yet: " + ", ".join(c["label"].lower() for c in unpriced) + ".")
     elif fails and not shop[1]:
-        parts.append("Problems found: " + ", ".join(c["label"].lower() for c in fails) + ".")
+        found = [c for c in fails if c["id"] not in judged_later]
+        if found:
+            parts.append("Problems found: " + ", ".join(FLAG_TITLES.get(c["id"], c["label"]).lower() for c in found) + ".")
     letter = pretty(g["letter"])
     if g["basis"] == "condition":
         parts.append(f"No market prices yet, so this is a condition-only grade: {letter}.")
