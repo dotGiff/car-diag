@@ -332,8 +332,9 @@ def undo_overrides(sc, check_id):
         if not new:
             continue
         ov["undone"] = {"at": dt.datetime.now().isoformat(timespec="seconds"), "by": "walkthrough", "steps": new}
-        out.append(f"{check_id}: override undone (\"{ov.get('reason')}\"): a newer answer on "
-                   f"{', '.join(new)} counts again. Re-run `scorecard set ... --supersede` to overrule it again.")
+        out.append(f"{check_id}: override undone" + (f" (\"{ov['reason']}\")" if ov.get("reason") else "")
+                   + f": a newer answer on {', '.join(new)} counts again. Re-run `scorecard set ...`"
+                   + ("" if ov.get("by_eye") else " --supersede") + " to overrule it again.")
     return out
 
 
@@ -421,29 +422,47 @@ def cmd_plan(a):
     d = scorecard.resolve_dir(a.dir)
     sc = scorecard.load(d)
     ins = sc.get("inspection") or {}
-    old = {s["id"]: s for s in ins.get("steps", [])}
+    olds = ins.get("steps", [])
+    old = {s["id"]: s for s in olds}
     new, invalid = build_steps(sc)
-    by_id = {s["id"]: s for s in new}
+    by_id = {s["id"]: s for s in new}  # planned ids before any old step is matched
+    # Each planned step takes over the old step for the same (issue, check), keeping that step's id and answers:
+    # first the old step with its own id, then (weak spots) any old step for the same issue and check, answered
+    # ones first. So a step re-planned under a new id (`issue_x_2` after its check changed) keeps that id (#66).
+    key = lambda s: (s.get("issue"), s["check"])  # noqa: E731
+    prev, used = {}, set()
+    for s in new:
+        o = old.get(s["id"])
+        if o and key(o) == key(s):
+            prev[id(s)] = o
+            used.add(o["id"])
+    for s in new:
+        if id(s) in prev or not s.get("issue"):
+            continue
+        o = next((o for o in sorted(olds, key=lambda o: not o.get("history"))
+                  if o["id"] not in used and o.get("issue") and key(o) == key(s)), None)
+        if o:
+            prev[id(s)] = o
+            used.add(o["id"])
+            s["id"] = o["id"]
     # An answered step never disappears on a re-plan: if it's no longer planned (inspect: false, area renamed) or now
     # planned for another check, it stays as an orphan and still counts toward the check it was answered for.
     orphans = []
-    for o in old.values():
-        if not o.get("history"):
+    for o in olds:
+        if not o.get("history") or o["id"] in used:
             continue
-        n = by_id.get(o["id"])
-        if n is None:
-            orphans.append(dict(o, orphaned=True, orphan_why="no longer planned"))
-        elif n["check"] != o["check"]:
-            orphans.append(dict(o, orphaned=True, orphan_why=f"now planned for {n['check']}"))
-    taken = {o["id"] for o in orphans} | set(by_id)
+        n = next((s for s in new if o.get("issue") and s.get("issue") == o["issue"]), None) or by_id.get(o["id"])
+        why = f"now planned for {n['check']}" if n else "no longer planned"
+        orphans.append(dict(o, orphaned=True, orphan_why=why))
+    taken = {o["id"] for o in orphans} | {s["id"] for s in new if id(s) in prev}
     for s in new:
-        if s["id"] in {o["id"] for o in orphans}:  # the new step gets a fresh id; the answered one keeps its own
+        if id(s) not in prev:  # a new step gets an id no kept step has; an answered one keeps its own
             s["id"] = unique(s["id"], taken)
             taken.add(s["id"])
     steps = []
     for s in new:
-        prev = old.get(s["id"])
-        keep = {k: prev.get(k) for k in ("status", "reason", "photos", "evidence", "recorded_at", "history")} if prev else {}
+        p = prev.get(id(s))
+        keep = {k: p.get(k) for k in ("status", "reason", "photos", "evidence", "recorded_at", "history")} if p else {}
         steps.append(dict(blank(s), **keep))
     ordered = []
     for zone in ZONES:
