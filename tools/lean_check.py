@@ -12,15 +12,17 @@ trims   Test B (warm idle → ~2,500 RPM → idle, from `obd_log warm_idle_2500`
         logs/*2500*.csv. Splits the log into idle before / 2,500 hold / idle after, takes medians per bank
         (total trim = STFT + LTFT, wideband λ when logged) and classifies:
           vacuum_leak    lean at idle (total > +15%), near normal at 2,500 (within ±10%)
-          fuel_or_maf    lean at 2,500 too, as lean or leaner than at idle (fuel delivery, MAF under-reading)
-          rich           total below −10% or λ below 0.97 at idle
+          fuel_or_maf    lean (> +15%) at 2,500 too (fuel delivery, MAF under-reading)
+          rich           total below −10% or λ below 0.97, at idle or at 2,500
+          borderline     +10 to +15% at idle or 2,500, nothing past +15% (low confidence, lean = null)
           normal         within ±10% at idle and at 2,500
-          inconclusive   no warm idle, or neither a 2,500 hold nor a steady cruise in the log
+          inconclusive   coolant below 80 °C, no warm idle, or neither a 2,500 hold nor a steady cruise
         A log with no parked hold but 30+ rows of steady driving (≥ 60 km/h, a test C cruise or test drive)
         uses the cruise as the load phase (verdict.load_phase = "cruise").
         scope: both_banks / bank_1 / bank_2 (one bank ≥ 10 points leaner) / one_bank_engine.
-        `verdict.lean` is false only when neither bank is lean at idle or under load: that is what /catalyst
-        checks before blaming a converter.
+        Idle before/after the hold each need 20+ rows to be pooled or compared.
+        `verdict.lean`: true (lean at idle or under load), false (warm, with a load phase, no lean), null (can't
+        tell). Consumers (/catalyst) must check `pattern` and `confidence` too, never `lean` alone.
 
 spray   Carb-cleaner spray test at warm idle. Default log: the newest logs/*leak_hunt*.csv or
         logs/*spray*.csv. Works on leak_hunt logs and plain obd_log logs (e.g. `obd_log spray_hunt`).
@@ -62,6 +64,7 @@ IDLE_RPM = (450, 1100)
 HOLD_RPM = (1900, 3300)
 CRUISE_KPH = 60       # km/h (37 mph): steady driving counts as the load phase when there's no parked hold
 EDGE_S = 5.0          # s trimmed from each phase edge (throttle transitions)
+MIN_IDLE = 20         # rows an idle side (before / after the load phase) needs to be pooled or compared
 
 # spray
 LDROP = 0.035         # λ drop below baseline (leak_hunt's threshold)
@@ -73,7 +76,8 @@ ONSET_S = 4.0         # a drop must start from near-normal within this many seco
 MERGE_S = 4.0         # hit rows closer than this are one event
 RECOVER_S = 25.0      # s after a hit row kept out of the baseline (the trim overshoots lean while it recovers)
 MAX_HIT_S = 12.0      # a "drop" longer than this is the level moving, not a spray
-MIN_BASE = 16        # rows needed to form a baseline
+GAP_S = 1.5           # s without a bank's STFT reading = a gap (obd_log reads it every ~0.5 s)
+MIN_BASE = 16       # rows needed to form a baseline
 MASK_OK = 0.8         # a mark's window needs this share of usable rows, else MASKED
 MARK_S = 30.0         # an event within this many seconds of a mark belongs to it
 MARK_AFTER_S = 15.0   # a mark's own window for "no response" vs "masked"
@@ -108,7 +112,7 @@ ALIASES = {"stft1": ("stft1_pct", "stft1"), "stft2": ("stft2_pct", "stft2"),
 def normalize(cols, rows):
     """Map either log format onto short names; wideband dropouts (λ ≤ 0.5) blank that bank's λ and STFT."""
     pick = {k: next((c for c in names if c in cols), None) for k, names in ALIASES.items()}
-    out = []
+    out, last = [], {"1": None, "2": None}
     for r in rows:
         x = {k: (r.get(c) if c else None) for k, c in pick.items()}
         x["wall"] = r.get("wall")
@@ -120,6 +124,13 @@ def normalize(cols, rows):
                 x[f"lam{b}"] = None
                 if lam <= 0.5:                       # adapter dropout: the trims on that row are junk too
                     x[f"stft{b}"] = None
+            # leak_hunt writes a failed read as 0.0; without λ to flag it, an exact 0.0 right after a reading
+            # SDROP+ away (the trim moves a few points per row) is that dropout, not a real trim
+            s = x[f"stft{b}"]
+            if s == 0.0 and last[b] is not None and abs(last[b]) >= SDROP:
+                x[f"stft{b}"] = None
+            elif s is not None:
+                last[b] = s
         out.append(x)
     return [x for x in out if x["t"] is not None], pick
 
@@ -219,7 +230,10 @@ def analyse_trims(path):
         hold = trim_edges(hold) if load_key == "hold_2500" else hold
     else:
         before, after = trim_edges(idle), []
-    idle_all = before + after
+    # a few idle rows at the very end (a cruise log that stops in the driveway) aren't a stable idle: pool or
+    # compare only sides with MIN_IDLE rows, unless no side has that many
+    full = [s for s in (before, after) if len(s) >= MIN_IDLE]
+    idle_all = [x for s in full for x in s] if full else before + after
     ph = r["phases"] = {"idle_before": phase_stats(before), load_key: phase_stats(hold),
                         "idle_after": phase_stats(after), "idle": phase_stats(idle_all)}
     v["load_phase"] = load_key
@@ -231,10 +245,11 @@ def analyse_trims(path):
         L.append(v["summary"])
         return r
     cool = ph["idle"].get("coolant_C")
-    if cool is not None and cool < WARM_C:
+    cold = cool is not None and cool < WARM_C
+    if cold:
         r["notes"].append(f"Coolant only {cool:.0f} °C at idle (test B wants ≥ 85 °C): cold enrichment may hide "
                           "a lean condition. Warm it up and run it again.")
-    if len(idle_all) < 20:
+    if len(idle_all) < MIN_IDLE:
         v["summary"] = f"Not enough warm idle in this log ({len(idle_all)} rows at {IDLE_RPM[0]}–{IDLE_RPM[1]} RPM)."
         L.append(v["summary"])
         return r
@@ -248,12 +263,20 @@ def analyse_trims(path):
         pinned_lean = (st["stft_max"] or 0) >= STFT_PINNED and (st["lambda"] or 0) > LAMBDA_LEAN
         return ib[b] is not None and (ib[b] > LEAN or pinned_lean)
 
+    has_load = lp["rows"] >= 10
+    hl_lam = {b: (lp[f"B{b}"] or {}).get("lambda") if lp["rows"] else None for b in banks}
     li = [b for b in banks if lean_idle(b)]
-    lh = [b for b in banks if hb[b] is not None and hb[b] > NORMAL]
+    # the same +15% line at idle and under load; 10–15% anywhere is "borderline", not a verdict
+    lh = [b for b in banks if hb[b] is not None and hb[b] > LEAN] if has_load else []
+    border = [b for b in banks if (ib[b] is not None and NORMAL < ib[b] <= LEAN)
+              or (has_load and hb[b] is not None and NORMAL < hb[b] <= LEAN)]
     rich = [b for b in banks if (ib[b] is not None and ib[b] < RICH) or (il[b] is not None and il[b] < LAMBDA_RICH)]
+    rich_load = [b for b in banks if has_load and ((hb[b] is not None and hb[b] < RICH)
+                                                   or (hl_lam[b] is not None and hl_lam[b] < LAMBDA_RICH))]
     v["lean_at_idle"] = bool(li)
-    v["lean_at_load"] = bool(lh) if lp["rows"] >= 10 else None
-    v["lean"] = bool(li or lh)
+    v["lean_at_load"] = bool(lh) if has_load else None
+    # lean: True/False when the data decides it, None when it can't (no load phase and idle not lean)
+    v["lean"] = True if (li or lh) else (False if has_load else None)
     v["idle_total_pct"] = {f"B{b}": ib[b] for b in banks}
     v["load_total_pct"] = {f"B{b}": hb[b] for b in banks}
     v["idle_lambda"] = {f"B{b}": il[b] for b in banks}
@@ -311,12 +334,24 @@ def analyse_trims(path):
         v["confidence"] = "low"
         v["summary"] = (f"Lean at idle and only somewhat better at {load_name}: most likely a vacuum leak. "
                         "Confirm with a spray test.")
-    elif rich:
+    elif rich or rich_load:
+        rb = sorted(set(rich) | set(rich_load))
         v["pattern"] = "rich"
-        v["scope"] = "both_banks" if len(rich) == 2 else ("one_bank_engine" if len(banks) == 1 else f"bank_{rich[0]}")
+        v["scope"] = "both_banks" if len(rb) == 2 else ("one_bank_engine" if len(banks) == 1 else f"bank_{rb[0]}")
         v["confidence"] = "medium"
-        v["summary"] = ("RICH at idle: think purge stuck open (→ /evap-leak), a leaking injector, the coolant "
-                        "sensor reading cold, or the MAF over-reading.")
+        where = ("at idle and at " + load_name if rich and rich_load else "at idle" if rich
+                 else f"at {load_name} ({fmt(hb)}), not at idle")
+        v["summary"] = (f"RICH {where}: think purge stuck open (→ /evap-leak), a leaking injector, the coolant "
+                        "sensor reading cold, or the MAF over-reading"
+                        + (", or high fuel pressure (regulator)." if rich_load and not rich else "."))
+    elif border:
+        v["pattern"] = "borderline"
+        v["scope"] = "both_banks" if len(border) == 2 else ("one_bank_engine" if len(banks) == 1
+                                                             else f"bank_{border[0]}")
+        v["lean"] = None
+        v["confidence"] = "low"
+        v["summary"] = (f"BORDERLINE: trims between +10% and +15% (idle {fmt(ib)}, {load_name} {fmt(hb)}). Not normal, "
+                        "not a clear lean condition. Re-test fully warm; if it creeps past +15% at idle, look for a leak.")
     else:
         v["pattern"] = "normal"
         v["scope"] = None
@@ -343,7 +378,18 @@ def analyse_trims(path):
                           + ((": good vacuum, so it's a small-to-medium leak, not a big one."
                               if v["pattern"] == "vacuum_leak" else ": good vacuum.") if m <= 40 else
                              ": weak vacuum at idle; a big leak, a stuck-open EGR/PCV, or a mechanical problem."))
-    if ph["idle_before"]["rows"] and ph["idle_after"]["rows"]:
+    if li and rich:
+        for b in rich:
+            if b not in li:
+                r["notes"].append(f"B{b} runs rich at idle ({pct(ib[b])}) while the other bank is lean: check that "
+                                  "bank's injectors and upstream O2 sensor too.")
+    if cold:
+        found = v["pattern"]
+        v["pattern"], v["confidence"] = "inconclusive", "low"
+        v["lean"] = True if v["lean"] else None
+        v["summary"] = (f"Engine not warm (coolant {cool:.0f} °C at idle, needs ≥ {WARM_C} °C): no verdict. "
+                        f"The trims read as '{found}', but cold enrichment hides lean running. Re-run test B warm.")
+    if ph["idle_before"]["rows"] >= MIN_IDLE and ph["idle_after"]["rows"] >= MIN_IDLE:
         for b in banks:
             a, c = ph["idle_before"][f"B{b}"]["total_pct"], ph["idle_after"][f"B{b}"]["total_pct"]
             if a is not None and c is not None and abs(a - c) >= 8:
@@ -380,10 +426,18 @@ def detect(rows, banks, wide):
     recent = {k: deque() for k in base}          # clean rows in the last ONSET_S s: (t, drop)
     dist_until = last_dist = recover_until = -1e9
     run = {b: [] for b in banks}                 # rows of the current drop, per bank
+    gap_until = {b: -1e9 for b in banks}         # STFT-only: a bank's rows after a missing reading don't count yet
+    seen = {b: None for b in banks}
     for x in rows:
         t = x["t"]
         x["clean"] = False
         x["hit"] = []
+        for b in banks:
+            if not wide[b]:
+                if x[f"stft{b}"] is None or (seen[b] is not None and t - seen[b] > GAP_S):
+                    gap_until[b] = t + SETTLE_S      # missing reading(s): see below
+                if x[f"stft{b}"] is not None:
+                    seen[b] = t
         if x["rpm"] is None or x["rpm"] > MAX_RPM or x["maf"] is None:
             dist_until, last_dist = t + SETTLE_S, t
             continue
@@ -402,6 +456,11 @@ def detect(rows, banks, wide):
         for b in banks:
             key = f"lam{b}" if wide[b] else f"stft{b}"
             thr = LDROP if wide[b] else SDROP
+            if not wide[b] and (x[key] is None or t < gap_until[b]):
+                # STFT-only: after a missing reading the trim can come back reset to ~0 and climb for a few
+                # seconds; without λ that looks like a spray, so the bank sits out SETTLE_S after a gap
+                run[b] = []
+                continue
             for k in (f"lam{b}", f"stft{b}"):
                 q = base[k]
                 while q and q[0][0] < t - 4 * BASE_S:
@@ -483,8 +542,15 @@ def summarize(hits, rows, banks, wide):
     ev["peak_wall"] = deep["wall"]
     ev["strength"] = round(strength, 1)
     # the controller answers a real rich dip by pulling short-term trim down on a bank that dipped
-    ev["corroborated"] = any(not wide[b] or ev[f"B{b}"].get("stft", {}).get("drop", 0) >= SDROP / 2
-                             for b in ev["banks"])
+    def answered(b):
+        if wide[b]:
+            return ev[f"B{b}"].get("stft", {}).get("drop", 0) >= SDROP / 2
+        # STFT-only: a pinned trim (≥ +45%) twitches 8–10 points on its own, so a dip there needs the other
+        # bank to make a full drop too
+        base = ev[f"B{b}"].get("stft", {}).get("base")
+        return base is None or base < STFT_PINNED or any(
+            ev.get(f"B{o}", {}).get("stft", {}).get("drop", 0) >= SDROP for o in banks if o != b)
+    ev["corroborated"] = any(answered(b) for b in ev["banks"])
     ev["grade"] = "strong" if strength >= 2.5 else "clear" if strength >= 1.5 else "small"
     return ev
 

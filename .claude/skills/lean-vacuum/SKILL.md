@@ -41,10 +41,11 @@ Bank 1 is the side with cylinder 1. Look up this engine's layout yourself and wr
    |---|---|---|
    | `vacuum_leak` / `both_banks` | Lean at idle, near normal at 2,500 | §4 spray test: shared spots first (plenum, PCV, booster, MAP, throttle body) |
    | `vacuum_leak` / `bank_1` or `bank_2` | One side leaner | §4 on that bank: runner/manifold gasket, injector O-rings; exhaust leak ahead of its O2 sensor (reference §Not a vacuum leak) |
-   | `fuel_or_maf` | Still lean at 2,500, as bad or worse | No spray test yet. MAF check (`/check-engine` reference §MAF), then fuel pressure (gauge or shop) |
-   | `rich` | Extra fuel, not air | `/evap-leak` (purge stuck open), injector, coolant sensor |
+   | `fuel_or_maf` | Still lean (> +15%) at 2,500, as bad or worse | No spray test yet. MAF check (`/check-engine` reference §MAF), then fuel pressure (gauge or shop) |
+   | `rich` | Extra fuel, not air (at idle, or below −10% / λ < 0.97 at 2,500) | `/evap-leak` (purge stuck open), injector, coolant sensor; rich only at 2,500 → also fuel pressure |
+   | `borderline` | +10 to +15% somewhere, nothing past +15% | Not a verdict: re-test fully warm, and spray-test only if idle passes +15% |
    | `normal` | No lean running in this test | Lean code was intermittent: cruise log (test C) and a cold start (`/cold-start`) |
-   | `inconclusive` | No warm idle or no hold | Redo test B warm, with the 60 s hold |
+   | `inconclusive` | Engine not warm (< 80 °C), no warm idle, or no hold | Redo test B warm, with the 60 s hold |
    A short-term trim near +50% is pinned: judge by λ (λ above 1.05 = really lean). A test C cruise or test drive log also works: `$L trims <log>` uses steady driving as the load phase.
 
 ## 4. Pinpoint: spray test, cheapest first
@@ -80,5 +81,6 @@ Warm idle, Park, brake on, hood up, cleaner with the straw nozzle. Spray **one s
 - `devlog/YYYY-MM-DD.md`: why you chose each spot, which hits were drift, whether the verdict held after the repair. Log your own mistakes.
 
 ## For other skills
-`./diag run lean_check trims <log> --json` → `verdict.pattern` (`vacuum_leak`, `fuel_or_maf`, `rich`, `normal`, `inconclusive`), `verdict.scope`, `verdict.lean` (false only when neither bank is lean at idle or under load), `lean_at_idle`, `lean_at_load`, `load_phase` (`hold_2500` or `cruise`), `idle_total_pct`, `load_total_pct`, `idle_lambda`, `confidence`, `summary`. `/catalyst` should require `verdict.lean == false` (and no misfires) before blaming a converter.
+`./diag run lean_check trims <log> --json` → `verdict.pattern` (`vacuum_leak`, `fuel_or_maf`, `rich`, `borderline`, `normal`, `inconclusive`), `verdict.scope`, `verdict.lean`, `lean_at_idle`, `lean_at_load`, `load_phase` (`hold_2500` or `cruise`), `idle_total_pct`, `load_total_pct`, `idle_lambda`, `confidence` (`high`, `medium`, `low`), `summary`.
+`verdict.lean` is `true` (lean at idle or under load), `false` (a warm log with a load phase showed no lean running), or `null` (can't tell: no load phase and idle not lean, a cold log, or `borderline`). **Never read `lean` alone:** check `pattern` and `confidence` too. `/catalyst` should require `lean == false`, `pattern` in (`normal`, `rich`) and `confidence` not `low` (and no misfires) before blaming a converter; anything else → run test B warm first.
 `lean_check spray <log> --json` → `events` (wall, peak_wall, banks, grade small/clear/strong, λ and STFT base → min per bank, MAF range), `marks` (label → hit / no_response / masked), `verdict.hits`, `verdict.strongest`.

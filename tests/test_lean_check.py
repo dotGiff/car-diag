@@ -65,6 +65,15 @@ class TrimsFusion(unittest.TestCase):
         self.assertFalse(v["lean_at_load"])
         self.assertLess(abs(v["load_total_pct"]["B1"]), 8)
 
+    def test_cruise_log_ignores_short_idle_after(self):
+        # the cruise log ends with 3 idle rows in the driveway: too few to pool or to call a re-learn
+        r = lc.analyse_trims(LOGS / "2026-11-28_cruise.csv")
+        ph = r["phases"]
+        self.assertLess(ph["idle_after"]["rows"], lc.MIN_IDLE)
+        self.assertEqual(ph["idle"]["rows"], ph["idle_before"]["rows"])
+        self.assertFalse([n for n in r["notes"] if "re-learned" in n], r["notes"])
+        self.assertGreater(r["verdict"]["idle_total_pct"]["B2"], 20)
+
     def test_idle_only_is_inconclusive(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
@@ -102,6 +111,36 @@ class TrimsSynthetic(unittest.TestCase):
     def test_inline4_without_wideband(self):
         v = self.verdict("inline4_leak.csv")
         self.assertEqual((v["pattern"], v["scope"]), ("vacuum_leak", "one_bank_engine"))
+
+    def test_plus12_everywhere_is_borderline_not_fuel(self):
+        # same +15% line at idle and under load: +12% at both is borderline, not a confident fuel/MAF call
+        v = self.verdict("borderline12.csv")
+        self.assertEqual((v["pattern"], v["confidence"]), ("borderline", "low"))
+        self.assertFalse(v["lean_at_load"])
+        self.assertIsNone(v["lean"])
+
+    def test_rich_under_load_only(self):
+        v = self.verdict("rich_at_load.csv")
+        self.assertEqual(v["pattern"], "rich")
+        self.assertNotEqual(v["confidence"], "high")
+        self.assertFalse(v["lean"])
+        self.assertIn("2,500", v["summary"])
+
+    def test_cold_log_is_inconclusive(self):
+        v = self.verdict("cold_normal.csv")
+        self.assertEqual((v["pattern"], v["confidence"]), ("inconclusive", "low"))
+        self.assertIsNone(v["lean"])   # not "False": cold enrichment can hide lean running
+
+    def test_idle_only_normal_has_lean_null(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        lines = (FIX / "normal.csv").read_text().splitlines()[:61]        # header + 120 s of idle, no hold
+        (tmp / "normal_idle_only.csv").write_text("\n".join(lines) + "\n")
+        v = lc.analyse_trims(tmp / "normal_idle_only.csv")["verdict"]
+        self.assertEqual(v["pattern"], "inconclusive")
+        self.assertFalse(v["lean_at_idle"])
+        self.assertIsNone(v["lean_at_load"])
+        self.assertIsNone(v["lean"])
 
 
 class SprayFusion(unittest.TestCase):
@@ -147,8 +186,9 @@ class SprayFusion(unittest.TestCase):
             r = lc.analyse_spray(LOGS / name)
             self.assertEqual(r["events"], [], f"{name}: {walls(r)}")
 
-    def test_stft_only_still_finds_booster_hits(self):
-        """Narrowband car: same log with the λ columns removed, every other row (~2.5 Hz like obd_log)."""
+    def stft_only(self, every=2, keep_dropouts=False):
+        """The booster log with the λ columns removed (a narrowband car). every=2 ≈ obd_log's ~2.5 Hz.
+        keep_dropouts leaves leak_hunt's 0.0 dropout rows in (STFT 0.0 with nothing to flag it)."""
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         out = tmp / "2026-11-28_spray_hunt.csv"
@@ -157,15 +197,22 @@ class SprayFusion(unittest.TestCase):
             w = csv.writer(g)
             w.writerow(["t_s", "wall", "rpm", "maf_gps", "stft1_pct", "stft2_pct"])
             for i, row in enumerate(csv.DictReader(f)):
-                if i % 2 or float(row["lam2"]) <= 0.5:   # skip adapter dropouts, as a real logger would show none
+                if i % every or (float(row["lam2"]) <= 0.5 and not keep_dropouts):
                     continue
                 w.writerow([row["t_s"], row["wall"], row["rpm"], row["maf_gps"], row["stft1"], row["stft2"]])
-        r = lc.analyse_spray(out)
-        self.assertEqual(r["mode"], "stft")
-        for t in ("14:34:57", "14:36:05"):
-            hit = near(r["events"], t)
-            self.assertTrue(hit, f"{t} not in {walls(r)}")
-            self.assertIn("2", hit[0]["banks"])
+        return lc.analyse_spray(out)
+
+    def test_stft_only_still_finds_booster_hits(self):
+        for kw in ({}, {"every": 1, "keep_dropouts": True}):
+            r = self.stft_only(**kw)
+            self.assertEqual(r["mode"], "stft")
+            for t in ("14:34:57", "14:36:05"):
+                hit = near(r["events"], t)
+                self.assertTrue(hit, f"{kw}: {t} not in {walls(r)}")
+                self.assertIn("2", hit[0]["banks"])
+            # nothing else: small dips on the pinned B1 (+53%) alone (14:31:40, 14:34:42, 14:35:19) are its
+            # own twitching without λ, and the B2 trim coming back from a dropout at 14:37:24 isn't a spray
+            self.assertEqual(len(r["events"]), 2, f"{kw}: {walls(r)}")
 
 
 class SpraySynthetic(unittest.TestCase):

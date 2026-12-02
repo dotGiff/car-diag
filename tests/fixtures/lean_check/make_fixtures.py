@@ -20,7 +20,7 @@ def wall(t, start=10 * 3600):
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def test_b(name, idle, hold, lam_idle=(1.0, 1.0), banks=2, wideband=True):
+def test_b(name, idle, hold, lam_idle=(1.0, 1.0), banks=2, wideband=True, coolant=90):
     """idle/hold = ((stft1, ltft1), (stft2, ltft2)) total trims split into short and long term."""
     cols = COLS if banks == 2 else [c for c in COLS if "2" not in c.split("_")[0]]
     if not wideband:
@@ -33,7 +33,7 @@ def test_b(name, idle, hold, lam_idle=(1.0, 1.0), banks=2, wideband=True):
             rip = math.sin(t / 3.0) * 2.0
             rpm = 2500 + 30 * math.sin(t) if 120 <= t < 180 else 700 + 10 * math.sin(t)
             row = {"t_s": t, "wall": wall(t), "rpm": round(rpm, 1), "maf_gps": 11.0 if 120 <= t < 180 else 2.6,
-                   "coolant_C": 90, "map_kPa": 26 if 120 <= t < 180 else 31, "speed_kph": 0, "baro_kPa": 85}
+                   "coolant_C": coolant, "map_kPa": 26 if 120 <= t < 180 else 31, "speed_kph": 0, "baro_kPa": 85}
             for b in (1, 2):
                 st, lt = ph[b - 1]
                 row[f"stft{b}_pct"] = round(st + rip, 1)
@@ -71,5 +71,8 @@ if __name__ == "__main__":
     test_b("normal.csv", idle=((2, 1), (1, 1)), hold=((0, 1), (-1, 1)))
     test_b("rich.csv", idle=((-8, -6), (-7, -6)), hold=((-1, -1), (-1, -1)), lam_idle=(0.95, 0.95))
     test_b("inline4_leak.csv", idle=((15, 7), (0, 0)), hold=((1, 2), (0, 0)), banks=1, wideband=False)
+    test_b("borderline12.csv", idle=((6, 6), (6, 6)), hold=((6, 6), (6, 6)))          # +12% everywhere
+    test_b("rich_at_load.csv", idle=((0, 0), (0, 0)), hold=((-10, -8), (-10, -8)))    # −18% at 2,500 only
+    test_b("cold_normal.csv", idle=((1, 0), (0, 0)), hold=((1, 0), (0, 0)), coolant=60)
     spray_inline4()
     print("fixtures written to", HERE)
