@@ -51,6 +51,7 @@ Work from the top and take the **first row that applies**. Fix root causes befor
 
 ## 4. Narrow it down, easiest test first, and branch on the result
 Tests (exact commands in reference §Tests): **B** = warm idle → 2,500 → idle, **C** = cruise with `drive_watch`, **A** = cold start (run it with **`/cold-start`**), **LH** = `leak_hunt` with carb cleaner, **M6** = re-scan after a drive, **RAW** = extra read-only PIDs.
+**Before a hands-on test, send what to bring** (one message, before the first step): `./diag run brief idle-2500` (B), `./diag run brief cruise` (C), `./diag run brief leak-hunt` (LH), `./diag run brief misfire-swap` (swap test). A: `/cold-start` shows its own.
 - **B: trims above +15% at warm idle, near normal (±10%) at 2,500** → vacuum leak → **LH**. Both banks equal → a shared cause (plenum gasket, PCV, brake booster, MAP seal). One bank leaner → that bank (runner, injector, exhaust leak ahead of the upstream sensor).
 - **B/C: lean at idle and at 2,500, or worse under load** → fuel delivery or MAF under-reading. Run the MAF sanity check (reference §MAF). Fuel pressure needs a gauge on most cars (loaner tool or shop).
 - **Short-term trim pinned near +50%** → it can't move any further, so judge by λ instead. λ above 1.05 means the engine really is lean.
@@ -91,3 +92,4 @@ Re-run **the same test** that found the fault and compare it with that baseline.
 | `/sensor-circuit` (wiring and connectors) | planned | row 3 |
 Until a planned skill exists, stay in this one and use reference.md.
 **Template for a new diag skill** (follow `evap-leak`): frontmatter that names its codes and phrases; Rules; 1. what the codes mean; 2. ask first; 3. data from the existing tools; 4. pinpoint, cheapest first; 5. safety; 6. confirm the fix through the monitor; 7. write-up. Put the worked case in a `reference.md` beside it, and add the skill to this table.
+Each hands-on test gets a bring-this brief: define it in `tools/briefs.json` and send `./diag run brief <id>` before the first hands-on step (`./diag run brief check` enforces it).
