@@ -37,7 +37,7 @@ Bank 1 is the side with cylinder 1. The profile's "Bank N = ..." line says which
 2. No cruise log with downstream O2 yet? Run test C. Send what to bring first: `./diag run brief cruise`.
    Then, parked: `./diag $V obd_log cruise_drive 1500` in the background, plus the Monitor tool on `./diag run drive_watch <csv>` (alerts only). 10+ min with 5+ min steady at 45–65 mph. Stop the logger after parking.
 3. `./diag run cat_check $D` (newest scan, newest cruise log; `--json` for the numbers). Relay:
-   - **Mode 06 per bank:** latest value vs its limit, % of the limit, and the trend (`worse` / `steady` ...) with the first and latest dates. From `trend --json`.
+   - **Mode 06 per bank:** one line per bank: latest value vs its limit, % of the limit, the newest scan's value with PASS/FAIL, and the trend (`worse` / `steady` ...) with the first and latest dates (from `trend --json`). A bank with no trend row gets a plain Mode 06 line.
    - **O2 switching per bank:** upstream and downstream crossings at steady cruise and the ratio. `ok` (under 0.40) = storing oxygen; `weak` (0.40–0.75); `not_storing` (0.75+) = the downstream sensor copies the upstream one. `stuck_low` = sensor or an exhaust leak ahead of it, not the converter. Which bank switches more.
    - **Verdict per bank:** `failing` / `weak` / `ok` / `unknown`.
 

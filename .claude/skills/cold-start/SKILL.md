@@ -61,10 +61,10 @@ Why this skill exists: on 2026-12-01 a fresh agent on the Pi hand-wrote an adapt
 3. Branch (reference §Reading has the full table):
    - **Coolant levelled below 80 °C** after 10+ min (or drops on a drive) → thermostat stuck open. Confirm on a drive before buying one.
    - **Slow warm-up** (under 1.5 °C/min, levelled low, or still under 80 °C at the end), or **too hot** → **`/cooling`** (thermostat, fan, sensor and load from one warm-up + drive + parked-idle log).
-   - **Lean cold AND at warm idle** → vacuum-leak path: test B (warm idle → 2,500) in `/check-engine`, then `leak_hunt`. **Lean only when cold** → a leak that seals when warm, or cold fueling; repeat on the next soak.
+   - **Lean cold AND at warm idle** → vacuum-leak path: **`/lean-vacuum`** (test B, then the spray test). **Lean only when cold** → a leak that seals when warm, or cold fueling; repeat on the next soak.
    - **Rich cold** → leaking injector, coolant sensor reading cold (check coolant vs intake air at key-on), purge stuck open (`/evap-leak` if purge looks wrong).
    - **Slow to closed loop** (over 2 min) → O2 heater circuit or coolant sensor; check the scan's codes.
-   - **Long crank, misfire or roughness only when cold** → `/check-engine` misfire path (Mode 06, swap test), fuel pressure bleed-down (gauge or shop).
+   - **Long crank, misfire or roughness only when cold** → **`/misfire`** (Mode 06 counts, swap test), fuel pressure bleed-down (gauge or shop).
    - **Charging** under 13.2 V or over 15 V → `/charging`.
 
 ## 7. When it isn't a clean cold start

@@ -67,7 +67,7 @@ Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, ap
 
 ## 6. Confirm the fix
 - Re-run the **same** log (§3) and `cooling_check`. Thermostat: held 85–105 °C at cruise. Fan: cycles at parked idle. Sensor: plausible key-on reading after the next soak.
-- Clear codes only after a repair and with the owner's OK this session (`./diag $V obd_tool clear --yes`). P0128 needs a cold start and a drive to re-check; confirm no pending code after 2–3 drives.
+- Clear codes only after a repair and with the owner's OK this session (`./diag $V obd_tool clear --yes`). P0128 needs a cold start and a drive to re-check; confirm no pending code after 2–3 drives. **`/fix-check`** tracks it across scans.
 
 ## 7. Write-up
 - `$D/reports/YYYY-MM-DD_report.md`: codes, the `cooling_check` lines, the likely cause with confidence, one next action.

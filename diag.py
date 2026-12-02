@@ -7,7 +7,7 @@
                                              scorecard, evap_check, cold_check, cooling_check, clear_check,
                                              lean_check, nhtsa, drive_watch, drive_notes, scan_data, trend,
                                              fix_check, misfire, cat_check, photo, maintenance, charging check,
-                                             parts)
+                                             parts, previsit, inspection, brief, cue)
   diag <vehicle> latest <glob> [-n N]        newest file(s) matching <glob> under the vehicle dir, newest first
   diag <vehicle> wait <glob> [--active] [--until COL>=VALUE ...] [--timeout S]
                                              block until a matching file exists (--active: one written in the
@@ -23,7 +23,7 @@ How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\
 <vehicle> is a name under vehicles/ (2012-ford-fusion, prospects/<dir>), or a path such as examples/2012-ford-fusion.
 <glob> is relative to the vehicle dir (quote it), e.g. "logs/*test_drive*.csv". *_annotated.csv never matches.
 Tools run with the repo's venv Python (.venv/bin/python or .venv\\Scripts\\python.exe), else this Python.
-obd_log, leak_hunt and obd_tool live keep the computer awake while they run (macOS caffeinate, Linux
+obd_log, leak_hunt, obd_tool live and charging log keep the computer awake while they run (macOS caffeinate, Linux
 systemd-inhibit, Windows SetThreadExecutionState); a laptop lid must still stay open.
 """
 import glob
@@ -37,7 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / "tools"
 HELPERS = ("latest", "wait", "tail")
-LIBS = {"platform_util"}  # modules in tools/ that aren't tools
+LIBS = {"platform_util", "converter_gate", "handoff"}  # modules in tools/ that aren't tools
 
 
 def die(msg, code=1):

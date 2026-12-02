@@ -75,7 +75,7 @@ Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, ap
 ## 6. Confirm the fix
 1. After the repair, re-run **the same test B**: `$L trims <new log>`, and compare with the old one (`./diag $V latest "logs/*2500*.csv" -n 2`). Success: idle total within ±10% on each bank, λ near 1.00.
 2. Clear codes only with the owner's OK this session, after a repair: save a scan, then `./diag $V obd_tool clear --yes`.
-3. Drive normally a few days, then re-scan: no P0171/P0174, even pending; fuel system readiness complete. A permanent code erases itself once its monitor passes.
+3. Drive normally a few days, then re-scan: no P0171/P0174, even pending; fuel system readiness complete. A permanent code erases itself once its monitor passes. **`/fix-check`** tracks this per code across scans.
 4. The LTFT takes a few drives to relearn: a first test B with the long-term trim still high but the short-term trim negative is the fix working, not failing.
 
 ## 7. Write-up

@@ -24,6 +24,7 @@ Supports `SKILL.md`. CLAUDE.md "Analysis rules" is the source of truth; if this 
 | Level shift | a "drop" lasting over 12 s (λ) or 30 s (STFT, which pulls down and decays back over ~10–15 s), timed from when it first went under the threshold | the level moved, not a spray: baseline restarts, and a mark inside that window reads MASKED (spray again), never "no response" |
 | Repeat spray | the trim comes back from its deepest point, then drops again, each by a full threshold and by at least twice the bank's normal swing at rest (10th–90th percentile) | a second event, even while the trim is still below its baseline (repeats 8–10 s apart). A trim that hunts slowly and wide (±5 every 6 s or slower) can't show a repeat that close: the mark reads MASKED (`inside_hit`); wait ~20 s between sprays |
 Baselines are the median of the last 15 s of usable rows. Rows within 25 s after a hit stay out of it, because the trim overshoots lean while it recovers.
+Blank cells: `trims` shows a bank `n/a` with a note when it has no STFT at idle, in the hold or on one idle side (wideband dropouts blank it); `spray` doesn't forward-fill trims or λ, so a blank STFT cell starts a recovery. Row and mark times keep counting past midnight.
 
 ## Test B timing
 `obd_log warm_idle_2500 330`: 0–120 s idle, PRESS at 120 s ("Hold 2,500"), LET GO at 180 s, idle to 330 s. Confirm the hold from the log (`./diag $V tail "logs/*warm_idle_2500*.csv"`: rpm 2,300–2,700). `lean_check trims` trims 5 s off each phase edge and needs 10+ rows between 1,900 and 3,300 RPM while parked.

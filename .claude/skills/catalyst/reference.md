@@ -9,7 +9,7 @@ Supports `SKILL.md`. `tools/cat_check.py` applies the numbers marked *; if this 
 | 0x22 | 2 | |
 | 0x23 / 0x24 | 3 / 4 | rare |
 - Pass/fail comes from `scan_data.mode06_tests(rec)` on the newest scan, never raw rows.
-- The trend comes from `./diag run trend $D --json` (measures `mode06:0x21:0` … `mode06:0x24:0`): every reading with its date (scans plus `history.csv`), headroom to the limit, and `worse` / `steady` / `better`.
+- The trend comes from `./diag run trend $D --json` (measures `mode06:0x21:0` … `mode06:0x24:0`): every reading with its date (scans plus `history.csv`), headroom to the limit, and `worse` / `steady` / `better`. One trend row per bank*: the measure of the test the newest scan's gate result picked; the `% of the limit` shows only when that trend has a limit.
 - **Weak*:** a pass at 80% of the limit or more.
 - Zeros on a test right after a clear = not run yet, not a pass.
 
