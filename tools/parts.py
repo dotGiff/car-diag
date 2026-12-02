@@ -12,15 +12,18 @@
 The web lookups (OEM number, aftermarket, dealer-only, prices, stock near the owner) are done by Claude at
 run time with WebSearch/WebFetch (the /parts skill). This tool only gates, validates and records them.
 
-Gate (the no-premature-parts rule): a part is OPEN only when a diagnosis verdict supports it.
-  intake_leak  (intake/plenum gasket, manifold, booster port, PCV...): lean_check trims on a test B log says
+Gate (the no-premature-parts rule): a part is OPEN only when a diagnosis verdict supports it. The kind comes from
+the part text (category()); --category may make a part stricter, never looser, and `add` always gates the
+lookup's own part (a different --part is refused).
+  intake_leak  (intake/plenum gasket, intake manifold or tube, vacuum hose, booster port, PCV; not sensors or
+               solenoids that sit on the intake): lean_check trims on a test B log says
                pattern vacuum_leak with confidence not low, AND at least one --confirmed physical check
                (a spray hit that survived the drift checks, a crack, a snapped bolt). Pattern + physical = two
                independent pieces of evidence, as /lean-vacuum requires.
-  catalyst     (catalytic converter, manifold converter): lean_check says no lean running (lean false, pattern
+  catalyst     (catalytic converter, pre-cat, exhaust manifold other than its gasket/studs): lean_check says no lean running (lean false, pattern
                normal or rich, confidence not low); the newest scan has no misfire codes (P0300-P0312, P0316)
                and every Mode 06 misfire row reads 0; and the catalyst Mode 06 test for that bank (0x21 bank 1,
-               0x22 bank 2) FAILS in at least CAT_FAILS scans taken on or after the test B log's date, i.e. it
+               0x22 bank 2) FAILS in at least CAT_FAILS scans taken at or after the test B log's start (date + time), i.e. it
                still fails over several drive cycles once the mixture is right.
   other        any other part: at least one --supported-by (the diagnosis skill's verdict in words, e.g.
                "cooling_check: thermostat stuck_open, confirmed at cruise") with an --evidence file that exists
@@ -58,10 +61,19 @@ PRICE_LABEL = "approximate"
 CAT_MID = {1: 0x21, 2: 0x22}
 MISFIRE_CODE = re.compile(r"^P03(0\d|1[0-2]|16)$")
 
-CATEGORY_RULES = [  # first match wins: an exhaust manifold with catalyst is a catalyst, not an intake part
-    ("catalyst", re.compile(r"catalyst|catalytic|converter|\bcat\b", re.I)),
-    ("intake_leak", re.compile(r"intake|plenum|vacuum|booster port|\bpcv\b|throttle body gasket|map sensor seal", re.I)),
-]
+# Category from the part text. Order matters: catalyst first (an exhaust manifold with a built-in converter is a
+# converter part), then electrical parts that merely sit on the intake (IAT/MAP/cam sensors, solenoids) are
+# "other", then the narrow list of parts a vacuum leak can name.
+CATALYST_RX = re.compile(r"catalyst|catalytic|converter|\bcat\b|pre-?cat|exhaust manifold(?!\s*(gasket|stud|bolt|nut))",
+                         re.I)
+ELECTRICAL_RX = re.compile(r"\b(sensor|solenoid|actuator|switch|motor|module|camshaft|cam)\b", re.I)
+SEAL_RX = re.compile(r"\b(seal|o-?ring|grommet|gasket)\b", re.I)
+INTAKE_LEAK_RX = re.compile(
+    r"\bintake\b.*\b(gasket|manifold|plenum|runner|boot|tube|hose|coupler|bolt)\b|\bplenum\b"
+    r"|\bvacuum\s+(hose|line|cap|port|tee|leak)\b|\bbooster\s+(port|hose|grommet|check valve)\b|\bpcv\b"
+    r"|throttle body gasket|\bmap sensor\s+(seal|o-?ring|grommet)\b", re.I)
+GATED = ("intake_leak", "catalyst")
+CATEGORIES = GATED + ("other",)
 LOCATION_KEYS = {"zip", "zipcode", "zip_code", "postal", "postal_code", "postcode", "city", "town", "address",
                  "street", "location", "lat", "latitude", "lon", "lng", "longitude", "coords", "store_address"}
 ZIP_RE = re.compile(r"\b\d{5}(?:-\d{4})?\b")
@@ -79,10 +91,27 @@ def resolve_dir(p):
 
 
 def category(part):
-    for name, rx in CATEGORY_RULES:
-        if rx.search(part or ""):
-            return name
+    t = part or ""
+    if CATALYST_RX.search(t):
+        return "catalyst"
+    if ELECTRICAL_RX.search(t) and not SEAL_RX.search(t):
+        return "other"          # IAT sensor, intake cam solenoid, MAP sensor itself: not a leak part
+    if INTAKE_LEAK_RX.search(t):
+        return "intake_leak"
     return "other"
+
+
+def pick_category(part, stated=None):
+    """(category, problem). A stated category may make an ungated part stricter (other -> intake_leak/catalyst),
+    never looser: it must match when the text implies a gated kind."""
+    implied = category(part)
+    if not stated:
+        return implied, None
+    if stated not in CATEGORIES:
+        return implied, f"unknown category {stated!r} (use {', '.join(CATEGORIES)})"
+    if implied in GATED and stated != implied:
+        return implied, f"--category {stated} doesn't match the part text, which reads as {implied}"
+    return stated, None
 
 
 def bank_of(part):
@@ -118,10 +147,32 @@ def trims_log(d, given):
 
 
 # ------------------------------------------------------------------------------------- gate
-def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=None):
-    """{open, category, reasons[], evidence[]} for this part on this vehicle. `scans` overrides load_scans(d)."""
-    cat = category(part)
-    reasons, ev = [], []
+def log_start(path):
+    """'YYYY-MM-DDTHH:MM' when a log started: the name's date, and its HHMM or else the first row's wall clock."""
+    p = Path(path)
+    m = re.match(r"(\d{4}-\d{2}-\d{2})(?:_(\d{2})(\d{2}))?_", p.name)
+    if not m:
+        return ""
+    if m.group(2):
+        return f"{m.group(1)}T{m.group(2)}:{m.group(3)}"
+    try:
+        with open(p, encoding="utf-8") as fh:
+            head = fh.readline().strip().split(",")
+            row = fh.readline().strip().split(",")
+        w = row[head.index("wall")] if "wall" in head else ""
+        t = lean_check.TIME_RE.search(w)
+        if t:
+            return f"{m.group(1)}T{int(t.group(1)):02d}:{t.group(2)}"
+    except (OSError, IndexError, ValueError):
+        pass
+    return m.group(1)
+
+
+def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=None, stated=None):
+    """{open, category, reasons[], evidence[]} for this part on this vehicle. `scans` overrides load_scans(d).
+    `stated`: the caller's category (see pick_category)."""
+    cat, problem = pick_category(part, stated)
+    reasons, ev = ([problem] if problem else []), []
     confirmed = [c for c in confirmed if c and c.strip()]
     if cat in ("intake_leak", "catalyst"):
         log = trims_log(d, trims)
@@ -163,10 +214,11 @@ def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=
                 ev.append(f"{last['file']}: no misfire codes, Mode 06 misfires 0 on all cylinders")
             b = bank_of(part)
             mids = [CAT_MID[b]] if b else list(CAT_MID.values())
-            since = lean_check.log_date(trims_log(d, trims) or "") or ""
+            tl = trims_log(d, trims)
+            since = log_start(tl) if tl else ""
             fails = []
             for s in scans:
-                if (s.get("taken_at") or "")[:10] < since:
+                if (s.get("taken_at") or "") < since:
                     continue
                 if any(r.get("mid") in mids and r.get("status") == "FAIL" for r in s.get("mode06") or []):
                     fails.append(s["file"])
@@ -350,6 +402,8 @@ def _gate_args(p):
     p.add_argument("--supported-by", action="append", default=[], help="the diagnosis verdict in words")
     p.add_argument("--evidence", action="append", default=[], help="file the verdict came from (vehicle dir)")
     p.add_argument("--trims-log", help="test B log for lean_check (default: newest logs/*2500*.csv)")
+    p.add_argument("--category", choices=CATEGORIES,
+                   help="state the kind; may make a part stricter, never looser than its text implies")
 
 
 def main(argv=None):
@@ -377,7 +431,8 @@ def main(argv=None):
     if a.cmd == "gate":
         if not a.part:
             sys.exit("gate needs --part")
-        r = gate(resolve_dir(a.dir), a.part, a.confirmed, a.supported_by, a.evidence, a.trims_log)
+        r = gate(resolve_dir(a.dir), a.part, a.confirmed, a.supported_by, a.evidence, a.trims_log,
+                 stated=a.category)
         print(json.dumps(r, indent=1, ensure_ascii=False)) if a.json else print_gate(r)
         return 0 if r["open"] else 2
     if a.cmd == "template":
@@ -406,8 +461,12 @@ def main(argv=None):
     if a.cmd == "check":
         print("ok: every entry has a source, a checked date, and no location")
         return 0
-    part = a.part or lookup["part"]
-    gr = gate(d, part, a.confirmed, a.supported_by, a.evidence, a.trims_log)
+    part = lookup["part"]          # always gate the part that gets saved, never a different --part
+    if a.part and a.part.strip().lower() != part.strip().lower():
+        print(f"NOT SAVED: --part {a.part!r} isn't this lookup's part ({part!r}). Gate the part you save.")
+        return 1
+    stated = a.category or lookup.get("category")
+    gr = gate(d, part, a.confirmed, a.supported_by, a.evidence, a.trims_log, stated=stated)
     try:
         rec = finalize(lookup, gr, d, research=a.research)
     except ValueError:

@@ -22,8 +22,8 @@ Worked Fusion case (upper intake gasket offered, bank 2 converter blocked), sear
 `$P gate --part "<part as the diagnosis named it>" [--confirmed "<physical check>"]... [--supported-by "<skill: verdict>" --evidence <file>]`
 | Part kind | Opens when |
 |---|---|
-| Intake gasket, plenum, booster port, PCV (`intake_leak`) | `lean_check trims` on the newest test B log says `vacuum_leak` (confidence not low) **and** one `--confirmed` hit that passed the drift checks (or a crack, a snapped bolt) |
-| Catalytic converter (`catalyst`) | Test B shows no lean running, the newest scan has no misfire codes and Mode 06 misfires are 0, **and** that bank's catalyst test fails in 2+ scans since that test B |
+| Intake gasket, plenum, intake tube, vacuum hose, booster port, PCV (`intake_leak`; not sensors or solenoids) | `lean_check trims` on the newest test B log says `vacuum_leak` (confidence not low) **and** one `--confirmed` hit that passed the drift checks (or a crack, a snapped bolt) |
+| Catalytic converter, pre-cat, exhaust manifold with a built-in converter (`catalyst`) | Test B shows no lean running, the newest scan has no misfire codes and Mode 06 misfires are 0, **and** that bank's catalyst test fails in 2+ scans taken after that test B (date and time) |
 | Anything else (`other`) | `--supported-by` the diagnosis skill's verdict, `--evidence` the file it came from, and one `--confirmed` physical check |
 Exit 0 = OPEN, 2 = BLOCKED. Show the owner the first line and the "not yet" lines.
 

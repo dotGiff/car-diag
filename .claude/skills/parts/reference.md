@@ -27,9 +27,10 @@ Gate: `./diag examples/2012-ford-fusion parts gate --part "bank 2 manifold catal
 ```
 BLOCKED: bank 2 manifold catalytic converter (catalyst)
   - not yet: lean running not ruled out (test B: vacuum_leak, lean true): fix that first, a lean engine kills converters
+  - not yet: catalyst (bank 2) fails in 1 scan(s) since the test B log (2026-11-28T11:46); need 2 after the root causes are fixed
   + scan_2026-12-01_1714: no misfire codes, Mode 06 misfires 0 on all cylinders
-  + catalyst bank 2 FAIL in scan_2026-11-28_1127, scan_2026-12-01_1714
 ```
+The 11-28 11:27 key-on scan also failed MID 0x22, but it came before test B (11:46), so it doesn't count.
 This is the profile's own rule ("don't buy one until the leak is fixed and Mode 06 still fails over several drive cycles"), now enforced. It opens after the intake repair once a new test B reads `normal` and two later scans still fail MID 0x22.
 The owner asked for the numbers ahead of time, so the lookup is saved with `--research`:
 | | Part | Approx. price (2026-12-02) | Source (opened) |
@@ -66,4 +67,4 @@ Not shown in the example: the owner's location is never put in a repo file. At r
 `check` and `add` refuse: an entry without an http(s) `source_url` or a `checked` date, an OEM/aftermarket entry without a number, a `price_label` other than `approximate` (`add` sets it on every price), any location key (`zip`, `city`, `address`, `location`, `lat`/`lon`...) anywhere, a ZIP-like number in `seller`/`note`, a full VIN.
 
 ## For other skills
-`./diag $V parts gate --part "<part>" ... --json` → `open`, `category`, `reasons`, `evidence`. Exit 0 open, 2 blocked. Call it before naming a part number. A diagnosis skill hands over its verdict as `--supported-by "<tool>: <verdict>"` with `--evidence <log/scan/report>` and the owner's physical check as `--confirmed`.
+`./diag $V parts gate --part "<part>" [--category intake_leak|catalyst|other] ... --json` → `open`, `category`, `reasons`, `evidence`. Exit 0 open, 2 blocked. Call it before naming a part number. The kind comes from the part text: intake gaskets, plenum, intake tube, vacuum hoses, booster port, PCV → `intake_leak` (sensors and solenoids on the intake are `other`); converter, pre-cat, exhaust manifold (not its gasket or studs) → `catalyst`. `--category` can make a part stricter, never looser. `add` always gates the lookup's own `part`. A diagnosis skill hands over its verdict as `--supported-by "<tool>: <verdict>"` with `--evidence <log/scan/report>` and the owner's physical check as `--confirmed`.
