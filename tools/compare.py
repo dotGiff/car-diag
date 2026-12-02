@@ -194,6 +194,7 @@ def car(d, sc, offer=None, label=None):
     reserve = g.get("risk_reserve") or 0  # an admitted recent clear: what it may hide, on the top of the range
     true = None if price is None else [price + shop[0] + extra[0], price + shop[1] + extra[1] + reserve]
     missing, unexplained = uncovered_codes(sc)
+    mask = S.vin_tail_masker(sc)
     code_why = ((["codes with no repair priced: " + ", ".join(missing)] if missing else [])
                 + [S.FLAG_TITLES.get(c["id"], c["label"]) + ": no repair priced" for c in unexplained])
     why = ([lab(i) + " not checked" for i in g["pending_high"]]
@@ -202,7 +203,10 @@ def car(d, sc, offer=None, label=None):
            + code_why
            + [c["label"] + ": no repair priced" for c in unpriced_flags(sc, g)]
            + list(dict.fromkeys(admitted_reason(mi, n) for mi, n in admitted_unpriced(sc)))
-           + ["shop price unknown for " + str(r.get("item") or "a repair").lower() for r in dly]
+           + ["shop price unknown for " + mask(str(r.get("item") or "a repair")).lower() for r in dly]
+           # every repair with no shop or DIY range, linked to a red flag or not ("Other repair"): unpriced
+           + list(dict.fromkeys("no price for " + mask(str(r.get("item") or "a repair")).lower()
+                                for r in sc.get("repairs") or [] if not priced(r)))
            + ([f"no asking price (assumed {S.money(price)})"] if basis == "assumed" else []))
     if g["dealbreakers"]:
         status = "walk_away"
@@ -225,8 +229,9 @@ def car(d, sc, offer=None, label=None):
     v = sc.get("vehicle", {})
     return {"dir": str(d), "label": label or str(d), "name": short_name(sc), "base_name": short_name(sc),
             "mileage": v.get("mileage"), "trim": v.get("trim"), "letter": g["letter"], "grade_label": g["label"],
-            "price": price, "basis": basis, "price_note": lst.get("price_note") if basis == "assumed" else None,
-            "repairs": g["repairs"], "diy_only": [r.get("item") for r in dly], "diy_only_cost": extra,
+            "price": price, "basis": basis, "price_note": mask(lst.get("price_note")) if basis == "assumed" else None,
+            "repairs": {k: ([mask(x) for x in v] if k in ("shop_unknown", "unpriced") else v) for k, v in g["repairs"].items()},
+            "diy_only": [mask(r.get("item")) for r in dly], "diy_only_cost": extra,
             "true_cost": true, "true_mid": None if true is None else (true[0] + true[1]) / 2,
             "status": status, "pending": why, "flags": flags[:TOP_FLAGS],
             "dealbreakers": [lab(i) for i in g["dealbreakers"]], "rank": None}
