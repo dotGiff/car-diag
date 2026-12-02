@@ -356,3 +356,41 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SweepI(unittest.TestCase):
+    """Issues #58 (round real limits read as placeholders) and #59 (a same-day NOT RUN re-scan erased a reading)."""
+
+    def test_round_limits_are_real(self):
+        for b in (8.0, 16.0, 50.0, 100.0, 128.0, 200.0, 256.0, 300.0, 600.0, 6000.0, 20000.0):
+            self.assertFalse(trend.is_placeholder(b), b)
+            self.assertFalse(trend.is_placeholder(b, 0x10), b)
+        self.assertTrue(trend.is_placeholder(65535.0, 0x10))
+        self.assertTrue(trend.is_placeholder(65535 * 0.001526, 0x30))
+        self.assertFalse(trend.is_placeholder(7995.27, 0x10))      # 0x0A's end, not this test's
+        self.assertTrue(trend.is_placeholder(7995.27, 0x0A))
+        self.assertTrue(trend.is_placeholder(-8192.0, 0xFE))
+        self.assertFalse(trend.is_placeholder(-8192.0, 0x0A))
+
+    def test_o2_ms_closing_on_round_limit_is_flagged(self):
+        for uas in (0x10, None):
+            m = measure(0x01, 1, "millisecond", 0.0, 100.0, [40, 70, 98], uas=uas)
+            self.assertEqual(m["limit"]["active"], {"min": None, "max": 100.0})
+            self.assertEqual((m["change"]["verdict"], m["flag"]), ("worse", True), uas)
+
+    def test_not_run_rescan_keeps_the_days_reading(self):
+        import scan_data as sd
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "scans").mkdir()
+            for stamp, v in (("2026-11-01_0900", 0.20), ("2026-12-01_0900", 0.43), ("2026-12-01_1100", 0.0)):
+                rec = sd.new_scan(stamp)
+                hi = 0.449 if v else 0.0
+                sd.add_mode06(rec, 0x21, "Catalyst Monitor Bank 1", 0x80, None, v, 0.0, hi, units="ratio")
+                sd.save(rec, d / "scans" / f"scan_{stamp}.json")
+            res, _ = build(d)
+            cat = by_id(res)["mode06:0x21:0"]
+            self.assertEqual([(p["date"], p["value"]) for p in cat["points"]],
+                             [("2026-11-01", 0.20), ("2026-12-01", 0.43)])
+            self.assertTrue(cat["flag"])
+            self.assertEqual(res["sources"]["scans"], ["scan_2026-11-01_0900", "scan_2026-12-01_0900"])

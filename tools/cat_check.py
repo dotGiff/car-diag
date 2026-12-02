@@ -432,6 +432,7 @@ def blocker(g):
         if converter_gate.UNDATED in why and p == "normal":
             return "Re-run test B with a dated log name"
         return {"vacuum_leak": "Fix the vacuum leak", "fuel_or_maf": "Fix the lean running (fuel delivery or MAF)",
+                "lambda_only_lean": "Find why one bank reads lean on λ (exhaust leak ahead of the sensor, the sensor)",
                 "rich": "Fix the rich mixture", "not_tested": "Rule out lean running (test B)"}.get(
                     p, "Rule out lean running (a clear, warm test B)")
     return "Fix the root cause"
