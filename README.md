@@ -56,6 +56,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
 | `cold_check` | Cold-start verdict from a saved log: start captured or missed, soak, crank, flare, warm-up and thermostat, closed loop, cold vs warm trims, volts |
 | `lean_check trims / spray / mark` | Test B verdict (vacuum leak, fuel/MAF, one bank, rich, normal), spray-test hits from a saved log with or without wideband, and spray timestamps |
+| `trend` | Better or worse over time: Mode 06 results, warm-idle and cruise trims, cruise λ and charging volts by date, with limits; flags what moved toward its limit. `--json`, `--chart` (SVG/HTML). Earlier readings from other tools go in the vehicle's `history.csv` |
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
 | `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |

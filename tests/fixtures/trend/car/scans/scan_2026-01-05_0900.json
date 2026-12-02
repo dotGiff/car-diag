@@ -1,0 +1,20 @@
+{
+ "schema": 1,
+ "source": "obd_tool",
+ "file": "scan_2026-01-05_0900",
+ "taken_at": "2026-01-05T09:00",
+ "mode06": [
+  {
+   "mid": 33,
+   "mid_name": "Catalyst Monitor Bank 1",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.5,
+   "min": 0,
+   "max": 0.449,
+   "units": "ratio",
+   "status": "FAIL"
+  }
+ ]
+}
