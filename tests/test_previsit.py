@@ -168,6 +168,34 @@ class ReviewRepros(unittest.TestCase):
         self.assertEqual(S.compute_grade(self.sc)["ladder"], before["ladder"])
 
 
+class ReviewRound2(unittest.TestCase):
+    """PR #32 review: suggest negation and bare "light", listing-less scorecards."""
+
+    def setUp(self):
+        self.sc = fresh()
+
+    def sugg(self, text):
+        return [f for _, fl in pv.suggest(self.sc, text) for f in fl]
+
+    def test_negated_flood_is_not_a_title_brand(self):
+        sugg = self.sugg("Title is clean, never been in a flood")
+        self.assertIn("--title clean", sugg)
+        self.assertFalse(any(f.startswith("--title flood") for f in sugg))
+
+    def test_bare_light_came_on_suggests_mil_on(self):
+        sugg = self.sugg("light came on last week")
+        self.assertTrue(any(f.startswith("--mil on") for f in sugg))
+        self.assertFalse(any(f.startswith("--cleared") for f in sugg))
+        self.assertIn("--mil off", self.sugg("no warning lights on"))
+
+    def test_scorecard_without_listing(self):
+        for fact in (("title", "salvage"), ("title", "lien"), ("price", 2700)):
+            sc = fresh()
+            del sc["listing"]
+            apply(sc, fact, quote="x")
+            self.assertIn("listing", sc)
+
+
 class Facts(unittest.TestCase):
     def setUp(self):
         self.sc = fresh()

@@ -21,9 +21,10 @@ always gates the lookup's own part (a different --part is refused).
                pattern vacuum_leak with confidence not low, AND at least one --confirmed physical check
                (a spray hit that survived the drift checks, a crack, a snapped bolt). Pattern + physical = two
                independent pieces of evidence, as /lean-vacuum requires.
-  catalyst     (catalytic converter, pre-cat, exhaust manifold other than its gasket/studs): the shared converter_gate (the same gate
-               cat_check / /catalyst uses) says no lean running (lean false, pattern normal, confidence not
-               low; rich blocks too); misfire.analyse() on the newest scan says
+  catalyst     (catalytic converter, pre-cat; an exhaust manifold, not its gasket/studs, only when profile.md
+               says the converter is built into it (cat_check's converter location), else other): the shared
+               converter_gate (the same gate cat_check / /catalyst uses) says no lean running (lean false, pattern
+               normal, confidence not low; rich blocks too); misfire.analyse() on the newest scan says
                misfires_ruled_out (so no recent clear, no permanent misfire code, misfire monitor complete),
                and per-cylinder Mode 06 misfire counts exist and all read 0 (misfire verdict "no_data", no
                per-cylinder counts, blocks a converter; a clear_check "warn" clear is a caution, not a block); and the catalyst Mode 06 test for that bank (0x21 bank 1,
@@ -61,6 +62,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cat_check  # noqa: E402  (where the converter sits: the same profile rule /catalyst uses)
 import converter_gate  # noqa: E402
 import lean_check  # noqa: E402
 from scan_data import load_scans  # noqa: E402
@@ -76,7 +78,8 @@ CAT_MID = {1: 0x21, 2: 0x22}
 #     converter heat shield, cat-back exhaust, a torque converter, evap parts (/evap-leak's job) -> other
 #  2. CONTROL_RX: sensors, solenoids, actuators, runner/tuning/EGR valves that sit on the intake -> other,
 #     unless it's the part's seal (MAP sensor seal) and the leak pattern matches
-#  3. CATALYST_RX: converter, pre-cat, exhaust manifold (a built-in converter on many V6s), not its gasket/studs
+#  3. CATALYST_RX: converter, pre-cat; MANIFOLD_RX: an exhaust manifold (not its gasket/studs) only when the
+#     profile says the converter is built into it (cat_check.converter_location), else -> other
 #  4. INTAKE_LEAK_RX: the narrow list of parts a vacuum leak can name (PCV valve and check valves stay here)
 NOT_GATED_RX = re.compile(
     r"catalyst monitor sensor|heat shield|\bcat[- ]?back\b|torque converter|\b(o2|oxygen|a/?f|air[- ]fuel)\s+sensor\b"
@@ -86,7 +89,8 @@ CONTROL_RX = re.compile(
     r"|tuning valve|control valve|idle air", re.I)
 SEAL_RX = re.compile(r"\b(seal|o-?rings?|grommet|gasket)\b", re.I)
 CATALYST_RX = re.compile(
-    r"catalyst|catalytic|converter|\bcat\b|\bpre-?cat|precat|exhaust manifold(?!\s*(gasket|stud|bolt|nut))", re.I)
+    r"catalyst|catalytic|converter|\bcat\b|\bpre-?cat|precat", re.I)
+MANIFOLD_RX = re.compile(r"exhaust manifold(?!\s*(gasket|stud|bolt|nut))", re.I)
 INTAKE_LEAK_RX = re.compile(
     r"\bintake\b.*\b(gasket|manifold|plenum|runner|boot|tube|hose|coupler|bolt)\b|\bplenum\b"
     r"|\bvacuum\s+(hose|line|cap|port|tee|leak|check valve|reservoir|canister|pump)\b|\bbooster\b|\bpcv\b"
@@ -98,7 +102,7 @@ CATEGORIES = GATED + ("other",)
 LOCATION_KEYS = {"zip", "zipcode", "zip_code", "postal", "postal_code", "postcode", "city", "town", "address",
                  "street", "location", "lat", "latitude", "lon", "lng", "longitude", "coords", "store_address"}
 ZIP_RE = re.compile(r"\b\d{5}(?:-\d{4})?\b")
-FULL_VIN_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b")
+FULL_VIN_RE = re.compile(r"\b(?=[A-HJ-NPR-Z0-9]*\d)(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}\b")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ENTRY_LISTS = ("oem", "aftermarket", "availability")
 
@@ -111,24 +115,27 @@ def resolve_dir(p):
     sys.exit(f"no vehicle dir: {p}")
 
 
-def category(part):
+def category(part, d=None):
+    """The part's kind. `d` (vehicle dir) is needed only for an exhaust manifold: catalyst when its profile says
+    the converter is built in, else other."""
     t = part or ""
     if NOT_GATED_RX.search(t):
         return "other"
     if CONTROL_RX.search(t) and not (SEAL_RX.search(t) and INTAKE_LEAK_RX.search(t)):
         return "other"
-    if CATALYST_RX.search(t):
+    if CATALYST_RX.search(t) or (MANIFOLD_RX.search(t) and d is not None
+                                   and cat_check.converter_location(Path(d)) == "manifold"):
         return "catalyst"
     if INTAKE_LEAK_RX.search(t):
         return "intake_leak"
     return "other"
 
 
-def pick_category(part, stated=None):
+def pick_category(part, stated=None, d=None):
     """(category, problem, also_other). A stated category can only make a part stricter. Text that reads as a
     gated kind must keep it. Text that reads as `other` may be stated as intake_leak/catalyst, but then it must
     pass that kind's checks AND other's (verdict + evidence + confirmed): also_other is True."""
-    implied = category(part)
+    implied = category(part, d)
     if not stated or stated == implied:
         return implied, None, False
     if stated not in CATEGORIES:
@@ -240,8 +247,10 @@ def _check_other(d, supported_by, evidence, confirmed, reasons, ev):
     files = []
     for e in evidence:
         p = Path(e).expanduser()
-        p = p if p.is_absolute() else d / e
-        if p.exists():
+        p = (p if p.is_absolute() else d / e).resolve()
+        if not p.is_relative_to(Path(d).resolve()):
+            reasons.append(f"evidence file not in the vehicle dir: {e}")
+        elif p.is_file():
             files.append(e)
         else:
             reasons.append(f"evidence file not found: {e}")
@@ -259,7 +268,7 @@ def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=
     """{open, category, reasons[], evidence[]} for this part on this vehicle. `scans` overrides load_scans(d).
     `stated`: the caller's category (see pick_category)."""
     d = Path(d)
-    cat, problem, also_other = pick_category(part, stated)
+    cat, problem, also_other = pick_category(part, stated, d)
     reasons, ev, cautions = ([problem] if problem else []), [], []
     confirmed = [c for c in confirmed if c and c.strip()]
     tv = tlog = None
@@ -293,6 +302,18 @@ def _walk(o, path=""):
             yield from _walk(v, f"{path}[{i}]")
 
 
+def _strings(o, path=""):
+    """(path, text) for every string anywhere in o, list items included."""
+    if isinstance(o, str):
+        yield path, o
+    elif isinstance(o, dict):
+        for k, v in o.items():
+            yield from _strings(v, f"{path}.{k}" if path else k)
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            yield from _strings(v, f"{path}[{i}]")
+
+
 def validate(lookup):
     """List of problems with a filled lookup (empty = fine). Doesn't touch the web."""
     errs = []
@@ -303,7 +324,8 @@ def validate(lookup):
     for path, key, val in _walk(lookup):
         if key.lower() in LOCATION_KEYS:
             errs.append(f"{path}: location fields are never saved (use the location only in the search)")
-        if isinstance(val, str) and "vin" in key.lower() and FULL_VIN_RE.search(val.upper()):
+    for path, val in _strings(lookup):
+        if FULL_VIN_RE.search(val.upper()):
             errs.append(f"{path}: full VIN; save only vin_last6")
     for name in ENTRY_LISTS:
         entries = lookup.get(name) or []
@@ -327,9 +349,8 @@ def validate(lookup):
             if name == "availability":
                 if not (e.get("seller") or "").strip():
                     errs.append(f"{at}: seller missing")
-                for k in ("seller", "note"):
-                    if ZIP_RE.search(str(e.get(k) or "")):
-                        errs.append(f"{at}.{k}: looks like a ZIP code; name the chain or site only")
+                if ZIP_RE.search(str(e.get("seller") or "")):    # not `note`: part numbers have five digits
+                    errs.append(f"{at}.seller: looks like a ZIP code; name the chain or site only")
             if "price_usd" in e and e["price_usd"] is not None:
                 if not isinstance(e["price_usd"], (int, float)) or e["price_usd"] < 0:
                     errs.append(f"{at}.price_usd: must be a number")
@@ -483,8 +504,12 @@ def main(argv=None):
             print_record(r)
             print()
         return 0
-    # check / add: [dir] lookup.json
+    # check / add: [dir] lookup.json (one argument = run from the vehicle dir, as ./diag <vehicle> parts does)
+    if len(a.args) > 2:
+        sys.exit(f"{a.cmd}: too many arguments: {' '.join(a.args)} (want [vehicle dir] lookup.json)")
     d = resolve_dir(a.args[0]) if len(a.args) > 1 else Path.cwd()
+    if a.cmd == "add" and not (d / "profile.md").is_file():
+        sys.exit(f"add: {d} isn't a vehicle dir (no profile.md): run ./diag <vehicle> parts add <lookup.json>")
     f = Path(a.args[-1]).expanduser()
     lookup = json.loads(f.read_text(encoding="utf-8"))
     errs = validate(lookup)
