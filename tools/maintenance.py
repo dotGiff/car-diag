@@ -118,16 +118,22 @@ VERB_AFTER = 3    # "Timing chain and guides replaced": or up to 3 words after i
 CLAUSES = re.compile(r"[;,:]|\.\s")
 # A verb AFTER the noun only counts when it ends the clause or is followed by a detail word, so
 # "Coolant replaced the hose" doesn't count but "Spark plugs changed at 160k" does.
+# ...and only in a done form: "Spark plugs - replace" is a to-do line, not a record (bare/-s/-ing forms).
+AFTER_IMPERATIVE = re.compile(r"^(replac|chang|install|flush|rotat|swap|renew|perform|complet|servic|exchang)"
+                              r"(e|es|s|ing)?$", re.I)
 AFTER_OK = re.compile(r"^\s*($|(at|on|with|by|per|today|and|for|in|using|ok|good|fine|no)\b|[-(\d#@&])", re.I)
 
 # Row veto: a row that says a job was declined, recommended, planned, bought or not done counts for NO item,
 # even if it also names done work. That can only under-count: log each done job on its own row.
 NT = r"(did|do|does|was|were|wo|could|ca|have|has|had|would|is|are|should)n[’'`]?t"
 ROW_VETO = re.compile(
-    r"\b(declin\w*|recommend\w*|suggest\w*|advis\w*|quot\w*|estimate\w*|defer\w*|postpon\w*|skipped"
+    r"\b(declin\w*|recommend\w*|suggest\w*|advis\w*|quot\w*|estimate\w*|defer\w*|postpon\w*|skip\w*"
     r"|needs?|needed|not|never|refus\w*|waiv\w*|pending|scheduled|todo|to\s+do|will|later|next|reset|light"
-    r"|reminders?|reinstall\w*|bought|ordered|on\s+order|purchased|parts\s+only|" + NT + r"|due(?!\s+to\b))\b"
-    r"|-\s*(no|none)\s*\W*$", re.I)
+    r"|reminders?|reinstall\w*|bought|ordered|on\s+order|purchased|parts\s+only|request\w*|(un)?decid\w*"
+    r"|tbd|n\s*/\s*a|" + NT + r"|(over)?due(?!\s+to\b))\b"
+    # an answer after a separator: "Coolant flush: no", "Oil change? No.", "- none", "— N/A"
+    r"|[-\u2013\u2014:?]\s*(no|none|nope|na)\b(?!\s*(issues?|leaks?|problems?|codes?|misfires?|noises?)\b)"
+    r"|\bno\s*\W*$", re.I)
 # Spans where a veto word doesn't mean "not done":
 #   "next (due) (at) 172,000"             a sticker's next-service mileage
 #   "(not coils)"                         ruling out another part, unless it says "(not done)" and the like
@@ -185,7 +191,8 @@ def _verb_near(item, clause, m):
     rest = clause[m.end():]
     words = list(re.finditer(r"\S+", rest))[:VERB_AFTER]
     window = rest[:words[-1].end()] if words else ""
-    return any(AFTER_OK.match(rest[v.end():]) for v in rx.finditer(window))
+    return any(AFTER_OK.match(rest[v.end():]) and not AFTER_IMPERATIVE.match(v.group(0))
+               for v in rx.finditer(window))
 
 
 def tag_of(text):

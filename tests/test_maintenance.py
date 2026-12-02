@@ -282,6 +282,31 @@ PHRASINGS = [
     ("[maint:spark_plugs] Spark plugs", {"spark_plugs"}),
     ("[maint:coolant] Engine coolant change, declined nothing", {"coolant"}),
     ("[maint:bogus] Spark plugs replaced", set()),
+    # issue #47: rows that say the work was NOT done (overdue, an answer of no/N/A, skip, requested, undecided)
+    ("Oil change overdue", set()),                                          # repro
+    ("Coolant flush is overdue", set()),                                    # repro
+    ("Coolant flush: no", set()),                                           # repro
+    ("Coolant flush \u2014 no", set()),                                     # repro (em dash)
+    ("Coolant flush \u2013 no", set()),                                     # en dash
+    ("Oil change? No.", set()),                                             # repro
+    ("Coolant flush? no", set()),
+    ("Coolant flush - N/A", set()),                                         # repro
+    ("Oil change: none", set()),
+    ("Oil change no", set()),
+    ("Transmission fluid change: skip", set()),                             # repro
+    ("Oil change - skipping", set()),
+    ("Coolant flush (customer to decide)", set()),                          # repro
+    ("Coolant flush undecided", set()),
+    ("Oil change requested by customer", set()),                            # repro
+    ("Spark plugs - replace", set()),                                       # repro: a to-do, not a record
+    ("Spark plugs - replacing", set()),
+    ("Cabin filter: change", set()),
+    # issue #47: done rows that must still count
+    ("Spark plugs - replaced", {"spark_plugs"}),
+    ("Oil change: done", {"oil"}),
+    ("Oil change - no leaks", {"oil"}),
+    ("Replaced spark plugs, no misfires since", {"spark_plugs"}),
+    ("Replace spark plugs", {"spark_plugs"}),                               # verb before the noun: shop-line style
 ]
 
 
