@@ -16,6 +16,7 @@ Supports `SKILL.md`. `tools/misfire.py` applies the numbers marked *; if this fi
 - **Share*:** a cylinder is flagged when it also has at least half the worst cylinder's count.
 - 1 flagged = `single`, 2 = `few`, 3+ = `spread`.
 - `misfires_ruled_out` is true only for `none` (no codes, counts under the floor) and `no_data` (no per-cylinder counts on this car, no codes; confidence low). **Both need Mode 06 rows in the scan and `MISFIRE_MONITORING` = complete.** Codes cleared recently (`clear_check`'s fail thresholds: few miles or warm-ups since the clear; the numbers live only in `tools/clear_check.py`) → `recently_cleared`, false: right after a clear the monitor can read complete with every count at 0. MID 0xA2+ rows with no TID 0x0B/0x0C value count as no per-cylinder data. Otherwise: `monitor_incomplete` (monitor incomplete) or `unknown` (Mode 06 empty, or the monitor missing / not_supported), both false. Stored, pending or permanent P0300–P0316 keep it false.
+- `recently_cleared` fires only at `clear_check`'s `fail` level. A `warn` clear (fairly recent) can still give `none`, so `/catalyst` should run `clear_check` itself and treat a `warn` with caution.
 
 ## JSON for other skills (`misfire check --json`, schema 1)
 `{"schema": 1, "tool": "misfire", "scan", "taken_at", "verdict", "misfires_ruled_out", "ruled_out_basis", "confidence", "basis", "worst_cylinders", "cylinders": [{"cylinder", "current", "avg10", "flagged"}], "codes", "code_cylinders", "monitor", "summary", "next", "route"}`.

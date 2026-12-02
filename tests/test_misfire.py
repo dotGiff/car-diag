@@ -288,6 +288,19 @@ class Swap(unittest.TestCase):
         self.assertEqual(misfire.swap_verdict(plan, load_scan(d / "scans" / "scan_2026-12-07_1130.json"))["verdict"],
                          "gone")
 
+    def test_few_unchanged_cylinder_does_not_hide_a_moved_misfire(self):
+        d = self.copy("few")
+        plan = misfire.make_plan(d, d / "scans" / "scan_2026-12-07_0900.json", coil_type="cop")
+        self.assertEqual(plan["moves"], {"coil": 1, "plug": 3})
+        for c1 in (18, 12, 25):   # between the floor (5) and half of cylinder 4's 40, and above it
+            rec = load_scan(d / "scans" / "scan_2026-12-07_1130.json")
+            rec["file"] = "scan_2026-12-07_1200"
+            for r in rec["mode06"]:
+                if r.get("cylinder") and r["tid"] == 0x0C:
+                    r["value"] = float({4: 40, 1: c1, 2: 1}.get(r["cylinder"], 0))
+            v = misfire.swap_verdict(plan, rec)
+            self.assertEqual((v["verdict"], v.get("still_misfiring")), ("coil", [4]), c1)
+
     def test_say_prints_cue_with_voice_off(self):
         d = self.copy("one_cylinder")
         run("swap", str(d), BEFORE)

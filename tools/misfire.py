@@ -60,6 +60,8 @@ say     Speaks step N's cue (follows ./diag voice; prints `CUE HH:MM:SS text` ei
    "summary": str, "next": str, "route": "/misfire swap" | "/lean-vacuum" | null}
   misfires_ruled_out is true only for "none" and "no_data", which both need Mode 06 rows in the scan and
   MISFIRE_MONITORING "complete", and no recent clear (clear_check). /catalyst should wait while it is false.
+  recently_cleared fires only at clear_check's "fail" level; a "warn" clear (fairly recent) can still give
+  "none", so /catalyst should run clear_check itself and treat a warn with caution.
 Stdlib only.
 """
 import argparse
@@ -429,10 +431,15 @@ def swap_verdict(plan, rec):
     cyls = {c["cylinder"]: c for c in a["cylinders"]}
     cyl, moves = plan["cylinder"], plan["moves"]
     where = {v: k for k, v in moves.items()}
-    all_worst = a["worst_cylinders"] if a["basis"] == "current" else []
     pre = set(before_flagged(plan)) - {cyl} - set(moves.values())
-    unchanged = [c for c in all_worst if c in pre]    # misfired before too and wasn't part of this swap
-    worst = [c for c in all_worst if c not in pre]
+    cur = {n: c["current"] or 0 for n, c in cyls.items()}
+    floor = MIN_COUNT["current"]
+    # misfired before too and wasn't part of this swap: judged on its own, never sets the share for the rest
+    unchanged = sorted((n for n in pre if cur.get(n, 0) >= floor), key=lambda n: -cur[n])
+    rest = {n: x for n, x in cur.items() if n not in pre}
+    top = max(rest.values(), default=0)
+    worst = sorted((n for n, x in rest.items() if x >= floor and x >= SHARE * top), key=lambda n: -rest[n])
+    all_worst = sorted(worst + unchanged, key=lambda n: -cur[n])
     before = (plan["before_counts"].get(str(cyl)) or {}).get("current") or 0
     now = (cyls.get(cyl) or {}).get("current") or 0
     old_quiet = cyl not in worst and (now < MIN_COUNT["current"] or (before and now < QUIET * before))
