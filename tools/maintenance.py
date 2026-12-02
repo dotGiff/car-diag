@@ -8,15 +8,17 @@ Read-only, no adapter, stdlib only, offline.
 
 The schedule is <dir>/maintenance.json (one per vehicle, built from the owner's manual with a source URL
 for every interval; format in the file's _about and in examples/2012-ford-fusion/maintenance.json).
-The history is <dir>/repair-log.csv: each item's `match` regexes are searched in the work_done column,
-and the latest matching row is the last time it was done (highest odometer when both rows have one,
-else newest date). Name the job plainly in work_done ("Oil change", "Spark plugs", "Coolant flush").
-Log ONE done job per row. A row that says declined, recommended, suggested, advised, quoted, estimate,
-deferred, postponed, skipped, need(s/ed), not / -n't or due (not "due to") counts for no item at all, even
-if it also names done work ("oil change; declined coolant flush" counts nothing). "no <job>" and looking-only
-wording next to the job ("inspected cabin filter", "air filter dirty") don't count either, except for
-inspection items like the belt check.
---explain prints which row each item matched, and the rows that matched nothing, to spot a wrong match.
+The history is <dir>/repair-log.csv. A row counts for an item only with positive evidence in work_done
+that the work was DONE: one of the item's `done_forms` ("Oil change", "LOF", "Coolant flush", "Tire
+rotation"), or one of its `nouns` with a done verb (replaced, changed, installed, flushed, rotated, new,
+done, performed, serviced, R&R...) close by in the same clause ("Replaced spark plugs", "Air filter
+replaced"). A part mentioned without that ("Spark plugs fouled", "Bought plugs") counts for nothing.
+The latest matching row is the last time it was done (highest odometer when both rows have one, else
+newest date). Log ONE done job per row, named plainly. A row that says declined, recommended, needed,
+due, not / -n't, scheduled, next, todo, will, later, pending, bought, ordered, reinstalled, light, reset,
+reminder and the like (ROW_VETO) counts for no item at all, even if it also names done work ("oil change;
+declined coolant flush" counts nothing).
+--explain prints which row each item matched, the rows that matched nothing, and the vetoed rows.
 
 The odometer always comes from the owner (--odometer). It isn't available over OBD, and this tool never
 takes it from a scan, the profile or the repair log. Without it, it stops and says to ask.
@@ -101,39 +103,60 @@ def load_log(path):
     return rows
 
 
-# Row veto: a row that says a job was declined, recommended or not done counts for NO item, even if it
-# also names done work. That can only under-count (the safe direction): log each done job on its own row.
+# A row counts for an item only with positive evidence the work was done: one of the item's done forms
+# ("oil change", "coolant flush", "LOF"), or one of its nouns ("spark plugs", "cabin filter") with a done
+# verb close by in the same clause. A mention of a part alone counts for nothing (the safe direction).
+DONE_VERBS = (r"replac\w*|chang\w*|install\w*|flush\w*|rotat\w*|swap\w*|renew\w*|put\s+in|new|done|"
+              r"perform\w*|complet\w*|servic\w*|exchang\w*|R\s*&\s*R|drain(ed)?\s+and\s+(re)?fill\w*")
+VERB_BEFORE = 4   # "Replaced coil packs and plugs": the verb may sit up to 4 words before the noun
+VERB_AFTER = 3    # "Timing chain and guides replaced": or up to 3 words after it
+CLAUSES = re.compile(r"[;,:]|\.\s")
+# A verb AFTER the noun only counts when it ends the clause or is followed by a detail word, so
+# "Coolant replaced the hose" doesn't count but "Spark plugs changed at 160k" does.
+AFTER_OK = re.compile(r"^\s*($|(at|on|with|by|per|today|and|for|in|using|ok|good|fine|no)\b|[-(\d#@])", re.I)
+
+# Row veto: a row that says a job was declined, recommended, planned, bought or not done counts for NO item,
+# even if it also names done work. That can only under-count: log each done job on its own row.
+NT = r"(did|do|does|was|were|wo|could|ca|have|has|had|would|is|are|should)n[’'`]?t"
 ROW_VETO = re.compile(
     r"\b(declin\w*|recommend\w*|suggest\w*|advis\w*|quot\w*|estimate\w*|defer\w*|postpon\w*|skipped"
-    r"|needs?|needed|not|\w+n't|due(?!\s+to\b))\b", re.I)
-# Looking only: "inspect(ed) <job>" or "<job> checked/inspected/OK/dirty/worn/looks..." within ~2 words.
-# Skipped for items whose job IS an inspection ("inspection": true). "multi-point inspection" elsewhere
-# in the row doesn't touch other jobs.
-LOOK_BEFORE = re.compile(r"\b(inspect\w*|check\w*|look\w*(\s+at)?)\s+(\S+\s+){0,1}$", re.I)
-LOOK_AFTER = re.compile(r"^\s*[:-]?\s*([^\s,;]+\s+){0,2}?(inspected|checked|ok|good|clean|dirty|worn|looks?|looked)\b",
-                        re.I)
+    r"|needs?|needed|not|never|refus\w*|waiv\w*|pending|scheduled|todo|to\s+do|will|later|next|reset|light"
+    r"|reminders?|reinstall\w*|bought|ordered|on\s+order|purchased|parts\s+only|" + NT + r"|due(?!\s+to\b))\b"
+    r"|-\s*(no|none)\s*\W*$", re.I)
 NO_BEFORE = re.compile(r"\b(no|without)\s+(\S+\s+){0,3}$", re.I)   # "no oil change", "no new spark plugs"
 
 
 def row_veto(text):
     """The not-done word that disqualifies the whole row, or None."""
     m = ROW_VETO.search(text or "")
-    return m.group(0) if m else None
+    return m.group(0).strip() if m else None
+
+
+def _verb_near(item, clause, m):
+    verbs = DONE_VERBS + "".join("|" + v for v in item.get("verbs", []))
+    rx = re.compile(r"(?<![\w&])(" + verbs + r")(?![\w&])", re.I)
+    before = " ".join(re.findall(r"\S+", clause[:m.start()])[-VERB_BEFORE:])
+    if rx.search(before):
+        return True
+    rest = clause[m.end():]
+    words = list(re.finditer(r"\S+", rest))[:VERB_AFTER]
+    window = rest[:words[-1].end()] if words else ""
+    return any(AFTER_OK.match(rest[v.end():]) for v in rx.finditer(window))
 
 
 def matches(item, text):
-    """True when the work_done text says this item's job was done."""
+    """True when the work_done text carries done-evidence for this item's job (and no row veto)."""
     text = text or ""
     if row_veto(text) or any(re.search(x, text, re.I) for x in item.get("exclude", [])):
         return False
-    for x in item.get("match", []):
-        for m in re.finditer(x, text, re.I):
-            before, after = text[:m.start()], text[m.end():]
-            if NO_BEFORE.search(before):
-                continue
-            if not item.get("inspection") and (LOOK_BEFORE.search(before) or LOOK_AFTER.search(after)):
-                continue
-            return True
+    for clause in CLAUSES.split(text):
+        for kind in ("done_forms", "nouns"):
+            for x in item.get(kind, []):
+                for m in re.finditer(x, clause, re.I):
+                    if NO_BEFORE.search(clause[:m.start()]):
+                        continue
+                    if kind == "done_forms" or _verb_near(item, clause, m):
+                        return True
     return False
 
 
@@ -246,6 +269,16 @@ def assess(item, log, odo, today, severe=False, in_service=None, soon=DUE_SOON):
         if nd is None:
             out["status"] = "unknown"
             out["why"] = "last record has no odometer: add it to repair-log.csv"
+            return out
+        # The work happened at or after the highest odometer logged by that date. If the car has gone
+        # more than one interval past even that, the miles may well be due: don't say OK.
+        known = [r["odometer"] for r in log if r["odometer"] is not None and r["date"] and rec["date"]
+                 and r["date"] <= rec["date"]]
+        if known and iv["miles"] and odo - max(known) > iv["miles"]:
+            out["status"] = "unknown"
+            out["why"] = (f"last record ({rec['date'].isoformat()}) has no odometer; the car was at {max(known):,} mi "
+                          f"by then, {odo - max(known):,} mi ago, more than the {iv['miles']:,} mi interval: "
+                          "add the odometer to repair-log.csv")
             return out
         out["why"] = "last record has no odometer: judged by date only"
     elif rec and rec["date"] is None and iv["months"]:

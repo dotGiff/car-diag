@@ -143,7 +143,7 @@ PHRASINGS = [
     ("Spark plugs not replaced", set()),
     ("No new spark plugs this visit", set()),
     ("Quoted transmission fluid change", set()),
-    ("Replaced spark plugs to fix check engine light", {"spark_plugs"}),
+    ("Replaced spark plugs to fix check engine light", set()),              # "light" vetoes the row (round 4)
     ("Drive belt inspected OK", {"belt_inspect"}),
     ("Serpentine belt replacement recommended", set()),
     ("Tire rotation declined", set()),
@@ -179,6 +179,57 @@ PHRASINGS = [
     ("Cabin filter looks good", set()),
     ("Looked at spark plugs", set()),
     ("Spark plugs worn", set()),
+    # round 4: a row counts only with positive evidence the work was done
+    ("Bought spark plugs", set()),                                          # repro
+    ("Spark plugs fouled, cyl 3", set()),                                   # repro
+    ("Compression test, plugs removed and reinstalled", set()),             # repro
+    ("Coolant drain plug leaking", set()),                                  # repro
+    ("Radiator drain petcock replaced", set()),                             # repro
+    ("Next oil change at 170,000", set()),                                  # repro
+    ("TODO coolant flush", set()),                                          # repro
+    ("Oil change scheduled 12/15", set()),                                  # repro
+    ("Oil change light reset", set()),
+    ("Oil change reminder", set()),
+    ("Customer refused coolant flush", set()),
+    ("Coolant flush waived", set()),
+    ("Coolant flush pending", set()),
+    ("Will do coolant flush later", set()),
+    ("Coolant flush to do", set()),
+    ("Spark plugs never replaced", set()),
+    ("Spark plugs ordered", set()),
+    ("Spark plugs on order", set()),
+    ("Purchased engine air filter", set()),
+    ("Cabin filter - parts only", set()),
+    ("Coolant flush - no", set()),
+    ("Coolant flush - none", set()),
+    ("Spark plugs didn’t replace", set()),
+    ("Coolant flush wasn’t done", set()),
+    ("Oil change won’t be needed", set()),
+    ("Spark plugs didnt get replaced", set()),
+    ("Coolant flush cant be done today", set()),
+    ("Oil change wasnt done", set()),
+    ("Coolant: replaced the hose only", set()),
+    ("Engine oil level low", set()),
+    ("Spark plugs", set()),
+    ("Cabin air filter", set()),
+    # round 4: realistic positives that must still count
+    ("Replaced plugs", {"spark_plugs"}),
+    ("New spark plugs", {"spark_plugs"}),
+    ("Plugs - done", {"spark_plugs"}),
+    ("Oil & filter", {"oil"}),
+    ("Flushed coolant", {"coolant"}),
+    ("Air filter replaced", {"air_filter"}),
+    ("Changed cabin filter", {"cabin_filter"}),
+    ("Installed new cabin air filter", {"cabin_filter"}),
+    ("Put in new spark plugs", {"spark_plugs"}),
+    ("Coolant drained and refilled", {"coolant"}),
+    ("Spark plugs changed at 160k", {"spark_plugs"}),
+    ("Transmission fluid exchanged", {"atf"}),
+    ("Serviced transmission fluid", {"atf"}),
+    ("Engine oil changed, Motorcraft filter", {"oil"}),
+    ("Serpentine belt renewed", {"belt_replace", "belt_inspect"}),
+    ("Checked serpentine belt", {"belt_inspect"}),
+    ("Plugs performed", {"spark_plugs"}),
 ]
 
 
@@ -277,6 +328,21 @@ class LastRecord(unittest.TestCase):
         a = by_id(mt.due_list(FUSION, 162205, TODAY, schedule=SCHEDULE, log=log))["oil"]
         self.assertEqual((a["status"], a["next_miles"], a["next_date"]), ("ok", 170000, None))
         self.assertEqual(a["why"], "judged by miles only (no date)")
+
+
+class MissingOdometer(unittest.TestCase):
+    def test_undated_miles_far_past_the_interval_is_unknown(self):
+        # oil logged with a date but no odometer; the car was already at 140,000 by then
+        log = _log_with(self, "2026-09-01,140000,Tire rotation", "2026-10-10,,Oil change")
+        a = by_id(mt.due_list(FUSION, 162205, TODAY, schedule=SCHEDULE, log=log))["oil"]
+        self.assertEqual(a["status"], "unknown")
+        self.assertIn("140,000 mi by then, 22,205 mi ago, more than the 10,000 mi interval", a["why"])
+
+    def test_close_odometer_is_still_judged_by_date(self):
+        log = _log_with(self, "2026-09-01,158000,Tire rotation", "2026-10-10,,Oil change")
+        a = by_id(mt.due_list(FUSION, 162205, TODAY, schedule=SCHEDULE, log=log))["oil"]
+        self.assertEqual(a["status"], "ok")
+        self.assertEqual(a["why"], "last record has no odometer: judged by date only")
 
 
 class Explain(unittest.TestCase):
