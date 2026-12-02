@@ -30,7 +30,7 @@ car-diag/
 |---|---|
 | `obd_tool ports` | List serial ports and mark the adapter candidates (never opens a port). Any `obd_tool`/`obd_log`/`leak_hunt` command takes `--port <port>` to override detection |
 | `obd_tool probe` | Adapter only (key off OK): port, firmware, battery voltage |
-| `obd_tool scan` | Key ON: VIN, stored/pending/permanent DTCs per ECU, readiness, freeze frame, Mode 06 → `scans/scan_*.md` |
+| `obd_tool scan` | Key ON: VIN, stored/pending/permanent DTCs per ECU, readiness, freeze frame, Mode 06 → `scans/scan_*.md` plus a structured twin `scans/scan_*.json` (schema in `tools/scan_data.py`) |
 | `obd_tool raw <cmds…>` | Raw ELM/OBD commands (read-only modes only) |
 | `obd_log <test> [secs]` | Fast multi-PID Mode 01 logger (~2 Hz): trims, MAF, λ, O2, etc. → `logs/YYYY-MM-DD_<test>.csv` (adds `_HHMM` if that exists); also logs evap 0x53/0x54 when supported, and loop status 0x03 (`fuel_sys`, 2 = closed loop) and run time 0x1F (`run_s`) every ~4th row. `--watch` for a quick look (holds the port until killed). `--wait [S]`: wait for the adapter and key-on instead of failing; `--cue TEXT`: speak TEXT when the first row is saved (use both for cold starts) |
 | `drive start [--mic [DEV]] / status / stop [--apply] / mics` | One-command drive: logger + spoken alerts (`drive_watch --speak`) + cabin-mic recording in the background; `stop` stops all three and transcribes the recording against the log (no `--start` needed). For no-screen drives (Pi, passenger seat) |
@@ -44,6 +44,7 @@ Tools that take paths instead of a vehicle: run from the repo root with `./diag 
 | Tool | Use |
 |---|---|
 | `scorecard init/fill-obd/set/status/grade/render <dir>` | Purchase-check scorecard (`<dir>/scorecard.json`): create, fill OBD checks from a scan + log, set manual checks, show status, grade by price, render the HTML report |
+| `scan_data convert [<dir> or <scan.md>] / show <scan>` | Turn older `scan_*.md` files into `scan_*.json` (never overwrites a JSON from `obd_tool`). New analysis tools read scans with `from scan_data import load_scan, load_scans`, not by parsing markdown |
 | `nhtsa decode <VIN>` / `recalls <make> <model> <year>` / `complaints …` | NHTSA VIN decode, recalls, and complaint counts by component (JSON) |
 | `drive_watch <csv> [--every 300]` | Live drive watcher for the Monitor tool: `ALERT` lines (overheat, charging, lean at speed, data stopped) and a `SUMMARY` every 5 min. `--evap`: one WATCH line if fuel leaves 25–75% (evap monitor won't run). `--speak`: says alerts out loud. Safe to arm before the logger: it waits up to 15 min for the first row (`first=900`) |
 | `cold_check <dir> [log.csv] [--warm CSV] [--json]` | Cold-start verdict from a saved log (no adapter, safe while logging): start captured or missed, soak (coolant vs intake air), crank, idle flare, warm-up rate and thermostat plateau, time to closed loop (PID 0x03 or inferred), cold vs warm trims and λ per bank, volts |
