@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Trends across sessions: is the car getting better or worse? Stdlib only, no adapter.
+
+    ./diag <vehicle> trend [--all] [--measure TEXT] [--json] [--chart OUT.svg|OUT.html]
+    ./diag run trend <vehicle_dir> [same options]
+
+One row per date for each tracked measure, with its limit, and a flag on any measure that moved toward
+its limit by a meaningful amount (first reading vs latest). Sources, all already saved for the vehicle:
+
+  scans/scan_*.json|md   Mode 06 test results (via scan_data.load_scans; the last scan of a day wins)
+  logs/*.csv             warm-idle fuel trims, cruise trims, cruise λ, charging volts (obd_log CSVs; slow
+                         PIDs forward-filled before windowing; warm idle and cruise are found with the same
+                         rules as scorecard fill-obd: idle < 1 mph, < 1,000 RPM, coolant ≥ 80 °C; cruise
+                         45–75 mph). All logs of one date are pooled. Logs without speed (leak_hunt) add none.
+  history.csv            optional, hand-entered earlier readings that never came from a scan or log here
+                         (another scan tool, a shop printout, a number in profile.md). Columns:
+                           date,measure,value,min,max,source,note
+                         date YYYY-MM-DD; measure is a measure id (below); min/max optional (Mode 06 takes
+                         the limits from the scans when blank). A scan or log value on the same date wins.
+  scorecard.json         purchase checks only: its mode06_history.catalyst rows count like history.csv.
+
+Measure ids (stable; skills match on them):
+  mode06:0xMM:I          Mode 06 MID 0xMM, result I within that MID (scan_data "index"; ":I" may be left
+                         off in history.csv for 0). E.g. mode06:0x22:0 = catalyst bank 2.
+  idle_trim_b1/_b2       mean total trim (STFT + LTFT, %) at warm idle          normal −10..+10
+  cruise_trim_b1/_b2     mean total trim at cruise                               normal −10..+10
+  cruise_lambda_b1/_b2   median wideband λ (bank sensor 1) at cruise              normal 0.97..1.03
+  charging_volts         median module volts with the engine running (> 500 RPM) normal 13.2..15.0
+
+Flag rule. Headroom = distance from the value to the nearest active limit (negative = outside). Mode 06
+limits are the scan's min/max, with min = 0 treated as "no lower limit" (lower is better). Log measures
+use the normal ranges above. Verdict, first reading vs latest:
+  worse   headroom fell by ≥ the step, or the value crossed a limit  → flagged. For Mode 06 the latest
+          value must also sit in the half of the min..max range nearest the limit (a misfire share going
+          0 → 5% of a 32% limit is a move, not a warning)
+  better  headroom grew by ≥ the step, or it came back inside
+  steady  otherwise;  "one reading" with a single date;  "no limit" when there is nothing to measure against;
+  context Mode 06 temperatures (test conditions such as catalyst temperature, not health): never flagged
+Step: Mode 06 = 10% of the min..max range; trims 5 points; λ 0.02; volts 0.3 V.
+
+--json (schema 1; add fields freely, bump SCHEMA on any change a reader must know about):
+  {"schema": 1, "vehicle": dir name, "generated_at": "YYYY-MM-DDTHH:MM:SS",
+   "sources": {"scans": [stem], "logs": [file name], "history": [file name]},
+   "flags": [measure id],                       measures whose verdict is "worse", in output order
+   "measures": [{
+     "id", "name", "kind": "mode06" | "log", "units",
+     "mid": int | null, "index": int | null, "tid": int | null, "bank": int | null,
+     "limit": {"min": float|null, "max": float|null, "kind": "fail" | "normal"},   from the latest reading
+     "better": "lower" | "higher" | "inside",
+     "points": [{"date", "value", "min", "max", "status": "pass"|"fail"|"outside"|"inside"|null,
+                 "headroom": float|null, "source": "scan"|"log"|"history"|"scorecard",
+                 "file": str|null, "samples": int|null, "note": str|null}],      oldest first
+     "change": {"first": float, "latest": float, "delta": float, "headroom_delta": float|null,
+                "verdict": "worse"|"better"|"steady"|"one reading"|"no limit"|"context",
+                "crossed": bool, "last_step": same verdict words | null},
+     "flag": bool}]}
+--chart writes an SVG (or an HTML page holding it) for a report or an artifact: catalyst, every flagged
+Mode 06 test, idle and cruise trims, cruise λ and charging volts, with limits and normal ranges drawn.
+"""
+import argparse
+import csv
+import datetime as dt
+import json
+import re
+import statistics
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scan_data import MID_NAMES, load_scans  # noqa: E402
+from scorecard import is_cruise, is_warm_idle, load_log  # noqa: E402
+
+SCHEMA = 1
+M06_STEP = 0.10  # share of the Mode 06 min..max range that counts as a meaningful move
+NEAR = 0.5       # Mode 06 "worse" also needs the latest value within this share of the range from the limit
+
+LOG_MEASURES = {  # id: (name, units, lo, hi, step)
+    "idle_trim_b1": ("Warm-idle fuel trim, bank 1", "%", -10.0, 10.0, 5.0),
+    "idle_trim_b2": ("Warm-idle fuel trim, bank 2", "%", -10.0, 10.0, 5.0),
+    "cruise_trim_b1": ("Cruise fuel trim, bank 1", "%", -10.0, 10.0, 5.0),
+    "cruise_trim_b2": ("Cruise fuel trim, bank 2", "%", -10.0, 10.0, 5.0),
+    "cruise_lambda_b1": ("Cruise λ, bank 1", "λ", 0.97, 1.03, 0.02),
+    "cruise_lambda_b2": ("Cruise λ, bank 2", "λ", 0.97, 1.03, 0.02),
+    "charging_volts": ("Charging volts (engine running)", "V", 13.2, 15.0, 0.3),
+}
+MIN_SAMPLES = 30  # rows a window needs before it counts (same as scorecard)
+SOURCE_RANK = {"scan": 0, "log": 0, "history": 1, "scorecard": 2}  # lower wins on the same date
+
+
+# ----------------------------------------------------------------------------- measure ids
+def m06_id(mid, index=0):
+    return f"mode06:0x{mid:02X}:{index}"
+
+
+def parse_id(text):
+    """Normalize a measure id from history.csv. Returns the canonical id or None."""
+    t = text.strip()
+    m = re.fullmatch(r"mode06:(?:0x)?([0-9A-Fa-f]{1,2})(?::(\d+))?", t)
+    if m:
+        return m06_id(int(m.group(1), 16), int(m.group(2) or 0))
+    return t if t in LOG_MEASURES else None
+
+
+def bank_of(name):
+    m = re.search(r"Bank (\d)", name or "")
+    return int(m.group(1)) if m else None
+
+
+# ----------------------------------------------------------------------------- limits and verdicts
+def active_limits(kind, lo, hi):
+    """Mode 06 min = 0 is the floor of most tests (lower is better), not a limit worth approaching."""
+    if kind == "fail" and lo == 0:
+        lo = None
+    return lo, hi
+
+
+def headroom(value, kind, lo, hi):
+    if value is None:
+        return None
+    lo, hi = active_limits(kind, lo, hi)
+    d = [x for x in ((value - lo) if lo is not None else None, (hi - value) if hi is not None else None)
+         if x is not None]
+    return min(d) if d else None
+
+
+def step_for(m):
+    if m["kind"] == "log":
+        return LOG_MEASURES[m["id"]][4]
+    lo, hi = m["limit"]["min"], m["limit"]["max"]
+    return M06_STEP * (hi - lo) if lo is not None and hi is not None and hi > lo else None
+
+
+def verdict(h0, h1, step):
+    if h0 is None or h1 is None or step is None:
+        return "no limit", False
+    crossed = h0 >= 0 > h1
+    if crossed or h1 - h0 <= -step:
+        return "worse", crossed
+    if h0 < 0 <= h1 or h1 - h0 >= step:
+        return "better", False
+    return "steady", False
+
+
+def is_context(m):
+    """Mode 06 temperatures (e.g. the catalyst temperature the misfire monitor ran at) describe the test
+    conditions, not the car's health: shown, never flagged."""
+    return m["kind"] == "mode06" and "celsius" in (m["units"] or "").lower()
+
+
+def near_limit(m, h):
+    """Mode 06: latest headroom inside the half of the min..max range nearest the limit."""
+    lo, hi = m["limit"]["min"], m["limit"]["max"]
+    return h is None or lo is None or hi is None or hi <= lo or h < NEAR * (hi - lo)
+
+
+def better_word(m):
+    lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+    if lo is None and hi is not None:
+        return "lower"
+    if hi is None and lo is not None:
+        return "higher"
+    return "inside"
+
+
+# ----------------------------------------------------------------------------- collect
+def new_measure(mid_=None, index=None, name=None, units=None, tid=None, log_id=None):
+    if log_id:
+        n, u, lo, hi, _ = LOG_MEASURES[log_id]
+        return {"id": log_id, "name": n, "kind": "log", "units": u, "mid": None, "index": None, "tid": None,
+                "bank": int(log_id[-1]) if log_id[-1].isdigit() else None,
+                "limit": {"min": lo, "max": hi, "kind": "normal"}, "points": []}
+    name = name or MID_NAMES.get(mid_, f"MID 0x{mid_:02X}")
+    return {"id": m06_id(mid_, index), "name": name, "kind": "mode06", "units": units, "mid": mid_,
+            "index": index, "tid": tid, "bank": bank_of(name),
+            "limit": {"min": None, "max": None, "kind": "fail"}, "points": []}
+
+
+def add_point(measures, m, pt):
+    """Keep one point per date: the best source wins (scan/log over history over scorecard)."""
+    cur = measures.setdefault(m["id"], m)
+    old = next((p for p in cur["points"] if p["date"] == pt["date"]), None)
+    if old is not None:
+        if SOURCE_RANK[pt["source"]] >= SOURCE_RANK[old["source"]]:
+            return
+        cur["points"].remove(old)
+    cur["points"].append(pt)
+
+
+def collect_scans(vdir, measures, sources):
+    last_of_day = {}
+    for rec in load_scans(vdir):  # oldest first, so a later scan of the same day replaces an earlier one
+        if not rec.get("taken_at"):
+            continue
+        last_of_day[rec["taken_at"][:10]] = rec
+    for date, rec in sorted(last_of_day.items()):
+        sources["scans"].append(rec.get("file"))
+        for r in rec.get("mode06") or []:
+            if r.get("mid") is None or r.get("status") == "NOT RUN" or r.get("value") is None:
+                continue
+            m = new_measure(r["mid"], r.get("index", 0), r.get("mid_name"), r.get("units"), r.get("tid"))
+            add_point(measures, m, {"date": date, "value": r["value"], "min": r.get("min"), "max": r.get("max"),
+                                    "source": "scan", "file": rec.get("file"), "samples": None, "note": None,
+                                    "status": (r.get("status") or "").lower() or None})
+
+
+def log_files(vdir):
+    out = []
+    for p in sorted((vdir / "logs").glob("*.csv")):
+        if p.name.endswith("_annotated.csv"):
+            continue
+        m = re.match(r"(\d{4}-\d{2}-\d{2})", p.name)
+        if m:
+            out.append((m.group(1), p))
+    return out
+
+
+def window_stats(paths):
+    """Pool every log of one date and return {measure_id: (value, samples, [files])}."""
+    idle, cruise, running = [], [], []
+    used = {"idle": set(), "cruise": set(), "run": set()}
+    for p in paths:
+        try:
+            cols, rows = load_log(p)  # slow PIDs forward-filled
+        except (OSError, csv.Error, UnicodeDecodeError):
+            continue
+        for r in rows:
+            if is_warm_idle(r):
+                idle.append(r)
+                used["idle"].add(p.name)
+            elif is_cruise(r):
+                cruise.append(r)
+                used["cruise"].add(p.name)
+            if (r.get("rpm") or 0) > 500 and r.get("module_V") is not None:
+                running.append(r["module_V"])
+                used["run"].add(p.name)
+    out = {}
+
+    def trim(win, b):
+        vals = [r[f"stft{b}_pct"] + r[f"ltft{b}_pct"] for r in win
+                if r.get(f"stft{b}_pct") is not None and r.get(f"ltft{b}_pct") is not None]
+        return (round(statistics.fmean(vals), 1), len(vals)) if len(vals) >= MIN_SAMPLES else None
+
+    for b in (1, 2):
+        for key, win, w in ((f"idle_trim_b{b}", idle, "idle"), (f"cruise_trim_b{b}", cruise, "cruise")):
+            t = trim(win, b)
+            if t:
+                out[key] = (*t, sorted(used[w]))
+        lam = [r[f"b{b}s1_lambda"] for r in cruise
+               if r.get(f"b{b}s1_lambda") is not None and 0.5 <= r[f"b{b}s1_lambda"] <= 1.9]
+        if len(lam) >= MIN_SAMPLES:
+            out[f"cruise_lambda_b{b}"] = (round(statistics.median(lam), 3), len(lam), sorted(used["cruise"]))
+    if len(running) >= MIN_SAMPLES:
+        out["charging_volts"] = (round(statistics.median(running), 2), len(running), sorted(used["run"]))
+    return out
+
+
+def collect_logs(vdir, measures, sources):
+    by_date = {}
+    for date, p in log_files(vdir):
+        by_date.setdefault(date, []).append(p)
+        sources["logs"].append(p.name)
+    for date, paths in sorted(by_date.items()):
+        for mid_, (val, n, files) in window_stats(paths).items():
+            add_point(measures, new_measure(log_id=mid_), {
+                "date": date, "value": val, "min": None, "max": None, "source": "log",
+                "file": ", ".join(files), "samples": n, "note": None, "status": None})
+
+
+def fnum(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def collect_history(vdir, measures, sources, warn):
+    p = vdir / "history.csv"
+    if not p.is_file():
+        return
+    sources["history"].append(p.name)
+    with open(p, newline="", encoding="utf-8") as f:
+        for i, r in enumerate(csv.DictReader(f), start=2):
+            mid_ = parse_id(r.get("measure") or "")
+            date, val = (r.get("date") or "").strip(), fnum(r.get("value"))
+            if not mid_ or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or val is None:
+                warn(f"history.csv line {i}: skipped (need date YYYY-MM-DD, a known measure id, a number)")
+                continue
+            if mid_.startswith("mode06:"):
+                _, mm, idx = mid_.split(":")
+                m = new_measure(int(mm, 16), int(idx))
+            else:
+                m = new_measure(log_id=mid_)
+            note = " · ".join(x for x in ((r.get("source") or "").strip(), (r.get("note") or "").strip()) if x)
+            add_point(measures, m, {"date": date, "value": val, "min": fnum(r.get("min")), "max": fnum(r.get("max")),
+                                    "source": "history", "file": p.name, "samples": None,
+                                    "note": note or None, "status": None})
+
+
+def collect_scorecard(vdir, measures, sources):
+    p = vdir / "scorecard.json"
+    if not p.is_file():
+        return
+    try:
+        h = (json.loads(p.read_text(encoding="utf-8")).get("mode06_history") or {})
+    except (OSError, ValueError):
+        return
+    lim, used = h.get("catalyst_limit"), False
+    for e in h.get("catalyst") or []:
+        for b in (1, 2):
+            if e.get(f"b{b}") is None or not e.get("date"):
+                continue
+            used = True
+            add_point(measures, new_measure(0x20 + b, 0), {
+                "date": e["date"], "value": e[f"b{b}"], "min": 0.0 if lim is not None else None, "max": lim,
+                "source": "scorecard", "file": p.name, "samples": None, "note": "scorecard mode06_history",
+                "status": None})
+    if used:
+        sources["history"].append(p.name)
+
+
+# ----------------------------------------------------------------------------- finish
+def finish(m):
+    m["points"].sort(key=lambda p: p["date"])
+    if m["kind"] == "mode06":
+        # limits: the latest reading that has them; fill readings without limits (history) from it
+        lim_pt = next((p for p in reversed(m["points"]) if p["max"] is not None or p["min"] is not None), None)
+        if lim_pt:
+            m["limit"]["min"], m["limit"]["max"] = lim_pt["min"], lim_pt["max"]
+        if not m["units"]:
+            m["units"] = None
+        for p in m["points"]:
+            if p["min"] is None and p["max"] is None:
+                p["min"], p["max"] = m["limit"]["min"], m["limit"]["max"]
+    lo_hi = lambda p: (p["min"], p["max"]) if m["kind"] == "mode06" else (m["limit"]["min"], m["limit"]["max"])
+    kind = m["limit"]["kind"]
+    for p in m["points"]:
+        h = headroom(p["value"], kind, *lo_hi(p))
+        p["headroom"] = round(h, 6) if h is not None else None
+        if p["status"] is None and h is not None:
+            p["status"] = ("pass" if h >= 0 else "fail") if kind == "fail" else ("inside" if h >= 0 else "outside")
+    m["better"] = better_word(m)
+    pts, step = m["points"], step_for(m)
+    first, last = pts[0], pts[-1]
+    if len(pts) == 1:
+        v, crossed, last_step = "one reading", False, None
+    elif is_context(m):
+        v, crossed, last_step = "context", False, None
+    else:
+        v, crossed = verdict(first["headroom"], last["headroom"], step)
+        last_step = verdict(pts[-2]["headroom"], last["headroom"], step)[0] if len(pts) > 2 else None
+        if v == "worse" and not crossed and m["kind"] == "mode06" and not near_limit(m, last["headroom"]):
+            v = "steady"  # moved, but still in the safe half of its range: not worth a flag
+    hd = (last["headroom"] - first["headroom"]) if first["headroom"] is not None and last["headroom"] is not None \
+        else None
+    m["change"] = {"first": first["value"], "latest": last["value"], "delta": round(last["value"] - first["value"], 6),
+                   "headroom_delta": round(hd, 6) if hd is not None else None, "verdict": v, "crossed": crossed,
+                   "last_step": last_step}
+    m["flag"] = v == "worse"
+    return m
+
+
+def order_key(m):
+    if m["kind"] == "log":
+        return (1, list(LOG_MEASURES).index(m["id"]), 0)
+    return (0, m["mid"], m["index"])
+
+
+def build(vdir, warn=lambda s: print(s, file=sys.stderr)):
+    vdir = Path(vdir)
+    measures, sources = {}, {"scans": [], "logs": [], "history": []}
+    if (vdir / "scans").is_dir():
+        collect_scans(vdir, measures, sources)
+    if (vdir / "logs").is_dir():
+        collect_logs(vdir, measures, sources)
+    collect_history(vdir, measures, sources, warn)
+    collect_scorecard(vdir, measures, sources)
+    ms = sorted((finish(m) for m in measures.values() if m["points"]), key=order_key)
+    return {"schema": SCHEMA, "vehicle": vdir.resolve().name,
+            "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
+            "sources": sources, "flags": [m["id"] for m in ms if m["flag"]], "measures": ms}
+
+
+# ----------------------------------------------------------------------------- text
+def fmt(v, units=None):
+    if v is None:
+        return "?"
+    if units == "%":
+        return f"{v:+.1f}%"
+    if units == "λ":
+        return f"{v:.3f}"
+    if units == "V":
+        return f"{v:.2f} V"
+    a = abs(v)
+    s = f"{v:.0f}" if a >= 100 else f"{v:.3f}".rstrip("0").rstrip(".") if a < 10 else f"{v:.1f}"
+    return s
+
+
+def limit_text(m):
+    lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+    u = m["units"] if m["kind"] == "log" else None
+    if m["limit"]["kind"] == "normal":
+        return f"normal {fmt(lo, u)} to {fmt(hi, u)}"
+    if lo is None and hi is not None:
+        return f"lower is better, fail above {fmt(hi)}"
+    if hi is None and lo is not None:
+        return f"higher is better, fail below {fmt(lo)}"
+    if lo is not None:
+        return f"pass between {fmt(lo)} and {fmt(hi)}"
+    return "no limit"
+
+
+def interesting(m):
+    """Mode 06 tests shown without --all: flagged, improved, or failing on the latest reading."""
+    return m["kind"] == "log" or m["flag"] or m["change"]["verdict"] == "better" or \
+        (m["points"][-1]["headroom"] is not None and m["points"][-1]["headroom"] < 0)
+
+
+def label(m):
+    if m["kind"] == "mode06":
+        return f"{m['name']} (Mode 06 MID 0x{m['mid']:02X}, result {m['index']}{', ' + m['units'] if m['units'] else ''})"
+    return m["name"]
+
+
+def src_text(p):
+    if p["source"] == "log":
+        return f"{p['samples']} samples: {p['file']}"
+    if p["source"] == "scan":
+        return p["file"] or "scan"
+    return f"{p['file']}" + (f" ({p['note']})" if p.get("note") else "")
+
+
+def render_text(res, show_all=False):
+    out = [f"Trends for {res['vehicle']}: {len(res['sources']['scans'])} scan dates, "
+           f"{len(res['sources']['logs'])} logs" + (f", earlier readings from {', '.join(res['sources']['history'])}"
+                                                     if res["sources"]["history"] else "")]
+    hidden = 0
+    for m in res["measures"]:
+        if not show_all and not interesting(m):
+            hidden += 1
+            continue
+        u = m["units"] if m["kind"] == "log" else None
+        out += ["", f"{label(m)}   [{limit_text(m)}]"]
+        for p in m["points"]:
+            out.append(f"  {p['date']}  {fmt(p['value'], u):>9}  {(p['status'] or '').upper():<7}  {src_text(p)}")
+        c = m["change"]
+        if c["verdict"] == "one reading":
+            continue
+        tag = {"worse": ">> WORSE", "better": "   better", "steady": "   steady", "no limit": "   no limit",
+               "context": "   test condition, not a health score"}[c["verdict"]]
+        line = f"{tag}: {fmt(c['first'], u)} → {fmt(c['latest'], u)}"
+        lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+        if c["verdict"] == "worse" and hi is not None and m["better"] == "lower":
+            line += f" (limit {fmt(hi, u)})"
+        if m["points"][-1]["headroom"] is not None and m["points"][-1]["headroom"] < 0:
+            line += ", now outside the limit" if m["limit"]["kind"] == "fail" else ", now outside the normal range"
+        if c["last_step"] and c["last_step"] != c["verdict"]:
+            prev = m["points"][-2]
+            line += f". Last step {c['last_step']}: {fmt(prev['value'], u)} → {fmt(c['latest'], u)}"
+        out.append(line)
+    if hidden:
+        out += ["", f"{hidden} more Mode 06 results steady and inside their limits (--all shows them)."]
+    flags = [m for m in res["measures"] if m["flag"]]
+    out += ["", "Flagged (moved toward the limit): " + (", ".join(m["name"] + (f" [{m['index']}]" if m["kind"] == "mode06"
+                                                                               and m["index"] else "")
+                                                             for m in flags) if flags else "none")]
+    return "\n".join(out)
+
+
+# ----------------------------------------------------------------------------- chart (SVG)
+SERIES = ["#257de0", "#f47230"]  # dataviz categorical slots 1-2 (light); dark steps in the <style>
+SERIES_DARK = ["#338ced", "#e76624"]
+
+
+def panels(res):
+    """[(title, units, [measures])]: catalyst, flagged Mode 06, then the log measures by bank pair."""
+    by = {m["id"]: m for m in res["measures"]}
+    out, seen = [], set()
+    cat = [by[i] for i in (m06_id(0x21), m06_id(0x22)) if i in by]
+    if cat:
+        out.append(("Catalyst (Mode 06, lower is better)", None, cat))
+        seen.update(m["id"] for m in cat)
+    for m in res["measures"]:
+        if m["kind"] == "mode06" and m["flag"] and m["id"] not in seen:
+            out.append((f"{m['name']} [{m['index']}]", m["units"], [m]))
+    for title, ids in (("Warm-idle fuel trim (%)", ("idle_trim_b1", "idle_trim_b2")),
+                       ("Cruise fuel trim (%)", ("cruise_trim_b1", "cruise_trim_b2")),
+                       ("Cruise λ", ("cruise_lambda_b1", "cruise_lambda_b2")),
+                       ("Charging volts", ("charging_volts",))):
+        ms = [by[i] for i in ids if i in by]
+        if ms:
+            out.append((title, ms[0]["units"], ms))
+    return out
+
+
+def nice_ticks(lo, hi, n=4):
+    """Round axis ticks (1, 2, 2.5, 5 × 10^k) covering lo..hi."""
+    import math
+    raw = (hi - lo) / n or 1
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next(k * mag for k in (1, 2, 2.5, 5, 10) if k * mag >= raw)
+    start = math.floor(lo / step) * step
+    out, v = [], start
+    while v < hi + step * 0.5:
+        out.append(round(v, 10))
+        v += step
+    return out if len(out) > 1 else [start, start + step]
+
+
+def esc(s):
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def render_svg(res):
+    ps = panels(res)
+    dates = sorted({p["date"] for _, _, ms in ps for m in ms for p in m["points"]})
+    W, PH, L, R, T = 640, 170, 64, 24, 34
+    H = 40 + len(ps) * PH + 10
+    day = lambda d: dt.date.fromisoformat(d).toordinal()
+    if not dates:
+        dates = [dt.date.today().isoformat()]
+    d0, d1 = day(dates[0]), day(dates[-1])
+    span = max(d1 - d0, 1)
+    x = lambda d: L + (day(d) - d0) / span * (W - L - R) if d1 > d0 else (L + W - R) / 2
+    s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
+         f'role="img" aria-label="Trends for {esc(res["vehicle"])}">',
+         "<style>svg{--bg:#fff;--ink:#191919;--ink2:#666;--grid:#e6e6e6;--band:#00b89422;--lim:#dc3c3d;"
+         f"--s1:{SERIES[0]};--s2:{SERIES[1]}}}"
+         "@media (prefers-color-scheme:dark){svg{--bg:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#333;"
+         f"--band:#00a88833;--lim:#eb6263;--s1:{SERIES_DARK[0]};--s2:{SERIES_DARK[1]}}}}}"
+         "text{font:12px system-ui,-apple-system,sans-serif;fill:var(--ink)}.sub{fill:var(--ink2);font-size:11px}"
+         ".t{font-weight:600;font-size:13px}</style>",
+         f'<rect width="{W}" height="{H}" fill="var(--bg)"/>',
+         f'<text x="{L}" y="22" class="t">Trends: {esc(res["vehicle"])}</text>',
+         f'<circle cx="{W - 190}" cy="18" r="4" fill="var(--s1)"/><text x="{W - 182}" y="22" class="sub">bank 1</text>'
+         f'<circle cx="{W - 130}" cy="18" r="4" fill="var(--s2)"/><text x="{W - 122}" y="22" class="sub">bank 2</text>'
+         f'<line x1="{W - 72}" y1="18" x2="{W - 56}" y2="18" stroke="var(--lim)" stroke-width="1.5" stroke-dasharray="4 3"/>'
+         f'<text x="{W - 52}" y="22" class="sub">limit</text>']
+    for i, (title, units, ms) in enumerate(ps):
+        top = 40 + i * PH + T
+        bot = 40 + (i + 1) * PH - 24
+        vals = [p["value"] for m in ms for p in m["points"]]
+        lims = []
+        for m in ms:
+            lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+            lims += [v for v in (lo, hi) if v is not None]
+        near = [v for v in lims if not vals or abs(v - statistics.fmean(vals)) <= 3 * (max(vals) - min(vals) + 1e-9) + abs(statistics.fmean(vals))]
+        lo_v, hi_v = min(vals + near), max(vals + near)
+        pad = (hi_v - lo_v) * 0.15 or abs(hi_v) * 0.1 or 1
+        ticks = nice_ticks(lo_v - pad, hi_v + pad)
+        lo_v, hi_v = ticks[0], ticks[-1]
+        y = lambda v: bot - (v - lo_v) / (hi_v - lo_v) * (bot - top)
+        s.append(f'<text x="{L}" y="{top - 12}" class="t">{esc(title)}</text>')
+        for g in ticks:
+            s.append(f'<line x1="{L}" x2="{W - R}" y1="{y(g):.1f}" y2="{y(g):.1f}" stroke="var(--grid)" stroke-width="1"/>'
+                     f'<text x="{L - 6}" y="{y(g) + 4:.1f}" text-anchor="end" class="sub">{esc(fmt(g))}</text>')
+        m0 = ms[0]
+        lo, hi = active_limits(m0["limit"]["kind"], m0["limit"]["min"], m0["limit"]["max"])
+        if m0["limit"]["kind"] == "normal" and lo is not None and hi is not None:
+            a, b = max(min(hi, hi_v), lo_v), min(max(lo, lo_v), hi_v)
+            s.append(f'<rect x="{L}" width="{W - L - R}" y="{y(a):.1f}" height="{max(y(b) - y(a), 0):.1f}" fill="var(--band)">'
+                     f'<title>normal range {fmt(lo)} to {fmt(hi)}</title></rect>')
+        elif m0["limit"]["kind"] == "fail":
+            for v in (lo, hi):
+                if v is not None and lo_v <= v <= hi_v:
+                    s.append(f'<line x1="{L}" x2="{W - R}" y1="{y(v):.1f}" y2="{y(v):.1f}" stroke="var(--lim)" '
+                             f'stroke-width="1.5" stroke-dasharray="4 3"><title>limit {fmt(v)}</title></line>')
+        ends = []
+        for k, m in enumerate(ms):
+            col = f"var(--s{(m['bank'] or 1) if len(ms) > 1 else 1})"
+            pts = [(x(p["date"]), y(p["value"]), p) for p in m["points"]]
+            if len(pts) > 1:
+                s.append('<polyline fill="none" stroke="' + col + '" stroke-width="2" points="' +
+                         " ".join(f"{a:.1f},{b:.1f}" for a, b, _ in pts) + '"/>')
+            for a, b, p in pts:
+                s.append(f'<circle cx="{a:.1f}" cy="{b:.1f}" r="4.5" fill="{col}" stroke="var(--bg)" stroke-width="2">'
+                         f'<title>{esc(m["name"])} {p["date"]}: {esc(fmt(p["value"], m["units"] if m["kind"] == "log" else None))}'
+                         f' ({esc(p["source"])})</title></circle>')
+            if pts:  # direct label on the latest point; the second one goes below when they'd collide
+                a, b, p = pts[-1]
+                ly = b + 17 if any(abs(b - e) < 24 for e in ends) else b - 8
+                ends.append(b)
+                s.append(f'<text x="{min(a + 8, W - R - 30):.1f}" y="{ly:.1f}" class="sub">'
+                         f'{esc(fmt(p["value"], m["units"] if m["kind"] == "log" else None))}</text>')
+        for d in dates:
+            s.append(f'<text x="{x(d):.1f}" y="{bot + 16}" text-anchor="middle" class="sub">{d[5:]}</text>')
+    s.append("</svg>")
+    return "\n".join(s)
+
+
+def render_html(res):
+    rows = "".join(f"<tr><td>{esc(m['name'])}</td><td>{p['date']}</td><td>{esc(fmt(p['value']))}</td>"
+                   f"<td>{esc(p['status'] or '')}</td><td>{esc(m['change']['verdict'])}</td></tr>"
+                   for _, _, ms in panels(res) for m in ms for p in m["points"])
+    return ("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>Trends {esc(res['vehicle'])}</title><style>:root{{color-scheme:light dark}}"
+            "body{margin:0;padding:16px;background:#fff;color:#191919;font:14px system-ui,sans-serif}"
+            "@media (prefers-color-scheme:dark){body{background:#191919;color:#efefef}}"
+            "svg{max-width:100%;height:auto}table{border-collapse:collapse;margin-top:16px}"
+            "td,th{padding:4px 10px;border-bottom:1px solid #8884;text-align:left}</style></head><body>"
+            + render_svg(res) +
+            "<details><summary>Table</summary><table><tr><th>Measure</th><th>Date</th><th>Value</th><th>Status</th>"
+            f"<th>Trend</th></tr>{rows}</table></details></body></html>")
+
+
+# ----------------------------------------------------------------------------- CLI
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Trends across sessions for one vehicle (no adapter).")
+    ap.add_argument("dir", nargs="?", default=".", help="vehicle dir (default: current dir, as ./diag <v> trend)")
+    ap.add_argument("--json", action="store_true", help="machine-readable output (schema in this file's docstring)")
+    ap.add_argument("--all", action="store_true", help="show every Mode 06 result, not just moving or failing ones")
+    ap.add_argument("--measure", action="append", default=[],
+                    help="only measures whose id or name contains TEXT (repeatable), e.g. catalyst, 0x22, idle")
+    ap.add_argument("--chart", metavar="OUT", help="write a chart: .svg (for a report) or .html (for an artifact)")
+    a = ap.parse_args(argv)
+    vdir = Path(a.dir)
+    if not vdir.is_dir():
+        sys.exit(f"{a.dir}: not a vehicle dir")
+    res = build(vdir)
+    if a.measure:
+        keep = [t.lower() for t in a.measure]
+        res["measures"] = [m for m in res["measures"]
+                           if any(t in m["id"].lower() or t in m["name"].lower() for t in keep)]
+        res["flags"] = [m["id"] for m in res["measures"] if m["flag"]]
+    if not res["measures"]:
+        print("No scans, logs or history.csv readings to trend yet.", file=sys.stderr)
+    if a.chart:
+        out = Path(a.chart)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(render_html(res) if out.suffix.lower() in (".html", ".htm") else render_svg(res),
+                       encoding="utf-8")
+        print(f"chart: {out}", file=sys.stderr if a.json else sys.stdout)
+    if a.json:
+        print(json.dumps(res, indent=1, ensure_ascii=False))
+    else:
+        print(render_text(res, show_all=a.all or bool(a.measure)))
+
+
+if __name__ == "__main__":
+    main()
