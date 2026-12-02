@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Read a car's OBD-II computer through an OBDLink EX (STN chip, ELM327-compatible) on macOS.
+"""Read a car's OBD-II computer through an OBDLink EX (STN chip, ELM327-compatible).
+macOS (tested), Linux and Windows. Windows cmd/PowerShell: `.\\diag.cmd` instead of `./diag`.
 
+  ./diag <vehicle> obd_tool ports          # list serial ports, * = would try (never opens a port)
   ./diag <vehicle> obd_tool probe          # adapter only: find port, firmware, battery voltage
   ./diag <vehicle> obd_tool scan           # ignition ON: VIN, calibration ID/CVN, codes, monitors,
                                            #   time/distance since codes cleared, freeze frame, Mode 6
@@ -12,24 +14,22 @@
 Read-only by default: `raw` refuses write/actuator/session modes (04, 08, 10, 11, 14, 27, 28, 2E, 2F,
 31, 34-37, 3B, 3D). Clearing codes resets readiness monitors and erases history; use `clear`, once,
 after a repair. Output files land in vehicles/<vehicle>/scans/ with a timestamp.
+
+Port: auto-detected (USB VID/PID: FTDI 0403, CH340 1A86, CP210x 10C4, or "OBDLink"/"STN" in the name).
+Override with `--port COM3` / `--port /dev/ttyUSB0` (any command) or the OBD_PORT environment variable.
 """
 import csv
 import datetime as dt
-import glob
 import sys
 import time
 from pathlib import Path
 
 import serial
 
+from platform_util import find_ports, no_port_help, port_table, take_port_arg
+
 BAUDS = [115200, 38400, 9600, 230400, 500000, 57600]
 OUT = Path.cwd() / "scans"  # run from the vehicle directory (see ./diag)
-
-
-def find_ports():
-    pats = ["/dev/cu.usbserial*", "/dev/cu.usbmodem*", "/dev/cu.OBDLink*", "/dev/cu.SLAB*", "/dev/cu.wchusb*",
-            "/dev/ttyUSB*", "/dev/ttyACM*"]  # last two: Linux
-    return sorted({p for pat in pats for p in glob.glob(pat)})
 
 
 class Elm:
@@ -56,7 +56,7 @@ class Elm:
 def open_adapter(verbose=True):
     ports = find_ports()
     if not ports:
-        sys.exit("No USB serial port found. Is the OBDLink EX plugged in? (ls /dev/cu.*)")
+        sys.exit(no_port_help())
     for port in ports:
         for baud in BAUDS:
             try:
@@ -75,6 +75,16 @@ def open_adapter(verbose=True):
                 return e
             e.close()
     sys.exit(f"Port(s) {ports} opened but nothing answered ATI at any baud rate.")
+
+
+def ports():
+    """List serial ports without opening any. * = a candidate open_adapter() would try, in order."""
+    rows = port_table()
+    print("Serial ports (* = OBD adapter candidate, tried in this order: "
+          f"{', '.join(find_ports()) or 'none'}):")
+    print("\n".join(rows) if rows else "  none")
+    if not find_ports():
+        print(no_port_help())
 
 
 def probe():
@@ -299,7 +309,7 @@ def scan():
     for m, l in raw.items():
         say(f"  {m}: {l}")
     path = OUT / f"scan_{stamp}.md"
-    path.write_text("\n".join(report) + "\n")
+    path.write_text("\n".join(report) + "\n", encoding="utf-8")
     print(f"\nSaved {path}")
 
 
@@ -321,7 +331,7 @@ def live(seconds=120):
     OUT.mkdir(exist_ok=True)
     path = OUT / f"live_{dt.datetime.now():%Y-%m-%d_%H%M}.csv"
     print(f"Logging {len(cmds)} PIDs for {seconds}s to {path}  (Ctrl-C to stop early)")
-    with path.open("w", newline="") as f:
+    with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["t_s"] + [x.name for x in cmds])
         t0 = time.time()
@@ -458,8 +468,8 @@ def clear(confirmed):
 
 
 if __name__ == "__main__":
-    a = sys.argv[1:] or ["probe"]
-    {"probe": lambda: probe(), "scan": lambda: scan(),
+    a = take_port_arg(sys.argv[1:]) or ["probe"]
+    {"ports": lambda: ports(), "probe": lambda: probe(), "scan": lambda: scan(),
      "live": lambda: live(int(a[1]) if len(a) > 1 else 120),
      "raw": lambda: raw(a[1:]),
      "clear": lambda: clear("--yes" in a[1:])}.get(a[0], lambda: sys.exit(__doc__))()

@@ -2,14 +2,15 @@
 """Vacuum-leak hunt: watch short-term fuel trims at idle and speak when they drop sharply
 (carb cleaner drawn into a leak makes the engine go rich -> STFT falls).
 
-  ./diag <vehicle> leak_hunt [minutes]
+  ./diag <vehicle> leak_hunt [minutes] [--port PORT]
 
-Logs every sample + events to <vehicle dir>/logs/YYYY-MM-DD_leak_hunt.csv. Read-only (mode 01 only).
+Logs every sample + events to <vehicle dir>/logs/YYYY-MM-DD_HHMM_leak_hunt.csv. Read-only (mode 01 only).
+Speaks with `say` (macOS), spd-say/espeak (Linux) or System.Speech (Windows); with no voice it prints
+">> Hit. bank 1" with a terminal bell. ./diag keeps the computer awake while it runs.
 """
 import csv
 import datetime as dt
 import statistics as st
-import subprocess
 import sys
 import time
 from collections import deque
@@ -17,6 +18,7 @@ from pathlib import Path
 
 from obd_tool import open_adapter
 from obd_log import flatten, query
+from platform_util import speak, take_port_arg
 
 DROP = 8.0       # % below rolling baseline that counts as a hit
 LDROP = 0.035    # lambda drop below baseline that counts as a hit (works even when STFT is pinned)
@@ -24,11 +26,12 @@ COOLDOWN = 5.0   # s between announcements
 
 
 def say(msg):
-    subprocess.Popen(["say", "-r", "190", msg])
+    speak(msg)
 
 
 def main():
-    minutes = float(sys.argv[1]) if len(sys.argv) > 1 else 30
+    argv = take_port_arg(sys.argv[1:])
+    minutes = float(argv[0]) if argv else 30
     e = open_adapter(verbose=False)
     e.cmd("ATH1")
     e.cmd("0100", wait=10)
@@ -39,7 +42,7 @@ def main():
     say("Leak detector ready")
     print(f"Logging to {path}")
     t0 = time.time()
-    with path.open("w", newline="") as f:
+    with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["t_s", "wall", "rpm", "maf_gps", "stft1", "lam1", "stft2", "lam2", "base1", "base2", "event"])
         while time.time() - t0 < minutes * 60:

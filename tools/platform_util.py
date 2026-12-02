@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Small cross-platform helpers shared by the tools (macOS, Linux, Windows). Stdlib + pyserial only.
+
+  find_ports()          candidate OBD adapter ports, best first (OBD_PORT env or --port overrides)
+  port_table()          every serial port with VID:PID and description, for `obd_tool ports`
+  no_port_help()        what to check when no port shows up, per OS
+  take_port_arg(argv)   strip `--port X` / `--port=X` from argv into OBD_PORT
+  speak(msg)            say something out loud without blocking; print + bell if there's no voice
+  keep_awake(pid)       stop the computer sleeping while a long run is going (see diag.py)
+
+Nothing here opens a serial port.
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
+
+# ---------------------------------------------------------------------------------------- ports
+# USB VID -> chip family. FTDI first: the OBDLink EX is an FTDI FT231X/STN2232 (0403:6015).
+KNOWN_VIDS = {0x0403: "FTDI", 0x1A86: "CH340/CH341", 0x10C4: "CP210x", 0x067B: "Prolific PL2303"}
+NAME_HINTS = ("obdlink", "stn", "elm327", "scantool", "obd")  # in device name, description, product
+
+
+def _hint_text(p):
+    return " ".join(str(x or "") for x in (p.device, p.description, p.product, p.manufacturer)).lower()
+
+
+def _score(p):
+    """Higher = more likely an OBD adapter. None = not a candidate (debug consoles, Bluetooth stubs, ttyS)."""
+    hint = any(h in _hint_text(p) for h in NAME_HINTS)
+    if p.vid is None and not hint:
+        return None
+    score = 0
+    if hint:
+        score += 100
+    if p.vid == 0x0403:
+        score += 50
+        if p.pid == 0x6015:  # FT231X / FT-X series, what the OBDLink EX uses
+            score += 10
+    elif p.vid in KNOWN_VIDS:
+        score += 30
+    elif p.vid is not None:
+        score += 10  # some other USB serial device
+    return score
+
+
+def _comports():
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return []
+    return list(list_ports.comports())
+
+
+def find_ports():
+    """Candidate ports, most likely OBD adapter first. Never opens a port.
+
+    OBD_PORT (env, or --port via take_port_arg) wins outright. On macOS only /dev/cu.* is used
+    (a /dev/tty.* open blocks waiting for carrier detect)."""
+    forced = os.environ.get("OBD_PORT", "").strip()
+    if forced:
+        return [forced]
+    ports = _comports()
+    devs = {p.device for p in ports}
+    scored = []
+    for p in ports:
+        if IS_MAC and p.device.startswith("/dev/tty."):
+            if p.device.replace("/dev/tty.", "/dev/cu.", 1) in devs:
+                continue  # same device, the cu.* node is the right one
+        s = _score(p)
+        if s is not None:
+            scored.append((-s, p.device))
+    return [d for _, d in sorted(scored)]
+
+
+def port_table():
+    """Human-readable list of every serial port, marking the candidates find_ports() would try."""
+    cand = set(find_ports())
+    rows = []
+    for p in sorted(_comports(), key=lambda p: p.device):
+        vidpid = f"{p.vid:04X}:{p.pid:04X}" if p.vid is not None else "----:----"
+        chip = KNOWN_VIDS.get(p.vid, "")
+        mark = "*" if p.device in cand else " "
+        rows.append(f" {mark} {p.device:32s} {vidpid}  {chip:16s} {p.description or ''}")
+    forced = os.environ.get("OBD_PORT", "").strip()
+    if forced:
+        rows.append(f" * {forced:32s} (from OBD_PORT / --port)")
+    return rows
+
+
+def no_port_help():
+    if IS_WIN:
+        return ("No OBD adapter port found. Is the adapter plugged in? Check Device Manager > Ports (COM & LPT) "
+                "for a 'USB Serial Port (COMn)'. If it shows under 'Other devices' instead, install the FTDI VCP "
+                "driver (ftdichip.com). Then retry, or pass --port COMn.")
+    if IS_LINUX:
+        return ("No OBD adapter port found. Is the adapter plugged in? Look for /dev/ttyUSB* or /dev/ttyACM* "
+                "(`ls /dev/ttyUSB* /dev/ttyACM*`, `dmesg | tail`). If it exists but can't be opened, add yourself "
+                "to the dialout group: sudo usermod -aG dialout $USER, then log out and in. Or pass --port.")
+    return ("No OBD adapter port found. Is the adapter plugged in? The port can take a few seconds to appear "
+            "(look for /dev/cu.usbserial-*: `ls /dev/cu.*`). Or pass --port /dev/cu.<name>.")
+
+
+def take_port_arg(argv):
+    """Remove `--port X` or `--port=X` from argv (in place) and put it in OBD_PORT. Returns argv."""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--port" and i + 1 < len(argv):
+            os.environ["OBD_PORT"] = argv[i + 1]
+            del argv[i:i + 2]
+            continue
+        if a.startswith("--port="):
+            os.environ["OBD_PORT"] = a.split("=", 1)[1]
+            del argv[i]
+            continue
+        i += 1
+    return argv
+
+
+# ---------------------------------------------------------------------------------------- speech
+_voice = None  # cached argv builder, or False when there's no speech engine
+
+
+def _pick_voice():
+    if IS_MAC and shutil.which("say"):
+        return lambda m: ["say", "-r", "190", m]
+    if IS_WIN:
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if ps:
+            # The message goes in through an env var, never into the script text (no quoting problems).
+            script = ("Add-Type -AssemblyName System.Speech; "
+                      "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 2; "
+                      "$s.Speak($env:CAR_DIAG_SAY)")
+            return lambda m: [ps, "-NoProfile", "-NonInteractive", "-Command", script]
+        return False
+    for exe, args in (("spd-say", []), ("espeak-ng", ["-s", "190"]), ("espeak", ["-s", "190"])):
+        if shutil.which(exe):
+            return lambda m, exe=exe, args=args: [exe, *args, m]
+    return False
+
+
+def speak(msg):
+    """Say msg out loud without blocking. Falls back to printing it with a terminal bell."""
+    global _voice
+    if _voice is None:
+        _voice = _pick_voice()
+    if _voice:
+        env = dict(os.environ, CAR_DIAG_SAY=msg)
+        kw = {"creationflags": 0x08000000} if IS_WIN else {}  # CREATE_NO_WINDOW
+        try:
+            subprocess.Popen(_voice(msg), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, **kw)
+            return True
+        except OSError:
+            _voice = False
+    print(f"\a>> {msg}", flush=True)
+    return False
+
+
+# ---------------------------------------------------------------------------------------- keep awake
+ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+
+
+def keep_awake(pid):
+    """Keep the computer from idle-sleeping until process `pid` exits. Returns a short description,
+    or None (with a note on stderr) when it can't. The lid must still stay open on a laptop.
+
+    macOS: `caffeinate -i -w pid`. Linux: `systemd-inhibit ... tail --pid=pid -f /dev/null`.
+    Windows: SetThreadExecutionState on the calling thread, so pid must be the caller's own process
+    and the caller must call allow_sleep() when done (diag.py does)."""
+    if IS_MAC and shutil.which("caffeinate"):
+        subprocess.Popen(["caffeinate", "-i", "-w", str(pid)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "caffeinate"
+    if IS_LINUX:
+        if shutil.which("systemd-inhibit") and shutil.which("tail"):
+            subprocess.Popen(["systemd-inhibit", "--what=idle:sleep", "--who=car-diag", "--why=OBD logging",
+                              "--mode=block", "tail", f"--pid={pid}", "-f", "/dev/null"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return "systemd-inhibit"
+        print("note: no systemd-inhibit here, so the computer may sleep during this run; "
+              "turn off auto-suspend for now.", file=sys.stderr)
+        return None
+    if IS_WIN:
+        try:
+            import ctypes
+            if ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED):
+                return "SetThreadExecutionState"
+        except (AttributeError, OSError):
+            pass
+        print("note: couldn't block sleep; set Power & sleep to 'Never' for this run.", file=sys.stderr)
+        return None
+    print("note: don't know how to block sleep on this OS; keep the computer awake yourself.", file=sys.stderr)
+    return None
+
+
+def allow_sleep():
+    """Windows: undo keep_awake(). No-op elsewhere (the helper process exits with the watched pid)."""
+    if IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+        except (AttributeError, OSError):
+            pass

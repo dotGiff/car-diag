@@ -3,6 +3,7 @@
 
   ./diag <vehicle> obd_log <test_name> [seconds]     # e.g. warm_idle_2500 300
   ./diag <vehicle> obd_log --watch                   # print coolant/RPM/trims once a second
+  (either form takes --port PORT; ./diag keeps the computer awake while it runs)
 
 Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv. Read-only: only sends mode 01 requests.
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
@@ -21,6 +22,7 @@ import time
 from pathlib import Path
 
 from obd_tool import open_adapter, isotp_payloads
+from platform_util import take_port_arg
 
 
 def u16(a, b):
@@ -117,7 +119,7 @@ def chunks(lst, n=6):
 
 
 def main():
-    args = sys.argv[1:]
+    args = take_port_arg(sys.argv[1:])
     e = open_adapter(verbose=False)
     e.cmd("ATH1")
     e.cmd("0100", wait=10)  # first request triggers protocol search; absorb it here
@@ -150,7 +152,7 @@ def main():
     print(f"Logging {len(pri) + len(sec)} PIDs to {path} for {secs:.0f}s (Ctrl-C stops)")
     t0, n = time.time(), 0
     sec_cols, last_sec = set(columns(sec)), {}
-    with path.open("w", newline="") as f:
+    with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         try:
