@@ -19,17 +19,21 @@ guide  The sequence, one spoken cue per step (same CUE lines and voice switch as
          idle     idle 60 s, everything off         charging at idle
          loads    headlights high, blower full, rear defrost: 60 s     loaded idle
          rpm2000  loads still on, hold 2,000 RPM 30 s                   output at speed
+                  (repeats the cue every 10 s; STOPPED after 90 s without 1,800 RPM or 15 s with no new log row)
          end      let go, everything off
 check  Offline verdicts from a saved log (never opens the port). Uses the marks file when there is one
-       (default <log>_marks.txt); without marks it infers rest / crank / idle / ~2,000 RPM from the data
-       (loads can't be inferred). Also reads plain obd_log CSVs (module_V, ~1 read in 4 rows): running volts
+       (default <log>_marks.txt); without marks it infers rest (key-off rows; the whole log if the computer
+       never answered), crank (cranking RPM, or a 1 V+ sag after key-on; says so when it didn't start), idle
+       and ~2,000 RPM from the data (loads can't be inferred). Also reads plain obd_log CSVs (module_V, ~1 read in 4 rows): running volts
        and overcharging only, since the crank dip falls between reads.
 
 Thresholds (plain, 12 V lead-acid, about 20 °C; tools apply the numbers in THRESHOLDS below):
   resting    ≥ 12.4 V OK · 12.2–12.4 V low (half charged: charge, retest) · < 12.2 V weak or flat
              > 12.9 V = surface charge (driven or charged in the last hour): reads high, retest later
   crank dip  ≥ 10.0 V OK · 9.6–10.0 V borderline · < 9.6 V weak battery (or cables / starter)
+             judged on the lowest volts held 2 reads in a row: one low read is the starter's inrush spike
   idle       13.5–14.8 V OK · 13.2–13.5 V low side · < 13.2 V not charging enough
+             (low idle but healthy loaded / 2,000 RPM volts = smart charging: CHECK, not BAD)
   loaded     ≥ 13.0 V OK · 12.6–13.0 V barely keeping up · < 12.6 V battery draining = weak alternator/belt
   2,000 RPM  ≥ 13.5 V OK · 13.0–13.5 V low side · < 13.0 V weak alternator
   overcharge median of any running step > 15.0 V (or 3+ reads over 15.5 V) = regulator; 14.8–15.0 V high side
@@ -59,6 +63,7 @@ THRESHOLDS = {
     "wiring_gap": 0.5,
 }
 RUNNING = 400        # rpm: engine running
+STALE_S = 15         # s without a new log row = the logger stopped
 STEPS = ["rest", "key_on", "crank", "idle", "loads", "rpm2000", "end"]
 SETTLE = {"idle": 10, "loads": 10, "rpm2000": 0}   # s skipped at the start of a step (owner switching things)
 RPM2000 = (1700, 2600)
@@ -144,7 +149,7 @@ GUIDE = [
     ("crank", "Start the engine now.", {"until": "rpm>=400", "timeout": 60, "after": 3}),
     ("idle", "Let it idle. Lights, fan and A C off.", {"hold": 60}),
     ("loads", "Headlights on high beam. Blower on full. Rear defrost on.", {"hold": 60}),
-    ("rpm2000", "Keep them on. Hold 2,000 RPM.", {"confirm": "rpm>=1800", "hold": 30}),
+    ("rpm2000", "Keep them on. Hold 2,000 RPM.", {"confirm": "rpm>=1800", "timeout": 90, "hold": 30}),
     ("end", "Let go. Turn everything off. Test done.", {}),
 ]
 
@@ -183,8 +188,16 @@ def guide_cmd(glob="logs/*charging*.csv", speed=1.0, poll=0.5):
                 return 1
             time.sleep(how.get("after", 0) / speed)
         if "confirm" in how:
-            last = time.time()
+            last, deadline = time.time(), time.time() + how["timeout"] / speed
             while not wait_cond(how["confirm"], poll * speed):
+                if time.time() > deadline:
+                    print(f"STOPPED at {label}: no `{how['confirm']}` in the log after {how['timeout']} s. "
+                          "Ask the owner what happened (couldn't hold the RPM? stalled?).", flush=True)
+                    return 1
+                if time.time() - log.stat().st_mtime > STALE_S / speed:
+                    print(f"STOPPED at {label}: the log stopped updating (no new row for {STALE_S} s). "
+                          "Is the logger still running? Is the adapter still plugged in?", flush=True)
+                    return 1
                 if time.time() - last >= 10 / speed:
                     cue_mod.cue(text)
                     last = time.time()
@@ -274,21 +287,42 @@ def windows_from_marks(rows, marks):
     return w
 
 
-def infer_windows(rows):
-    """Steps from the data alone: rest = before the engine computer answers (key off) or rpm 0 before the start;
-    crank = the 3 s before the first running row; idle = running under 1,000 RPM; rpm2000 = 1,700–2,600 RPM."""
+def infer_windows(rows, volts):
+    """Steps from the data alone (volts(row) -> V or None).
+    rest   = rows before the engine computer first answers (key off); the whole log if it never answers;
+             else (key on from the first row) rpm-0 rows up to 3 s before the crank
+    crank  = cranking RPM (0 < rpm < 400) and/or the 3 s before the first running row, to 0.5 s after it;
+             with no RPM sign of cranking, a sag of 1 V+ below resting after key-on (a crank with no RPM reads)
+    running/idle/rpm2000 = running rows (idle under 1,000 RPM, rpm2000 1,700–2,600 RPM)
+    Returns (windows, rest_is_key_off)."""
     w = {}
+    t = [r["t_s"] for r in rows]
     i_run = next((i for i, r in enumerate(rows) if (r["rpm"] or 0) >= RUNNING), None)
     i_on = next((i for i, r in enumerate(rows) if r["rpm_read"] or r["module_V"] is not None), None)
-    if i_on and i_on > 0:
-        w["rest"] = (rows[0]["t_s"], rows[i_on]["t_s"])
-    elif i_run and i_run > 0:
-        w["rest"] = (rows[0]["t_s"], max(rows[0]["t_s"], rows[i_run]["t_s"] - 3))
-    if i_run and i_run > 0:
-        w["crank"] = (rows[i_run]["t_s"] - 3, rows[i_run]["t_s"] + 1)
+    end = i_run if i_run is not None else len(rows)
+    cranking = [i for i in range(end) if rows[i]["rpm_read"] and 0 < rows[i]["rpm"] < RUNNING]
+    i_crank = cranking[0] if cranking else i_run
+    if i_on is None:
+        w["rest"] = (t[0], t[-1] + 1)
+    elif i_on > 0:
+        w["rest"] = (t[0], t[i_on])
+    elif i_crank:
+        w["rest"] = (t[0], max(t[0], t[i_crank] - 3))
+    if i_run is not None and i_run > 0:
+        a = min(t[i_run] - 3, t[i_crank] - 1)
+        w["crank"] = (a, t[i_run] + 0.5)
+    elif cranking:
+        w["crank"] = (t[cranking[0]] - 1, t[cranking[-1]] + 0.5)
+    elif i_on is not None and "rest" in w and i_run is None:
+        rest = [v for v in (volts(r) for r in rows if w["rest"][0] <= r["t_s"] < w["rest"][1]) if v is not None]
+        if rest:
+            base = statistics.median(rest)
+            sag = [i for i in range(i_on, len(rows)) if (volts(rows[i]) or 99) < base - 1.0]
+            if sag:
+                w["crank"] = (t[sag[0]] - 0.5, t[sag[-1]] + 0.5)
     if i_run is not None:
-        w["running"] = (rows[i_run]["t_s"], rows[-1]["t_s"] + 1)
-    return w, i_on is not None and i_on > 0
+        w["running"] = (t[i_run], t[-1] + 1)
+    return w, i_on is None or i_on > 0
 
 
 def analyse(path, marks=None):
@@ -315,7 +349,7 @@ def analyse(path, marks=None):
         win, source = windows_from_marks(rows, mk), "marks"
         key_off_rest = True
     else:
-        win, key_off_rest = infer_windows(rows)
+        win, key_off_rest = infer_windows(rows, V)
         source = "inferred"
         if marks:
             r["notes"].append(f"Marks file {Path(marks).name} has no step labels; steps inferred from the data.")
@@ -338,9 +372,11 @@ def analyse(path, marks=None):
         a, b = win["crank"]
         if source == "marks" and t_run is not None and t_run >= a:
             b = min(b, t_run + 0.5)
-        S["crank"] = stats(V(x) for x in rows if a <= x["t_s"] < b)
+        cv = [V(x) for x in rows if a <= x["t_s"] < b]
+        S["crank"] = stats(cv)
         if S["crank"] is not None:
             S["crank"]["started"] = t_run is not None and t_run >= a
+            S["crank"]["dip"] = crank_dip(cv)
     # ------------------------------------------------ running steps
     if source == "marks":
         for name in ("idle", "loads", "rpm2000"):
@@ -388,9 +424,10 @@ def analyse(path, marks=None):
                          "(free at most parts stores)")
     crank = S.get("crank")
     if crank and crank["n"] >= 2:
-        v = crank["min"]
+        v = crank["dip"]
         if not crank.get("started"):
-            b_txt.append(f"cranking dip {v:.2f} V, but the engine didn't start in this window")
+            r["notes"].append("The engine cranked (or the volts sagged) but didn't start in this log.")
+            b_txt.append("it cranked but the engine didn't start")
         if v >= T["crank_ok"]:
             b_status.append("ok")
             b_txt.append(f"cranking dip {v:.1f} V: strong")
@@ -412,10 +449,12 @@ def analyse(path, marks=None):
     # ------------------------------------------------ alternator
     a_status, a_txt = [], []
     idle = S.get("idle") or S.get("running")
+    i_idle = None
     if idle:
         v = idle["median"]
         what = "idle" if S.get("idle") else "running"
         if rest and v <= rest["median"] + T["no_charge_gap"]:
+            i_idle = len(a_status)
             a_status.append("bad")
             a_txt.append(f"{what} {v:.2f} V, no higher than resting {rest['median']:.2f} V: NOT CHARGING. "
                          "Check the belt, the alternator fuse and the alternator plug")
@@ -426,9 +465,11 @@ def analyse(path, marks=None):
             a_status.append("ok")
             a_txt.append(f"{what} {v:.1f} V: charging")
         elif v >= T["idle_low"]:
+            i_idle = len(a_status)
             a_status.append("warn")
             a_txt.append(f"{what} {v:.1f} V: low side (some cars with smart charging idle here; recheck with loads)")
         else:
+            i_idle = len(a_status)
             a_status.append("bad")
             a_txt.append(f"{what} {v:.1f} V: not charging enough (healthy {T['idle_ok']}–{T['idle_high']} V)")
     loads = S.get("loads")
@@ -457,6 +498,15 @@ def analyse(path, marks=None):
         else:
             a_status.append("bad")
             a_txt.append(f"{lab} {v:.1f} V: low even at speed (healthy ≥ {T['high_ok']:.1f} V)")
+    good = [n for n, st in ((LABEL["loads"], loads), (LABEL["rpm2000"], high))
+            if st and st["median"] >= (T["loaded_ok"] if st is loads else T["high_ok"])]
+    if i_idle is not None and good:
+        # A low idle with healthy loaded / 2,000 RPM volts is smart charging (the computer lowers the target when
+        # the battery is full), not a weak alternator: the alternator delivered as soon as it was asked to.
+        a_status[i_idle] = "warn"
+        a_txt[i_idle] = (f"{what} {idle['median']:.1f} V with no loads, but {' and '.join(good)} were healthy: "
+                         "likely smart charging (the computer lowers idle volts when the battery is full; "
+                         "normal on many newer cars), not a weak alternator")
     if "bad" in a_status:
         a_txt.append("Next: check the belt (tension, glazing, squeal) and the battery and alternator cables; "
                      "then a free alternator test at a parts store")
@@ -515,6 +565,15 @@ def analyse(path, marks=None):
         r["notes"].append("No marks file: steps inferred from RPM (no loaded-idle step). For the full test run "
                           "`charging log` with `charging guide`.")
     return r
+
+
+def crank_dip(vals):
+    """Lowest volts held for at least 2 reads in a row (min over pairs of the pair's max). A single low read is
+    the starter's inrush spike (a few ms), which pulls even a healthy battery under 9.6 V; it isn't judged."""
+    vals = [v for v in vals if v is not None]
+    if len(vals) < 2:
+        return min(vals) if vals else None
+    return round(min(max(a, b) for a, b in zip(vals, vals[1:])), 2)
 
 
 def worst(statuses, texts, none="no step for it in this log"):

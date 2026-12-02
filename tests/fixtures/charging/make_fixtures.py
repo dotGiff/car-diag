@@ -19,6 +19,8 @@ CASES = {  # rest V, crank min V, idle V, loaded idle V, 2,000 RPM (loads on) V
     "weak_battery": (12.05, 8.90, 14.60, 13.80, 14.40),
     "weak_alternator": (12.55, 10.40, 13.10, 12.30, 12.80),
     "overcharging": (12.60, 10.50, 15.40, 15.10, 15.60),
+    # smart charging: a full battery, so the computer idles the alternator low until loads come on
+    "smart_charging": (12.60, 10.50, 12.90, 13.80, 14.30),
 }
 
 
@@ -32,9 +34,9 @@ def rows(case):
             v = rest
         elif t < 40:                     # key on, engine off: a little lower (fuel pump, modules)
             v, rpm = rest - 0.15, 0
-        elif t < 41.2:                   # cranking: sag to the minimum in the middle
+        elif t < 41.2:                   # cranking: sag fast, hold near the minimum, recover as it fires
             x = (t - 40) / 1.2
-            v = rest - 0.15 - (rest - 0.15 - crank) * (1 - abs(2 * x - 1))
+            v = rest - 0.15 - (rest - 0.15 - crank) * min(1, x / 0.2, (1 - x) / 0.2)
             rpm = 180 + 60 * rnd.random()
         else:
             rpm = 1200 - 450 * min(1, (t - 41.2) / 8)       # start flare settling to 750

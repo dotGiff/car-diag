@@ -7,8 +7,9 @@ Supports `SKILL.md`. `tools/charging.py` applies the numbers marked * (its `THRE
 |---|---|---|---|
 | Resting*, key off, parked 1+ h | 12.4–12.9 V (12.6+ = full) | 12.2–12.4 V: about half charged, charge and retest | under 12.2 V: discharged or weak |
 | Resting over 12.9 V* | surface charge (driven or charged in the last hour): retest later | | |
-| Cranking dip* (lowest volts while the starter turns) | 10.0 V or more | 9.6–10.0 V | under 9.6 V: battery sags under load, or cables/starter |
+| Cranking dip* (lowest volts held for 2 reads in a row while the starter turns; one low read is the starter's inrush spike and isn't judged) | 10.0 V or more | 9.6–10.0 V | under 9.6 V: battery sags under load, or cables/starter |
 | Idle*, no loads | 13.5–14.8 V | 13.2–13.5 V (some "smart charging" cars idle here) | under 13.2 V |
+| Smart charging* | low idle (even ~12.8–13.0 V, close to resting) **but** loaded idle or 2,000 RPM healthy: CHECK, not BAD. The computer lowers the target when the battery is full (many Fords, GMs and newer cars) | | |
 | Loaded idle* (headlights high, blower full, rear defrost) | 13.0 V or more | 12.6–13.0 V: barely keeping up | under 12.6 V: the battery is draining |
 | 2,000 RPM*, loads still on | 13.5 V or more | 13.0–13.5 V | under 13.0 V: weak alternator |
 | Not charging* | | | running volts within 0.3 V of resting |

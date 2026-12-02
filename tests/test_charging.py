@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -97,6 +98,71 @@ class Verdicts(unittest.TestCase):
         self.assertTrue(j["marks"].endswith("synthetic_weak_alternator_marks.txt"))
 
 
+def write_log(d, rows, name="log.csv"):
+    """Tiny synthetic charging log: rows of (t_s, batt_V, module_V or None, rpm or None)."""
+    p = Path(d) / name
+    lines = ["t_s,wall,batt_V,module_V,rpm"]
+    for t, v, m, rpm in rows:
+        wall = f"10:{int(t) // 60:02d}:{int(t) % 60:02d}"
+        lines.append(f"{t},{wall},{v},{'' if m is None else m},{'' if rpm is None else rpm}")
+    p.write_text("\n".join(lines) + "\n")
+    return p
+
+
+def key_off(secs=20, v=12.5):
+    return [(i / 2, v, None, None) for i in range(secs * 2)]
+
+
+class ReviewRound1(unittest.TestCase):
+    """Fixes from review round 1 (all SYNTHETIC data)."""
+
+    def test_smart_charging_low_idle_is_not_bad(self):
+        r = check("smart_charging")
+        alt = r["verdicts"]["alternator"]
+        self.assertEqual(alt["status"], "warn")
+        self.assertIn("smart charging", alt["text"])
+        self.assertNotIn("NOT CHARGING", alt["text"])
+        self.assertNotIn("Next: check the belt", alt["text"])
+
+    def test_low_idle_and_low_loaded_still_bad(self):
+        self.assertEqual(check("weak_alternator")["verdicts"]["alternator"]["status"], "bad")
+
+    def test_no_start_with_cranking_rpm(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = key_off() + [(20 + i / 2, 9.0, 12.2, 200) for i in range(20)]
+            r = charging.analyse(write_log(d, rows))
+        self.assertEqual(r["verdicts"]["battery"]["status"], "bad")
+        self.assertIn("didn't start", r["verdicts"]["battery"]["text"])
+        self.assertFalse(r["steps"]["crank"]["started"])
+        self.assertEqual(r["steps"]["crank"]["dip"], 9.0)
+
+    def test_no_start_sag_without_rpm(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = key_off() + [(20 + i / 2, 12.3, 12.2, 0) for i in range(6)] \
+                + [(23 + i / 2, 9.2, 12.2, 0) for i in range(6)]
+            r = charging.analyse(write_log(d, rows))
+        self.assertIn("crank", r["steps"])
+        self.assertEqual(r["verdicts"]["battery"]["status"], "bad")
+
+    def test_key_off_only_log_gives_rest(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, key_off()))
+        self.assertEqual(r["verdicts"]["battery"]["status"], "ok")
+        self.assertIn("(key off)", r["verdicts"]["battery"]["text"])
+        self.assertAlmostEqual(r["steps"]["rest"]["median"], 12.5)
+
+    def test_single_inrush_read_is_not_judged(self):
+        with tempfile.TemporaryDirectory() as d:
+            crank = [(20 + i / 10, v, 12.0, 200) for i, v in enumerate([11.0, 8.5, 10.6, 10.4, 10.5, 10.8, 11.5])]
+            run = [(21 + i / 2, 14.3, 14.2, 750) for i in range(60)]
+            r = charging.analyse(write_log(d, key_off(v=12.6) + crank + run))
+        self.assertEqual(r["steps"]["crank"]["min"], 8.5)
+        self.assertGreaterEqual(r["steps"]["crank"]["dip"], 10.0)
+        self.assertEqual(r["verdicts"]["battery"]["status"], "ok")
+        self.assertEqual(charging.crank_dip([11.0, 8.5, 10.6, 10.4, 10.5]), 10.5)
+        self.assertEqual(charging.crank_dip([11.0, 9.0, 9.1, 10.5]), 9.1)
+
+
 class Marks(unittest.TestCase):
     def test_marks_and_cue_lines(self):
         with tempfile.TemporaryDirectory() as d:
@@ -133,6 +199,49 @@ class Guide(unittest.TestCase):
                     os.environ.pop("CAR_DIAG_VOICE", None)
                 else:
                     os.environ["CAR_DIAG_VOICE"] = old_env
+
+
+    def _run_guide(self, last_rpm, keep_fresh):
+        """Guide at 100x speed against a log whose last row has rpm=last_rpm. keep_fresh: touch the log
+        every 20 ms (a live logger); otherwise it goes stale. Returns (rc, output)."""
+        import threading
+        old_cwd, old_env = os.getcwd(), os.environ.get("CAR_DIAG_VOICE")
+        os.environ["CAR_DIAG_VOICE"] = "0"
+        stop = threading.Event()
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                os.chdir(d)
+                Path("logs").mkdir()
+                log = Path(d) / "logs" / "2026-12-01_charging.csv"
+                log.write_text(f"t_s,wall,batt_V,module_V,rpm\n0.0,10:00:00,12.6,,\n1.0,10:00:01,14.3,14.2,{last_rpm}\n")
+
+                def touch():
+                    while not stop.is_set():
+                        os.utime(log)
+                        time.sleep(0.02)
+                if keep_fresh:
+                    threading.Thread(target=touch, daemon=True).start()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = charging.guide_cmd("logs/*charging*.csv", speed=100, poll=0.02)
+                return rc, out.getvalue()
+            finally:
+                stop.set()
+                os.chdir(old_cwd)
+                if old_env is None:
+                    os.environ.pop("CAR_DIAG_VOICE", None)
+                else:
+                    os.environ["CAR_DIAG_VOICE"] = old_env
+
+    def test_rpm2000_confirm_times_out(self):
+        rc, out = self._run_guide(750, keep_fresh=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("STOPPED at rpm2000: no `rpm>=1800`", out)
+
+    def test_rpm2000_confirm_stops_on_stale_log(self):
+        rc, out = self._run_guide(750, keep_fresh=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("STOPPED at rpm2000: the log stopped updating", out)
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ The whole test takes about 5 minutes. No tools needed. **The optional drain chec
    5. Headlights on high beam, blower on full, rear defrost on (60 s).
    6. Keep them on, hold 2,000 RPM 30 s.
    7. Let go, everything off.
-3. Background: `./diag $V charging guide`. It speaks each step, waits for the car where it must (key on, engine started, 2,000 RPM reached) and writes `logs/<log>_marks.txt` (`label HH:MM:SS`). If it prints `STOPPED at ...`, ask what happened (no start = the finding: go to §5).
+3. Background: `./diag $V charging guide`. It speaks each step, waits for the car where it must (key on, engine started, 2,000 RPM reached) and writes `logs/<log>_marks.txt` (`label HH:MM:SS`). If it prints `STOPPED at ...`, ask what happened (no start = the finding: go to §5; `STOPPED at rpm2000` = couldn't hold 1,800+ RPM for 90 s, or the logger stopped writing).
 4. When the guide finishes ("Test done"), stop the logger task (TaskStop or kill its PID; never `pkill -f`).
 
 ## 4. Read it
