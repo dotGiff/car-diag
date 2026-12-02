@@ -120,6 +120,8 @@ After boot it waits for internet (up to 3 min), pulls the latest car-diag from G
 
 **Shutting down:** never just unplug. Run `pi/power.sh setup` once (asks your password); after that `pi/power.sh off` (or tell Claude in the app "shut down the Pi") powers off with no password. Wait for the green light to stop blinking, then unplug. Without setup: `sudo shutdown -h now`. Claude always asks you to confirm before it shuts down or reboots (a rule in the repo's `.claude/settings.json`; the confirmation pops up in the phone app). The same rule asks before it clears codes. Don't run Claude in bypass-permissions mode on the Pi, or you lose that check.
 
+**Car file in Google Drive:** the Pi's Claude keeps each car in a Google Drive folder, `car-diag · <car>`, using the Google Drive connection already on its Claude account (no extra setup). The folder holds a **car file** Google Doc (status, codes, baselines, a session log) plus the raw scans, logs and reports. Open it from claude.ai, the Claude app or Google Drive to pick up where the Pi left off, even with the Pi off. Say "update the car file" any time; Claude also does it at the end of each session. If the Pi's Claude account has no Google Drive connected, connect it in claude.ai → Settings → Connectors.
+
 ## 6. First test in the car (engine off, parked)
 1. Plug the car charger into the 12 V socket and the Pi into it. Plug the OBDLink EX into the Pi and the OBD port. Turn the hotspot on.
 2. Check power and heat:
