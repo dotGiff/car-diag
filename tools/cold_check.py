@@ -62,9 +62,24 @@ def cf(c):
     return f"{c:.0f} °C / {c * 9 / 5 + 32:.0f} °F"
 
 
-def med(vals):
+def med(vals, digits=2):
+    """Median of the non-None values, rounded to `digits` (None = unrounded: compare thresholds on that)."""
     vals = [v for v in vals if v is not None]
-    return round(statistics.median(vals), 2) if vals else None
+    if not vals:
+        return None
+    m = statistics.median(vals)
+    return m if digits is None else round(m, digits)
+
+
+def round_floats(x, digits=2):
+    """A copy of a JSON-ish structure with every float rounded for output (thresholds use the raw values)."""
+    if isinstance(x, float):
+        return round(x, digits)
+    if isinstance(x, dict):
+        return {k: round_floats(v, digits) for k, v in x.items()}
+    if isinstance(x, list):
+        return [round_floats(v, digits) for v in x]
+    return x
 
 
 def pct(v):
@@ -141,9 +156,10 @@ def bank_stats(rows, closed_only=False):
         tot = [a + c for a, c in zip(s, lt) if a is not None and c is not None]
         lam = [r.get(f"b{b}s1_lambda") for r in rows]
         lam = [x for x in lam if x is not None and 0.5 < x < 1.9]
-        out[f"B{b}"] = {"total_pct": med(tot), "stft_pct": med(s), "ltft_pct": med(lt),
+        # unrounded: the trim/λ thresholds compare these; analyse rounds r["phases"] for output
+        out[f"B{b}"] = {"total_pct": med(tot, None), "stft_pct": med(s, None), "ltft_pct": med(lt, None),
                         "stft_max": max((x for x in s if x is not None), default=None),
-                        "lambda": med(lam)}
+                        "lambda": med(lam, None)}
     return out
 
 
@@ -448,9 +464,19 @@ def analyse(path, warm_path=None):
             if lam_only:
                 msg += (f" {', '.join(lam_only)} reads lean on wideband λ while its trims stay small: really lean, "
                         "or an exhaust leak ahead of that upstream sensor, or the sensor reads lean.")
+            # the other bank rich (trim below −10% or λ below 0.97): say so, it doesn't hide behind the lean one
+            for b in tot_b:
+                if b not in lean and ((tot_b[b] is not None and tot_b[b] < RICH)
+                                      or (lam_b[b] is not None and lam_b[b] < LAMBDA_RICH)):
+                    msg += (f" {b} runs RICH ({pct(tot_b[b])}" + (f", λ {lam_b[b]:.2f}" if lam_b[b] is not None
+                                                                  else "") + ") while the other bank is lean: check "
+                            "that bank's injectors and upstream O2 sensor too.")
         elif rich:
             msg += (f" RICH on {', '.join(rich)}: think leaking injector, coolant sensor reading cold, or purge "
                     "stuck open.")
+            other = [b for b in border if b not in rich]
+            if other:
+                msg += f" {', '.join(other)} is BORDERLINE lean (+10 to +15% or λ 1.03–1.05) at the same time."
         elif border:
             msg += (f" BORDERLINE on {', '.join(border)}: above +{NORMAL_TRIM:.0f}% total trim or λ above "
                     f"{LAMBDA_HI:.2f}, under the +{LEAN:.0f}% / λ {LAMBDA_LEAN:.2f} lean line. Not normal, not a clear "
@@ -511,6 +537,8 @@ def analyse(path, warm_path=None):
             V.append(f"Charging {vm:.1f} V running (range {vmin:.1f}–{vmax:.1f} V): {j}.")
     r["notes"].append("Misfire can't be read from this log: re-scan after the test (Mode 06 per-cylinder counts, "
                       "pending P0300–P0306 / P0316).")
+    if "phases" in r:
+        r["phases"] = round_floats(r["phases"])
     return r
 
 

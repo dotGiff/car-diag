@@ -191,6 +191,8 @@ class GateLambdaLean(unittest.TestCase):
         self.assertFalse(r["gate"]["clear"])
         self.assertEqual(r["gate"]["fix_first"], "/lean-vacuum")
         self.assertFalse(r["converter"]["recommend"])
+        self.assertEqual(r["gate"]["lean"]["pattern"], "lambda_only_lean")
+        self.assertIn("exhaust leak ahead of the sensor", r["converter"]["text"])
 
     def test_bank2_dead_wideband_whole_hold_blocks_converter(self):
         tb = self.edited(lambda row: row.update(b2s1_lambda=0.0) if 120 <= float(row["t_s"]) < 180 else None)

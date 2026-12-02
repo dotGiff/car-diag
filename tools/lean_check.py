@@ -12,8 +12,9 @@ trims   Test B (warm idle → ~2,500 RPM → idle, from `obd_log warm_idle_2500`
         logs/*2500*.csv. Splits the log into idle before / 2,500 hold / idle after, takes medians per bank
         (total trim = STFT + LTFT, wideband λ when logged) and classifies:
           vacuum_leak    lean at idle (total > +15% or λ > 1.05), near normal at 2,500 (within ±10%)
-          fuel_or_maf    lean (> +15% or λ > 1.05) at 2,500 too (fuel delivery, MAF under-reading); lean on λ
-                         alone (small trims) says so in the summary and is at most medium confidence
+          fuel_or_maf    lean (> +15% or λ > 1.05) at 2,500 too (fuel delivery, MAF under-reading)
+          lambda_only_lean  λ > 1.05 on a bank whose trims stay small (exhaust leak ahead of the sensor, the
+                         sensor, then a lean bank); medium confidence, scope = the λ-lean bank(s)
           rich           total below −10% or λ below 0.97, at idle or at 2,500
           borderline     +10 to +15% or λ 1.03–1.05 at idle or 2,500, nothing past the lean line, or the banks'
                          λ 0.05+ apart (low confidence, lean = null)
@@ -22,7 +23,9 @@ trims   Test B (warm idle → ~2,500 RPM → idle, from `obd_log warm_idle_2500`
           inconclusive   coolant below 80 °C, no warm idle, or neither a 2,500 hold nor a steady cruise
         A log with no parked hold but 30+ rows of steady driving (≥ 60 km/h, a test C cruise or test drive)
         uses the cruise as the load phase (verdict.load_phase = "cruise").
-        scope: both_banks / bank_1 / bank_2 (one bank ≥ 10 points leaner) / one_bank_engine.
+        scope: both_banks / bank_1 / bank_2 (one bank ≥ 10 points leaner, or the only lean bank) / one_bank_engine.
+        λ counts only on closed-loop rows when the log has fuel_sys (PID 0x03), and not on rows whose commanded
+        λ (cmd_lambda, PID 0x44) is off 1.00 by more than 0.03. Thresholds compare unrounded medians.
         Idle rows below 80 °C coolant are left out when a side (before/after the hold) has 20+ warm rows;
         each side needs 20+ rows to be pooled or compared. No side warm → cold → inconclusive.
         `verdict.warm`: true / false / null (no coolant reading). `verdict.lean`: true (a warm log lean at idle
@@ -59,7 +62,7 @@ from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cold_check import load_rows, med  # noqa: E402  (stdlib-only modules, same folder)
+from cold_check import load_rows, med, round_floats  # noqa: E402  (stdlib-only modules, same folder)
 from scorecard import resolve_dir  # noqa: E402
 
 # trims (test B)
@@ -122,7 +125,9 @@ ALIASES = {"stft1": ("stft1_pct", "stft1"), "stft2": ("stft2_pct", "stft2"),
            "ltft1": ("ltft1_pct", "ltft1"), "ltft2": ("ltft2_pct", "ltft2"),
            "lam1": ("b1s1_lambda", "lam1"), "lam2": ("b2s1_lambda", "lam2"),
            "maf": ("maf_gps",), "rpm": ("rpm",), "coolant": ("coolant_C",), "map": ("map_kPa",),
-           "baro": ("baro_kPa",), "speed": ("speed_kph",), "t": ("t_s",)}
+           "baro": ("baro_kPa",), "speed": ("speed_kph",), "t": ("t_s",),
+           "fuel_sys": ("fuel_sys",), "cmd_lam": ("cmd_lambda",)}
+CMD_LAM_TOL = 0.03    # commanded λ (PID 0x44) this far from 1.00 = enrichment or decel: its λ isn't closed loop
 
 
 def normalize(cols, rows):
@@ -139,6 +144,11 @@ def normalize(cols, rows):
             x["s"] += day
             prev = x["s"]
         x["event"] = r.get("event")
+        # open loop (PID 0x03 without the closed-loop bit: cold, load/decel fuel cut, fault) or a commanded λ away
+        # from 1.00 (PID 0x44: enrichment, decel): λ there isn't the closed-loop mixture, so trims analysis skips
+        # it. Logs without these PIDs (fuel_sys/cmd_lambda forward-filled by load_rows) are judged as before.
+        fs, cl = x["fuel_sys"], x["cmd_lam"]
+        x["open_loop"] = bool((fs is not None and not int(fs) & 2) or (cl is not None and abs(cl - 1.0) > CMD_LAM_TOL))
         for b in "12":
             lam = x[f"lam{b}"]
             if lam is not None and not lam_ok(lam):
@@ -203,10 +213,12 @@ def bank(rows, b):
     s = [r[f"stft{b}"] for r in rows]
     lt = [r[f"ltft{b}"] for r in rows]
     tot = [a + c for a, c in zip(s, lt) if a is not None and c is not None]
-    lam = [r[f"lam{b}"] for r in rows if lam_ok(r[f"lam{b}"])]
+    lam = [r[f"lam{b}"] for r in rows if lam_ok(r[f"lam{b}"]) and not r.get("open_loop")]
     has = any(v is not None for v in s)
-    return {"total_pct": med(tot) if tot else (med(s) if has else None), "stft_pct": med(s), "ltft_pct": med(lt),
-            "stft_max": max((v for v in s if v is not None), default=None), "lambda": med(lam)} if has else None
+    # unrounded medians: thresholds compare these (λ 1.034 is over 1.03); analyse_trims rounds its output
+    return {"total_pct": med(tot, None) if tot else (med(s, None) if has else None), "stft_pct": med(s, None),
+            "ltft_pct": med(lt, None), "stft_max": max((v for v in s if v is not None), default=None),
+            "lambda": med(lam, None)} if has else None
 
 
 def phase_stats(rows):
@@ -232,6 +244,11 @@ def trim_edges(rows):
 
 
 def analyse_trims(path):
+    # thresholds compare unrounded medians; the result is rounded (2 decimals) for output only
+    return round_floats(_analyse_trims(path))
+
+
+def _analyse_trims(path):
     cols, rows, pick = load(path)
     r = {"kind": "lean_check.trims", "version": 1, "log": str(path), "rows": len(rows), "lines": [], "notes": []}
     L = r["lines"]
@@ -341,6 +358,15 @@ def analyse_trims(path):
         v["scope"] = "bank_1" if il["1"] > il["2"] else "bank_2"
         r["notes"].append(f"Trims are close but λ isn't (B1 {il['1']:.2f}, B2 {il['2']:.2f}): bank "
                           f"{v['scope'][-1]} is running leaner than its trims show.")
+    lean_banks = sorted(set(li) | set(lh))
+    if len(banks) == 2 and lean_banks:
+        # scope follows the lean bank(s): one lean bank names it; a λ-only lean bank the gaps point away from
+        # (or both banks lean) is both banks
+        if len(lean_banks) == 1:
+            v["scope"] = f"bank_{lean_banks[0]}"
+        elif any(b in lam_only for b in lean_banks):
+            v["scope"] = "both_banks"
+    lam_only_all = bool(lean_banks) and all(b in lam_only for b in lean_banks)
 
     def fmt(d):
         return ", ".join(f"B{b} {pct(d[b])}" for b in banks)
@@ -362,7 +388,15 @@ def analyse_trims(path):
         return r
 
     better = [b for b in li if hb[b] is not None and ib[b] - hb[b] >= LOAD_DROP and hb[b] <= NORMAL]
-    if li and len(better) == len(li):
+    if lam_only_all:
+        # only λ says lean, the trims stay small: the leak-vs-fuel pattern of the trims doesn't apply
+        v["pattern"] = "lambda_only_lean"
+        v["confidence"] = "medium"
+        where = "at idle and at " + load_name if li and lh else ("at idle" if li else f"at {load_name}")
+        v["summary"] = (f"LEAN on wideband λ {where} on " + ", ".join(f"bank {b}" for b in lean_banks)
+                        + " while the trims stay small: not normal. Check for an exhaust leak ahead of that upstream "
+                        "sensor first, then the sensor itself, before treating it as a lean bank.")
+    elif li and len(better) == len(li):
         v["pattern"] = "vacuum_leak"
         v["confidence"] = "high" if all(ib[b] > LEAN + 5 for b in li) else "medium"
         v["summary"] = (f"VACUUM LEAK pattern: lean at idle, near normal at {load_name}. Unmetered air matters most "
@@ -424,15 +458,7 @@ def analyse_trims(path):
             bn = v["scope"][-1]
             v["summary"] += (f" Bank {bn} is leaner: a bank-{bn} cause (runner or port leak, injector, exhaust leak "
                              "ahead of its upstream O2 sensor).")
-    if lam_only and v["pattern"] in ("vacuum_leak", "fuel_or_maf"):
-        if all(b in lam_only for b in sorted(set(li) | set(lh))):
-            # only λ says lean: the trims' leak-vs-fuel pattern doesn't apply, say what λ shows instead
-            if v["confidence"] == "high":
-                v["confidence"] = "medium"
-            where = "at idle and at " + load_name if li and lh else ("at idle" if li else f"at {load_name}")
-            v["summary"] = (f"LEAN on wideband λ {where} on " + ", ".join(f"bank {b}" for b in lam_only)
-                            + " while the trims stay small: not normal. Find why before trusting this bank "
-                            "(exhaust leak ahead of the upstream sensor, the sensor itself, then a lean bank).")
+    if lam_only and v["pattern"] in ("vacuum_leak", "fuel_or_maf", "lambda_only_lean"):
         for b in lam_only:
             lams = ", ".join(f"{w} {x:.2f}" for w, x in (("idle", il[b]), (load_name, hl_lam[b])) if x is not None)
             r["notes"].append(f"B{b} reads lean on wideband λ ({lams}) while its trims stay small: that bank is "

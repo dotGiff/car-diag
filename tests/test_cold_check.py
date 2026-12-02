@@ -67,6 +67,25 @@ class ColdTrims(unittest.TestCase):
         self.assertIn("reads lean on wideband", line)
         self.assertNotIn("Within normal", line)
 
+    def test_lambda_threshold_uses_unrounded_median(self):
+        line = self.trims_line(2, 3, 2, 3, 1.0, 1.034)
+        self.assertIn("BORDERLINE on B2", line)
+
+    def test_other_bank_rich_is_not_hidden_by_lambda_lean(self):
+        # review: B1 −15% with B2 λ 1.09 printed only "LEAN on B2"
+        line = self.trims_line(-10, -5, 2, 3, 1.0, 1.09)
+        self.assertIn("LEAN on B2", line)
+        self.assertIn("B1 runs RICH (-15%", line)
+
+    def test_other_bank_borderline_is_not_hidden_by_rich(self):
+        line = self.trims_line(-10, -5, 6, 7, 1.0, 1.0)
+        self.assertIn("RICH on B1", line)
+        self.assertIn("B2 is BORDERLINE lean", line)
+
+    def test_phases_output_is_rounded(self):
+        r = cold_check.analyse(cold_start(self.tmp / "2026-01-01_cold_start.csv", 2, 3, 2, 3, 1.0, 1.034))
+        self.assertEqual(r["phases"]["cold (<60 °C)"]["B2"]["lambda"], 1.03)
+
     def test_lambda_just_out_of_band_is_borderline(self):
         line = self.trims_line(2, 3, 2, 3, 1.0, 1.04)
         self.assertIn("BORDERLINE on B2", line)
