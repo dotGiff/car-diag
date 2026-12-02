@@ -39,7 +39,7 @@ Work from the top and take the **first row that applies**. Fix root causes befor
 | 1 | **Safety and damage:** flashing MIL or P030x; overheating (P0217, coolant > 110 °C / 230 °F); charging (P0562/P0563, P0620–P0625, battery light) | Misfire path (row 5) at idle only; cooling: no driving, test A when cold, then `/cooling`; charging: **`/charging`** |
 | 2 | **Network** (U0xxx): lost communication with a module | Check battery and charging voltage first, then the OEM software (§5) |
 | 3 | **Sensor circuit** ("circuit low/high/open", heater circuit P0135/P0141, crank/cam sensor P0335/P0340) | It's electrical, not mechanical. Raw-read that sensor's PID for an impossible value, then check the connector and wiring. A bad sensor spoils every test after it |
-| 4 | **Fuel trim, lean/rich** (P0171/P0174, P0172/P0175, P2195–P2198, P0101) | Test B |
+| 4 | **Fuel trim, lean/rich** (P0171/P0174, P0172/P0175, P2195–P2198, P0101) | Test B; lean codes or high idle trims → `/lean-vacuum` |
 | 5 | **Misfire** (P0300–P0312, P0316) | Mode 06 per-cylinder counts. One cylinder: swap test. Spread across cylinders: go to row 4 |
 | 6 | **VVT/timing, EGR** (P0010–P0025, P0016–P0019, P0400–P0409) | Oil level and condition, then the Mode 06 VVT/EGR rows. Cam/crank correlation on a high-mileage chain engine goes to a shop |
 | 7 | **Cooling** (P0128, P0125, P0116) | Test A (warm-up curve), then `/cooling` |
@@ -51,7 +51,7 @@ Work from the top and take the **first row that applies**. Fix root causes befor
 
 ## 4. Narrow it down, easiest test first, and branch on the result
 Tests (exact commands in reference §Tests): **B** = warm idle → 2,500 → idle, **C** = cruise with `drive_watch`, **A** = cold start (run it with **`/cold-start`**), **LH** = `leak_hunt` with carb cleaner, **M6** = re-scan after a drive, **RAW** = extra read-only PIDs.
-- **B: trims above +15% at warm idle, near normal (±10%) at 2,500** → vacuum leak → **LH**. Both banks equal → a shared cause (plenum gasket, PCV, brake booster, MAP seal). One bank leaner → that bank (runner, injector, exhaust leak ahead of the upstream sensor).
+- **B: trims above +15% at warm idle, near normal (±10%) at 2,500** → vacuum leak → **LH** (run it with **`/lean-vacuum`**; `./diag run lean_check trims <log>` classifies test B). Both banks equal → a shared cause (plenum gasket, PCV, brake booster, MAP seal). One bank leaner → that bank (runner, injector, exhaust leak ahead of the upstream sensor).
 - **B/C: lean at idle and at 2,500, or worse under load** → fuel delivery or MAF under-reading. Run the MAF sanity check (reference §MAF). Fuel pressure needs a gauge on most cars (loaner tool or shop).
 - **Short-term trim pinned near +50%** → it can't move any further, so judge by λ instead. λ above 1.05 means the engine really is lean.
 - **Rich (total below −10%, λ below 0.97)** → purge stuck open (purge 0% with tank vacuum → `/evap-leak`), a leaking injector, the coolant sensor reading cold, or the MAF over-reading.
@@ -83,7 +83,7 @@ Re-run **the same test** that found the fault and compare it with that baseline.
 | `/evap-leak` | **exists** | row 10, P0440–P0457 |
 | `/cold-start` | **exists** | test A: rows 1 and 7 (P0128/P0125, cold misfire P0316), cold-only symptoms (hard start, rough or stalling when cold, startup rattle or smoke) |
 | `/test-drive`, `/car-intake`, `/car-grade` | **exist** | the car is being bought, not owned |
-| `/lean-leak` (vacuum leak, lean/rich) | planned | row 4, after test B |
+| `/lean-vacuum` (lean running, vacuum leak, spray test) | **exists** | row 4: P0171/P0174, lean P2195/P2197, high or positive idle trims, lean misfire spread across cylinders |
 | `/misfire` | planned | row 5 |
 | `/catalyst` (catalyst and O2 performance) | planned | rows 8–9 |
 | `/cooling` (thermostat, fan, overheating, coolant sensor) | **exists** | rows 1 and 7: P0128/P0125/P0116/P0117/P0118/P0217, gauge high or dropping, no cabin heat |
