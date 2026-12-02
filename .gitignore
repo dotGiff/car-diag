@@ -21,3 +21,6 @@ devlog/*
 
 # Local settings (voice on/off, ...)
 .car-diag.json
+
+# Agent worktrees
+.claude/worktrees/
