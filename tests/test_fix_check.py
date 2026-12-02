@@ -289,16 +289,18 @@ class SplitLimitMid(unittest.TestCase):
         self.assertEqual([t["split"] for t in mode06_tests({"mode06": rows})], [False, False])
 
     def test_split_pair_merged_only_for_evap_mids(self):
-        # Synthetic: the same split shape on a non-evap MID (0x01, O2 sensor) stays two rows, so a "higher passes"
-        # test can't have a real fail read as a pass. The FAIL row stays visible.
+        # Synthetic: the same split shape on a MID whose passing side isn't "at or below" (0x01 O2 sensor,
+        # 0x3D purge flow passes above its limit, 0x39 unknown) stays two rows, so a real fail can't be read as a
+        # pass. The FAIL row stays visible. Only the leak-size tests 0x3A-0x3C merge.
         from scan_data import mode06_tests
         def pair(mid):
             return [{"mid": mid, "index": 0, "value": 50.0, "min": 0.0, "max": 100.0, "units": "x", "status": "PASS"},
                     {"mid": mid, "index": 1, "value": 50.0, "min": 100.0, "max": 200.0, "units": "x",
                      "status": "FAIL"}]
-        tests = mode06_tests({"mode06": pair(0x01)})
-        self.assertEqual([(t["split"], t["status"]) for t in tests], [(False, "PASS"), (False, "FAIL")])
-        for mid in (0x39, 0x3A, 0x3B, 0x3C, 0x3D):
+        for mid in (0x01, 0x39, 0x3D):
+            tests = mode06_tests({"mode06": pair(mid)})
+            self.assertEqual([(t["split"], t["status"]) for t in tests], [(False, "PASS"), (False, "FAIL")], hex(mid))
+        for mid in (0x3A, 0x3B, 0x3C):
             tests = mode06_tests({"mode06": pair(mid)})
             self.assertEqual([(t["split"], t["status"]) for t in tests], [(True, "PASS")], hex(mid))
 

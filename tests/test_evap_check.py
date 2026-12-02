@@ -83,5 +83,47 @@ class ScorecardEvapCheck(unittest.TestCase):
         self.assertEqual((c["status"], c["value"]), ("pending", "incomplete"))
 
 
+
+try:
+    import obd  # noqa: F401
+    import serial  # noqa: F401
+    HAVE_OBD = True
+except ImportError:
+    HAVE_OBD = False
+
+
+class Qty:
+    """Stand-in for a python-OBD pint quantity: .magnitude and .units."""
+    def __init__(self, v, units="pascal"):
+        self.magnitude, self.units = v, units
+
+
+class FakeTest:
+    """Stand-in for a python-OBD MonitorTest (synthetic values)."""
+    def __init__(self, tid, v, lo, hi):
+        self.tid, self.value, self.min, self.max = tid, Qty(v), Qty(lo), Qty(hi)
+
+
+@unittest.skipUnless(HAVE_OBD, "needs the repo venv (python-OBD, pyserial)")
+class ObdToolEvapLines(unittest.TestCase):
+    """obd_tool scan's EVAP summary: a 0.090" split pair at -2400 Pa is one PASS line; NOT RUN stays a line."""
+
+    def test_pair_at_2400_is_one_pass_line(self):
+        import obd_tool
+        import scan_data as sd
+        rec = sd.new_scan("2026-12-02_0900")
+        evap = []
+        for t in (FakeTest(0x80, -2400.0, -1992.5, 8191.75), FakeTest(0x81, 0.0, 0.0, 0.0),
+                  FakeTest(0x82, -2400.0, -8192.0, -1992.5)):
+            row = sd.add_mode06(rec, 0x3A, 'EVAP Monitor (0.090")', t.tid, "Unknown", t.value, t.min, t.max)
+            evap.append((0x3A, row["index"], t, row["status"]))
+        self.assertEqual([e[3] for e in evap], ["FAIL", "NOT RUN", "PASS"])  # row by row, one "fails"
+        lines = obd_tool.evap_lines(rec, evap)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("TID 80  -2400 pascal", lines[0])
+        self.assertTrue(lines[0].endswith("passes at or below -1992.5 (TIDs 80+82: one test, split limits)  PASS"))
+        self.assertTrue(lines[1].endswith("TID 81  0 pascal (+0.00 inH2O)  limits 0 to 0  NOT RUN"))
+
+
 if __name__ == "__main__":
     unittest.main()

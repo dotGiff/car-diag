@@ -176,14 +176,15 @@ def m6_status(v, lo, hi):
     return "PASS" if lo <= v <= hi else "FAIL"
 
 
-# MIDs whose split-limit row pairs are merged: the evap pressure tests (0x39 cap-off/0.150", 0x3A 0.090",
-# 0x3B 0.040", 0x3C 0.020", 0x3D purge flow). They measure tank vacuum in Pa, and reaching the boundary or going
-# past it (more negative) is the pass, so "at or below the boundary passes" is known to be right for them.
-# Every other MID stays one row per test, even if two rows look like a split pair. Mode 06 doesn't say which
-# side of a split passes. For a "higher passes" test (e.g. a sensor switch rate) reported as a split pair, the
-# at-or-below rule would read a real fail as a pass. Leaving the rows separate shows one FAIL row, which is
-# noisy but never hides a fail. Add a MID here only when its passing direction is known.
-SPLIT_MIDS = frozenset({0x39, 0x3A, 0x3B, 0x3C, 0x3D})
+# MIDs whose split-limit row pairs are merged: the evap leak-size tests (0x3A 0.090", 0x3B 0.040", 0x3C 0.020").
+# Each must pull the tank down to a vacuum (Pa); reaching the boundary or going past it (more negative) is the
+# pass, so "at or below the boundary passes" is known to be right for them.
+# Not merged: 0x3D purge flow passes ABOVE its limit (the Fusion: -0.5 Pa, limits -996.25..8191.75, PASS), and
+# nothing shows which side passes for 0x39 (cap off / 0.150"). Every other MID stays one row per test too, even
+# if two rows look like a split pair: Mode 06 doesn't say which side of a split passes, and for a "higher
+# passes" test the at-or-below rule would read a real fail as a pass. Leaving the rows separate shows one FAIL
+# row, which is noisy but never hides a fail. Add a MID here only when its passing direction is known.
+SPLIT_MIDS = frozenset({0x3A, 0x3B, 0x3C})
 
 
 def _split_pair(a, b):
@@ -203,7 +204,7 @@ def mode06_tests(rec):
     Some PCMs report one test as two rows of the same MID with the same value and complementary limits, e.g.
     the 2012 Fusion's evap 0.090" test (MID 0x3A): [-1992.5, 8191.75] and [-8192, -1992.5]. Any value passes one
     row and fails the other, so reading the rows one by one always finds a FAIL. Such a pair is merged into one
-    test, but only for the evap pressure MIDs in SPLIT_MIDS (0x39-0x3D). Mode 06 doesn't say which side passes;
+    test, but only for the evap leak-size MIDs in SPLIT_MIDS (0x3A-0x3C). Mode 06 doesn't say which side passes;
     the rule here: **at or below the shared boundary passes** (the row whose max is the boundary). That matches
     the evap-leak reference (the 0.090" test must pull the tank down to -1,992.5 Pa or deeper: -2,400 passes, the
     Fusion's -519 fails). Other MIDs are never merged (see SPLIT_MIDS for why). An all-zero row is NOT RUN and
