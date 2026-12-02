@@ -15,9 +15,10 @@ Rules (dangerous direction first: never recommend a car on missing data; anythin
 - A failed dealbreaker → "walk away", always listed last, never the pick.
 - No price at all → "no price", listed after the priced cars, never the pick.
 - Provisional = anything uncertain: a high-severity check still pending (scorecard's own definition: no scan,
-  no drive, title not seen ...), a failed check with no priced repair (no repair, or its repairs have neither a
-  shop nor a DIY range), a repair with no shop price ("shop price unknown"), or an assumed price ("no asking
-  price"). A provisional car wins only when the top of its true cost is below the low end of every fully checked
+  no drive, title not seen ...), a failed or warned check with no priced repair (no repair, or its repairs have
+  neither a shop nor a DIY range: the sheet's "not priced yet"), a model issue confirmed on this car
+  (this_car == "yes", e.g. admitted to previsit) with no priced repair matching its repair item, a repair with no
+  shop price ("shop price unknown"), or an assumed price ("no asking price"). A provisional car wins only when the top of its true cost is below the low end of every fully checked
   car (so with no fully checked car it never wins). Otherwise: "can't call it yet".
 - Top two within TIE_USD by midpoint → "too close to call".
 - Two cars with the same year/make/model get a distinguishing label: mileage, else trim, else the folder.
@@ -50,14 +51,31 @@ def priced(r):
     return any(r.get("shop") or []) or any(r.get("diy") or [])
 
 
-def unpriced_fails(sc):
-    """Failed checks with no priced repair: none covers them, or the ones that do have neither a shop nor a DIY
-    range. Codes/MIL fold into the repairs that fix them (as in scorecard.explain) when any repair is priced."""
+def unpriced_flags(sc, g):
+    """Red flags (fail or warn) with no priced repair: none covers them, or one that does has neither a shop nor
+    a DIY range (what the sheet shows as "not priced yet"). Codes/MIL fold into the repairs that fix them (as in
+    scorecard.explain) when any repair is priced. Returns check dicts, in red-flag order, each once."""
     repairs = sc.get("repairs") or []
-    covered = {cid for r in repairs if priced(r) for cid in r.get("check_ids") or []}
     any_priced = any(priced(r) for r in repairs)
-    return [c for c in sc.get("checks", []) if c["status"] == "fail" and c["id"] not in covered
+    C = S.check_map(sc)
+    shown, _ = S.sheet_flags(sc, g, limit=10 ** 6)
+    ids = [f["id"] for f in shown if not f["other"] and not priced(f)]
+    covered = {cid for r in repairs if priced(r) for cid in r.get("check_ids") or []}
+    ids += [c["id"] for c in sc.get("checks", []) if c["status"] in ("fail", "warn") and c["id"] not in covered
             and not (c["id"] in S.SYMPTOMS and any_priced)]
+    out = []
+    for cid in ids:
+        if cid in C and C[cid] not in out:
+            out.append(C[cid])
+    return out
+
+
+def admitted_unpriced(sc):
+    """Model issues the seller (or the drive) confirmed on this car (this_car == "yes") with no priced repair
+    in repairs[] matching the issue's repair item (previsit records these as "admitted, not priced yet")."""
+    items = {r.get("item") for r in sc.get("repairs") or [] if priced(r)}
+    return [mi for mi in sc.get("model_issues") or []
+            if mi.get("this_car") == "yes" and not ((mi.get("repair") or {}).get("item") in items)]
 
 
 def diy_only(sc):
@@ -85,7 +103,9 @@ def car(d, sc, offer=None, label=None):
     price = g["price"]
     true = None if price is None else [price + shop[0] + extra[0], price + shop[1] + extra[1]]
     why = ([lab(i) + " not checked" for i in g["pending_high"]]
-           + [c["label"] + ": no repair priced" for c in unpriced_fails(sc)]
+           + [c["label"] + ": no repair priced" for c in unpriced_flags(sc, g)]
+           + [str(mi.get("area") or mi.get("id") or "model issue") + ": admitted by seller, not priced"
+              for mi in admitted_unpriced(sc)]
            + ["shop price unknown for " + str(r.get("item") or "a repair").lower() for r in dly]
            + ([f"no asking price (assumed {S.money(price)})"] if basis == "assumed" else []))
     if g["dealbreakers"]:

@@ -41,7 +41,7 @@ def variant(base, name=None, price=None, assumed=None, shop=None, diy=None, **ch
         sc["listing"]["asking_price"], sc["listing"]["assumed_price"] = None, assumed
         sc["listing"]["price_note"] = "Synthetic: assumed market price"
     if shop is not None or diy is not None:
-        sc["repairs"] = [{"item": "Synthetic repair", "diy": diy, "shop": shop, "check_ids": ["brakes"]}]
+        sc["repairs"] = [{"item": "Synthetic repair", "diy": diy, "shop": shop, "check_ids": ["brakes", "tires"]}]
     for cid, st in checks.items():
         next(c for c in sc["checks"] if c["id"] == cid)["status"] = st
     return sc
@@ -177,6 +177,40 @@ class TestRanking(unittest.TestCase):
         leaky = next(c for c in r["cars"] if c["name"] == "2011 Toyota Leaky")
         self.assertEqual(leaky["status"], "provisional")
         self.assertIn("No fluid leaks: no repair priced", leaky["pending"])
+
+    def test_unpriced_warn_is_provisional(self):
+        # a cheap car with a warn and no repair for it: its flag row says "not priced yet", so it's not "checked"
+        sc = variant(self.base, "Hot", price=1000)
+        c = next(c for c in sc["checks"] if c["id"] == "cooling")
+        c.update(status="warn", value="peak 112 °C")
+        r = self.cmp(variant(self.base, "Checked"), sc)
+        hot = next(c for c in r["cars"] if c["name"] == "2011 Toyota Hot")
+        self.assertTrue(any("not priced yet" in f for f in hot["flags"]))
+        self.assertEqual(hot["status"], "provisional")
+        self.assertIn(c["label"] + ": no repair priced", hot["pending"])
+        # its top ($1,000 + $650–1,000 = $2,000) is still under the checked car's low end, so it may win, flagged
+        self.assertEqual(r["verdict"]["kind"], "win")
+        self.assertIn("provisional", r["verdict"]["line"])
+
+    def test_admitted_unpriced_model_issue_is_provisional(self):
+        import previsit as pv
+        issue = json.loads((ROOT / "tests" / "fixtures" / "previsit" / "scorecard.json").read_text(encoding="utf-8"))["model_issues"][0]
+        a = variant(self.base, "Alpha")  # $3,400, same as b's low end region: 4,050–4,400
+        a["model_issues"] = [copy.deepcopy(issue)]
+        b = variant(self.base, "Beta", price=3700)  # 4,350–4,700
+        before = self.cmp(copy.deepcopy(a), b)
+        self.assertEqual((before["verdict"]["kind"], before["verdict"]["pick"]), ("win", "2011 Toyota Alpha"))
+        effect = pv.fact_issue(a, "6f35_transmission", "yes", "seller", "slips between 2nd and 3rd")
+        self.assertIn("not priced yet", effect)
+        r = self.cmp(a, b)
+        alpha = next(c for c in r["cars"] if c["name"] == "2011 Toyota Alpha")
+        self.assertEqual(alpha["status"], "provisional")
+        self.assertIn("6F35 transmission: admitted by seller, not priced", alpha["pending"])
+        self.assertEqual(r["verdict"]["kind"], "cant_call")
+        # once its repair is priced (--price-repair), it's checked again
+        pv.fact_issue(a, "6f35_transmission", "yes", "seller", "leaks at the axle seal", price_repair=True)
+        alpha = next(c for c in self.cmp(a, b)["cars"] if c["name"] == "2011 Toyota Alpha")
+        self.assertNotIn("6F35 transmission: admitted by seller, not priced", alpha["pending"])
 
     def test_fail_with_rangeless_repair_is_provisional(self):
         sc = variant(self.base, "Leaky", price=1000, leaks="fail")
