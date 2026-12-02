@@ -13,7 +13,8 @@
 Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv. Read-only: only sends mode 01 requests.
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
 
-Priority PIDs (rpm, MAF, trims, wideband, downstream O2, coolant, MAP) are read every row (~2 Hz).
+Priority PIDs (rpm, MAF, trims, wideband, narrowband upstream O2 0x14/0x18 on cars without wideband,
+downstream O2, coolant, MAP) are read every row (~2 Hz). Only PIDs the car supports are asked for.
 Secondary PIDs (speed, load, volts, IAT, throttle, loop status 0x03, run time 0x1F, evap 0x32/0x53/0x54,
 cat temps, ...) are read every 4th row and
 forward-filled: rows in between carry the last value read, so every row has speed/volts/etc.
@@ -108,7 +109,9 @@ PIDS = {
     0x0F: ("iat_C", 1, lambda d: d[0] - 40),
     0x10: ("maf_gps", 2, lambda d: u16(*d) / 100),
     0x11: ("throttle_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
+    0x14: ("o2_b1s1_V", 2, lambda d: d[0] / 200),  # narrowband upstream (cars without wideband 0x34/0x38)
     0x15: ("o2_b1s2_V", 2, lambda d: d[0] / 200),
+    0x18: ("o2_b2s1_V", 2, lambda d: d[0] / 200),
     0x19: ("o2_b2s2_V", 2, lambda d: d[0] / 200),
     0x1F: ("run_s", 2, lambda d: u16(*d)),  # seconds since engine start (0 key-on engine off)
     0x2E: ("purge_cmd_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
@@ -126,7 +129,7 @@ PIDS = {
     0x53: ("evap_abs_kPa", 2, lambda d: round(u16(*d) / 200, 3)),
     0x54: ("evap_wide_Pa", 2, lambda d: u16(*d) - 65536 if d[0] & 0x80 else u16(*d)),
 }
-PRIORITY = [0x0C, 0x10, 0x06, 0x07, 0x08, 0x09, 0x34, 0x38, 0x15, 0x19, 0x05, 0x0B]
+PRIORITY = [0x0C, 0x10, 0x06, 0x07, 0x08, 0x09, 0x34, 0x38, 0x14, 0x18, 0x15, 0x19, 0x05, 0x0B]
 SECONDARY = [0x03, 0x1F, 0x04, 0x0D, 0x0E, 0x0F, 0x11, 0x2E, 0x2F, 0x32, 0x33, 0x3C, 0x3D, 0x42, 0x44, 0x53, 0x54]
 
 

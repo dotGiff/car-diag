@@ -1,6 +1,6 @@
 ---
 name: check-engine
-description: Entry-point triage when the check engine light is on or a car runs badly. Covers intake (what changed, odometer, steady or flashing light, symptoms), connecting, a key-on scan, and sorting the codes into families by safety and root cause. Then it narrows with the easiest test that separates the suspects (warm idle → 2,500, cruise, cold start, leak_hunt, Mode 06, read-only raw PIDs) until the data names a likely cause, a specialized skill, or a shop. Use for "check engine light", "CEL", "MIL on", "engine light came on", "diagnose my car", "what's wrong with my car", "plugged in" when no purchase is involved, rough idle, stalling or hesitation with no codes, or any P-code that no more specific skill covers. Evap codes go to /evap-leak; misfire codes (P0300–P0316) go to /misfire; charging codes, battery light or slow crank go to /charging; a car being bought goes to /test-drive.
+description: Entry-point triage when the check engine light is on or a car runs badly. Covers intake (what changed, odometer, steady or flashing light, symptoms), connecting, a key-on scan, and sorting the codes into families by safety and root cause. Then it narrows with the easiest test that separates the suspects (warm idle → 2,500, cruise, cold start, leak_hunt, Mode 06, read-only raw PIDs) until the data names a likely cause, a specialized skill, or a shop. Use for "check engine light", "CEL", "MIL on", "engine light came on", "diagnose my car", "what's wrong with my car", "plugged in" when no purchase is involved, rough idle, stalling or hesitation with no codes, or any P-code that no more specific skill covers. Evap codes go to /evap-leak; misfire codes (P0300–P0316) go to /misfire; catalyst codes (P0420/P0430) go to /catalyst; charging codes, battery light or slow crank go to /charging; a car being bought goes to /test-drive.
 ---
 
 # check-engine: start broad, then one test at a time
@@ -44,7 +44,7 @@ Work from the top and take the **first row that applies**. Fix root causes befor
 | 6 | **VVT/timing, EGR** (P0010–P0025, P0016–P0019, P0400–P0409) | Oil level and condition, then the Mode 06 VVT/EGR rows. Cam/crank correlation on a high-mileage chain engine goes to a shop |
 | 7 | **Cooling** (P0128, P0125, P0116) | Test A (warm-up curve), then `/cooling` |
 | 8 | **O2 sensor performance** (P0130–P0167, excluding circuit codes) | Test C, but only after rows 4–5 are clean |
-| 9 | **Catalyst** (P0420/P0430) | Last. Only once there are no lean codes and no misfires: test C crossings plus Mode 06 0x21/0x22 |
+| 9 | **Catalyst** (P0420/P0430) | Last. Hand off to **`/catalyst`**: Mode 06 0x21/0x22 trend, test C crossings, and its gate (no converter until misfires and lean running are fixed) |
 | 10 | **Evap** (P0440–P0457) | Hand off to `/evap-leak`. It's independent of the rest and can run alongside |
 | 11 | **Transmission** (P07xx) | Check the engine side first (voltage, P0500 speed sensor, throttle position), then OEM software for transmission data, then a shop |
 | 12 | **No codes, symptom only** | Check pending codes (Mode 07) and near-limit Mode 06 rows, then reference §Symptoms |
@@ -86,7 +86,7 @@ Re-run **the same test** that found the fault and compare it with that baseline.
 | `/test-drive`, `/car-intake`, `/car-grade` | **exist** | the car is being bought, not owned |
 | `/lean-vacuum` (lean running, vacuum leak, spray test) | **exists** | row 4: P0171/P0174, lean P2195/P2197, high or positive idle trims, lean misfire spread across cylinders |
 | `/misfire` | **exists** | row 1 (flashing MIL) and row 5: P0300–P0316, rough idle with misfire counts |
-| `/catalyst` (catalyst and O2 performance) | planned | rows 8–9 |
+| `/catalyst` (catalyst and O2 performance) | **exists** | rows 8–9: P0420/P0430, Mode 06 0x21/0x22 near or over the limit |
 | `/cooling` (thermostat, fan, overheating, coolant sensor) | **exists** | rows 1 and 7: P0128/P0125/P0116/P0117/P0118/P0217, gauge high or dropping, no cabin heat |
 | `/charging` | **exists** | rows 1–2: P0560–P0563, P0620–P0626, P2503/P2504, battery light, slow crank, dead battery, volts under 13.2 or over 15 running |
 | `/fix-check` | **exists** | §7, after any repair or code clear: did the fix hold? |
