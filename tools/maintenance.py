@@ -202,11 +202,12 @@ def matches(item, text):
         return tag == item["id"].lower()
     if row_veto(text) or any(re.search(x, text, re.I) for x in item.get("exclude", [])):
         return False
-    for clause in CLAUSES.split(_blank_resets(text)):
-        for x in item.get("done_forms", []):
-            for m in re.finditer(x, clause, re.I):
-                if not NO_BEFORE.search(clause[:m.start()]):
-                    return True
+    blanked = _blank_resets(text)
+    for x in item.get("done_forms", []):  # whole row, so a form may span a comma ("Tires, rotation")
+        for m in re.finditer(x, blanked, re.I):
+            if not NO_BEFORE.search(CLAUSES.split(blanked[:m.start()])[-1]):
+                return True
+    for clause in CLAUSES.split(blanked):
         for noun in item.get("nouns", []):
             rx, prev = (noun, None) if isinstance(noun, str) else (noun["rx"], noun.get("prev"))
             for m in re.finditer(rx, clause, re.I):
@@ -434,6 +435,12 @@ def log_service(vdir, item_id, odometer, when=None, note="", schedule=None, log=
     if item_id not in items:
         raise ValueError(f"unknown item '{item_id}'. Valid items: " + ", ".join(items))
     path = Path(log or vdir / "repair-log.csv")
+    if when is None and path.exists():
+        top = max((r for r in load_log(path) if r["odometer"]), key=lambda r: r["odometer"], default=None)
+        if top and odometer < top["odometer"]:
+            on = top["date"].isoformat() if top["date"] else "no date"
+            raise ValueError(f"{odometer:,} mi is below the log's highest ({top['odometer']:,} mi on {on}): "
+                             "this is an old job, give its --date (from the receipt)")
     work = f"[maint:{item_id}] {items[item_id]['name']}"
     new = not path.exists() or path.stat().st_size == 0
     if not new:

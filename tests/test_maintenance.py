@@ -115,6 +115,15 @@ PHRASINGS = [
     # tires / inspection
     ("Tire rotation", {"tires"}),
     ("Rotated tires", {"tires"}),
+    ("Tires rotated", {"tires"}),                                           # round 6
+    ("Tires rotated and balanced", {"tires"}),
+    ("Rotated and balanced tires", {"tires"}),
+    ("Rotate and balance", {"tires"}),
+    ("Rotate & balance", {"tires"}),
+    ("Tires, rotation", {"tires"}),
+    ("4 new tires, rotation", {"tires"}),
+    ("Tires balanced", set()),                                              # balance alone is not a rotation
+    ("No tire rotation", set()),
     ("Tire pressure check", set()),
     ("Replaced front brake rotors", set()),
     # timing
@@ -414,6 +423,15 @@ class LogCommand(unittest.TestCase):
         self.assertEqual(plugs["last"]["how"], "tag")
         # the tag is the only thing read: no other item picks the row up
         self.assertEqual([a["id"] for a in res["items"] if a["last"]], ["spark_plugs"])
+
+    def test_backfill_below_highest_odometer_needs_a_date(self):
+        code, _, err = run("log", str(self.dir), "oil", "--odometer", "150000")
+        self.assertEqual(code, 2)
+        self.assertIn("150,000 mi is below the log's highest (162,017 mi on 2026-11-28): this is an old job, "
+                      "give its --date (from the receipt)", err)
+        self.assertEqual(len(mt.load_log(self.dir / "repair-log.csv")), 1)  # nothing written
+        code, _, _ = run("log", str(self.dir), "oil", "--odometer", "150000", "--date", "2025-06-01")
+        self.assertEqual(code, 0)
 
     def test_refuses_unknown_item_and_lists_valid_ones(self):
         code, _, err = run("log", str(self.dir), "plugs", "--odometer", "162300")

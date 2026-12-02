@@ -81,7 +81,10 @@
       "note": "Done at every oil change on the factory schedule, with a multi-point inspection (brakes, cooling hoses, exhaust, steering, boots). A multi-point inspection alone doesn't count as a rotation.",
       "done_forms": [
         "\\btires?\\s+rotation\\b",
-        "\\brotat\\w*\\s+(the\\s+)?tires\\b"
+        "\\brotat\\w*\\s+(the\\s+)?tires\\b",
+        "\\btires?\\s+rotated\\b",
+        "\\brotat\\w*\\s+(and|&)\\s+balanc\\w*",
+        "\\btires?(\\s+\\w+){0,2}\\s*,\\s*rotation\\b"
       ]
     },
     {
