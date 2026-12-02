@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Maintenance due list: what's due, overdue or unknown for this car's engine at the owner's odometer.
-Read-only, no adapter, stdlib only, offline.
+`due` and `show` are read-only; `log` appends one row to repair-log.csv. No adapter, stdlib only, offline.
 
     ./diag <vehicle> maintenance due --odometer 162205 [--date YYYY-MM-DD] [--severe] [--explain] [--json]
     ./diag <vehicle> maintenance show                       # the schedule with its sources
@@ -300,6 +300,10 @@ def assess(item, log, odo, today, severe=False, in_service=None, soon=DUE_SOON):
             out["why"] = "all scheduled points done"
             return out
         out["next_miles"] = pending[0]
+        if rec is not None and rec["odometer"] is None:
+            out["status"] = "unknown"
+            out["why"] = "last record has no odometer: add it to repair-log.csv"
+            return out
         if rec is None and odo >= pending[0]:
             out["status"] = "unknown"
             out["why"] = "no record in repair-log.csv (at " + " and ".join(f"{m:,}" for m in item["at"]) + " mi)"
