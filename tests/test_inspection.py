@@ -755,7 +755,8 @@ class TestSetOverrulesPhoto(Base):
         self.assertEqual(ov["reason"], "Mechanic: towel had brake cleaner on it; oil sample clean")
         self.assertEqual((ov["was"]["status"], ov["was"]["set_by"], ov["steps"]), ("fail", "walkthrough", ["oil_dipstick"]))
         self.assertTrue(ov["at"])
-        self.assertEqual(ch["detail"], "Oil changed, no coolant")  # round 4: no override line stored in the detail
+        self.assertNotIn("Oil changed", ch["detail"] or "")  # round 6: the override's own text stays on it
+        self.assertEqual(ov["wrote"]["detail"], "Oil changed, no coolant")
         shown = scorecard.display_detail(ch)
         self.assertTrue(shown.startswith("Override: photo walkthrough fail (engine oil on the dipstick) → pass by hand: Mechanic"))
         self.assertTrue(shown.endswith(" · Oil changed, no coolant"))
@@ -858,7 +859,8 @@ class TestSetOverrulesPhoto(Base):
         scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mech ok"])
         scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--detail", "fresh oil"])
         ch = self.check("oil_condition")
-        self.assertEqual(ch["detail"], "fresh oil")
+        self.assertNotIn("fresh oil", ch["detail"] or "")
+        self.assertEqual(ch["overrides"][-1]["wrote"]["detail"], "fresh oil")
         shown = scorecard.display_detail(ch)
         self.assertTrue(shown.startswith("Override: "))
         self.assertTrue(shown.endswith("by hand: mech ok · fresh oil"))
@@ -923,7 +925,9 @@ class TestSetOverrulesPhoto(Base):
         scorecard.save(self.d, sc)
         ch = self.check("body_accident")
         self.assertEqual(ch["status"], "warn")
-        self.assertNotIn("R1 paint meter even", scorecard.display_detail(ch))  # not in effect at warn: no claim it is
+        # round 6: R1 still silences the photo, so it shows, saying the check has moved off its pass
+        self.assertIn("pass by hand: R1 paint meter even (check now warn)", scorecard.display_detail(ch))
+        self.assertEqual(self.shown_in_report(ch), scorecard.display_detail(ch))
         scorecard_cli(["set", str(self.d), "body_accident", "pass"])
         ch = self.check("body_accident")
         self.assertTrue(scorecard.display_detail(ch).startswith("Override: photo walkthrough concern (body sides) → pass by hand: R1"))
@@ -946,7 +950,7 @@ class TestSetOverrulesPhoto(Base):
         import subprocess
         tpl = inspection.scorecard.TEMPLATE.read_text(encoding="utf-8")
         fns = [re.search(r"function " + n + r"\(.*?\) \{.*?\n  \}", tpl, re.S).group(0)
-               for n in ("inEffect", "shownDetail")]
+               for n in ("inEffect", "overrideSeg", "shownDetail")]
         js = "\n".join(fns) + "\nconsole.log(JSON.stringify(shownDetail(" + json.dumps(ch) + ")));"
         r = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True)
         return json.loads(r.stdout)
@@ -1053,15 +1057,86 @@ class TestSetOverrulesPhoto(Base):
         self.assertNotEqual(base.get("value"), "dry")
         self.assertEqual(self.shown_in_report(ch), scorecard.display_detail(ch))
 
-    def test_drive_notes_write_shows_no_override_off_its_status(self):
-        # minor: drive_notes writes leaks directly; at warn, the pass override is not shown as in effect
-        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mech ok"])
-        sc = scorecard.load(self.d)
-        ch = scorecard.check_map(sc)["oil_condition"]
-        ch.update(status="warn", value="driver noticed", detail="12:01 “smells like oil”", set_by="drive_notes")
-        self.assertEqual(scorecard.display_detail(ch), "12:01 “smells like oil”")
-        self.assertEqual(self.shown_in_report(ch), "12:01 “smells like oil”")
+    def test_one_rule_active_override_always_shown(self):
+        # round 6 (w2): a pass override, then `set warn`: the photo stays silenced, so the line and reason show
+        run(["record", str(self.d), "engine_top", "--result", "fail", "--reason", "oil dripping off pan",
+             "--photo", str(PHOTOS / "towel.jpg")])
+        scorecard_cli(["set", str(self.d), "leaks", "pass", "--supersede", "mechanic: dry on lift"])
+        scorecard_cli(["set", str(self.d), "leaks", "warn"])
+        run(["plan", str(self.d)])
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "warn")
+        self.assertIn("Overruled by hand: ✕ Engine from above", ch["detail"])  # still silenced ...
+        shown = scorecard.display_detail(ch)
+        self.assertTrue(shown.startswith("Override: photo walkthrough fail (engine from above) → pass by hand: "
+                                         "mechanic: dry on lift (check now warn)"), shown)  # ... and said so
+        self.assertEqual(self.shown_in_report(ch), shown)
+        self.assertEqual(self.pill_in_report(ch)["reason"], "mechanic: dry on lift")
 
+    def test_drive_notes_keeps_override_text_on_the_override(self):
+        # round 6 (dn): drive_notes --apply after an override with --detail: its text never reaches the check or base
+        import drive_notes
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "damp",
+             "--photo", str(PHOTOS / "towel.jpg")])
+        mech = "mechanic: dry on lift, damp was spilled washer fluid"
+        scorecard_cli(["set", str(self.d), "leaks", "pass", "--detail", mech, "--supersede", "lift check"])
+        self.assertNotIn(mech, self.check("leaks")["detail"] or "")
+        self.drive_notes_issue(drive_notes)
+        ch = self.check("leaks")
+        self.assertEqual((ch["status"], ch["set_by"]), ("warn", "drive_notes"))
+        self.assertNotIn(mech, ch["detail"])
+        run(["plan", str(self.d)])
+        ch = self.check("leaks")
+        self.assertNotIn(mech, ch["detail"])
+        self.assertIn("I smell something burning", ch["detail"])
+        base = scorecard.load(self.d)["inspection"]["base"]["leaks"]
+        self.assertNotIn(mech, json.dumps(base))
+        shown = scorecard.display_detail(ch)  # active: shown from the override, with where the check is now
+        self.assertIn("pass by hand: lift check (check now warn) · " + mech, shown)
+        self.assertEqual(shown.count(mech), 1)
+        self.assertEqual(self.shown_in_report(ch), shown)
+
+    def test_drive_notes_quote_after_walkthrough_survives_replan(self):
+        # round 6 (dn0): a quote drive_notes appends after the walkthrough segment is not cut by the next plan
+        import drive_notes
+        for st in ("engine_top", "under_engine"):
+            run(["record", str(self.d), st, "--result", "pass", "--reason", "dry", "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertIn("Walkthrough: ", self.check("leaks")["detail"])
+        self.drive_notes_issue(drive_notes)
+        self.assertTrue(self.check("leaks")["detail"].endswith("“I smell something burning”"))
+        run(["plan", str(self.d)])
+        ch = self.check("leaks")
+        self.assertIn("I smell something burning", ch["detail"])
+        self.assertEqual(ch["detail"].count("Walkthrough: "), 1)
+        self.assertEqual(inspection.strip_walkthrough("a · Walkthrough: x. y; q", "Walkthrough: x. y"), "a · q")
+        self.assertEqual(inspection.strip_walkthrough("a · Walkthrough: x. y; q"), "a")  # unknown segment: as before
+
+    def drive_notes_issue(self, drive_notes):
+        """drive_notes --apply with one remark flagging leaks as an issue (no audio, no alignment)."""
+        logs = self.d / "logs"
+        logs.mkdir(exist_ok=True)
+        (logs / "2026-12-02_test_drive.csv").write_text(
+            "wall,t_s,rpm,speed_kph\n10:00:00,0,800,0\n10:00:01,1,800,0\n10:05:00,300,2000,60\n", encoding="utf-8")
+        notes = self.tmp / "notes.csv"
+        notes.write_text("wall,text,label,checks,polarity,kind\n"
+                         "10:02:00,I smell something burning,smell,leaks,issue,remark\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            drive_notes.analyze(str(self.d), str(notes), apply=True, align="none")
+
+    def pill_in_report(self, ch):
+        """The override the report's pill shows (overrideInEffect), or the Python view if node is missing."""
+        node = shutil.which("node")
+        act = [o for o in ch.get("overrides") or [] if not o.get("undone")]
+        if not node:
+            return act[-1] if act else None
+        import re
+        import subprocess
+        tpl = inspection.scorecard.TEMPLATE.read_text(encoding="utf-8")
+        fns = [re.search(r"function " + n + r"\(.*?\) \{.*?\n  \}", tpl, re.S).group(0)
+               for n in ("inEffect", "overrideInEffect")]
+        js = "\n".join(fns) + "\nconsole.log(JSON.stringify(overrideInEffect(" + json.dumps(ch) + ")));"
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True)
+        return json.loads(r.stdout)
 
 class TestReportScriptParses(Base):
     """The report is one inline script: a syntax error anywhere blanks every section (a quote typo in the

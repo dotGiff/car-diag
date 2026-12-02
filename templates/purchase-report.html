@@ -551,18 +551,27 @@ footer ul { margin: 0; padding-left: 18px; }
     charging: "Charging voltage out of range", cam_timing: "Cam timing off target", title_clean: "Title problem",
     vin_match: "VIN mismatch", mileage_consistent: "Mileage doesn't add up", open_recalls: "Open safety recalls"
   };
-  /* the latest `scorecard set --supersede` override still in effect: not undone by a newer photo answer, and the
-     check still has the status it set (an earlier one can be in effect when a later one was undone) */
-  function inEffect(c, o) { return !o.undone && (!o.to || o.to === c.status); }
+  /* the latest active `scorecard set --supersede` override: not undone by a newer photo answer (an earlier one can
+     be active when a later one was undone). The pill shows while any override is active, whatever the status */
+  /* one rule (same as scorecard.py): an override is active while no newer photo answer undid it */
+  function inEffect(c, o) { return !o.undone; }
   function overrideInEffect(c) {
     var ov = null;
     (c.overrides || []).forEach(function (o) { if (inEffect(c, o)) ov = o; });
     return ov;
   }
-  /* override lines are never stored in the detail: rendered here from overrides[] (in effect, latest first) */
+  /* override text is never stored in the detail: rendered here from overrides[] (active, latest first), the same
+     as scorecard.override_lines: line, "(check now X)" off its status, then its own --value/--detail */
+  function overrideSeg(c, o) {
+    var w = o.wrote || {}, seg = o.line;
+    if (o.to && o.to !== c.status) seg += " (check now " + c.status + ")";
+    if (w.value) seg += " (" + w.value + ")";
+    if (w.detail) seg += " · " + w.detail;
+    return seg;
+  }
   function shownDetail(c) {
     var lines = (c.overrides || []).filter(function (o) { return o.line && inEffect(c, o); })
-      .map(function (o) { return o.line; }).reverse();
+      .map(function (o) { return overrideSeg(c, o); }).reverse();
     return lines.concat(c.detail ? [c.detail] : []).join(" · ");
   }
   function item(c, cls, mark, title, pill) {

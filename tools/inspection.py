@@ -231,9 +231,18 @@ def superseded(step):
     return out
 
 
-def strip_walkthrough(detail):
-    """A detail without the walkthrough's own segment (it is rewritten on every record)."""
+def strip_walkthrough(detail, wrote=None):
+    """A detail without the walkthrough's own segment (it is rewritten on every record). With `wrote` (the detail
+    the walkthrough last wrote) only that exact segment is cut, so text another writer appended after it (a
+    drive_notes quote) is kept; otherwise everything from "Walkthrough: " on is the walkthrough's."""
     detail = detail or ""
+    seg = None
+    if wrote and "Walkthrough: " in wrote:
+        seg = wrote[wrote.index("Walkthrough: "):]
+    if seg and seg in detail:
+        i = detail.index(seg)
+        head, tail = detail[:i].rstrip(" ·;"), detail[i + len(seg):].lstrip(" ·;")
+        return " · ".join(x for x in (head, tail) if x) or None
     i = detail.find("Walkthrough: ")
     return (detail[:i] if i >= 0 else detail).rstrip(" ·") or None
 
@@ -263,9 +272,11 @@ def refresh_base(sc, check_id):
         new_base(ins, ch, check_id, live, wrote)
     hid = (ins.get("hand") or {}).get(check_id)
     ov = next((o for o in scorecard.standing_overrides(ch) if hid is not None and o.get("id") == hid), None)
-    if ov:
-        w = ov.get("wrote") or {}
-        return {"status": ov["to"], "value": w.get("value"), "detail": w.get("detail"), "set_by": "manual",
+    if ov:  # the hand decision: the override's status over the base's own text (the override's text stays on it)
+        pre = (ins.get("base") or {}).get(check_id) or {}
+        clean = not scorecard.is_assumed(pre)
+        return {"status": ov["to"], "value": pre.get("value") if clean else None,
+                "detail": pre.get("detail") if clean else None, "set_by": "manual",
                 "set_at": ov.get("at"), "override": ov["id"]}
     return (ins.get("base") or {}).get(check_id)
 
@@ -277,7 +288,7 @@ def new_base(ins, ch, check_id, live, wrote):
              set_at=ch.get("set_at"))
     if wrote and b["value"] == wrote.get("value"):
         b["value"] = None  # `scorecard set leaks warn` keeps the walkthrough's value; it isn't the writer's
-    b["detail"] = strip_walkthrough(b["detail"])
+    b["detail"] = strip_walkthrough(b["detail"], (wrote or {}).get("detail"))
     ins.setdefault("base", {})[check_id] = b
     return b
 
