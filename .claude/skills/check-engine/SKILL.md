@@ -1,6 +1,6 @@
 ---
 name: check-engine
-description: Entry-point triage when the check engine light is on or a car runs badly. Covers intake (what changed, odometer, steady or flashing light, symptoms), connecting, a key-on scan, and sorting the codes into families by safety and root cause. Then it narrows with the easiest test that separates the suspects (warm idle → 2,500, cruise, cold start, leak_hunt, Mode 06, read-only raw PIDs) until the data names a likely cause, a specialized skill, or a shop. Use for "check engine light", "CEL", "MIL on", "engine light came on", "diagnose my car", "what's wrong with my car", "plugged in" when no purchase is involved, rough idle, stalling or hesitation with no codes, or any P-code that no more specific skill covers. Evap codes go to /evap-leak; a car being bought goes to /test-drive.
+description: Entry-point triage when the check engine light is on or a car runs badly. Covers intake (what changed, odometer, steady or flashing light, symptoms), connecting, a key-on scan, and sorting the codes into families by safety and root cause. Then it narrows with the easiest test that separates the suspects (warm idle → 2,500, cruise, cold start, leak_hunt, Mode 06, read-only raw PIDs) until the data names a likely cause, a specialized skill, or a shop. Use for "check engine light", "CEL", "MIL on", "engine light came on", "diagnose my car", "what's wrong with my car", "plugged in" when no purchase is involved, rough idle, stalling or hesitation with no codes, or any P-code that no more specific skill covers. Evap codes go to /evap-leak; charging codes, battery light or slow crank go to /charging; a car being bought goes to /test-drive.
 ---
 
 # check-engine: start broad, then one test at a time
@@ -29,19 +29,20 @@ Worked example: `examples/2012-ford-fusion/reports/2026-11-28_report.md`. Trims 
 2. `./diag $V obd_tool scan` writes `$D/scans/scan_*.md`. **The VIN must match the profile.** If it doesn't, stop and ask.
 3. **Freeze frame:** the scan's own section usually says `None`. Read it raw (reference §Freeze frame) for RPM, speed, load, coolant temperature, trims and loop status when the code set. That tells you *when* the fault happens (cold idle, hot cruise), and so which test to run.
 4. **Diff** against the last scan or report (`./diag $V latest "scans/scan_*.md" -n 2`): which codes are new, which are gone, which changed type (pending → confirmed, or only permanent left). Note readiness and distance/warm-ups since the last clear: small numbers with incomplete monitors mean a recent clear. Note MIL on or off, and every Mode 06 row that fails or sits near its limit.
+   `./diag $V clear_check --for owner` gives the cleared-codes verdict in owner words ("monitors not ready yet, the light may come back"). Show its first line, and lead with it when it says recently cleared.
 5. Tell the owner in 5 lines or fewer: the codes in plain words, the light's state, anything urgent, and the first test.
 
 ## 3. Triage: which family to work first
 Work from the top and take the **first row that applies**. Fix root causes before symptoms. The code-by-code detail is in reference §Families.
 | # | Family (typical codes) | First move |
 |---|---|---|
-| 1 | **Safety and damage:** flashing MIL or P030x; overheating (P0217, coolant > 110 °C / 230 °F); charging (P0562/P0563, P0620–P0625, battery light) | Misfire path (row 5) at idle only; cooling: no driving, test A when cold; charging: probe, then the idle volts from an `obd_log` |
+| 1 | **Safety and damage:** flashing MIL or P030x; overheating (P0217, coolant > 110 °C / 230 °F); charging (P0562/P0563, P0620–P0625, battery light) | Misfire path (row 5) at idle only; cooling: no driving, test A when cold, then `/cooling`; charging: **`/charging`** |
 | 2 | **Network** (U0xxx): lost communication with a module | Check battery and charging voltage first, then the OEM software (§5) |
 | 3 | **Sensor circuit** ("circuit low/high/open", heater circuit P0135/P0141, crank/cam sensor P0335/P0340) | It's electrical, not mechanical. Raw-read that sensor's PID for an impossible value, then check the connector and wiring. A bad sensor spoils every test after it |
 | 4 | **Fuel trim, lean/rich** (P0171/P0174, P0172/P0175, P2195–P2198, P0101) | Test B; lean codes or high idle trims → `/lean-vacuum` |
 | 5 | **Misfire** (P0300–P0312, P0316) | Mode 06 per-cylinder counts. One cylinder: swap test. Spread across cylinders: go to row 4 |
 | 6 | **VVT/timing, EGR** (P0010–P0025, P0016–P0019, P0400–P0409) | Oil level and condition, then the Mode 06 VVT/EGR rows. Cam/crank correlation on a high-mileage chain engine goes to a shop |
-| 7 | **Cooling** (P0128, P0125, P0116) | Test A (warm-up curve) |
+| 7 | **Cooling** (P0128, P0125, P0116) | Test A (warm-up curve), then `/cooling` |
 | 8 | **O2 sensor performance** (P0130–P0167, excluding circuit codes) | Test C, but only after rows 4–5 are clean |
 | 9 | **Catalyst** (P0420/P0430) | Last. Only once there are no lean codes and no misfires: test C crossings plus Mode 06 0x21/0x22 |
 | 10 | **Evap** (P0440–P0457) | Hand off to `/evap-leak`. It's independent of the rest and can run alongside |
@@ -58,7 +59,8 @@ Tests (exact commands in reference §Tests): **B** = warm idle → 2,500 → idl
 - **M6 misfire: one cylinder** → swap its coil (and plug) to another cylinder, drive, re-scan. If the misfire moves, it's that part. If it stays, suspect the injector, then compression (gauge or shop). **Spread across cylinders** → lean path. **Only when cold** → test A.
 - **C: catalyst.** Downstream O2 crossing 0.45 V about as often as upstream, with Mode 06 over the limit, λ ≈ 1.00 and 0 misfires → the converter is failing on its own. Confirm over several drives after the root causes are fixed.
 - **A: coolant** should reach about 85–95 °C (185–203 °F) and hold there. If it stalls in the 70s °C or drops at cruise, the thermostat is stuck open. If it's still rising past 105 °C (221 °F), stop.
-- **Charging:** 13.5–14.5 V running is good. Below 13.2 V at idle with loads on → alternator, belt or cables. Above 15 V → regulator. Below 12.4 V after sitting overnight → battery or a parasitic drain.
+- **Cooling codes (P0128, P0125, P0116, P0117/P0118, P0217, P0480) or symptoms** (gauge high, overheating, gauge drops on the highway, no cabin heat, fan never or always on) → **`/cooling`** (sensor, thermostat, fan and load from one warm-up + drive + parked-idle log).
+- **Charging:** 13.5–14.5 V running is good. Below 13.0 V at idle with loads on (12.6 V or less: battery draining) → alternator, belt or cables. Above 15 V → regulator. Below 12.4 V after sitting overnight → battery or a parasitic drain. Charging codes, battery light, slow crank or a battery that keeps dying → **`/charging`**.
 After every test, post `Found / Next / After that`, then run the next test this result points to. Never run two tests "just to see".
 
 ## 5. Stop and escalate
@@ -84,8 +86,8 @@ Re-run **the same test** that found the fault and compare it with that baseline.
 | `/lean-vacuum` (lean running, vacuum leak, spray test) | **exists** | row 4: P0171/P0174, lean P2195/P2197, high or positive idle trims, lean misfire spread across cylinders |
 | `/misfire` | planned | row 5 |
 | `/catalyst` (catalyst and O2 performance) | planned | rows 8–9 |
-| `/cooling` (thermostat, overheating) | planned | rows 1 and 7 |
-| `/charging` (battery, alternator, drain) | planned | rows 1–2 |
+| `/cooling` (thermostat, fan, overheating, coolant sensor) | **exists** | rows 1 and 7: P0128/P0125/P0116/P0117/P0118/P0217, gauge high or dropping, no cabin heat |
+| `/charging` | **exists** | rows 1–2: P0560–P0563, P0620–P0626, P2503/P2504, battery light, slow crank, dead battery, volts under 13.2 or over 15 running |
 | `/sensor-circuit` (wiring and connectors) | planned | row 3 |
 Until a planned skill exists, stay in this one and use reference.md.
 **Template for a new diag skill** (follow `evap-leak`): frontmatter that names its codes and phrases; Rules; 1. what the codes mean; 2. ask first; 3. data from the existing tools; 4. pinpoint, cheapest first; 5. safety; 6. confirm the fix through the monitor; 7. write-up. Put the worked case in a `reference.md` beside it, and add the skill to this table.
