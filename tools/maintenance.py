@@ -11,8 +11,11 @@ for every interval; format in the file's _about and in examples/2012-ford-fusion
 The history is <dir>/repair-log.csv: each item's `match` regexes are searched in the work_done column,
 and the latest matching row is the last time it was done (highest odometer when both rows have one,
 else newest date). Name the job plainly in work_done ("Oil change", "Spark plugs", "Coolant flush").
-Each row is split into clauses (; , ". " " - " "but"); a clause that declines, recommends, says due/needs/
-not/no <job>, or only checks/inspects it doesn't count (except for inspection items like the belt check).
+Log ONE done job per row. A row that says declined, recommended, suggested, advised, quoted, estimate,
+deferred, postponed, skipped, need(s/ed), not / -n't or due (not "due to") counts for no item at all, even
+if it also names done work ("oil change; declined coolant flush" counts nothing). "no <job>" and looking-only
+wording next to the job ("inspected cabin filter", "air filter dirty") don't count either, except for
+inspection items like the belt check.
 --explain prints which row each item matched, and the rows that matched nothing, to spot a wrong match.
 
 The odometer always comes from the owner (--odometer). It isn't available over OBD, and this tool never
@@ -98,32 +101,40 @@ def load_log(path):
     return rows
 
 
-# Shared veto: a clause that only declines, recommends or looks at a job doesn't mean it was done.
-# Applied to every item, per clause, in either word order.
-VETO = [r"\bdeclin", r"\brecommend", r"\bsuggest", r"\badvis", r"\bquot(e|ed)\b", r"\bestimate",
-        r"\bdue\b(?!\s+to\b)", r"\bneeds?\b", r"\bnot\b", r"\bskipped\b", r"\bpostpone"]
-# Looking at it: vetoes everything except items whose job IS an inspection ("inspection": true).
-INSPECT_VETO = [r"\bcheck(ed|s|ing)?\b(?!\s+engine)", r"\binspect", r"\bOK\b", r"\blooked at\b"]
+# Row veto: a row that says a job was declined, recommended or not done counts for NO item, even if it
+# also names done work. That can only under-count (the safe direction): log each done job on its own row.
+ROW_VETO = re.compile(
+    r"\b(declin\w*|recommend\w*|suggest\w*|advis\w*|quot\w*|estimate\w*|defer\w*|postpon\w*|skipped"
+    r"|needs?|needed|not|\w+n't|due(?!\s+to\b))\b", re.I)
+# Looking only: "inspect(ed) <job>" or "<job> checked/inspected/OK/dirty/worn/looks..." within ~2 words.
+# Skipped for items whose job IS an inspection ("inspection": true). "multi-point inspection" elsewhere
+# in the row doesn't touch other jobs.
+LOOK_BEFORE = re.compile(r"\b(inspect\w*|check\w*|look\w*(\s+at)?)\s+(\S+\s+){0,1}$", re.I)
+LOOK_AFTER = re.compile(r"^\s*[:-]?\s*([^\s,;]+\s+){0,2}?(inspected|checked|ok|good|clean|dirty|worn|looks?|looked)\b",
+                        re.I)
 NO_BEFORE = re.compile(r"\b(no|without)\s+(\S+\s+){0,3}$", re.I)   # "no oil change", "no new spark plugs"
-CLAUSES = re.compile(r"[;,]|\.\s|\s+-\s+|\bbut\b", re.I)
 
 
-def clause_matches(item, clause):
-    if any(re.search(x, clause, re.I) for x in item.get("exclude", [])):
-        return False
-    vetoes = VETO + ([] if item.get("inspection") else INSPECT_VETO)
-    if any(re.search(x, clause, re.I) for x in vetoes):
-        return False
-    for x in item.get("match", []):
-        for m in re.finditer(x, clause, re.I):
-            if not NO_BEFORE.search(clause[:m.start()]):
-                return True
-    return False
+def row_veto(text):
+    """The not-done word that disqualifies the whole row, or None."""
+    m = ROW_VETO.search(text or "")
+    return m.group(0) if m else None
 
 
 def matches(item, text):
-    """True when some clause of a work_done text (split on ; , '. ' ' - ' 'but') says the job was done."""
-    return any(clause_matches(item, c) for c in CLAUSES.split(text or "") if c and c.strip())
+    """True when the work_done text says this item's job was done."""
+    text = text or ""
+    if row_veto(text) or any(re.search(x, text, re.I) for x in item.get("exclude", [])):
+        return False
+    for x in item.get("match", []):
+        for m in re.finditer(x, text, re.I):
+            before, after = text[:m.start()], text[m.end():]
+            if NO_BEFORE.search(before):
+                continue
+            if not item.get("inspection") and (LOOK_BEFORE.search(before) or LOOK_AFTER.search(after)):
+                continue
+            return True
+    return False
 
 
 def _later(a, b):
@@ -263,8 +274,10 @@ def due_list(vdir, odometer, today=None, severe=False, schedule=None, log=None):
         a["severe_note"] = sev.get("when", "") if sev else ""
         items.append(a)
     items.sort(key=lambda a: ORDER[a["status"]])
-    unmatched = [row_json(r) for r in rows if not any(matches(it, r["work_done"]) for it in sched["items"])]
-    return {"unmatched": unmatched, "vehicle": sched.get("vehicle"), "engine": sched.get("engine"), "odometer": odometer,
+    skipped = [dict(row_json(r), veto=row_veto(r["work_done"])) for r in rows if row_veto(r["work_done"])]
+    unmatched = [row_json(r) for r in rows if not row_veto(r["work_done"])
+                 and not any(matches(it, r["work_done"]) for it in sched["items"])]
+    return {"unmatched": unmatched, "skipped": skipped, "vehicle": sched.get("vehicle"), "engine": sched.get("engine"), "odometer": odometer,
             "odometer_source": "owner (--odometer)", "date": today.isoformat(),
             "schedule": "severe" if severe else "normal", "items": items}
 
@@ -306,6 +319,9 @@ def render(res, explain=False):
         lines += ["", "* = the row used as the last time it was done.",
                   "Repair-log rows that matched no item (fine for diagnostics and off-schedule repairs):"]
         lines += [f"  {_row(r)}" for r in res["unmatched"]] or ["  none"]
+        for r in res["skipped"]:
+            lines.append(f"  {_row(r)}\n    row skipped: says \"{r['veto']}\" (declined/recommended/not done)"
+                         " - log done work on its own row")
     lines += ["", "unknown = no record in repair-log.csv: add a row when you find a receipt or sticker.",
               "Intervals are whichever comes first. Sources: `maintenance show`."]
     if res["schedule"] == "normal" and any(a["severe_note"] for a in res["items"]):

@@ -135,9 +135,9 @@ PHRASINGS = [
     ("Transmission flush declined", set()),                                 # repro
     ("Recommended spark plugs", set()),                                     # repro
     ("Multi-point inspection, no oil change", {"tires"}),                   # repro (the inspection was done)
-    ("Multi-point inspection; oil change declined; recommend coolant flush and spark plugs", {"tires"}),  # repro
-    ("oil change; declined coolant flush", {"oil"}),                        # repro: clauses judged alone
-    ("Oil change done, customer declined cabin air filter", {"oil"}),
+    ("Multi-point inspection; oil change declined; recommend coolant flush and spark plugs", set()),  # repro: row veto
+    ("oil change; declined coolant flush", set()),  # row veto: log done work on its own row
+    ("Oil change done, customer declined cabin air filter", set()),
     ("Coolant flush due", set()),
     ("Needs spark plugs", set()),
     ("Spark plugs not replaced", set()),
@@ -155,6 +155,30 @@ PHRASINGS = [
     ("R&R serpentine belt", {"belt_replace", "belt_inspect"}),              # repro
     ("R&R drive belt", {"belt_replace", "belt_inspect"}),                   # repro
     ("R&R drive belt tensioner", set()),
+    # round 3: the not-done word vetoes the whole row, wherever it sits
+    ("Coolant flush - declined", set()),                                    # repro
+    ("Transmission fluid exchange - customer declined", set()),             # repro
+    ("Declined: spark plugs, coolant flush", set()),                        # repro
+    ("Customer declined spark plugs, coolant flush, cabin filter", set()),  # repro
+    ("Recommended services: spark plugs, coolant flush, air filter", set()),  # repro
+    ("Coolant flush - not performed", set()),                               # repro
+    ("Coolant flush requested by customer, not done", set()),               # repro
+    ("Coolant flush needed", set()),                                        # repro
+    ("Coolant flush deferred", set()),                                      # repro
+    ("Spark plugs - didn't replace", set()),
+    ("Oil change postponed", set()),
+    ("Advised air filter", set()),
+    ("Estimate: transmission fluid change", set()),
+    ("Oil change due to leak repair", {"oil"}),                           # 'due to' isn't 'due'
+    # round 3: looking-only words only count when they sit next to the job
+    ("Oil change and multi-point inspection", {"oil", "tires"}),          # repro
+    ("Oil change and inspection", {"oil"}),                               # repro
+    ("Oil and filter change and inspect brakes", {"oil"}),                # repro
+    ("Replaced spark plugs, checked tire pressure", {"spark_plugs"}),
+    ("Engine air filter dirty", set()),
+    ("Cabin filter looks good", set()),
+    ("Looked at spark plugs", set()),
+    ("Spark plugs worn", set()),
 ]
 
 
@@ -264,6 +288,15 @@ class Explain(unittest.TestCase):
         self.assertIn("matched: no repair-log row", out)
         unmatched = out.split("matched no item")[1]
         self.assertIn("Diagnostic only", unmatched)
+
+    def test_explain_shows_vetoed_rows(self):
+        log = _log_with(self, "2026-10-10,160400,Oil change; declined coolant flush")
+        code, out, _ = run("due", str(FUSION), "--odometer", "162205", "--date", "2026-12-02",
+                           "--log", log, "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn('row skipped: says "declined" (declined/recommended/not done) - log done work on its own row',
+                      out)
+        self.assertRegex(out, re.compile(r"^UNKNOWN\s+Engine oil and filter", re.M))
 
     def test_plain_output_has_no_rows(self):
         _, out, _ = run("due", str(FUSION), "--odometer", "162205", "--date", "2026-12-02", "--log", str(LOG))
