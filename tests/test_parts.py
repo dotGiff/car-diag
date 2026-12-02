@@ -230,7 +230,8 @@ class Category(unittest.TestCase):
     def test_both_banks_named(self):
         # issue #50: a part naming both banks covers both converters; bank_of has no single answer
         for t in ("bank 1 and bank 2 catalytic converters", "B1 and B2 converters", "both catalytic converters",
-                  "catalytic converters, both banks", "bank 1/2 converter pair"):
+                  "catalytic converters, both banks", "bank 1/2 converter pair", "bank 1 & 2 converters",
+                  "B1/B2 converters", "dual catalytic converters", "pair of catalytic converters"):
             self.assertEqual(parts.banks_of(t), {1, 2}, t)
             self.assertIsNone(parts.bank_of(t), t)
         self.assertEqual(parts.banks_of("front and rear catalytic converters", FUSION), {1, 2})
@@ -559,31 +560,50 @@ class Privacy(unittest.TestCase):
         lk["availability"][0]["note"] = "Fel-Pro MS 97194 on shelf"
         self.assertEqual(parts.validate(lk), [])
 
-    def test_location_in_any_string_refused(self):
-        # issue #49: ZIP / street address anywhere, not just availability[].seller
-        cases = [("availability", 0, "seller", "AutoZone Springfield, 123 Main St"),
-                 ("oem", 0, "note", "in stock at the Elm St store, 62704"),
-                 ("availability", 0, "note", "pick up at 4501 W. Oak Avenue"),
-                 ("aftermarket", 0, "note", "store on Route 66 has it"),
-                 ("availability", 0, "note", "Springfield, IL store")]
-        for lst, i, key, text in cases:
-            lk = load(GASKET)
-            lk[lst][i][key] = text
-            self.assertTrue(any("location" in e or "ZIP" in e for e in parts.validate(lk)), (lst, key, text))
-        for text in ("nearest store 62704", "call 62704-1234 store"):
-            lk = load(GASKET)
+    @staticmethod
+    def put(field, text):
+        lk = load(GASKET)
+        if field == "fitment":
             lk["fitment_notes"] = [text]
-            self.assertTrue(any("ZIP" in e for e in parts.validate(lk)), text)
-        lk = load(GASKET)
-        lk["dealer_only_note"] = "dealer at 62704 has it"
-        self.assertTrue(parts.validate(lk))
+        elif field == "dealer":
+            lk["dealer_only_note"] = text
+        else:
+            lst, key = {"seller": ("availability", "seller"), "avnote": ("availability", "note"),
+                        "oemnote": ("oem", "note")}[field]
+            lk[lst][0][key] = text
+        return parts.validate(lk)
 
-    def test_part_numbers_and_units_are_not_zips(self):
-        lk = load(GASKET)
-        lk["fitment_notes"] = ["Fel-Pro MS 97194 replaces the old set", "recheck after 100000 miles",
-                               "2 Dr sedan only; 3 way valve stays", "Fusion SE, 4 door"]
-        lk["availability"][0]["note"] = "Fel-Pro MS 97194 on shelf"
-        self.assertEqual(parts.validate(lk), [])
+    # issue #49 + review: the owner's location in any string, not just availability[].seller
+    LEAKS = [("seller", "AutoZone Springfield, 123 Main St"), ("seller", "AutoZone #4521"), ("seller", "AutoZone 80202"),
+             ("oemnote", "in stock at the Elm St store, 62704"), ("avnote", "pick up at 4501 W. Oak Avenue"),
+             ("avnote", "store on Route 66 has it"), ("avnote", "Springfield, IL store"),
+             ("fitment", "nearest store 62704"), ("fitment", "call 62704-1234 store"), ("dealer", "dealer near 62704 has it"),
+             ("avnote", "at 1200 W 5th St"), ("avnote", "the store on 5th Ave"), ("avnote", "AutoZone 1200 main st"),
+             ("avnote", "Springfield IL store"), ("avnote", "Advance Auto, Springfield MO"),
+             ("avnote", "on I-55 frontage road"), ("avnote", "AutoZone US-41 store"), ("avnote", "near Springfield"),
+             ("avnote", "AutoZone store #4521, 1200 Main St"), ("avnote", "O'Reilly in Springfield, IL 62704"),
+             ("avnote", "AutoZone at 1200 Main"), ("avnote", "Napa at 55 Broadway"), ("avnote", "St. Louis, MO store has 2"),
+             ("avnote", "stock at the Oak Park, IL location"), ("avnote", "Lake Oswego, OR store"),
+             ("avnote", "3 in stock at store 62704"), ("avnote", "Springfield store (62704)"), ("avnote", "ZIP 62704"),
+             ("avnote", "store on Main Street"), ("avnote", "store on Elm St.")]
+    # wrong-fit traps, part/SKU/casting numbers and units are what fitment_notes are for: never refused
+    FINE = ["Fel-Pro MS 96012 is for the 3.5L, not this engine", "Upper gasket MS 92101 also listed but wrong year",
+            "trap: Fel-Pro 35805 fits the 2.5L only", "Felpro 17345 lower set sold separately", "use Loctite 24200",
+            "SKU 12345", "casting number 12345", "coolant capacity 10500 ml", "RockAuto part 12345",
+            "Motorcraft, OR equivalent", "Felpro, OK for V6", "4 Wheel Dr only", "Fel-Pro MS 97194 replaces the old set",
+            "recheck after 100000 miles", "2 Dr sedan only; 3 way valve stays", "Fusion SE, 4 door",
+            "Dorman 615-187 superseded by 615-188", "torque to 10 Nm in 3 passes", "replace at 60,000 miles",
+            "check Ford Way intake routing", "1 Way Valve stays", "Fits Fusion, Milan, MKZ", "Ford TSB 12345",
+            "I-4 engines use a different gasket", "Bank 1 = Front, Bank 2 = Rear", "$12345 at dealer"]
+
+    def test_location_in_any_string_refused(self):
+        for field, text in self.LEAKS:
+            self.assertTrue(self.put(field, text), (field, text))
+
+    def test_part_numbers_and_units_are_not_location(self):
+        for text in self.FINE:
+            self.assertEqual(self.put("fitment", text), [], text)
+            self.assertEqual(self.put("avnote", text), [], text)
 
     def test_full_vin_refused(self):
         lk = load(GASKET)

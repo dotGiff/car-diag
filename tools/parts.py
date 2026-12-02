@@ -51,8 +51,8 @@ Lookup record (one entry in <vehicle>/parts.json "lookups", schema PARTS_SCHEMA)
   availability[] {seller, in_stock true|false|null, source_url, checked, [price_usd, price_label, note]}
                  seller = chain or site name only. Never a store address, city or ZIP: the owner's location
                  is used in the search at run time and never saved. validate() checks every string (notes and
-                 fitment_notes too) for a ZIP-like number (not one of the lookup's own part numbers), a street
-                 address, a highway/route number or "City, ST".
+                 fitment_notes too) with location_problems(): a ZIP code in location context, a street address
+                 or name, a highway/route, "City, ST", "near <Place>", a store number.
   fitment_notes[], not_cited[] (pages that wouldn't open: named, never quoted)
 Every OEM/aftermarket/availability entry needs an http(s) source_url and a checked date (YYYY-MM-DD). Every
 price gets price_label "approximate" (added on save; any other label is refused).
@@ -104,17 +104,65 @@ GATED = ("intake_leak", "catalyst")
 CATEGORIES = GATED + ("other",)
 LOCATION_KEYS = {"zip", "zipcode", "zip_code", "postal", "postal_code", "postcode", "city", "town", "address",
                  "street", "location", "lat", "latitude", "lon", "lng", "longitude", "coords", "store_address"}
-ZIP_RE = re.compile(r"(?<![$\w.-])\d{5}(?:-\d{4})?\b(?!\s*(?:mi|miles?|km|kms|rpm|ohms?)\b)", re.I)
-STREET_SUFFIX = (r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Hwy|Highway|Pkwy|Parkway"
-                 r"|Ct|Court|Pl|Place|Pike|Tpke|Turnpike|Cir|Circle|Ter|Terrace|Sq|Square|Plaza)")
 US_STATES = ("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY "
              "NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY").split()
-# A street address, a named street, a highway/route number, or "City, ST": the owner's location in words.
-ADDRESS_RX = re.compile(
-    rf"\b\d{{1,6}}\s+(?:[NSEW]\.?\s+)?(?:[A-Z][A-Za-z'-]*\.?\s+){{1,3}}{STREET_SUFFIX}\b"
-    rf"|\b[A-Z][a-z]+\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Ln|Lane|Hwy|Highway|Pkwy|Parkway)\b"
-    rf"|\b(?:Hwy|Highway|Route|Rte)\.?\s*\d+\b"
-    rf"|\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?,\s*(?:{'|'.join(US_STATES)})\b(?!-)")
+_ST = "|".join(US_STATES)
+_SUFFIX = (r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Hwy|Highway|Pkwy|Parkway"
+           r"|Ct|Court|Pl|Place|Pike|Tpke|Turnpike|Cir|Circle|Ter|Terrace|Sq|Square|Plaza)")
+_NAMED_SUFFIX = r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Ln|Lane|Hwy|Highway|Pkwy|Parkway)"
+_STORE = r"(?:stores?|locations?|branch|branches|shop|area|has|had|carries)"
+_CLAUSE_END = rf"(?=\s*(?:$|[.;,:)!?]|\d{{5}}\b|{_STORE}\b))"
+_UNIT = r"(?:ml|l|liters?|qt|mi|miles?|km|kms|rpm|ohms?|psi|kpa|nm|ft[- ]?lbs?|lb[- ]?(?:ft|in)|lbs?|mph|usd|v|w)"
+_CITY = r"(?<![\w-])(?!(?:Fel-?pro|Felpro|Pro)\b)[A-Z][a-z]+\.?(?:\s+[A-Z][a-z]+\.?){0,2}"
+# Brand/part tokens: a number right after one is a part, SKU or casting number, never a ZIP code.
+_PART_TOKEN = re.compile(r"(?:\b(?:ms|fel-?pro|felpro|loctite|part|parts|sku|casting|p/?n|no|number|tsb|asin|"
+                         r"dorman|motorcraft|mahle|victor|reinz|ajusa|beck|arnley|item|model|oem|upc|mpn)\.?|#)\s*$",
+                         re.I)
+# Words near a five-digit number that make it a ZIP code.
+_ZIP_CONTEXT = re.compile(rf"\b(?:zip|postal|near|nearest|nearby|store|located|location|address|branch|city|town)\b",
+                          re.I)
+LOCATION_PATTERNS = [
+    ("street address", re.compile(
+        rf"\b\d{{2,6}}\s+(?:[NSEW]\.?\s+)?(?:(?:[A-Za-z][A-Za-z'-]*|\d+(?:st|nd|rd|th))\.?\s+){{1,3}}{_SUFFIX}\b\.?",
+        re.I)),
+    ("street address", re.compile(r"\bat\s+\d{2,6}\s+(?!(?i:" + _UNIT + r")\b)[A-Z][a-z]+")),
+    ("street name", re.compile(rf"\b(?:[A-Z][a-z]+|\d+(?:st|nd|rd|th))\s+{_NAMED_SUFFIX}\b")),
+    ("highway or route", re.compile(r"\b(?:I|US|SR|SH)-\d{2,3}\b|\b(?:Hwy|Highway|Route|Rte|Interstate)\.?\s*-?\d{1,3}\b")),
+    ("city and state", re.compile(rf"{_CITY},\s*(?:{_ST})\b{_CLAUSE_END}")),
+    ("city and state", re.compile(rf"{_CITY}\s+(?:{_ST})\b{_CLAUSE_END}")),
+    ("near a place", re.compile(r"\bnear(?:by)?\s+(?:the\s+)?(?!Bank\b|Cylinder\b)[A-Z][a-z]+")),
+    ("store number", re.compile(r"\b(?:store|shop|branch|location)\s*(?:no\.?|number|#)?\s*\d+", re.I)),
+    ("store number", re.compile(r"\b(?:auto ?zone|o'?reilly|advance|napa|carquest|pep boys|walmart)\b[^,;]*?#\s*\d+",
+                                re.I)),
+]
+_ZIP = re.compile(r"(?<![$\w.#/-])(\d{5})(?:-\d{4})?\b")
+_BRAND_BEFORE_STATE = re.compile(r"\b(?:fel-?pro|felpro|gasket|part|kit|set)\s*$", re.I)
+
+
+def location_problems(text, numbers=(), strict_zip=False):
+    """What in this free text looks like the owner's location: [(kind, matched text)]. A five-digit number is a ZIP
+    code only in location context (after a state, a city and comma, or near words like zip/near/store/address),
+    never right after a brand/part token or before a unit; strict_zip (the seller field) refuses any five digits.
+    `numbers`: the lookup's own part numbers (alphanumerics only), whose digit runs are never ZIP codes."""
+    hits = []
+    for kind, rx in LOCATION_PATTERNS:
+        m = rx.search(text)
+        if m:
+            hits.append((kind, m.group(0).strip()))
+    for m in _ZIP.finditer(text):
+        z, before, after = m.group(1), text[:m.start()], text[m.end():]
+        if strict_zip:
+            hits.append(("ZIP code", m.group(0)))
+            continue
+        if any(z in n for n in numbers) or _PART_TOKEN.search(before) or re.match(rf"\s*{_UNIT}\b", after, re.I):
+            continue
+        state = re.search(rf"\b([A-Z][a-z]+\.?),?\s+(?:{_ST})\s*$", before)
+        near = " ".join(before.split()[-4:] + after.split()[:2])
+        if (state and not _BRAND_BEFORE_STATE.search(before[:state.end(1)])) or _ZIP_CONTEXT.search(near):
+            hits.append(("ZIP code", m.group(0)))
+    return hits
+
+
 URL_RX = re.compile(r"https?://\S+")
 FULL_VIN_RE = re.compile(r"\b(?=[A-HJ-NPR-Z0-9]*\d)(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}\b")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -176,7 +224,7 @@ def bank_layout(d):
     return {w: next(iter(b)) for w, b in words.items() if len(b) == 1}
 
 
-BOTH_BANKS_RX = re.compile(r"\bboth\b|\bbanks?\s*1\s*(?:/|&|and|\+|,)\s*(?:bank\s*)?2\b", re.I)
+BOTH_BANKS_RX = re.compile(r"\b(?:both|dual|pair)\b|\bbanks?\s*1\s*(?:/|&|and|\+|,)\s*(?:bank\s*)?2\b", re.I)
 
 
 def banks_of(part, d=None):
@@ -357,14 +405,9 @@ def validate(lookup):
             errs.append(f"{path}: full VIN; save only vin_last6")
         if path.endswith("source_url") or re.search(r"(^|\.)number$", path):
             continue
-        text = URL_RX.sub(" ", val)
-        if ADDRESS_RX.search(text):
-            errs.append(f"{path}: looks like a street address, highway or city: location is never saved "
-                        "(name the chain or site only)")
-        zips = [z for z in ZIP_RE.findall(text) if not any(z[:5] in n for n in numbers)]
-        if zips and not path.endswith(".seller"):
-            errs.append(f"{path}: {zips[0]} looks like a ZIP code: location is never saved (a part number "
-                        "belongs in an oem/aftermarket `number`)")
+        for kind, hit in location_problems(URL_RX.sub(" ", val), numbers, strict_zip=path.endswith(".seller")):
+            errs.append(f"{path}: {hit!r} looks like a {kind}: location is never saved (name the chain or site "
+                        "only; a part number belongs in an oem/aftermarket `number`)")
     for name in ENTRY_LISTS:
         entries = lookup.get(name) or []
         if not isinstance(entries, list):
@@ -387,8 +430,8 @@ def validate(lookup):
             if name == "availability":
                 if not (e.get("seller") or "").strip():
                     errs.append(f"{at}: seller missing")
-                if re.search(r"\b\d{5}(?:-\d{4})?\b", str(e.get("seller") or "")):   # any five digits here
-                    errs.append(f"{at}.seller: looks like a ZIP code; name the chain or site only")
+                if re.search(r"#\s*\d", str(e.get("seller") or "")):   # a store number names a store
+                    errs.append(f"{at}.seller: looks like a store number; name the chain or site only")
             if "price_usd" in e and e["price_usd"] is not None:
                 if not isinstance(e["price_usd"], (int, float)) or e["price_usd"] < 0:
                     errs.append(f"{at}.price_usd: must be a number")
