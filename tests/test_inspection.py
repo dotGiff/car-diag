@@ -836,6 +836,33 @@ class TestSetOverrulesPhoto(Base):
         with self.assertRaises(SystemExit):  # the photo counts again: a new override needs a new reason
             scorecard_cli(["set", str(self.d), "oil_condition", "pass"])
 
+    def test_partial_override_only_down_to_its_status(self):
+        # round 2: fail → warn with a reason doesn't license warn → pass without one
+        scorecard_cli(["set", str(self.d), "oil_condition", "warn", "--supersede", "only a concern: thin film"])
+        self.assertEqual(self.check("oil_condition")["status"], "warn")
+        with self.assertRaises(SystemExit):
+            scorecard_cli(["set", str(self.d), "oil_condition", "pass"])
+        self.assertEqual(self.check("oil_condition")["status"], "warn")
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mechanic: oil sample clean"])
+        ch = self.check("oil_condition")
+        self.assertEqual(ch["status"], "pass")
+        self.assertEqual([o["to"] for o in ch["overrides"]], ["warn", "pass"])
+        self.assertTrue(ch["detail"].startswith("Override: photo walkthrough fail (engine oil on the dipstick) → pass"))
+
+    def test_reason_survives_a_later_detail(self):
+        # round 2: a later `set --detail` can't drop the reason while the override stands
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mech ok"])
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--detail", "fresh oil"])
+        ch = self.check("oil_condition")
+        self.assertTrue(ch["detail"].startswith("Override: "))
+        self.assertIn("by hand: mech ok", ch["detail"])
+        self.assertIn("fresh oil", ch["detail"])
+        out = self.tmp / "r.html"
+        scorecard_cli(["render", str(self.d), "--out", str(out)])
+        html = out.read_text(encoding="utf-8")
+        self.assertIn("by hand: mech ok · fresh oil", html)  # the check's detail in the page data
+        self.assertIn("esc(ov.reason)", html)  # and the pill prints the reason itself
+
     def test_pill_only_while_in_effect(self):
         tpl = (inspection.scorecard.TEMPLATE).read_text(encoding="utf-8")
         self.assertIn("ov && !ov.undone && (!ov.to || ov.to === c.status)", tpl)

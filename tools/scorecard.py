@@ -689,15 +689,27 @@ def override_covers(ch, step):
                for ov in standing_overrides(ch))
 
 
-def photo_backed(sc, ch):
-    """Walkthrough steps for this check (tools/inspection.py) whose answer is a concern/fail backed by a photo and
-    not already overruled by a standing override. Decided from the steps, not from who last wrote the check."""
+def step_floor(ch, step):
+    """The lowest check rank `scorecard set` may go to without a new reason, for a photo-backed step: its own result
+    (concern = warn, fail = fail), or, when a standing override covers it, the most lenient such override's `to`."""
+    n = len(step.get("history") or [])
+    tos = [SET_RANK.get(ov.get("to"), 0) for ov in standing_overrides(ch)
+           if step.get("id") in ov.get("steps", []) and (ov.get("seen") or {}).get(step.get("id")) == n]
+    return min(tos) if tos else STEP_RANK[step["status"]]
+
+
+def photo_backed(sc, ch, status=None):
+    """Walkthrough steps for this check (tools/inspection.py) whose answer is a concern/fail backed by a photo, as
+    (step, floor). With `status`: only those that status would go below (they need a reason). Decided from the
+    steps, not from who last wrote the check."""
     import inspection  # noqa: E402  (imports this module; loaded lazily to avoid a cycle)
     out = []
     for st in (sc.get("inspection") or {}).get("steps") or []:
-        if st.get("check") == ch["id"] and st.get("status") in STEP_RANK and not override_covers(ch, st) and any(
+        if st.get("check") == ch["id"] and st.get("status") in STEP_RANK and any(
                 e.get("evidence") == "photo" and e.get("result") in STEP_RANK for e in inspection.window(st)):
-            out.append(st)
+            floor = step_floor(ch, st)
+            if status is None or SET_RANK.get(status, 0) < floor:
+                out.append((st, floor))
     return out
 
 
@@ -710,7 +722,7 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         sys.exit(f"unknown check '{check_id}'. Known: " + ", ".join(C))
     ch = C[check_id]
     supersede = " ".join(str(supersede or "").split()) or None
-    steps = [st for st in photo_backed(sc, ch) if SET_RANK.get(status, 0) < STEP_RANK[st["status"]]]
+    steps = [st for st, _ in photo_backed(sc, ch, status)]
     names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in steps)
     if steps and not supersede:
         worst = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
@@ -724,16 +736,18 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
               "to": status, "was": {k: ch.get(k) for k in ("status", "value", "set_by", "set_at")},
               "steps": [st["id"] for st in steps], "seen": {st["id"]: len(st.get("history") or []) for st in mine},
               "undone": None}
+        was = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
+        ov["line"] = f"Override: photo walkthrough {was} ({names}) → {status} by hand: {supersede}"
         ch.setdefault("overrides", []).append(ov)
     ch["status"] = status
     if value is not None:
         ch["value"] = value
     if detail is not None:
         ch["detail"] = detail
-    if ov:
-        was = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
-        line = f"Override: photo walkthrough {was} ({names}) → {status} by hand: {supersede}"
-        ch["detail"] = line + (f" · {ch['detail']}" if ch.get("detail") else "")
+    # while an override stands its reason always leads the detail, also after a later --detail
+    keep = ov or next(iter(reversed(standing_overrides(ch))), None)
+    if keep and keep.get("line") and (ov or detail is not None) and keep["line"] not in (ch.get("detail") or ""):
+        ch["detail"] = keep["line"] + (f" · {ch['detail']}" if ch.get("detail") else "")
     stamp(ch, "manual")
     return ch, ov
 
