@@ -45,7 +45,11 @@ Schema (SCHEMA = 1). Bump it on any change a reader must know about; add fields 
                   mid_name str, tid int | null (null = not in the old .md), tid_name str | null (null for
                   manufacturer TIDs, shown as "Unknown"), index int (position within its MID),
                   value/min/max float, units str, status "PASS" | "FAIL" | "NOT RUN" (all three zero),
-                  cylinder int (misfire MIDs A2..AD only)
+                  cylinder int (misfire MIDs A2..AD only),
+                  uas int, signed bool (optional; only on rows obd_tool read live): the J1979 Unit and Scaling
+                  ID of the test (byte 2 of its 9-byte record) and whether it is a signed ID (>= 0x80). Note
+                  unsigned 0x39 (percent, offset -327.68) can still read negative. Absent on rows converted
+                  from markdown: the .md never recorded them
   raw_dtc       {"03": [line], "07": [...], "0A": [...]}  ATH1 reply lines as received
 """
 import ast
@@ -256,7 +260,18 @@ def set_freeze(rec, dtc=None, name=None, value=None):
         rec["freeze_frame"]["pids"][name] = _qty(value)
 
 
-def add_mode06(rec, mid, mid_name, tid, tid_name, value, lo, hi, units=None):
+def mode06_uas(data):
+    """{tid: unit/scaling ID} from one raw Mode 06 reply's data bytes (0x46, then 9-byte records
+    MID TID UAS valHi valLo minHi minLo maxHi maxLo), the way python-OBD splits it (a later record of the
+    same TID wins, as in python-OBD's Monitor)."""
+    d = list(data or [])[1:]
+    out = {}
+    for n in range(0, len(d) - len(d) % 9, 9):
+        out[d[n + 1]] = d[n + 2]
+    return out
+
+
+def add_mode06(rec, mid, mid_name, tid, tid_name, value, lo, hi, units=None, uas=None):
     """Append one Mode 06 result and return the row (its status drives the markdown flag)."""
     def mag(x):
         return float(getattr(x, "magnitude", x))
@@ -271,6 +286,8 @@ def add_mode06(rec, mid, mid_name, tid, tid_name, value, lo, hi, units=None):
            "value": v, "min": mn, "max": mx, "units": units, "status": m6_status(v, mn, mx)}
     if mid is not None and 0xA2 <= mid <= 0xAD:
         row["cylinder"] = mid - 0xA1
+    if uas is not None:
+        row["uas"], row["signed"] = int(uas), int(uas) >= 0x80
     rec["mode06"].append(row)
     return row
 
