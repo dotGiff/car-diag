@@ -48,7 +48,7 @@ One runner, `diag`, for everything (`diag.py`; `./diag` on macOS/Linux/Git Bash,
 - `./diag run <tool> [args]`: tools that take paths (scorecard, previsit, inspection, evap_check, cold_check, cooling_check, clear_check, lean_check, misfire, cat_check, charging check, maintenance, parts, scan_data, nhtsa, drive_watch, drive_notes, trend, fix_check, brief, photo), run from the repo root.
 - `./diag list`; and file helpers `./diag <vehicle> latest|wait|tail "<glob>"` (see `./diag help`).
 
-It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_hunt` and `charging log` run.
+It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_hunt`, `obd_tool live` and `charging log` run.
 
 **Speech on/off:** `./diag voice off` silences every spoken cue and alert (they're still printed); `./diag voice on` turns it back on, `./diag voice test` checks the speaker. `CAR_DIAG_VOICE=0` or `1` overrides it for one shell.
 
@@ -65,7 +65,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `charging log / guide / check` | Charging test: fast battery-volts logger (works key off, catches the crank dip), spoken step guide that writes step marks, and battery / alternator / overcharging / wiring verdicts from the saved log |
 | `cooling_check` | Cooling verdict from a saved log: coolant sensor believable, thermostat, fan cycling at idle, temperature under load, overheating |
 | `trend` | Better or worse over time: Mode 06 results, warm-idle and cruise trims, cruise λ and charging volts by date, with limits; flags what moved toward its limit. `--json`, `--chart` (SVG/HTML). Earlier readings from other tools go in the vehicle's `history.csv` |
-| `misfire check / swap / verdict / say` | Misfire counts per cylinder and a verdict (`misfires_ruled_out` in `--json`), a coil/plug swap plan with spoken steps (never onto a misfiring cylinder), and the after-swap verdict |
+| `misfire check / swap / verdict / say` | Misfire counts per cylinder and a verdict (`misfires_ruled_out` in `--json`), a coil/plug swap plan with spoken steps (never picks a misfiring cylinder), and the after-swap verdict |
 | `cat_check <dir> [cruise.csv] [--test-b LOG]` | Catalyst verdict per bank (Mode 06 + trend, O2 switching ratio at cruise) and the misfire/lean gate before any converter (`--json` for skills) |
 | `fix_check start / cleared / status / recipe` | Did the repair hold? Per-code verdict from the scans since the repair (monitor ran, code back, Mode 06), permanent codes with the reason they remain, drive recipes per monitor |
 | `scan_data convert / show` | Turns older markdown scans into the JSON twin the analysis tools read (never overwrites one from `obd_tool`) |
