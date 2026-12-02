@@ -102,7 +102,7 @@
       "consumables": [],
       "helper": "only for tank-side checks: ramps or jack stands + a helper (or a shop lift)",
       "optional": ["the maker's capless funnel (capless filler)"],
-      "safety": "No smoking or sparks near the filler; engine off and cool under the tank; never shop air.",
+      "safety": "No sparks near the filler; under the car only on stands (never a jack alone), engine cool; never shop air.",
       "skills": ["evap-leak"],
       "planned": [],
       "source": "evap-leak SKILL §2–§5"
