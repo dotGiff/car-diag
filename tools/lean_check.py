@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""Lean / vacuum-leak verdicts from saved logs. Read-only: never talks to the adapter, never speaks.
+
+    ./diag run lean_check trims <dir> [log.csv] [--json]
+    ./diag run lean_check spray <dir> [log.csv] [--marks FILE ...] [--json]
+    ./diag <vehicle> lean_check mark "LABEL" [--at HH:MM:SS]
+
+<dir> is a vehicle directory (vehicles/<slug>, a name under vehicles/, examples/2012-ford-fusion, or
+omitted when run from inside it). Safe to run on a log that is still being written.
+
+trims   Test B (warm idle → ~2,500 RPM → idle, from `obd_log warm_idle_2500`). Default log: the newest
+        logs/*2500*.csv. Splits the log into idle before / 2,500 hold / idle after, takes medians per bank
+        (total trim = STFT + LTFT, wideband λ when logged) and classifies:
+          vacuum_leak    lean at idle (total > +15%), near normal at 2,500 (within ±10%)
+          fuel_or_maf    lean at 2,500 too, as lean or leaner than at idle (fuel delivery, MAF under-reading)
+          rich           total below −10% or λ below 0.97 at idle
+          normal         within ±10% at idle and at 2,500
+          inconclusive   no warm idle, or neither a 2,500 hold nor a steady cruise in the log
+        A log with no parked hold but 30+ rows of steady driving (≥ 60 km/h, a test C cruise or test drive)
+        uses the cruise as the load phase (verdict.load_phase = "cruise").
+        scope: both_banks / bank_1 / bank_2 (one bank ≥ 10 points leaner) / one_bank_engine.
+        `verdict.lean` is false only when neither bank is lean at idle or under load: that is what /catalyst
+        checks before blaming a converter.
+
+spray   Carb-cleaner spray test at warm idle. Default log: the newest logs/*leak_hunt*.csv or
+        logs/*spray*.csv. Works on leak_hunt logs and plain obd_log logs (e.g. `obd_log spray_hunt`).
+        A hit = the mixture goes rich (wideband λ drops ≥ 0.035, or with no wideband on that bank,
+        short-term trim drops ≥ 8 points) for 2+ rows in a row, starting from its normal level, while MAF
+        holds steady (no fan or idle-up cycle in the 3 s before). Bad λ readings (0, adapter dropouts) are
+        skipped. With marks (`HH:MM:SS label` per line, any order; default: logs/<log date>_*marks*.txt),
+        each spray gets HIT / no response / MASKED (an airflow jump covered it: spray again).
+
+mark    Appends `HH:MM:SS LABEL` to logs/YYYY-MM-DD_spray_marks.txt (now, or --at). Run it right after
+        each SPRAY cue so `spray` can line the sprays up with the data.
+
+--json prints a machine-readable result: {"kind": "lean_check.trims"|"lean_check.spray", "version": 1,
+"verdict": {...}, ...}. Thresholds follow CLAUDE.md "Analysis rules" and the /lean-vacuum skill. Stdlib only.
+"""
+import argparse
+import datetime as dt
+import json
+import re
+import statistics
+import sys
+from collections import deque
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cold_check import load_rows, med  # noqa: E402  (stdlib-only modules, same folder)
+from scorecard import resolve_dir  # noqa: E402
+
+# trims (test B)
+LEAN = 15.0           # % total trim: significant lean correction
+NORMAL = 10.0         # ±% total trim: normal
+RICH = -10.0
+BANK_GAP = 10.0       # % points between banks at idle = bank-specific
+LOAD_DROP = 10.0      # idle total − 2,500 total ≥ this = "much better at 2,500"
+STFT_PINNED = 45.0
+LAMBDA_LEAN, LAMBDA_RICH = 1.05, 0.97
+WARM_C = 80           # °C coolant: warm enough for test B (85 is the target)
+IDLE_RPM = (450, 1100)
+HOLD_RPM = (1900, 3300)
+CRUISE_KPH = 60       # km/h (37 mph): steady driving counts as the load phase when there's no parked hold
+EDGE_S = 5.0          # s trimmed from each phase edge (throttle transitions)
+
+# spray
+LDROP = 0.035         # λ drop below baseline (leak_hunt's threshold)
+SDROP = 8.0           # STFT points below baseline
+MAF_JUMP = 0.20       # MAF more than 20% off its recent median = fan / idle-up cycle or throttle
+SETTLE_S = 3.0        # s after an airflow jump before rows count again
+BASE_S = 15.0         # s of clean rows behind each row form the baseline
+ONSET_S = 4.0         # a drop must start from near-normal within this many seconds
+MERGE_S = 4.0         # hit rows closer than this are one event
+RECOVER_S = 25.0      # s after a hit row kept out of the baseline (the trim overshoots lean while it recovers)
+MAX_HIT_S = 12.0      # a "drop" longer than this is the level moving, not a spray
+MIN_BASE = 16        # rows needed to form a baseline
+MASK_OK = 0.8         # a mark's window needs this share of usable rows, else MASKED
+MARK_S = 30.0         # an event within this many seconds of a mark belongs to it
+MARK_AFTER_S = 15.0   # a mark's own window for "no response" vs "masked"
+MAX_RPM = 1200        # spray tests are at idle
+
+TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2}):(\d{2})\b")
+
+
+# ------------------------------------------------------------------------------------- shared
+def secs(wall):
+    m = TIME_RE.search(wall or "")
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else None
+
+
+
+def pct(v):
+    return "n/a" if v is None else f"{v:+.0f}%"
+
+
+def lam_ok(x):
+    return x is not None and 0.5 < x < 1.9
+
+
+# obd_log names first, then leak_hunt names
+ALIASES = {"stft1": ("stft1_pct", "stft1"), "stft2": ("stft2_pct", "stft2"),
+           "ltft1": ("ltft1_pct", "ltft1"), "ltft2": ("ltft2_pct", "ltft2"),
+           "lam1": ("b1s1_lambda", "lam1"), "lam2": ("b2s1_lambda", "lam2"),
+           "maf": ("maf_gps",), "rpm": ("rpm",), "coolant": ("coolant_C",), "map": ("map_kPa",),
+           "baro": ("baro_kPa",), "speed": ("speed_kph",), "t": ("t_s",)}
+
+
+def normalize(cols, rows):
+    """Map either log format onto short names; wideband dropouts (λ ≤ 0.5) blank that bank's λ and STFT."""
+    pick = {k: next((c for c in names if c in cols), None) for k, names in ALIASES.items()}
+    out = []
+    for r in rows:
+        x = {k: (r.get(c) if c else None) for k, c in pick.items()}
+        x["wall"] = r.get("wall")
+        x["s"] = secs(x["wall"])
+        x["event"] = r.get("event")
+        for b in "12":
+            lam = x[f"lam{b}"]
+            if lam is not None and not lam_ok(lam):
+                x[f"lam{b}"] = None
+                if lam <= 0.5:                       # adapter dropout: the trims on that row are junk too
+                    x[f"stft{b}"] = None
+        out.append(x)
+    return [x for x in out if x["t"] is not None], pick
+
+
+def load(path):
+    cols, rows = load_rows(path)
+    rows, pick = normalize(cols, rows)
+    return cols, rows, pick
+
+
+def log_date(path):
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", Path(path).name)
+    return m.group(1) if m else None
+
+
+def newest(d, words):
+    hits = [p for p in (d / "logs").glob("*.csv")
+            if any(w in p.name.lower() for w in words) and not p.name.endswith("_annotated.csv")]
+    return max(hits, key=lambda p: (p.stat().st_mtime, p.name)) if hits else None
+
+
+def pick_log(paths, words, hint):
+    """[dir] [file] in either order; dir defaults to the current directory."""
+    d = f = None
+    for p in paths:
+        q = Path(p).expanduser()
+        if q.is_file() or q.suffix == ".csv":
+            f = q
+        else:
+            d = resolve_dir(p)
+    d = d or (f.resolve().parent.parent if f is not None and f.exists() else Path.cwd())
+    if f is not None and not f.exists() and (d / f).exists():
+        f = d / f
+    if f is None:
+        if not (d / "logs").is_dir():
+            sys.exit(f"{d}: not a vehicle dir (no logs/). Pass vehicles/<slug>, <slug> or a log.csv.")
+        f = newest(d, words)
+        if f is None:
+            sys.exit(f"no logs/*{'* or *'.join(words)}*.csv in {d}: {hint}")
+    if not f.exists():
+        sys.exit(f"no such log: {f}")
+    return f
+
+
+# ------------------------------------------------------------------------------------- trims (test B)
+def bank(rows, b):
+    s = [r[f"stft{b}"] for r in rows]
+    lt = [r[f"ltft{b}"] for r in rows]
+    tot = [a + c for a, c in zip(s, lt) if a is not None and c is not None]
+    lam = [r[f"lam{b}"] for r in rows if lam_ok(r[f"lam{b}"])]
+    has = any(v is not None for v in s)
+    return {"total_pct": med(tot) if tot else (med(s) if has else None), "stft_pct": med(s), "ltft_pct": med(lt),
+            "stft_max": max((v for v in s if v is not None), default=None), "lambda": med(lam)} if has else None
+
+
+def phase_stats(rows):
+    out = {"rows": len(rows)}
+    if rows:
+        out["secs"] = round(rows[-1]["t"] - rows[0]["t"], 1)
+        out["from_s"], out["to_s"] = rows[0]["t"], rows[-1]["t"]
+        out["rpm"] = med(r["rpm"] for r in rows)
+        out["maf_gps"] = med(r["maf"] for r in rows)
+        out["map_kPa"] = med(r["map"] for r in rows)
+        out["coolant_C"] = med(r["coolant"] for r in rows)
+        for b in "12":
+            out[f"B{b}"] = bank(rows, b)
+    return out
+
+
+def trim_edges(rows):
+    if not rows:
+        return rows
+    lo, hi = rows[0]["t"] + EDGE_S, rows[-1]["t"] - EDGE_S
+    inner = [r for r in rows if lo <= r["t"] <= hi]
+    return inner if len(inner) >= 5 else rows
+
+
+def analyse_trims(path):
+    cols, rows, pick = load(path)
+    r = {"kind": "lean_check.trims", "version": 1, "log": str(path), "rows": len(rows), "lines": [], "notes": []}
+    L = r["lines"]
+    v = r["verdict"] = {"pattern": "inconclusive", "scope": None, "lean": None, "lean_at_idle": None,
+                        "lean_at_load": None, "load_phase": None, "confidence": "low", "summary": ""}
+    stationary = [x for x in rows if (x["speed"] or 0) < 2]
+    idle = [x for x in stationary if x["rpm"] is not None and IDLE_RPM[0] <= x["rpm"] < IDLE_RPM[1]]
+    hold = [x for x in stationary if x["rpm"] is not None and HOLD_RPM[0] <= x["rpm"] < HOLD_RPM[1]]
+    load_key = "hold_2500"
+    if len(hold) < 10:
+        # no parked 2,500 hold: a steady cruise (test C) is the next best "more airflow" phase
+        cruise = [x for x in rows if (x["speed"] or 0) >= CRUISE_KPH and (x["rpm"] or 0) >= 1200]
+        if len(cruise) >= 30:
+            hold, load_key = cruise, "cruise"
+    if hold:
+        h0, h1 = hold[0]["t"], hold[-1]["t"]
+        before = trim_edges([x for x in idle if x["t"] < h0])
+        after = trim_edges([x for x in idle if x["t"] > h1])
+        hold = trim_edges(hold) if load_key == "hold_2500" else hold
+    else:
+        before, after = trim_edges(idle), []
+    idle_all = before + after
+    ph = r["phases"] = {"idle_before": phase_stats(before), load_key: phase_stats(hold),
+                        "idle_after": phase_stats(after), "idle": phase_stats(idle_all)}
+    v["load_phase"] = load_key
+    load_name = "2,500" if load_key == "hold_2500" else "cruise"
+    banks = [b for b in "12" if pick[f"stft{b}"] and any(x[f"stft{b}"] is not None for x in rows)]
+    r["banks"] = len(banks)
+    if not banks:
+        v["summary"] = "No short-term trim in this log: can't judge fuel trims."
+        L.append(v["summary"])
+        return r
+    cool = ph["idle"].get("coolant_C")
+    if cool is not None and cool < WARM_C:
+        r["notes"].append(f"Coolant only {cool:.0f} °C at idle (test B wants ≥ 85 °C): cold enrichment may hide "
+                          "a lean condition. Warm it up and run it again.")
+    if len(idle_all) < 20:
+        v["summary"] = f"Not enough warm idle in this log ({len(idle_all)} rows at {IDLE_RPM[0]}–{IDLE_RPM[1]} RPM)."
+        L.append(v["summary"])
+        return r
+    ib = {b: ph["idle"][f"B{b}"]["total_pct"] for b in banks}
+    il = {b: ph["idle"][f"B{b}"]["lambda"] for b in banks}
+    lp = ph[load_key]
+    hb = {b: (lp[f"B{b}"] or {}).get("total_pct") if lp["rows"] else None for b in banks}
+
+    def lean_idle(b):
+        st = ph["idle"][f"B{b}"]
+        pinned_lean = (st["stft_max"] or 0) >= STFT_PINNED and (st["lambda"] or 0) > LAMBDA_LEAN
+        return ib[b] is not None and (ib[b] > LEAN or pinned_lean)
+
+    li = [b for b in banks if lean_idle(b)]
+    lh = [b for b in banks if hb[b] is not None and hb[b] > NORMAL]
+    rich = [b for b in banks if (ib[b] is not None and ib[b] < RICH) or (il[b] is not None and il[b] < LAMBDA_RICH)]
+    v["lean_at_idle"] = bool(li)
+    v["lean_at_load"] = bool(lh) if lp["rows"] >= 10 else None
+    v["lean"] = bool(li or lh)
+    v["idle_total_pct"] = {f"B{b}": ib[b] for b in banks}
+    v["load_total_pct"] = {f"B{b}": hb[b] for b in banks}
+    v["idle_lambda"] = {f"B{b}": il[b] for b in banks}
+
+    # scope
+    if len(banks) == 1:
+        v["scope"] = "one_bank_engine"
+    elif ib["1"] is not None and ib["2"] is not None and abs(ib["1"] - ib["2"]) >= BANK_GAP:
+        v["scope"] = "bank_1" if ib["1"] > ib["2"] else "bank_2"
+    else:
+        v["scope"] = "both_banks"
+    lam_gap = (len(banks) == 2 and il["1"] is not None and il["2"] is not None and abs(il["1"] - il["2"]) >= 0.05)
+    if lam_gap and v["scope"] == "both_banks":
+        v["scope"] = "bank_1" if il["1"] > il["2"] else "bank_2"
+        r["notes"].append(f"Trims are close but λ isn't (B1 {il['1']:.2f}, B2 {il['2']:.2f}): bank "
+                          f"{v['scope'][-1]} is running leaner than its trims show.")
+
+    def fmt(d):
+        return ", ".join(f"B{b} {pct(d[b])}" for b in banks)
+
+    lam_txt = ", ".join(f"B{b} {il[b]:.2f}" for b in banks if il[b] is not None)
+    L.append(f"Warm idle: {fmt(ib)} total trim (extra fuel the computer adds)"
+             + (f", λ {lam_txt}" if lam_txt else "") + f", MAF {ph['idle']['maf_gps']} g/s.")
+    if lp["rows"] >= 10:
+        hl = ", ".join(f"B{b} {lp[f'B{b}']['lambda']:.2f}" for b in banks if lp[f"B{b}"]["lambda"] is not None)
+        where = f"At {lp['rpm']:.0f} RPM" if load_key == "hold_2500" else f"At cruise ({lp['rpm']:.0f} RPM)"
+        L.append(f"{where}: {fmt(hb)}" + (f", λ {hl}" if hl else "") + ".")
+    else:
+        v["summary"] = ("No 2,500 RPM hold (10+ rows at 1,900–3,300 RPM, parked) and no steady cruise in this log, "
+                        "so idle-only lean can't be told from lean everywhere. Run test B: 2 min idle, 60 s at "
+                        "2,500, 2 min idle.")
+        if li:
+            v["summary"] = f"Lean at idle ({fmt(ib)}). " + v["summary"]
+        L.insert(0, v["summary"])
+        return r
+
+    better = [b for b in li if hb[b] is not None and ib[b] - hb[b] >= LOAD_DROP and hb[b] <= NORMAL]
+    if li and len(better) == len(li):
+        v["pattern"] = "vacuum_leak"
+        v["confidence"] = "high" if all(ib[b] > LEAN + 5 for b in li) else "medium"
+        v["summary"] = (f"VACUUM LEAK pattern: lean at idle, near normal at {load_name}. Unmetered air matters most "
+                        "at low airflow.")
+    elif lh:
+        v["pattern"] = "fuel_or_maf"
+        worse = [b for b in lh if ib[b] is not None and hb[b] >= ib[b] - 5]
+        v["confidence"] = "high" if worse else "medium"
+        v["summary"] = (f"FUEL DELIVERY or MAF pattern: still lean at {load_name}"
+                        + (" (as lean or leaner than idle)" if worse else "") +
+                        ". Think weak pump/filter/regulator or a MAF reading low; a big leak can add to it.")
+        if li and not worse:
+            r["notes"].append(f"Lean at idle AND at {load_name}, but much better at {load_name}: possibly a leak plus a "
+                              "fuel or MAF problem. Fix or rule out the leak first, then re-test.")
+    elif li:
+        v["pattern"] = "vacuum_leak"
+        v["confidence"] = "low"
+        v["summary"] = (f"Lean at idle and only somewhat better at {load_name}: most likely a vacuum leak. "
+                        "Confirm with a spray test.")
+    elif rich:
+        v["pattern"] = "rich"
+        v["scope"] = "both_banks" if len(rich) == 2 else ("one_bank_engine" if len(banks) == 1 else f"bank_{rich[0]}")
+        v["confidence"] = "medium"
+        v["summary"] = ("RICH at idle: think purge stuck open (→ /evap-leak), a leaking injector, the coolant "
+                        "sensor reading cold, or the MAF over-reading.")
+    else:
+        v["pattern"] = "normal"
+        v["scope"] = None
+        v["confidence"] = "high" if all(abs(ib[b] or 0) <= NORMAL for b in banks) else "medium"
+        v["summary"] = f"Trims normal at idle and at {load_name}: no lean running in this test."
+    if v["pattern"] in ("vacuum_leak", "fuel_or_maf"):
+        if v["scope"] == "both_banks" and len(banks) == 2:
+            v["summary"] += " Both banks alike: a shared cause (plenum/intake gasket, PCV, brake booster, MAP seal)."
+        elif v["scope"] in ("bank_1", "bank_2"):
+            bn = v["scope"][-1]
+            v["summary"] += (f" Bank {bn} is leaner: a bank-{bn} cause (runner or port leak, injector, exhaust leak "
+                             "ahead of its upstream O2 sensor).")
+    for b in banks:
+        st = ph["idle"][f"B{b}"]
+        if (st["stft_max"] or 0) >= STFT_PINNED:
+            lam = st["lambda"]
+            r["notes"].append(f"B{b} short-term trim reaches {st['stft_max']:+.0f}% at idle, near its ceiling"
+                              + (f"; λ {lam:.2f}: really lean, the correction has run out." if lam and lam > LAMBDA_LEAN
+                                 else f"; λ {lam:.2f} says it still holds the mixture." if lam
+                                 else " (no wideband λ to check)."))
+    m, baro = ph["idle"].get("map_kPa"), med(x["baro"] for x in rows)
+    if m is not None:
+        r["notes"].append(f"Idle MAP {m:.0f} kPa" + (f" vs baro {baro:.0f} kPa" if baro else "")
+                          + ((": good vacuum, so it's a small-to-medium leak, not a big one."
+                              if v["pattern"] == "vacuum_leak" else ": good vacuum.") if m <= 40 else
+                             ": weak vacuum at idle; a big leak, a stuck-open EGR/PCV, or a mechanical problem."))
+    if ph["idle_before"]["rows"] and ph["idle_after"]["rows"]:
+        for b in banks:
+            a, c = ph["idle_before"][f"B{b}"]["total_pct"], ph["idle_after"][f"B{b}"]["total_pct"]
+            if a is not None and c is not None and abs(a - c) >= 8:
+                r["notes"].append(f"B{b} idle total changed from {pct(a)} before the hold to {pct(c)} after "
+                                  "(the computer re-learned during the test); the verdict uses both.")
+    L.insert(0, v["summary"])
+    return r
+
+
+# ------------------------------------------------------------------------------------- spray
+def parse_marks(files):
+    marks = []
+    for f in files:
+        for line in Path(f).read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            m = TIME_RE.search(line)
+            if not m or line.upper().startswith("NOTE"):
+                continue
+            label = (line[:m.start()] + " " + line[m.end():]).strip(" -:\t") or "spray"
+            marks.append({"wall": m.group(0) if len(m.group(1)) == 2 else "0" + m.group(0),
+                          "s": secs(m.group(0)), "label": label, "file": Path(f).name})
+    return sorted(marks, key=lambda x: x["s"])
+
+
+def default_marks(log):
+    d, day = Path(log).parent, log_date(log)
+    return sorted(p for p in d.glob(f"{day}_*marks*.txt")) if day else []
+
+
+def detect(rows, banks, wide):
+    """Walk the rows in time order. Returns (per-row flags, hit events)."""
+    maf_hist = deque()
+    base = {f"{k}{b}": deque() for b in banks for k in ("lam", "stft")}
+    recent = {k: deque() for k in base}          # clean rows in the last ONSET_S s: (t, drop)
+    dist_until = last_dist = recover_until = -1e9
+    run = {b: [] for b in banks}                 # rows of the current drop, per bank
+    for x in rows:
+        t = x["t"]
+        x["clean"] = False
+        x["hit"] = []
+        if x["rpm"] is None or x["rpm"] > MAX_RPM or x["maf"] is None:
+            dist_until, last_dist = t + SETTLE_S, t
+            continue
+        while maf_hist and maf_hist[0][0] < t - 20:
+            maf_hist.popleft()
+        ref = statistics.median(v for _, v in maf_hist) if len(maf_hist) >= 10 else None
+        maf_hist.append((t, x["maf"]))
+        if ref is not None and abs(x["maf"] - ref) > MAF_JUMP * ref:
+            dist_until, last_dist = t + SETTLE_S, t
+        x["maf_ref"] = ref
+        if t < dist_until or ref is None:
+            run = {b: [] for b in banks}
+            continue
+        x["clean"] = True
+        x["base"] = {}
+        for b in banks:
+            key = f"lam{b}" if wide[b] else f"stft{b}"
+            thr = LDROP if wide[b] else SDROP
+            for k in (f"lam{b}", f"stft{b}"):
+                q = base[k]
+                while q and q[0][0] < t - 4 * BASE_S:
+                    q.popleft()
+                near = [v for tt, v in q if tt >= t - BASE_S]
+                use = near if len(near) >= MIN_BASE else [v for _, v in q]
+                x["base"][k] = statistics.median(use) if len(use) >= MIN_BASE else None
+            bv, val = x["base"][key], x[key]
+            drop = (bv - val) if bv is not None and val is not None else None
+            rq = recent[key]
+            while rq and rq[0][0] < t - ONSET_S:
+                rq.popleft()
+            is_hit = drop is not None and drop >= thr
+            if is_hit and not run[b] and t - last_dist < SETTLE_S + ONSET_S:
+                # just after an airflow jump, a drop must start from near-normal: a trim still recovering
+                # from a fan cycle sits below its baseline without any spray
+                is_hit = any(d < thr / 2 for _, d in rq)
+            if drop is not None:
+                rq.append((t, drop))
+            if is_hit and run[b] and t - run[b][0]["t"] > MAX_HIT_S:
+                # too long for a spray: the level itself moved (λ wanders on some cars). Drop this "hit",
+                # restart the baseline from here.
+                for y in run[b]:
+                    if b in y["hit"]:
+                        y["hit"].remove(b)
+                for k in (f"lam{b}", f"stft{b}"):
+                    base[k].clear()
+                run[b], is_hit, recover_until = [], False, t
+            if is_hit:
+                run[b].append(x)
+                if len(run[b]) >= 2:
+                    x["hit"].append(b)
+                recover_until = t + RECOVER_S
+            else:
+                run[b] = []
+            if not is_hit and t >= recover_until:
+                for k in (f"lam{b}", f"stft{b}"):
+                    if x[k] is not None:
+                        base[k].append((t, x[k]))
+    hit_rows = [x for x in rows if x["hit"]]
+    # group hit rows into events
+    events, cur = [], None
+    for x in hit_rows:
+        if cur and x["t"] - cur["rows"][-1]["t"] <= MERGE_S:
+            cur["rows"].append(x)
+        else:
+            cur = {"rows": [x]}
+            events.append(cur)
+    out = [summarize(e["rows"], rows, banks, wide) for e in events]
+    # a small λ dip that the short-term trim didn't answer is sensor noise, not cleaner being drawn in
+    return [e for e in out if e["grade"] != "small" or e["corroborated"]]
+
+
+def summarize(hits, rows, banks, wide):
+    t0, t1 = hits[0]["t"], hits[-1]["t"]
+    win = [x for x in rows if t0 - 1.5 <= x["t"] <= t1 + 2 and x.get("clean")]
+    first = hits[0]
+    ev = {"t_s": round(t0, 1), "wall": first["wall"], "s": first["s"], "secs": round(t1 - t0 + 0.4, 1),
+          "banks": sorted({b for x in hits for b in x["hit"]}), "maf_ref_gps": round(first["maf_ref"], 2),
+          "maf_range_gps": [min(x["maf"] for x in win), max(x["maf"] for x in win)],
+          "rpm_base": med(x["rpm"] for x in rows if t0 - 10 <= x["t"] < t0 and x.get("clean")),
+          "rpm_max": max(x["rpm"] for x in win)}
+    strength = 0.0
+    for b in banks:
+        d = {}
+        for k, thr in ((f"lam{b}", LDROP), (f"stft{b}", SDROP)):
+            bv = first["base"].get(k)
+            vals = [x[k] for x in win if x[k] is not None]
+            if bv is None or not vals:
+                continue
+            lo = min(vals)
+            d[k[:-1]] = {"base": round(bv, 3), "min": lo, "drop": round(bv - lo, 3)}
+            if b in ev["banks"] and k.startswith("lam" if wide[b] else "stft"):
+                strength = max(strength, (bv - lo) / thr)
+        ev[f"B{b}"] = d
+    b0 = ev["banks"][0]
+    k0 = f"lam{b0}" if wide[b0] else f"stft{b0}"
+    deep = min((x for x in win if x[k0] is not None), key=lambda x: x[k0], default=first)
+    ev["peak_wall"] = deep["wall"]
+    ev["strength"] = round(strength, 1)
+    # the controller answers a real rich dip by pulling short-term trim down on a bank that dipped
+    ev["corroborated"] = any(not wide[b] or ev[f"B{b}"].get("stft", {}).get("drop", 0) >= SDROP / 2
+                             for b in ev["banks"])
+    ev["grade"] = "strong" if strength >= 2.5 else "clear" if strength >= 1.5 else "small"
+    return ev
+
+
+def ev_text(ev, banks, wide):
+    parts = []
+    for b in ev["banks"]:
+        d = ev.get(f"B{b}", {})
+        if "lam" in d:
+            parts.append(f"λ{b} {d['lam']['base']:.2f} → {d['lam']['min']:.2f}")
+        if "stft" in d:
+            parts.append(f"STFT{b} {d['stft']['base']:+.0f} → {d['stft']['min']:+.0f}%")
+    other = [b for b in banks if b not in ev["banks"]]
+    for b in other:
+        d = ev.get(f"B{b}", {})
+        k = "lam" if wide[b] else "stft"
+        if k in d and d[k]["drop"] > 0:
+            parts.append(f"(B{b} {'λ' if k == 'lam' else 'STFT'} −{d[k]['drop']:.2f})" if k == "lam"
+                         else f"(B{b} STFT −{d[k]['drop']:.0f})")
+    rpm = ""
+    if ev["rpm_base"] is not None:
+        rpm = f", RPM {ev['rpm_max'] - ev['rpm_base']:+.0f}"
+    deep = f" (deepest {ev['peak_wall']})" if ev.get("peak_wall") and secs(ev["peak_wall"]) - (ev["s"] or 0) >= 3 else ""
+    return (f"{ev['wall'] or ev['t_s']}{deep}: {ev['grade'].upper()} hit, bank {' and '.join(ev['banks'])}: "
+            f"{', '.join(parts)}; MAF steady {ev['maf_range_gps'][0]:.2f}–{ev['maf_range_gps'][1]:.2f} g/s{rpm}.")
+
+
+def analyse_spray(path, mark_files=None):
+    cols, rows, pick = load(path)
+    banks = [b for b in "12" if pick[f"stft{b}"] and sum(x[f"stft{b}"] is not None for x in rows) >= 10]
+    wide = {b: bool(pick[f"lam{b}"]) and sum(lam_ok(x[f"lam{b}"]) for x in rows) >= len(rows) * 0.5 for b in banks}
+    r = {"kind": "lean_check.spray", "version": 1, "log": str(path), "rows": len(rows), "lines": [], "notes": [],
+         "banks": banks, "mode": "wideband" if banks and all(wide.values()) else
+         "stft" if banks and not any(wide.values()) else "mixed"}
+    v = r["verdict"] = {"hits": 0, "strongest": None, "summary": ""}
+    L = r["lines"]
+    if not banks or len(rows) < 30:
+        v["summary"] = "No short-term trim (or under 30 rows) in this log: nothing to judge."
+        L.append(v["summary"])
+        return r
+    if rows[-1]["t"] - rows[0]["t"] > 0:
+        r["rate_hz"] = round(len(rows) / (rows[-1]["t"] - rows[0]["t"]), 1)
+    events = detect(rows, banks, wide)
+    clean = sum(1 for x in rows if x.get("clean"))
+    r["clean_pct"] = round(100 * clean / len(rows))
+    r["events"] = events
+    v["hits"] = len(events)
+    if events:
+        best = max(events, key=lambda e: e["strength"])
+        v["strongest"] = {"wall": best["wall"], "t_s": best["t_s"], "banks": best["banks"], "grade": best["grade"]}
+    how = ("wideband λ" if r["mode"] == "wideband" else "short-term trim (no wideband λ)" if r["mode"] == "stft"
+           else "λ where the bank has it, short-term trim elsewhere")
+    w0, w1 = rows[0]["wall"], rows[-1]["wall"]
+    L.append(f"Spray test {w0}–{w1} ({(rows[-1]['t'] - rows[0]['t']) / 60:.1f} min), judged on {how}, "
+             f"{len(banks)} bank{'s' if len(banks) > 1 else ''}; {r['clean_pct']}% of rows usable "
+             "(the rest are fan/idle-up cycles, throttle or settling).")
+    if r.get("rate_hz") is not None and r["rate_hz"] < 1.5:
+        r["notes"].append(f"Only {r['rate_hz']} rows/s: a short spray response can fall between rows. "
+                          "Hold each spray 2–3 s and wait 10 s between spots.")
+    if r["mode"] != "wideband":
+        r["notes"].append("Without wideband λ a pinned short-term trim (near +50%) can't move: a hit may only show "
+                          "on the other bank, or not at all. Lower STFT drops (5–8 points) right after a spray "
+                          "are worth a repeat spray.")
+
+    # marks
+    files = list(mark_files or []) or default_marks(path)
+    marks = parse_marks(files) if files else []
+    s0, s1 = secs(w0), secs(w1)
+    inside = [m for m in marks if s0 is not None and s1 is not None and s0 - 5 <= m["s"] <= s1 + 5]
+    r["marks_files"] = sorted({m["file"] for m in inside})
+    if mark_files and not inside:
+        r["notes"].append(f"{len(marks)} marks in {', '.join(Path(f).name for f in files)}, none inside this "
+                          "log's time range.")
+    r["marks"] = []
+    for m in inside:
+        res = {"wall": m["wall"], "label": m["label"]}
+        # 1. a hit a few seconds after the spray; 2. else was the window covered by a fan cycle?
+        # 3. else a hit up to 30 s before (hand-written marks are often late); 4. else no response
+        after = [e for e in events if e.get("s") is not None and m["s"] - 3 <= e["s"] <= m["s"] + MARK_AFTER_S + 5]
+        before = [e for e in events if e.get("s") is not None and m["s"] - MARK_S <= e["s"] < m["s"] - 3]
+        win = [x for x in rows if x.get("s") is not None and m["s"] <= x["s"] <= m["s"] + MARK_AFTER_S]
+        used = sum(1 for x in win if x.get("clean"))
+        masked = not win or used < len(win) * MASK_OK
+        ev = after[0] if after else None if masked else before[-1] if before else None
+        if ev:
+            ev.setdefault("mark", m["label"])
+            res.update(result="hit", grade=ev["grade"], event_wall=ev["wall"], lag_s=ev["s"] - m["s"])
+        else:
+            res["result"] = "masked" if masked else "no_response"
+            res["usable_rows"] = f"{used}/{len(win)}"
+        r["marks"].append(res)
+
+    for ev in events:
+        L.append(ev_text(ev, banks, wide) + (f" [mark: {ev['mark']}]" if ev.get("mark") else ""))
+    if r["marks"]:
+        L.append("By mark:")
+        for m in r["marks"]:
+            if m["result"] == "hit":
+                lag = m["lag_s"]
+                when = f"{lag:+d} s" + (" (mark written late?)" if lag < -5 else "")
+                L.append(f"  {m['wall']} {m['label']}: HIT ({m['grade']}) at {m['event_wall']}, {when}")
+            elif m["result"] == "masked":
+                L.append(f"  {m['wall']} {m['label']}: MASKED (fan/idle-up cycle or throttle covered it): spray again")
+            else:
+                L.append(f"  {m['wall']} {m['label']}: no response")
+    if events:
+        strong = [e for e in events if e["grade"] != "small"]
+        v["summary"] = (f"{len(events)} hit{'s' if len(events) > 1 else ''} with MAF steady"
+                        + (f", {len(strong)} clear or strong" if strong else ", all small")
+                        + f". Strongest at {v['strongest']['wall']} (bank {' and '.join(v['strongest']['banks'])}). "
+                        "Confirm each spot with a repeat spray, then rule out spray drift before naming a part.")
+    else:
+        v["summary"] = ("No hits: no rich dip with MAF steady anywhere in this log. Sprayed spots look sealed "
+                        "(or a pinned trim hid it); next: other joints, or a shop smoke test.")
+    L.insert(0, v["summary"])
+    return r
+
+
+# ------------------------------------------------------------------------------------- mark
+def add_mark(label, at=None, d=None):
+    d = Path(d or Path.cwd())
+    now = dt.datetime.now()
+    when = at or now.strftime("%H:%M:%S")
+    if not TIME_RE.fullmatch(when):
+        sys.exit(f"--at wants HH:MM:SS, got {when!r}")
+    (d / "logs").mkdir(exist_ok=True)
+    f = d / "logs" / f"{now:%Y-%m-%d}_spray_marks.txt"
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(f"{when} {label}\n")
+    print(f"MARK {when} {label}  → {f.relative_to(d) if f.is_relative_to(d) else f}")
+    return f
+
+
+# ------------------------------------------------------------------------------------- output
+def jdump(r):
+    print(json.dumps(r, indent=2, default=str, ensure_ascii=False))
+
+
+def print_trims(r):
+    print(f"Fuel trims, idle vs {'cruise' if r['verdict'].get('load_phase') == 'cruise' else '2,500'} (test B): {Path(r['log']).name}")
+    for line in r["lines"]:
+        print(f"• {line}")
+    v = r["verdict"]
+    print(f"\nVerdict: {v['pattern']}  scope: {v['scope']}  lean: {v['lean']}  confidence: {v['confidence']}")
+    ph = r.get("phases") or {}
+    if ph:
+        print(f"  {'phase':12s} {'rows':>4s} {'secs':>5s} {'rpm':>5s} {'maf':>5s} {'map':>4s} "
+              f"{'B1 tot/st/lt %':>16s} {'B2 tot/st/lt %':>16s} {'λ B1/B2':>11s}")
+        for k, s in ph.items():
+            if not s["rows"]:
+                continue
+
+            def b(x):
+                if not s.get(x):
+                    return "-"
+                return "/".join("-" if s[x][k2] is None else f"{s[x][k2]:+.0f}" for k2 in ("total_pct", "stft_pct", "ltft_pct"))
+
+            lam = "/".join("-" if not s.get(x) or s[x]["lambda"] is None else f"{s[x]['lambda']:.2f}" for x in ("B1", "B2"))
+            print(f"  {k:12s} {s['rows']:4d} {s.get('secs') or 0:5.0f} {s.get('rpm') or 0:5.0f} "
+                  f"{s.get('maf_gps') or 0:5.1f} {s.get('map_kPa') or 0:4.0f} {b('B1'):>16s} {b('B2'):>16s} {lam:>11s}")
+    for n in r["notes"]:
+        print(f"  Note: {n}")
+
+
+def print_spray(r):
+    print(f"Spray test: {Path(r['log']).name}")
+    for line in r["lines"]:
+        print(line if line.startswith("  ") else f"• {line}")
+    if r.get("marks_files"):
+        print(f"  Marks: {', '.join(r['marks_files'])}")
+    for n in r["notes"]:
+        print(f"  Note: {n}")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("trims", help="test B verdict (warm idle → 2,500 → idle)")
+    t.add_argument("paths", nargs="*", help="[vehicle dir] [log.csv]")
+    t.add_argument("--json", action="store_true")
+    s = sub.add_parser("spray", help="spray-test hits (and per-mark results)")
+    s.add_argument("paths", nargs="*", help="[vehicle dir] [log.csv]")
+    s.add_argument("--marks", action="append", metavar="FILE", help="marks file(s): HH:MM:SS label per line")
+    s.add_argument("--json", action="store_true")
+    m = sub.add_parser("mark", help="append HH:MM:SS LABEL to logs/YYYY-MM-DD_spray_marks.txt")
+    m.add_argument("label", nargs="+")
+    m.add_argument("--at", metavar="HH:MM:SS")
+    m.add_argument("--dir", help="vehicle dir (default: current dir)")
+    a = ap.parse_args(argv)
+    if a.cmd == "mark":
+        add_mark(" ".join(a.label), a.at, resolve_dir(a.dir) if a.dir else None)
+        return
+    if a.cmd == "trims":
+        f = pick_log(a.paths, ("2500",), "run test B first: `./diag <vehicle> obd_log warm_idle_2500 330`")
+        r = analyse_trims(f)
+        jdump(r) if a.json else print_trims(r)
+    else:
+        f = pick_log(a.paths, ("leak_hunt", "spray"),
+                     "run `./diag <vehicle> leak_hunt 20` (wideband) or `obd_log spray_hunt 1200` first")
+        marks = []
+        for mf in a.marks or []:
+            p = Path(mf).expanduser()
+            if not p.exists() and (f.parent / p.name).exists():
+                p = f.parent / p.name
+            if not p.exists():
+                sys.exit(f"no such marks file: {mf}")
+            marks.append(p)
+        r = analyse_spray(f, marks)
+        jdump(r) if a.json else print_spray(r)
+
+
+if __name__ == "__main__":
+    main()
