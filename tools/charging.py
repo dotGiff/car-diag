@@ -727,9 +727,6 @@ def analyse(path, marks=None):
                          f"{'were' if len(good) > 1 else 'was'} healthy: "
                          "likely smart charging (the computer lowers idle volts when the battery is full; "
                          "normal on many newer cars), not a weak alternator")
-    if "bad" in a_status:
-        a_txt.append("Next: check the belt (tension, glazing, squeal) and the battery and alternator cables; "
-                     "then a free alternator test at a parts store")
     never = ("under 10 s of running data in this log (too short to judge)" if t_run is not None
              else "the engine never ran in this log")
     if crank and crank.get("started") is None and not a_status:
@@ -737,6 +734,9 @@ def analyse(path, marks=None):
         a_txt.append(f"not seen charging: the volts never rose above {RUN_V} V after the crank. If the engine "
                      "was running, the alternator isn't charging; if it didn't start, mark the steps and retest")
     verdicts["alternator"] = worst(a_status, a_txt, never)
+    if "bad" in a_status:  # its own sentence, not one more "; " item
+        verdicts["alternator"]["text"] += (". Next: check the belt (tension, glazing, squeal) and the battery and "
+                                           "alternator cables, then a free alternator test at a parts store")
 
     # ------------------------------------------------ overcharging
     o_status, o_txt = [], []
@@ -778,8 +778,9 @@ def analyse(path, marks=None):
     else:
         verdicts["wiring"] = {"status": "na", "text": "not measured (needs both batt_V and module_V while running)"}
     if verdicts["battery"]["status"] == "bad" and rest and rest["median"] >= T["rest_ok"]:
-        verdicts["wiring"]["text"] += ("; resting volts were fine but the crank dip wasn't: clean and tighten "
-                                       "both battery terminals before buying a battery")
+        # On the Battery verdict: Wiring is "na" (and not printed) on logs without module_V.
+        verdicts["battery"]["text"] += ("; resting volts were fine but the crank dip wasn't: clean and tighten "
+                                        "both battery terminals before buying a battery")
 
     names = {"battery": "Battery", "alternator": "Alternator", "overcharging": "Overcharging", "wiring": "Wiring"}
     words = {"ok": "OK", "warn": "CHECK", "bad": "BAD", "na": "not measured"}

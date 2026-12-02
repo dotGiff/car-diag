@@ -222,6 +222,8 @@ def thermostat_check(curve, start_kind, run, has_speed):
             plateau = round(statistics.median(w))
             break
     t["plateau_low_C"] = plateau
+    if plateau is not None and warm_at is not None and len(held) >= 10 and min(held) >= WARM:
+        plateau = None      # it later reached 85 °C and held 80 °C+: a slow parked warm-up, not a stuck thermostat
     rate = curve.get("rate_C_per_min")
     if curve.get("to_85C_s") is not None and curve["start_C"] < NORMAL:
         how = f"warmed {curve['start_C']:.0f} → 85 °C in {curve['to_85C_s'] / 60:.1f} min"
@@ -283,8 +285,14 @@ def thermostat_check(curve, start_kind, run, has_speed):
 
 
 # ------------------------------------------------------------------------------------------- fan
-def _over(rows, th=FAN_SUSPECT):
-    return sum(b["t_s"] - a["t_s"] for a, b in zip(rows, rows[1:]) if b["coolant_C"] > th)
+MAX_STEP_S = 10       # s: a longer step between rows is missing data, not time spent at that temperature
+
+
+def _over(rows, th=FAN_SUSPECT, keep=lambda x: True):
+    """Seconds over `th` °C (judged at each step's later row, which must pass `keep`); steps of MAX_STEP_S+
+    are gaps in the log and don't count. The one sum used by the fan, the per-stop and the load checks."""
+    return sum(b["t_s"] - a["t_s"] for a, b in zip(rows, rows[1:])
+               if b["t_s"] - a["t_s"] < MAX_STEP_S and b["coolant_C"] > th and keep(b))
 
 
 def _judge_stop(seg, cycles):
@@ -369,9 +377,7 @@ def fan_check(run, has_speed):
     top, end = max(allc), segs[-1][-1]["coolant_C"]
     last = [x["coolant_C"] for x in segs[-1] if x["t_s"] >= segs[-1][-1]["t_s"] - 120]
     rise2 = last[-1] - last[0] if len(last) > 1 else 0
-    over = 0.0
-    for seg in segs:
-        over += sum(b["t_s"] - a["t_s"] for a, b in zip(seg, seg[1:]) if b["coolant_C"] > FAN_SUSPECT)
+    over = sum(_over(seg) for seg in segs)
     f.update({"max_C": top, "end_C": end, "rise_last_2min_C": rise2, "over_105_s": round(over)})
     ups = f" Idle-ups (MAF up {IDLE_UP * 100 - 100:.0f}%+ for a moment, fan or A/C load): {idle_ups}."
     if dead:
@@ -423,10 +429,9 @@ def load_check(run, has_speed, fan=None):
         return L
     peak = max(cl, key=lambda x: x["coolant_C"])
     pk = peak["coolant_C"]
-    dt = [b["t_s"] - a["t_s"] for a, b in zip(cl, cl[1:])]
 
     def secs_over(th, keep=lambda x: True):
-        return round(sum(d for d, x in zip(dt, cl[1:]) if x["coolant_C"] > th and d < 10 and keep(x)))
+        return round(_over(cl, th, keep))
 
     moving = [x for x in cl if (x.get("speed_kph") or 0) >= SPEED_KPH] if has_speed else []
     loaded = [x for x in moving if (x.get("load_pct") or 0) >= LOAD_PCT]
