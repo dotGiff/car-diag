@@ -86,6 +86,43 @@ class Polarity(unittest.TestCase):
         self.assertEqual(dn.safe_polarity({"text": "AC works", "polarity": "ok"}), "ok")
 
 
+HEDGED_PRAISE = [
+    "the AC barely works", "shifts are far from smooth", "AC hardly works", "the shifts are anything but smooth",
+    "the transmission is far from smooth", "brakes less than perfect", "the transmission lacks smoothness",
+    "AC was fine until it got warm", "the transmission used to be smooth", "the radio works sometimes",
+    "AC works only on high", "the AC is neither cold nor working", "is the transmission smooth?",
+    "the transmission should be smooth", "hard to say, the steering feels fine", "steering fine, I think",
+    "shifts kind of smooth", "steering mostly fine", "the brakes are fine but the AC isn't",
+]
+
+
+class HedgedPraise(unittest.TestCase):
+    """Review of #46: ok is an allowlist (plain, unhedged praise in the clause about the check)."""
+
+    def test_hedged_praise_is_never_ok(self):
+        for t in HEDGED_PRAISE:
+            self.assertNotEqual(dn.polarity(t), "ok", t)
+            for cid in dn.classify(t)[1] or ["electrics_ac"]:
+                self.assertNotEqual(dn.check_polarity(t, cid), "ok", (t, cid))
+
+    def test_praise_attaches_only_to_its_own_clause(self):
+        t = "the brakes are fine but the AC isn't"
+        self.assertNotEqual(dn.check_polarity(t, "electrics_ac"), "ok")
+        t = "clunk over the bump, transmission smooth"
+        self.assertEqual(dn.check_polarity(t, "steering_suspension"), "issue")
+        self.assertEqual(dn.check_polarity(t, "trans_shifts"), "ok")
+
+    def test_plain_praise_still_ok(self):
+        for t, cid in (("Transmission feels smooth", "trans_shifts"), ("AC works", "electrics_ac"),
+                       ("shifts feel smooth", "trans_shifts"), ("no clunk", "steering_suspension")):
+            self.assertEqual(dn.check_polarity(t, cid), "ok", t)
+
+    def test_common_complaints_are_issues(self):
+        for t in ("AC isn't blowing cold", "AC blows warm", "not shifting", "won't shift", "wheel shakes",
+                  "dies at idle"):
+            self.assertEqual(dn.polarity(t), "issue", t)
+
+
 class ApplyAndMidnight(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -107,6 +144,15 @@ class ApplyAndMidnight(unittest.TestCase):
         _, C, _, _ = self.run_apply([("10:01:00", "AC not working")], statuses={"electrics_ac": "pending"},
                                     csv_pol="ok")
         self.assertEqual(C["electrics_ac"]["status"], "warn")
+
+    def test_apply_never_passes_hedged_praise(self):
+        """Review of #46 end to end: hedged praise leaves pending checks pending (even if the file says ok)."""
+        remarks = [(f"10:0{i // 6}:{i % 6}0", t) for i, t in enumerate(HEDGED_PRAISE)]
+        ids = ("electrics_ac", "trans_shifts", "brakes", "steering_suspension")
+        for csv_pol in (None, "ok"):
+            _, C, _, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids}, csv_pol=csv_pol)
+            for c in ids:
+                self.assertNotEqual(C[c]["status"], "pass", (csv_pol, c, C[c]))
 
     def test_apply_smooth_transmission_is_not_a_warning(self):
         _, C, _, _ = self.run_apply([("10:01:00", "Transmission feels smooth")],

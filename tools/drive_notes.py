@@ -52,35 +52,47 @@ EVENTS = [  # (label, regex) — first match wins
 OBS = [  # (check_id, regex for the topic)
     ("trans_shifts", r"shift|slip|flare|transmission|\btrans\b|downshift|upshift|hesitat|shudder|lurch|delay"),
     ("brakes", r"brak.*(pull|squeal|squeak|grind|puls|soft|spongy|vibrat)|(pull|squeal|squeak|grind|puls|soft|spongy).*brak|pedal|rotor"),
-    ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pulls? (to the )?(left|right)|vibrat|wobble|shimmy|steering|alignment|play in"),
+    ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pulls? (to the )?(left|right)|vibrat|wobble|shimmy|\bshak|steering|alignment|play in"),
     ("leaks", r"smell|smoke|burning|steam|drip"),
     ("electrics_ac", r"\ba/?c\b|air condition|heater|\bheat\b|window|radio|light(s)? (out|on)|warning light|dash light"),
 ]
 # Word stems, matched from a word start (so "miss" never fires inside "transmission", "hum" inside "human").
 # Stems may take an ending ("slipping", "vibration"); the short ones that would hit other words are whole words.
 NEG_WORDS = (r"\b(clunk|knock|rattl|slip|flare|harsh|hard shift|delay|hesitat|shudder|lurch|squeal|squeak|grind|puls"
-             r"|soft|spongy|wander|pull(s|ing|ed)?\b|vibrat|wobbl|shimmy|whin(e|ing)|hum(s|ming)?\b|nois|smell|smok"
-             r"|burn|steam|drip|weird|strange|bad\b|rough|stall|miss(es|ing|ed)?\b|misfir|surg|bog(s|ging|ged)?\b"
-             r"|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking)")
+             r"|soft|spongy|wander|pull(s|ing|ed)?\b|vibrat|wobbl|shimmy|shak|whin(e|ing)|hum(s|ming)?\b|nois|smell"
+             r"|smok|burn|steam|drip|weird|strange|bad\b|rough|stall|di(es|ed|ing)\b|miss(es|ing|ed)?\b|misfir|surg"
+             r"|bog(s|ging|ged)?\b|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking"
+             r"|blow(s|ing)? warm)")
 POS_WORDS = (r"\b(smooth|fine|good|great|clean|solid|quiet|normal|perfect|tight|crisp|works?\b|working|okay\b"
              r"|responsive)")
-# Only praise when negated: "not right", "doesn't track straight" are complaints, but "turn right" is not praise.
-NEGATED_POS = POS_WORDS[:-1] + r"|ok\b|right\b|straight|strong|firm|correct|happy|great|work(ed)?\b)"
+# Complaints when negated: "not right", "won't shift", "isn't blowing cold" — but "turn right" is not praise.
+NEGATED_POS = POS_WORDS[:-1] + (r"|ok\b|right\b|straight|strong|firm|correct|happy|great|work(ed)?\b|shift"
+                                r"|blow|cool|cold|heat|start|engag|charg|turn|go(es|ing)?\b|come|stop)")
+NEGATORS = (r"no|not|never|without|zero|nothing|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|won't|can't|cannot"
+            r"|hasn't|haven't|wouldn't|couldn't")
 # A negator, an optional verb ("doesn't feel", "didn't hear") and an optional filler ("any", "a", "too"),
 # then the word it negates.
-NEGATED = re.compile(r"\b(no|not|never|without|zero|nothing|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|"
-                     r"won't|can't|cannot|hasn't|haven't)\s+((feel|seem|sound|look|hear|notice|see|smell|get|have|"
+NEGATED = re.compile(rf"\b({NEGATORS})\s+((feel|seem|sound|look|hear|notice|see|smell|get|have|"
                      r"seen|heard|felt|noticed)(s|ed|ing)?\s+)?((any|a|an|too|very|really|quite|so|that|all|much)\s+)?"
                      r"(?P<word>[\w'-]+(\s+shift)?)")
+# Anything that makes praise less than plain: limiters, conditions, hedges, contrast, a question. A remark with
+# any of these is never 'ok' (it can still be an issue). Allowlist logic: ok needs plain, unhedged praise.
+HEDGES = re.compile(
+    r"\?|\b(barely|hardly|scarcely|sometimes|occasionally|intermittent\w*|at times|now and then|on and off|only"
+    r"|until|till|unless|used to|far from|anything but|less than|lack\w*|neither|nor|should|supposed to|ought"
+    r"|i think|i guess|i believe|hard to say|hard to tell|not sure|unsure|kind of|kinda|sort of|sorta|mostly"
+    r"|a bit|a little|slightly|somewhat|fairly|pretty much|almost|nearly|maybe|probably|perhaps|seems?|seemed"
+    r"|so far|for now|at first|initially|when|whenever|if|after|once|then|except|but|though|although|however"
+    r"|whereas|while|yet|still)\b"
+    r"|(?:^|[.!;,]\s*)(?:is|are|does|do|did|was|were|can|could|will|would)\s+(?:it|they|the|this|that)\b")
+CONTRAST = r"\b(?:but|except|though|although|however|whereas|while|yet)\b"
 
 
-def polarity(text):
-    """'issue', 'ok' or 'neutral' for one remark. Safe direction: 'ok' only when the remark says so plainly.
-    "no clunk" (negated complaint) → ok; "not smooth", "AC not working" (negated praise) → issue; a negation
-    of anything else ("not sure") makes an otherwise good remark neutral, never ok."""
-    t = text.lower().replace("’", "'")
+def clause_polarity(clause):
+    """One clause, no hedge handling: 'issue', 'ok', 'unclear' (a negation of something else, or a bare
+    negator such as "the AC isn't") or 'neutral'."""
     neg_of_neg = neg_of_pos = unclear = False
-    for m in NEGATED.finditer(t):
+    for m in NEGATED.finditer(clause):
         word = m["word"]
         if re.match(NEG_WORDS, word):
             neg_of_neg = True
@@ -88,14 +100,56 @@ def polarity(text):
             neg_of_pos = True
         else:
             unclear = True
-    rest = NEGATED.sub(" ", t)
+    rest = NEGATED.sub(" ", clause)
     if neg_of_pos or re.search(NEG_WORDS, rest):
         return "issue"
-    if unclear:
-        return "neutral"
+    if unclear or re.search(rf"\b({NEGATORS})\b", rest):
+        return "unclear"
     if neg_of_neg or re.search(POS_WORDS, rest):
         return "ok"
     return "neutral"
+
+
+def _norm(text):
+    return (text or "").lower().replace("’", "'")
+
+
+def clauses(text):
+    """[(clause, [check ids it mentions], polarity)] split on sentence ends, commas and contrast words."""
+    out = []
+    for c in re.split(rf"[.;!?,]|{CONTRAST}", _norm(text)):
+        if c.strip():
+            out.append((c, [cid for cid, rx in OBS if re.search(rx, c)], clause_polarity(c)))
+    return out
+
+
+def check_polarity(text, cid):
+    """Polarity of one remark for one inspection check. Safe direction: an issue anywhere that isn't clearly
+    about another check counts; 'ok' only for plain, unhedged praise in the clause about this check."""
+    cl = clauses(text)
+    mine = [p for c, ids, p in cl if cid in ids]
+    loose = [p for c, ids, p in cl if not ids]   # clauses naming no check ("a bit rough")
+    if "issue" in mine or "issue" in loose:
+        return "issue"
+    if not mine and any(p == "issue" for _, ids, p in cl):  # check not named in the text: can't rule it out
+        return "issue"
+    if HEDGES.search(_norm(text)) or any(p == "unclear" for _, _, p in cl):
+        return "neutral"
+    if mine:
+        return "ok" if all(p in ("ok", "neutral") for p in mine) and "ok" in mine + loose else "neutral"
+    # a check the text doesn't name (set by hand in the notes file): only a remark about nothing else, all praise
+    named = [ids for _, ids, _ in cl if ids]
+    return "ok" if not named and "ok" in loose else "neutral"
+
+
+def polarity(text):
+    """'issue', 'ok' or 'neutral' for one remark as a whole (the notes file, the report)."""
+    cl = clauses(text)
+    if any(p == "issue" for _, _, p in cl):
+        return "issue"
+    if HEDGES.search(_norm(text)) or any(p == "unclear" for _, _, p in cl):
+        return "neutral"
+    return "ok" if any(p == "ok" for _, _, p in cl) else "neutral"
 
 
 def classify(text):
@@ -107,11 +161,17 @@ def classify(text):
     return label or "", checks, pol, kind
 
 
-def safe_polarity(note):
-    """Polarity for --apply: the notes file's (it may be hand-corrected) and today's reading of the text must
-    agree on 'ok' before a check can pass; either one saying 'issue' wins. Notes files written before the
-    polarity fix ("AC not working" → ok) can't turn a check green."""
-    pols = {(note.get("polarity") or "neutral").strip(), polarity(note.get("text") or "")}
+def safe_polarity(note, cid=None):
+    """Polarity for --apply (per check when cid is given): the notes file's (it may be hand-corrected) and
+    today's reading of the text must agree on 'ok' before a check can pass; either one saying 'issue' wins.
+    Notes files written before the polarity fix ("AC not working" → ok) can't turn a check green."""
+    text = note.get("text") or ""
+    csv_pol, now = (note.get("polarity") or "neutral").strip(), polarity(text)
+    if cid:
+        if csv_pol == now:  # the file says what the text says: judge this check by its own clause
+            return check_polarity(text, cid)
+        now = check_polarity(text, cid)  # hand-corrected (or an older reading): merge, issue wins
+    pols = {csv_pol, now}
     if "issue" in pols:
         return "issue"
     return "ok" if pols == {"ok"} else "neutral"
@@ -429,6 +489,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
         t = near_log(hms_to_s(n["wall"]), log_a, log_b) + off
         r = {"wall": s_to_hms(t), "t": t, "text": n["text"], "label": n["label"], "checks": n["checks"].split(),
              "polarity": safe_polarity(n), "kind": n["kind"], "in_log": log_a <= t <= log_b}
+        r["check_polarity"] = {cid: safe_polarity(n, cid) for cid in r["checks"]}
         if n["label"] in ("idle", "hard_accel", "hard_brake", "reverse", "cruise") and r["in_log"]:
             r["data"], r["flags"] = check_event(n["label"], rows, t)
         else:
@@ -504,12 +565,13 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
                 c = checks.get(cid)
                 if not c:
                     continue
-                if r["polarity"] == "issue" and c["status"] in ("pending", "pass", "na"):
+                pol = r["check_polarity"][cid]
+                if pol == "issue" and c["status"] in ("pending", "pass", "na"):
                     c["status"], c["value"] = "warn", "driver noticed"
                     c["detail"] = (quote if not c.get("detail") or "assume" in c.get("detail", "") else c["detail"] + "; " + quote)
                     changed.append(f"{cid} → warn")
                     stamp(c)
-                elif r["polarity"] == "ok" and c["status"] == "pending":
+                elif pol == "ok" and c["status"] == "pending":
                     c["status"], c["value"], c["detail"] = "pass", "driver: OK", quote
                     changed.append(f"{cid} → pass")
                     stamp(c)
