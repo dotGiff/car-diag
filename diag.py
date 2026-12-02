@@ -5,7 +5,7 @@
   diag <vehicle> <tool> [args]               run tools/<tool>.py inside the vehicle dir (output lands there)
   diag run <tool> [args]                     run tools/<tool>.py from the current dir (tools that take paths:
                                              scorecard, evap_check, cold_check, nhtsa, drive_watch, drive_notes, scan_data, trend,
-                                             photo)
+                                             photo, charging check)
   diag <vehicle> latest <glob> [-n N]        newest file(s) matching <glob> under the vehicle dir, newest first
   diag <vehicle> wait <glob> [--active] [--until COL>=VALUE ...] [--timeout S]
                                              block until a matching file exists (--active: one written in the
@@ -88,7 +88,7 @@ KEEP_AWAKE = {"obd_log", "leak_hunt"}
 
 
 def needs_awake(tool, args):
-    return tool in KEEP_AWAKE or (tool == "obd_tool" and args[:1] == ["live"])
+    return tool in KEEP_AWAKE or (tool == "obd_tool" and args[:1] == ["live"]) or (tool == "charging" and args[:1] == ["log"])
 
 
 def run_tool(tool, args, cwd):

@@ -1,6 +1,6 @@
 ---
 name: check-engine
-description: Entry-point triage when the check engine light is on or a car runs badly. Covers intake (what changed, odometer, steady or flashing light, symptoms), connecting, a key-on scan, and sorting the codes into families by safety and root cause. Then it narrows with the easiest test that separates the suspects (warm idle → 2,500, cruise, cold start, leak_hunt, Mode 06, read-only raw PIDs) until the data names a likely cause, a specialized skill, or a shop. Use for "check engine light", "CEL", "MIL on", "engine light came on", "diagnose my car", "what's wrong with my car", "plugged in" when no purchase is involved, rough idle, stalling or hesitation with no codes, or any P-code that no more specific skill covers. Evap codes go to /evap-leak; a car being bought goes to /test-drive.
+description: Entry-point triage when the check engine light is on or a car runs badly. Covers intake (what changed, odometer, steady or flashing light, symptoms), connecting, a key-on scan, and sorting the codes into families by safety and root cause. Then it narrows with the easiest test that separates the suspects (warm idle → 2,500, cruise, cold start, leak_hunt, Mode 06, read-only raw PIDs) until the data names a likely cause, a specialized skill, or a shop. Use for "check engine light", "CEL", "MIL on", "engine light came on", "diagnose my car", "what's wrong with my car", "plugged in" when no purchase is involved, rough idle, stalling or hesitation with no codes, or any P-code that no more specific skill covers. Evap codes go to /evap-leak; charging codes, battery light or slow crank go to /charging; a car being bought goes to /test-drive.
 ---
 
 # check-engine: start broad, then one test at a time
@@ -35,7 +35,7 @@ Worked example: `examples/2012-ford-fusion/reports/2026-11-28_report.md`. Trims 
 Work from the top and take the **first row that applies**. Fix root causes before symptoms. The code-by-code detail is in reference §Families.
 | # | Family (typical codes) | First move |
 |---|---|---|
-| 1 | **Safety and damage:** flashing MIL or P030x; overheating (P0217, coolant > 110 °C / 230 °F); charging (P0562/P0563, P0620–P0625, battery light) | Misfire path (row 5) at idle only; cooling: no driving, test A when cold; charging: probe, then the idle volts from an `obd_log` |
+| 1 | **Safety and damage:** flashing MIL or P030x; overheating (P0217, coolant > 110 °C / 230 °F); charging (P0562/P0563, P0620–P0625, battery light) | Misfire path (row 5) at idle only; cooling: no driving, test A when cold; charging: **`/charging`** |
 | 2 | **Network** (U0xxx): lost communication with a module | Check battery and charging voltage first, then the OEM software (§5) |
 | 3 | **Sensor circuit** ("circuit low/high/open", heater circuit P0135/P0141, crank/cam sensor P0335/P0340) | It's electrical, not mechanical. Raw-read that sensor's PID for an impossible value, then check the connector and wiring. A bad sensor spoils every test after it |
 | 4 | **Fuel trim, lean/rich** (P0171/P0174, P0172/P0175, P2195–P2198, P0101) | Test B |
@@ -58,7 +58,7 @@ Tests (exact commands in reference §Tests): **B** = warm idle → 2,500 → idl
 - **M6 misfire: one cylinder** → swap its coil (and plug) to another cylinder, drive, re-scan. If the misfire moves, it's that part. If it stays, suspect the injector, then compression (gauge or shop). **Spread across cylinders** → lean path. **Only when cold** → test A.
 - **C: catalyst.** Downstream O2 crossing 0.45 V about as often as upstream, with Mode 06 over the limit, λ ≈ 1.00 and 0 misfires → the converter is failing on its own. Confirm over several drives after the root causes are fixed.
 - **A: coolant** should reach about 85–95 °C (185–203 °F) and hold there. If it stalls in the 70s °C or drops at cruise, the thermostat is stuck open. If it's still rising past 105 °C (221 °F), stop.
-- **Charging:** 13.5–14.5 V running is good. Below 13.2 V at idle with loads on → alternator, belt or cables. Above 15 V → regulator. Below 12.4 V after sitting overnight → battery or a parasitic drain.
+- **Charging:** 13.5–14.5 V running is good. Below 13.0 V at idle with loads on (12.6 V or less: battery draining) → alternator, belt or cables. Above 15 V → regulator. Below 12.4 V after sitting overnight → battery or a parasitic drain. Charging codes, battery light, slow crank or a battery that keeps dying → **`/charging`**.
 After every test, post `Found / Next / After that`, then run the next test this result points to. Never run two tests "just to see".
 
 ## 5. Stop and escalate
@@ -85,7 +85,7 @@ Re-run **the same test** that found the fault and compare it with that baseline.
 | `/misfire` | planned | row 5 |
 | `/catalyst` (catalyst and O2 performance) | planned | rows 8–9 |
 | `/cooling` (thermostat, overheating) | planned | rows 1 and 7 |
-| `/charging` (battery, alternator, drain) | planned | rows 1–2 |
+| `/charging` | **exists** | rows 1–2: P0560–P0563, P0620–P0626, P2503/P2504, battery light, slow crank, dead battery, volts under 13.2 or over 15 running |
 | `/sensor-circuit` (wiring and connectors) | planned | row 3 |
 Until a planned skill exists, stay in this one and use reference.md.
 **Template for a new diag skill** (follow `evap-leak`): frontmatter that names its codes and phrases; Rules; 1. what the codes mean; 2. ask first; 3. data from the existing tools; 4. pinpoint, cheapest first; 5. safety; 6. confirm the fix through the monitor; 7. write-up. Put the worked case in a `reference.md` beside it, and add the skill to this table.
