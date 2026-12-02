@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "ask": [
+      "Bash(pi/power.sh off*)",
+      "Bash(pi/power.sh reboot*)",
+      "Bash(./pi/power.sh off*)",
+      "Bash(./pi/power.sh reboot*)",
+      "Bash(*/pi/power.sh off*)",
+      "Bash(*/pi/power.sh reboot*)",
+      "Bash(systemctl poweroff*)",
+      "Bash(systemctl reboot*)",
+      "Bash(systemctl halt*)",
+      "Bash(shutdown*)",
+      "Bash(sudo shutdown*)",
+      "Bash(poweroff*)",
+      "Bash(reboot*)",
+      "Bash(sudo reboot*)",
+      "Bash(sudo poweroff*)",
+      "Bash(*obd_tool* clear*)",
+      "Bash(*diag* obd_tool clear*)"
+    ]
+  }
+}
