@@ -136,6 +136,19 @@ UNTEMPLATED = [
     "AC worked fine", "the AC is fine I suppose", "AC fine I reckon", "AC fine I'd guess", "AC fine, idk",
     "AC fine lol", "transmission fine as far as I can tell", "transmission seems smooth to me",
 ]
+# Round-3 review: a negated complaint passes only with a plain ending, a fixed noun or "at all"/"whatsoever".
+NEGATED_TRAILING = [
+    "no clunk usually", "no clunk mostly", "no clunk hopefully", "no clunk sometimes", "no clunk anymore",
+    "no clunk until", "no slipping cold", "no slipping initially", "never slips usually", "no smoke hopefully",
+    "no smoke today", "no shudder supposedly", "no hesitation apparently", "no hard shifts usually",
+    "didn't hear any clunk mostly", "didn't feel any slipping initially", "had no clunk before", "no clunk-ish",
+    "no warning lights mostly", "no slipping, usually",
+]
+NEW_COMPLAINTS = [
+    "AC quit", "radio stopped working", "AC stopped", "AC is out", "AC is weak", "brakes are mushy",
+    "steering is loose", "steering is heavy", "shifts late", "window stuck", "heater blows cold", "heater is cold",
+    "AC ain't cold",
+]
 PLAIN_PRAISE = [
     ("transmission feels smooth", "trans_shifts"), ("shifts are smooth", "trans_shifts"),
     ("AC works great", "electrics_ac"), ("the AC is fine", "electrics_ac"), ("the AC blows cold", "electrics_ac"),
@@ -159,6 +172,25 @@ class TemplateOk(unittest.TestCase):
     def test_praise_words_are_per_part(self):
         self.assertNotEqual(dn.check_polarity("the AC is warm", "electrics_ac"), "ok")
         self.assertNotEqual(dn.check_polarity("heater is cold", "electrics_ac"), "ok")
+
+    def test_negated_complaint_with_trailing_word_is_neutral(self):
+        for t in NEGATED_TRAILING:
+            self.assertNotEqual(dn.polarity(t), "ok", t)
+            for cid in dn.classify(t)[1]:
+                self.assertNotEqual(dn.check_polarity(t, cid), "ok", (t, cid))
+
+    def test_negated_complaint_plain_forms_pass(self):
+        for t, cid in (("no clunk", "steering_suspension"), ("no clunks", "steering_suspension"),
+                       ("no hard shifts", "trans_shifts"), ("no warning lights at all", "electrics_ac"),
+                       ("no clunk whatsoever", "steering_suspension"), ("didn't hear any clunk", "steering_suspension")):
+            self.assertEqual(dn.check_polarity(t, cid), "ok", t)
+
+    def test_new_complaints_are_issues(self):
+        for t in NEW_COMPLAINTS:
+            self.assertEqual(dn.polarity(t), "issue", t)
+            for cid in dn.classify(t)[1]:
+                self.assertEqual(dn.check_polarity(t, cid), "issue", (t, cid))
+        self.assertNotEqual(dn.polarity("stopped at a light"), "issue")
 
     def test_brakes_topic_alone(self):
         self.assertEqual(dn.classify("brakes feel solid")[1], ["brakes"])
@@ -200,6 +232,13 @@ class ApplyAndMidnight(unittest.TestCase):
     def test_apply_never_passes_untemplated_praise(self):
         remarks = [(f"10:0{i // 6}:{i % 6}0", t) for i, t in enumerate(UNTEMPLATED)]
         ids = ("electrics_ac", "trans_shifts", "brakes", "steering_suspension")
+        _, C, _, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids})
+        for c in ids:
+            self.assertNotEqual(C[c]["status"], "pass", (c, C[c]))
+
+    def test_apply_never_passes_negated_complaint_with_trailing_word(self):
+        remarks = [(f"10:0{i // 6}:{i % 6}0", t) for i, t in enumerate(NEGATED_TRAILING)]
+        ids = ("trans_shifts", "steering_suspension", "leaks", "electrics_ac")
         _, C, _, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids})
         for c in ids:
             self.assertNotEqual(C[c]["status"], "pass", (c, C[c]))

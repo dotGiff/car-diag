@@ -61,13 +61,15 @@ OBS = [  # (check_id, regex for the topic)
 NEG_WORDS = (r"\b(clunk|knock|rattl|slip|flare|harsh|hard shift|delay|hesitat|shudder|lurch|squeal|squeak|grind|puls"
              r"|soft|spongy|wander|pull(s|ing|ed)?\b|vibrat|wobbl|shimmy|shak|whin(e|ing)|hum(s|ming)?\b|nois|smell"
              r"|smok|burn|steam|drip|weird|strange|bad\b|rough|stall|di(es|ed|ing)\b|miss(es|ing|ed)?\b|misfir|surg"
-             r"|bog(s|ging|ged)?\b|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking)")
+             r"|bog(s|ging|ged)?\b|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking"
+             r"|quit(s|ting)?\b|stopped working|(a/?c|radio|heater|fan|blower|windows?|wipers?|it) stopped\s*$"
+             r"|(is|are|went) out\b|weak|mushy|loose|heavy|late\b|stuck)")
 POS_WORDS = (r"\b(smooth|fine|good|great|clean|solid|quiet|normal|perfect|tight|crisp|works?\b|working|okay\b"
              r"|responsive)")
 # Complaints when negated: "not right", "won't shift", "isn't blowing cold" — but "turn right" is not praise.
 NEGATED_POS = POS_WORDS[:-1] + (r"|ok\b|right\b|straight|strong|firm|correct|happy|great|work(ed)?\b|shift"
                                 r"|blow|cool|cold|heat|start|engag|charg|turn|go(es|ing)?\b|come|stop)")
-NEGATORS = (r"no|not|never|without|zero|nothing|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|won't|can't|cannot"
+NEGATORS = (r"no|not|ain't|never|without|zero|nothing|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|won't|can't|cannot"
             r"|hasn't|haven't|wouldn't|couldn't")
 # A negator, an optional verb ("doesn't feel", "didn't hear") and an optional filler ("any", "a", "too"),
 # then the word it negates.
@@ -97,7 +99,7 @@ PRAISE = {
 SUBJ = r"(the|my|its|it|they|this|that|these|those|both)"
 VERB = r"(is|are|feels?|works?|shifts?|drives?|stops?|blows?)"
 INTENS = r"(very|really|super|totally)"
-NEG_LEAD = (r"(" + SUBJ + r"\s+)?((has|have|had)\s+)?(no|never|without|zero|(didn't|don't|doesn't)\s+"
+NEG_LEAD = (r"(" + SUBJ + r"\s+)?((has|have)\s+)?(no|never|without|zero|(didn't|don't|doesn't)\s+"
             r"(hear|feel|notice|have|make)s?)\s+(any\s+|a\s+)?")
 
 
@@ -107,8 +109,9 @@ def _ok_clause(clause, cid):
     if not c:
         return None  # nothing here (e.g. "Brakes, good" → the bare topic clause)
     m = re.fullmatch(NEG_LEAD + r"(?P<w>.+)", c)
-    if m and re.fullmatch(NEG_WORDS + r"[\w-]*( [\w-]+)?", m["w"]) and not re.search(r"\b(from|in|on|at|of)\b", m["w"]):
-        return True  # "no clunk", "never stalled", "no hard shifts"
+    # the complaint word (with a plain ending), one fixed noun, a true intensifier — and nothing else
+    if m and re.fullmatch(NEG_WORDS + r"\w*( (shifts?|lights?|noises?|sounds?))?( (at all|whatsoever))?", m["w"]):
+        return True  # "no clunk", "never stalled", "no hard shifts", "no warning lights at all"
     praise = GENERIC_PRAISE
     if cid == "electrics_ac":
         if re.search(r"\b(air con\w*|a/?c)\b", c):
@@ -130,6 +133,9 @@ def clause_polarity(clause):
     if re.search(r"\b(air con\w*|a/?c)\b", clause) and not re.search(r"\bheat", clause) \
             and re.search(r"\b(warm|hot)\b", NEGATED.sub(" ", clause)):
         return "issue"  # "AC blows warm" (a heater blowing warm is fine)
+    if re.search(r"\bheat(er)?\b", clause) and not re.search(r"\b(air con\w*|a/?c)\b", clause) \
+            and re.search(r"\bcold\b", NEGATED.sub(" ", clause)):
+        return "issue"  # "heater blows cold"
     for m in NEGATED.finditer(clause):
         if not re.match(NEG_WORDS, m["word"]) and re.match(NEGATED_POS, m["word"]):
             return "issue"
