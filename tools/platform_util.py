@@ -151,13 +151,17 @@ def speak(msg):
         _voice = _pick_voice()
     if _voice:
         env = dict(os.environ, CAR_DIAG_SAY=msg)
-        kw = {"creationflags": 0x08000000} if IS_WIN else {}  # CREATE_NO_WINDOW
-        try:
-            subprocess.Popen(_voice(msg), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, **kw)
-            return True
-        except OSError:
-            _voice = False
+        io = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Windows: CREATE_NO_WINDOW, plus CREATE_BREAKAWAY_FROM_JOB so the last words ("Leak detector
+        # stopped") aren't cut off when diag.py's job closes; retry without it if the job forbids that.
+        flags = [0x08000000 | 0x01000000, 0x08000000] if IS_WIN else [0]
+        for i, fl in enumerate(flags):
+            try:
+                subprocess.Popen(_voice(msg), env=env, creationflags=fl, **io)
+                return True
+            except OSError:
+                if i == len(flags) - 1:
+                    _voice = False
     print(f"\a>> {msg}", flush=True)
     return False
 

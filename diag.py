@@ -9,7 +9,9 @@
   diag <vehicle> wait <glob> [--active] [--until COL>=VALUE ...] [--timeout S]
                                              block until a matching file exists (--active: one written in the
                                              last 15 s), and until its last CSV row meets every --until
-                                             (ops >= <= > < = !=; e.g. t_s>=120, event!=fan-cycle); print its path
+                                             (ops >= <= > < = !=, e.g. 't_s>=120' 'event!=fan-cycle', quoted;
+                                             or words ge le gt lt eq ne: t_s:ge:120, needed in Windows cmd/
+                                             PowerShell, where > and < are redirection); print its path
   diag <vehicle> tail <glob> [-n N]          header + last N rows (default 5) of the newest match
 
 How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\diag.cmd ...`   any OS `python diag.py ...`
@@ -105,10 +107,11 @@ def run_tool(tool, args, cwd):
             pu.keep_awake(os.getpid())
         os.execve(py, argv, env)
 
-    # Windows: no real exec. Run it as a child, tied to this process with a job object so stopping diag
-    # also stops the tool (and frees the COM port).
+    # Windows: no real exec. Run it as a child inside a kill-on-close job object (this process joins the job
+    # first, so the child and the venv launcher's real python are in it from the start): stopping diag also
+    # stops the tool and frees the COM port.
+    job = _win_job()  # noqa: F841  (the handle must stay open while we wait)
     p = subprocess.Popen(argv, cwd=str(cwd), env=env)
-    job = _win_job(p)  # noqa: F841  (the handle must stay open while we wait)
     if awake:
         pu.keep_awake(os.getpid())
     try:
@@ -124,8 +127,9 @@ def run_tool(tool, args, cwd):
     sys.exit(rc)
 
 
-def _win_job(proc):
-    """Put proc in a Windows job object that kills it when this process exits. Best effort."""
+def _win_job():
+    """Put this process (and so every child started after this) in a Windows job object that kills them
+    all when this process exits. Breakaway is allowed, so speech can outlive it. Best effort."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -135,6 +139,7 @@ def _win_job(proc):
         k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
 
         class IO_COUNTERS(ctypes.Structure):
             _fields_ = [(n, ctypes.c_ulonglong) for n in ("ReadOperationCount", "WriteOperationCount",
@@ -156,10 +161,11 @@ def _win_job(proc):
         if not job:
             return None
         info = EXT_LIMIT()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x800  # KILL_ON_JOB_CLOSE | BREAKAWAY_OK
         if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):  # ExtendedLimitInformation
             return None
-        k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle)))
+        if not k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()):
+            return None
         return job
     except Exception:  # noqa: BLE001  (never block a run over this)
         return None
@@ -189,12 +195,17 @@ def last_row(path):
 
 
 COND = re.compile(r"^\s*([^<>=!]+?)\s*(>=|<=|!=|=|>|<)\s*(.*?)\s*$")
+WORD_COND = re.compile(r"^\s*([^:]+):(ge|le|gt|lt|eq|ne):(.*?)\s*$")
+WORD_OPS = {"ge": ">=", "le": "<=", "gt": ">", "lt": "<", "eq": "=", "ne": "!="}
 
 
 def parse_cond(s):
+    m = WORD_COND.match(s)
+    if m:
+        return m.group(1), WORD_OPS[m.group(2)], m.group(3)
     m = COND.match(s)
     if not m:
-        die(f"bad --until {s!r}: use COL>=VALUE (ops >= <= > < = !=)")
+        die(f"bad --until {s!r}: use 'COL>=VALUE' (ops >= <= > < = !=) or COL:ge:VALUE (ge le gt lt eq ne)")
     return m.groups()
 
 

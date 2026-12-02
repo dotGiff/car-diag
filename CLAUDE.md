@@ -48,7 +48,7 @@ Tools that take paths instead of a vehicle: run from the repo root with `./diag 
 | `photo <in> <out.jpg> [--max 1400]` | Convert a phone photo/screenshot (HEIC, PNG…) to a JPEG you can read: `sips` on macOS, else Pillow + pillow-heif (`requirements-optional.txt`) |
 
 File helpers (portable stand-ins for newest-file, wait-for-file/row and tail shell one-liners; `<glob>` is relative to the vehicle dir, never matches `*_annotated.csv`):
-`./diag <vehicle> latest "<glob>" [-n N]` (newest first) · `./diag <vehicle> wait "<glob>" [--active] [--until t_s>=120] [--until event!=fan-cycle] [--timeout S]` (blocks until a matching file exists, `--active` = written in the last 15 s, `--until` = its last row meets the condition; prints the path) · `./diag <vehicle> tail "<glob>" [-n 5]`.
+`./diag <vehicle> latest "<glob>" [-n N]` (newest first) · `./diag <vehicle> wait "<glob>" [--active] [--until 't_s>=120'] [--until 'event!=fan-cycle'] [--timeout S]` (blocks until a matching file exists, `--active` = written in the last 15 s, `--until` = its last row meets the condition; prints the path; quote `--until` values, and in Windows cmd/PowerShell use the word form `t_s:ge:120`, since cmd treats `>`/`<` as redirection) · `./diag <vehicle> tail "<glob>" [-n 5]`.
 
 `./diag` keeps the computer awake while `obd_log`, `leak_hunt` and `obd_tool live` run (macOS `caffeinate`, Linux `systemd-inhibit`, Windows `SetThreadExecutionState`). **The laptop lid must stay open.**
 
