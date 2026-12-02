@@ -11,6 +11,7 @@ Contract: docs/purchase-check-spec.md (schema 1, standard checks, fill-obd thres
     ./diag run scorecard render  <dir> [--out PATH]
     ./diag run scorecard sheet   <dir> [--out PATH]   (phone negotiation sheet)
     ./diag run scorecard handoff <dir> [--out PATH]   (one-page mechanic handoff, tools/handoff.py)
+    ./diag run scorecard compare <dir> <dir> [...] [--offer DIR=PRICE] [--json] [--out PATH]   (tools/compare.py)
 
 <dir> is a vehicle directory: a path (vehicles/prospects/2026-12-05-2014-honda-civic) or a name
 under vehicles/ (2012-ford-fusion, prospects/2026-12-05-2014-honda-civic). Stdlib only.
@@ -415,6 +416,8 @@ def apply_scan(sc, scan, banks):
              "Check engine light is on" if scan["mil"] else "Check engine light is off")
     d = scan["dtcs"]
     stored, pending, perm = (list(dict.fromkeys(d[k])) for k in ("stored", "pending", "permanent"))
+    C["stored_codes"]["codes"], C["stored_codes"]["pending_codes"] = stored, pending  # exact codes for compare
+    C["permanent_codes"]["codes"] = perm
     if stored:
         setc(C["stored_codes"], "fail", ", ".join(stored), "Stored: " + ", ".join(stored) + (("; pending: " + ", ".join(pending)) if pending else ""))
     elif pending:
@@ -681,10 +684,38 @@ def cmd_set(a):
 
 
 # ----------------------------------------------------------------------------- grading
+def issue_ids(issues):
+    """One unique id per model_issues[] entry, in order: its `id`, else its area as a slug; a repeat gets _2, _3…
+    (two issues with the same area must stay separately addressable)."""
+    out, seen = [], set()
+    for mi in issues:
+        base = str(mi.get("id") or re.sub(r"[^a-z0-9]+", "_", str(mi.get("area") or "").lower()).strip("_"))
+        iid, n = base, 1
+        while iid and iid in seen:
+            n += 1
+            iid = f"{base}_{n}"
+        seen.add(iid)
+        out.append(iid)
+    return out
+
+
+def range_of(r, key):
+    """A repair's [lo, hi] for `key`, or None when missing or not two numbers (e.g. [null, null] = not priced)."""
+    v = r.get(key)
+    if isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
+        return [v[0], v[1]]
+    return None
+
+
+def repair_priced(r):
+    """A repair with a real shop or DIY range: present, two numbers, not all zero."""
+    return any(any(range_of(r, k) or [0, 0]) for k in ("shop", "diy"))
+
+
 def sum_ranges(repairs, key):
-    lo = sum((r.get(key) or [0, 0])[0] for r in repairs)
-    hi = sum((r.get(key) or [0, 0])[1] for r in repairs)
-    return [lo, hi]
+    """Sum of the repairs' [lo, hi] ranges; a missing or null range counts as unpriced ($0), never a crash."""
+    rs = [range_of(r, key) or [0, 0] for r in repairs]
+    return [sum(x[0] for x in rs), sum(x[1] for x in rs)]
 
 
 def is_assumed(c):
@@ -767,7 +798,7 @@ def explain(sc, g):
             lo, hi = g["repair_share_pct"]
             s += f" That's {lo}–{hi}% of what a good-condition example sells for."
         parts.append(s)
-    covered = {cid for r in sc.get("repairs") or [] for cid in r.get("check_ids") or []}
+    covered = {cid for r in sc.get("repairs") or [] if repair_priced(r) for cid in r.get("check_ids") or []}
     symptoms = {"mil_off", "stored_codes", "permanent_codes"}
     unpriced = [c for c in fails if c["id"] not in covered and c["id"] not in symptoms]
     if unpriced:
@@ -967,14 +998,14 @@ def sheet_flags(sc, g, limit=SHEET_FLAGS):
                     used.add(i)
                     r = repairs[i]
                     entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": r.get("item"),
-                                    "shop": r.get("shop"), "diy": r.get("diy"), "other": False})
+                                    "shop": range_of(r, "shop"), "diy": range_of(r, "diy"), "other": False})
         elif not (cid in SYMPTOMS and repairs):
             entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": None,
                             "shop": None, "diy": None, "other": False})
     for i, r in enumerate(repairs):
         if i not in used:
             entries.append({"id": None, "title": "Other repair", "value": None, "repair": r.get("item"),
-                            "shop": r.get("shop"), "diy": r.get("diy"), "other": True})
+                            "shop": range_of(r, "shop"), "diy": range_of(r, "diy"), "other": True})
     shown, rest = entries[:limit], entries[limit:]
     return shown, {"count": len(rest), "shop": sum_ranges(rest, "shop"), "diy": sum_ranges(rest, "diy")}
 
@@ -1219,6 +1250,9 @@ def main():
     p.add_argument("dir")
     p.add_argument("--out")
     p.set_defaults(fn=cmd_handoff)
+    p = sp.add_parser("compare", help="rank two or more prospects by true cost (price + shop repairs)")
+    import compare  # noqa: E402  (tools/compare.py imports this module, so import it late)
+    compare.add_args(p)
     a = ap.parse_args()
     a.fn(a)
 
