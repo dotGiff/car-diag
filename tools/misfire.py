@@ -41,14 +41,16 @@ swap    Picks where each part goes: the nearest cylinders on the same bank that 
         words "coil-on-plug" / "waste spark" / "coil pack" / "distributor", else unknown): cop and unknown move
         coil + plug (unknown says to stop if one pack feeds several cylinders); waste and distributor move plug +
         plug wire and refuse a coil swap (one coil fires several cylinders).
-verdict Reads the newest scan taken after the plan's before-scan. verdict: "coil" | "plug" | "wire" |
-        "injector" (the misfire moved to where that part went, the old cylinder quiet) | "partly" (moved, but
-        the old cylinder isn't quiet yet: re-drive to confirm) | "both_moved" (on two destinations: both parts,
-        or a shared cause) | "mixed" (flagged on the old cylinder and a destination) | "stayed" (next: injector,
-        then compression) | "gone" (no misfires on the drive) | "other" (no flagged cylinder is a destination)
-        | "spread". Cylinders already flagged before the swap that weren't part of it are left out of the
-        ladder and listed in "still_misfiring" (unchanged: they need their own swap test). Appends it to the
-        plan's results.
+verdict Reads the newest scan taken after the plan's before-scan (last-drive counts, TID 0x0C).
+        "spread" is a whole-engine call: check's verdict on the after scan is spread. Otherwise each cylinder in
+        the swap is judged only against its own before count: the old cylinder is QUIET under the floor or at
+        <= 20% of its before count, HELD when it keeps >= 50%; a destination is HIT at >= floor + its before
+        count and >= twice it. Ladder: 2+ hits "both_moved" (both parts, or a shared cause); quiet + 1 hit =
+        that part ("coil" | "plug" | "wire" | "injector"); quiet + 0 hits "gone" (or "other" when a cylinder
+        outside the swap newly misfires); not quiet + 1 hit "mixed" (held) or "partly" (re-drive to confirm);
+        not quiet + 0 hits "stayed" (next: injector, then compression). Cylinders flagged before the swap and
+        not part of it take no part in this and are listed in "still_misfiring" (they need their own swap
+        test). Appends the verdict to the plan's results.
 say     Speaks step N's cue (follows ./diag voice; prints `CUE HH:MM:SS text` either way).
 
 --json (check) schema 1, for /catalyst and other skills:
@@ -79,7 +81,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = 1
 MIN_COUNT = {"current": 5.0, "avg10": 2.0}
 SHARE = 0.5          # a cylinder counts when it has at least this share of the worst cylinder's count
-QUIET = 0.25         # after a swap, the old cylinder is "quiet" under this share of its before count
+QUIET = 0.2          # after a swap, the old cylinder is "quiet" at or under this share of its before count
+HELD = 0.5           # ...and "held" (still its own fault) when it keeps this share or more
 PLAN = "misfire_swap.json"
 MISFIRE_CODE = re.compile(r"^P03(0\d|1[0-6])$")
 PARTS = ("coil", "plug", "wire", "injector")
@@ -427,70 +430,88 @@ def before_flagged(plan):
 
 
 def swap_verdict(plan, rec):
+    """After-swap verdict. Spread is a whole-engine call (analyse of the after scan); otherwise each cylinder in the
+    swap is judged only against its own before count (last-drive counts, TID 0x0C):
+      old cylinder QUIET  after < floor, or after <= QUIET x before (dropped by 80%+)
+      old cylinder HELD   not quiet and after >= HELD x before (kept half or more)
+      destination HIT     after >= floor + its before count, and at least twice its before count
+    Ladder: 2+ hits -> both_moved; quiet + 1 hit -> that part; quiet + 0 hits -> gone (other when a cylinder
+    outside the swap newly misfires); not quiet + 1 hit -> mixed (held) or partly; not quiet + 0 hits -> stayed.
+    Cylinders flagged before the swap and not part of it only fill still_misfiring; they take no part in any
+    of the above."""
     a = analyse(rec)
     cyls = {c["cylinder"]: c for c in a["cylinders"]}
     cyl, moves = plan["cylinder"], plan["moves"]
-    where = {v: k for k, v in moves.items()}
-    pre = set(before_flagged(plan)) - {cyl} - set(moves.values())
-    cur = {n: c["current"] or 0 for n, c in cyls.items()}
     floor = MIN_COUNT["current"]
-    # misfired before too and wasn't part of this swap: judged on its own, never sets the share for the rest
-    unchanged = sorted((n for n in pre if cur.get(n, 0) >= floor), key=lambda n: -cur[n])
-    rest = {n: x for n, x in cur.items() if n not in pre}
-    top = max(rest.values(), default=0)
-    worst = sorted((n for n, x in rest.items() if x >= floor and x >= SHARE * top), key=lambda n: -rest[n])
-    all_worst = sorted(worst + unchanged, key=lambda n: -cur[n])
-    before = (plan["before_counts"].get(str(cyl)) or {}).get("current") or 0
-    now = (cyls.get(cyl) or {}).get("current") or 0
-    old_quiet = cyl not in worst and (now < MIN_COUNT["current"] or (before and now < QUIET * before))
-    moved = [where[c] for c in worst if c in where]
+
+    def after(n):
+        return (cyls.get(n) or {}).get("current") or 0
+
+    def before(n):
+        return (plan["before_counts"].get(str(n)) or {}).get("current") or 0
+
+    in_swap = {cyl} | set(moves.values())
+    pre = set(before_flagged(plan)) - in_swap
+    unchanged = sorted((n for n in pre if after(n) >= floor), key=lambda n: -after(n))
+    now, was = after(cyl), before(cyl)
+    quiet = now < floor or (was > 0 and now <= QUIET * was)
+    held = not quiet and now >= HELD * was
+    hits = [p for p, d in moves.items() if after(d) >= floor + before(d) and after(d) >= 2 * before(d)]
+    hits.sort(key=lambda p: -after(moves[p]))
+    elsewhere = [n for n in a["worst_cylinders"] if n not in in_swap and n not in pre] \
+        if a["basis"] == "current" else []
 
     def at(p):
-        return f"cylinder {moves[p]} ({cyls[moves[p]]['current']:g})"
+        return f"cylinder {moves[p]} ({after(moves[p]):g})"
     v = {"schema": SCHEMA, "after_scan": rec.get("file"), "taken_at": rec.get("taken_at"), "cylinder": cyl,
-         "moves": moves, "worst_after": all_worst,
+         "moves": moves, "worst_after": a["worst_cylinders"] if a["basis"] == "current" else [],
+         "old_cylinder": {"before": was, "after": now, "quiet": quiet},
+         "hits": {p: after(moves[p]) for p in hits},
          "counts_after": {str(n): c["current"] for n, c in cyls.items()}}
     injector_left = "injector" not in moves
     if rec.get("file") and plan.get("before_scan") and rec["file"] <= plan["before_scan"]:
         v.update(verdict="no_new_scan", text="This scan isn't newer than the swap. Drive, then re-scan.")
-    elif len(all_worst) >= 3:
-        v.update(verdict="spread", text="After the swap the misfires are on 3+ cylinders: think mixture, not parts. "
-                                        "Go to /lean-vacuum.")
-    elif not worst:
-        lead = f"Cylinder {cyl} has no misfires" if unchanged else "No misfires"
-        v.update(verdict="gone", text=f"{lead} on the drive after the swap (cylinder {cyl}: {now:g}). Either "
-                 "reseating fixed a bad connection, or this drive didn't trigger it. Drive the same route once more "
-                 "and re-scan; if it stays clean, it was the connection. Leave the parts where they are.")
-    elif len(moved) >= 2:
-        v.update(verdict="both_moved", text=f"Misfires on {' and '.join(at(p) for p in moved)}, where the "
-                 f"{' and the '.join(moved)} went (cylinder {cyl} now {now:g}). Both parts are bad, or something "
-                 "they share is (connector, wiring, that bank's mixture).",
-                 next=f"Swap the {moved[1]} back to cylinder {cyl}, drive and re-scan: whichever cylinder still "
+        return v
+    if a["verdict"] == "spread" and a["basis"] == "current":
+        v.update(verdict="spread", text=f"After the swap the misfires are on {len(a['worst_cylinders'])} cylinders "
+                 f"({a['summary']}): think mixture, not parts. Go to /lean-vacuum.")
+        return v
+    if len(hits) >= 2:
+        v.update(verdict="both_moved", text=f"Misfires on {' and '.join(at(p) for p in hits)}, where the "
+                 f"{' and the '.join(hits)} went (cylinder {cyl} now {now:g}, was {was:g}). Both parts are bad, or "
+                 "something they share is (connector, wiring, that bank's mixture).",
+                 next=f"Swap the {hits[1]} back to cylinder {cyl}, drive and re-scan: whichever cylinder still "
                       "misfires names the part. Check that bank's trims (test B) too.")
-    elif moved and cyl in worst:
-        v.update(verdict="mixed", part=moved[0], text=f"Misfires on cylinder {cyl} ({now:g}) and on {at(moved[0])}, "
-                 f"where the {moved[0]} went. Two faults, or the drive was too short. Drive once more and re-scan "
-                 "before buying anything.")
-    elif moved and old_quiet:
-        part = moved[0]
+    elif quiet and hits:
+        part = hits[0]
         v.update(verdict=part, text=f"The misfire followed the {part} to {at(part)}; cylinder {cyl} is now "
-                 f"{now:g}. The {part} is bad.", next=NEXT[part])
-    elif moved:
-        part = moved[0]
+                 f"{now:g} (was {was:g}). The {part} is bad.", next=NEXT[part])
+    elif quiet and elsewhere:
+        v.update(verdict="other", text=f"Cylinder {cyl} is quiet ({now:g}, was {was:g}), but cylinder "
+                 f"{', '.join(f'{n} ({after(n):g})' for n in elsewhere)} now misfires and no part went there. Recheck "
+                 "every connector and boot you touched, then drive and re-scan.")
+    elif quiet:
+        lead = f"Cylinder {cyl} has no misfires" if unchanged else "No misfires"
+        v.update(verdict="gone", text=f"{lead} on the drive after the swap (cylinder {cyl}: {now:g}, was {was:g}). "
+                 "Either reseating fixed a bad connection, or this drive didn't trigger it. Drive the same route once "
+                 "more and re-scan; if it stays clean, it was the connection. Leave the parts where they are.")
+    elif hits and held:
+        v.update(verdict="mixed", part=hits[0], text=f"Misfires on cylinder {cyl} ({now:g}, was {was:g}) and on "
+                 f"{at(hits[0])}, where the {hits[0]} went. Two faults, or the drive was too short. Drive once more "
+                 "and re-scan before buying anything.")
+    elif hits:
+        part = hits[0]
         v.update(verdict="partly", part=part, text=f"The misfire mostly followed the {part} to {at(part)}, but "
-                 f"cylinder {cyl} still has {now:g} (was {before:g}).",
+                 f"cylinder {cyl} still has {now:g} (was {was:g}).",
                  next=f"Likely the {part}. Drive the same route once more and re-scan to confirm before buying it.")
-    elif cyl in worst:
-        v.update(verdict="stayed", text=f"The misfire stayed on cylinder {cyl} ({now:g} counts); the "
+    else:
+        v.update(verdict="stayed", text=f"The misfire stayed on cylinder {cyl} ({now:g} counts, was {was:g}); the "
                  f"{' and '.join(moves)} moved without it, so {'they are' if len(moves) > 1 else 'it is'} not the "
                  "cause.", next=INJECTOR if injector_left else COMPRESSION,
                  next_step="injector" if injector_left else "compression")
-    else:
-        v.update(verdict="other", text=f"The misfire is now on cylinder {', '.join(map(str, worst))}, which wasn't "
-                 "part of the swap. Recheck every connector and boot you touched, then drive and re-scan.")
-    if unchanged and v["verdict"] not in ("no_new_scan", "spread"):
+    if unchanged:
         v["still_misfiring"] = unchanged
-        those = ", ".join(f"{c} ({cyls[c]['current']:g})" for c in unchanged)
+        those = ", ".join(f"{c} ({after(c):g})" for c in unchanged)
         v["text"] += (f" Cylinder {those} misfired before the swap too and wasn't part of it: unchanged, it needs "
                       f"its own swap test (misfire swap --cyl {unchanged[0]}).")
     return v

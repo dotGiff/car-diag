@@ -301,6 +301,59 @@ class Swap(unittest.TestCase):
             v = misfire.swap_verdict(plan, rec)
             self.assertEqual((v["verdict"], v.get("still_misfiring")), ("coil", [4]), c1)
 
+    # Every after-swap repro from review rounds 2-4, plus the single-cylinder cases. Last-drive counts {cyl: n}.
+    FEW_TABLE = [  # plan on the few fixture: cylinder 2 (before 40), cylinder 4 (before 30) not in the swap,
+        # coil 2 -> 1, plug 2 -> 3
+        ({4: 30}, "gone", [4]),
+        ({4: 40, 1: 18}, "coil", [4]),
+        ({4: 40, 1: 12}, "coil", [4]),
+        ({4: 40, 1: 25}, "coil", [4]),
+        ({4: 60, 2: 6, 1: 5}, "coil", [4]),          # was "spread" in round 4: 2 dropped 40 -> 6 = quiet
+        ({4: 60, 3: 5, 1: 6}, "both_moved", [4]),    # was "spread": both destinations now misfire
+        ({4: 60, 2: 6}, "gone", [4]),
+        ({4: 60, 1: 6}, "coil", [4]),
+        ({4: 3, 2: 30, 1: 30}, "mixed", None),       # 4 quiet now: not listed
+        ({4: 30, 2: 40}, "stayed", [4]),
+        ({4: 30, 2: 12, 1: 25}, "partly", [4]),      # 2 dropped 40 -> 12: not quiet, not held
+        ({4: 30, 5: 25}, "other", [4]),
+        ({1: 20, 3: 20, 5: 20, 6: 20}, "spread", None),
+    ]
+    ONE_TABLE = [  # plan on the one_cylinder fixture: cylinder 2 (before 48), coil 2 -> 1, plug 2 -> 3
+        ({1: 41, 2: 1}, "coil"),
+        ({3: 41, 2: 1}, "plug"),
+        ({2: 52, 1: 1}, "stayed"),
+        ({}, "gone"),
+        ({1: 30, 3: 25}, "both_moved"),
+        ({1: 30, 2: 30}, "mixed"),
+        ({1: 30, 2: 12}, "partly"),
+        ({5: 30}, "other"),
+        ({1: 20, 3: 20, 5: 20}, "spread"),
+    ]
+
+    def run_table(self, case, before_scan, after_scan, table):
+        d = self.copy(case)
+        plan = misfire.make_plan(d, d / "scans" / before_scan, coil_type="cop")
+        self.assertEqual((plan["cylinder"], plan["moves"]), (2, {"coil": 1, "plug": 3}))
+        for row in table:
+            counts, want = row[0], row[1]
+            rec = load_scan(d / "scans" / after_scan)
+            rec["file"] = "scan_2099-01-01_0000"
+            for r in rec["mode06"]:
+                if r.get("cylinder") and r["tid"] == 0x0C:
+                    r["value"] = float(counts.get(r["cylinder"], 0))
+            v = misfire.swap_verdict(plan, rec)
+            self.assertEqual(v["verdict"], want, counts)
+            if len(row) > 2:
+                self.assertEqual(v.get("still_misfiring"), row[2], counts)
+            if want != "spread":   # spread is the whole-engine call: same as check on that scan
+                self.assertNotEqual(misfire.analyse(rec)["verdict"], "spread", counts)
+
+    def test_repro_table_few(self):
+        self.run_table("few", "scan_2026-12-07_0900.json", "scan_2026-12-07_1130.json", self.FEW_TABLE)
+
+    def test_repro_table_one_cylinder(self):
+        self.run_table("one_cylinder", BEFORE, "scan_2026-12-05_1130.json", self.ONE_TABLE)
+
     def test_say_prints_cue_with_voice_off(self):
         d = self.copy("one_cylinder")
         run("swap", str(d), BEFORE)

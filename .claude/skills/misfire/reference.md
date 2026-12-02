@@ -25,8 +25,12 @@ Supports `SKILL.md`. `tools/misfire.py` applies the numbers marked *; if this fi
 ## Swap plan (`misfire_swap.json`)
 `{"schema": 1, "created", "cylinder", "before_scan", "basis", "coil_type", "before_flagged", "before_counts": {"2": {"current", "avg10"}}, "moves": {"coil": 1, "plug": 3}, "layout": {"banks", "source"}, "steps": [{"n", "text", "cue"}], "results": [verdict…]}`.
 Each part goes to a different cylinder, so one drive separates them. Targets: same bank, nearest position, never a misfiring cylinder; other bank only when the bank runs out.
-After-swap verdict*: the old cylinder is quiet when it's under the floor or under 25% of its before count. The misfire "moved" when a flagged cylinder is where a part went: one destination with the old cylinder quiet = that part; not quiet = `partly`; flagged on the old cylinder too = `mixed`; two destinations = `both_moved`. `other` only when no flagged cylinder is a destination. Cylinders flagged before the swap that weren't part of it (`before_flagged`) stay out of the ladder and are listed as `still_misfiring` (unchanged: they need their own swap test).
-Some ECUs reset the TID 0x0C current-drive count at a new key cycle, so a `gone` result after the re-scan should be confirmed with a second drive.
+After-swap verdict* (`misfire verdict`, last-drive counts):
+- **Spread** is a whole-engine call: `misfire check` on the after scan says `spread` (3+ cylinders). Never worked out from a subgroup.
+- Otherwise each cylinder in the swap is judged against **its own before count**. Old cylinder **quiet**: under the floor (5), or dropped to 20% or less of its before count (40 → 6 is quiet). **Held**: kept half or more. A destination is **hit**: at least floor + its before count, and at least twice it.
+- Ladder: 2+ destinations hit → `both_moved` (both parts, or a shared cause). Quiet + 1 hit → that part. Quiet + none → `gone` (`other` when a cylinder outside the swap newly misfires). Not quiet + 1 hit → `mixed` if held, else `partly`. Not quiet + none → `stayed`.
+- Cylinders flagged before the swap that weren't part of it (`before_flagged`) take no part in any of this. They're listed as `still_misfiring` (unchanged: they need their own swap test).
+- Some ECUs reset the TID 0x0C current-drive count at a new key cycle, so a `gone` result after the re-scan should be confirmed with a second drive.
 Coil type*: `cop` and `unknown` move coil + plug (unknown never claims coil-on-plug); `waste` and `distributor` move plug + plug wire and refuse a coil swap. The re-scan step names the vehicle (`./diag <slug> obd_tool scan`).
 
 ## Codes
