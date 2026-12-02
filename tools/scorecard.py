@@ -1141,7 +1141,7 @@ def cmd_render(a):
     if len(model) <= 3 and v.get("make"):  # "2015 Mazda 3", not "2015 3"
         model = f"{v['make']} {model}"
     title = " ".join(str(x) for x in (v.get("year"), model) if x) + " Buy Check"
-    data = dict(sc)
+    data = vin_safe_copy(sc)  # a published page: VIN last 6 only, everywhere in the embedded JSON
     data["_render"] = {"date": dt.date.today().isoformat(), "title": title}
     blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\!--")
     html = TEMPLATE.read_text(encoding="utf-8")
@@ -1188,7 +1188,8 @@ def vin_tail_masker(sc):
     """Shared pages show a VIN as its last 6 only: the car's VIN (separators allowed between its characters) and
     any 17-character VIN-like run (e.g. a different VIN read from the car on a mismatch) become "…<last 6>"."""
     known = re.sub(r"[^A-Za-z0-9]", "", str((sc.get("vehicle") or {}).get("vin") or "").split("*")[0])
-    rx = re.compile(r"[^A-Za-z0-9]*".join(map(re.escape, known)), re.I) if len(known) >= 8 else None
+    # a masked VIN ("3FAHP0HG5CR******") goes whole, stars included
+    rx = re.compile(r"[^A-Za-z0-9]*".join(map(re.escape, known)) + r"\**", re.I) if len(known) >= 8 else None
 
     def tail(m):
         flat = re.sub(r"[^A-Za-z0-9]", "", m.group(0))
@@ -1201,6 +1202,24 @@ def vin_tail_masker(sc):
         t = rx.sub(tail, t) if rx else t
         return VIN_RUN_RE.sub(tail, t)
     return mask
+
+
+def vin_safe_copy(sc):
+    """A deep copy for a shared page: every string through vin_tail_masker, and vehicle.vin as "…<last 6>" (None
+    when the last 6 aren't known). The scorecard itself keeps the full VIN."""
+    mask = vin_tail_masker(sc)
+
+    def walk(o):
+        if isinstance(o, dict):
+            return {k: walk(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [walk(v) for v in o]
+        return mask(o) if isinstance(o, str) else o
+    out = walk(sc)
+    vin = re.sub(r"[^A-Za-z0-9*]", "", str((sc.get("vehicle") or {}).get("vin") or ""))
+    if isinstance(out.get("vehicle"), dict) and "vin" in out["vehicle"]:
+        out["vehicle"]["vin"] = "…" + vin[-6:].upper() if len(vin) == 17 and "*" not in vin[-6:] else None
+    return out
 
 
 def sheet_flags(sc, g, limit=SHEET_FLAGS):

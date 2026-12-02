@@ -206,6 +206,43 @@ class DiyOnlyGrade(unittest.TestCase):
         self.assertEqual((g["letter"], g["as_is"]), ("C-", [810, 2210]))
 
 
+class SharedPagesVinLastSix(unittest.TestCase):
+    """Published pages (report, sheet, compare) show a VIN as its last 6 only, embedded JSON included."""
+
+    def render(self, sc):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "car"
+            d.mkdir()
+            (d / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+            out = d / "report.html"
+            run(["render", str(d), "--out", str(out)])
+            return out.read_text(encoding="utf-8")
+
+    def test_fusion_example_report_has_no_vin(self):
+        sc = json.loads((FUSION / "scorecard.json").read_text(encoding="utf-8"))
+        html = self.render(sc)
+        self.assertNotIn(sc["vehicle"]["vin"], html)
+        self.assertNotIn("3FAHP0HG5CR", html)  # its known part (the last 6 aren't known, so no VIN at all)
+
+    def test_full_vin_and_mismatch_masked_in_report_sheet_and_compare(self):
+        import compare
+        sc = json.loads((FUSION / "scorecard.json").read_text(encoding="utf-8"))
+        sc["vehicle"]["vin"] = "1HGCM82633A004352"  # synthetic test VINs
+        sc["listing"]["url"] = "https://example.com/listing/1HGCM82633A004352"
+        c = next(c for c in sc["checks"] if c["id"] == "vin_match")
+        c.update(status="fail", value="1HGCM82633A654321",
+                 detail="The car reports 1HGCM82633A654321, but the listing says 1HGCM82633A004352")
+        html = self.render(sc)
+        self.assertIn("…004352", html)
+        self.assertIn("…654321", html)
+        s = scorecard.sheet_data(sc)
+        cmp = compare.compare([("a", sc, None, "a"), ("b", json.loads((FUSION / "scorecard.json").read_text()), None, "b")])
+        for out in (html, scorecard.sheet_text(s), scorecard.sheet_html(s, "t"), compare.text(cmp), compare.html(cmp), json.dumps(cmp)):
+            for bad in ("1HGCM82633A004352", "1HGCM82633A654321", "33A004", "33A654"):
+                self.assertNotIn(bad, out)
+        self.assertEqual(sc["vehicle"]["vin"], "1HGCM82633A004352")  # the scorecard itself keeps it
+
+
 class WidthChecker(unittest.TestCase):
     def test_catches_wide_things(self):
         ok = '<meta name="viewport" content="width=device-width, initial-scale=1"><style>main{max-width:480px}</style>'

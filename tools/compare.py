@@ -229,8 +229,8 @@ def car(d, sc, offer=None, label=None):
     v = sc.get("vehicle", {})
     return {"dir": str(d), "label": label or str(d), "name": short_name(sc), "base_name": short_name(sc),
             "mileage": v.get("mileage"), "trim": v.get("trim"), "letter": g["letter"], "grade_label": g["label"],
-            "price": price, "basis": basis, "price_note": lst.get("price_note") if basis == "assumed" else None,
-            "repairs": g["repairs"], "diy_only": [r.get("item") for r in dly], "diy_only_cost": extra,
+            "price": price, "basis": basis, "price_note": mask(lst.get("price_note")) if basis == "assumed" else None,
+            "repairs": g["repairs"], "diy_only": [mask(r.get("item")) for r in dly], "diy_only_cost": extra,
             "true_cost": true, "true_mid": None if true is None else (true[0] + true[1]) / 2,
             "status": status, "pending": why, "flags": flags[:TOP_FLAGS],
             "dealbreakers": [lab(i) for i in g["dealbreakers"]], "rank": None}
