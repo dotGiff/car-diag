@@ -236,6 +236,25 @@ class FanAndLoad(Tmp):
         r = cc.analyse(self.log(drive + series(idle, t0=drive[-1]["t_s"] + 2)))
         self.assertEqual(r["fan"]["verdict"], "not_cycling")
 
+    def _cycles_then(self, tail):
+        drive = series([95] * 150, rpm=2200, kph=100)
+        hunt = ([100, 101, 102, 102.5, 101, 100.5, 100] * 6)           # fan cycles 102.5 → 100 a few times
+        return cc.analyse(self.log(drive + series(hunt + tail, t0=drive[-1]["t_s"] + 2)))
+
+    def test_cycles_then_climbs_and_stays_hot(self):
+        r = self._cycles_then([100 + i * 0.5 for i in range(18)] + [109] * 150)   # then 109 °C for 5 min
+        self.assertGreater(len(r["fan"]["cycles"]), 0)
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertIn("fan cycles earlier", r["fan"]["text"])
+        self.assertEqual(r["load"]["verdict"], "hot")
+        self.assertFalse(r["overall"].startswith("Cooling system looks healthy"))
+
+    def test_cycles_then_climbs_to_112(self):
+        r = self._cycles_then([100 + i * 0.5 for i in range(25)])                 # to 112 °C
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertEqual(r["load"]["verdict"], "overheating")
+        self.assertIn("fan not cycling", r["overall"])
+
     def test_fan_still_rising(self):
         r = cc.analyse(self.log(series([95 + i * 0.05 for i in range(150)])))
         self.assertEqual(r["fan"]["verdict"], "not_judged")
@@ -252,6 +271,20 @@ class FanAndLoad(Tmp):
         p.write_text("t_s,wall,rpm,maf_gps\n1,07:00:00,700,2.1\n2,07:00:01,700,2.1\n", encoding="utf-8")
         r = cc.analyse(p)
         self.assertIn("No coolant column", r["verdict"][0])
+
+
+class ThermostatText(Tmp):
+    def test_already_running_below_80_is_not_started_warm(self):
+        # like the 2026-12-01 Pi log: engine already running at 47 °C, 59 °C 2.3 min later
+        rows = series([47 + i * 12 / 70 for i in range(70)], rpm=866, iat=20)
+        r = cc.analyse(self.log(rows))
+        txt = r["thermostat"]["text"]
+        self.assertNotIn("started warm", txt)
+        self.assertIn("47 → 59 °C in 2 min (engine already running at the first row)", txt)
+
+    def test_started_warm_from_80(self):
+        r = cc.analyse(self.log(series([95 + i * 0.01 for i in range(200)])))
+        self.assertIn("started warm (95 °C)", r["thermostat"]["text"])
 
 
 class Cli(Tmp):
