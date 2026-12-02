@@ -45,7 +45,7 @@ status --json (schema 1): {"schema", "vehicle", "fix": {the record}, "baseline":
   "permanent": [{"code", "targeted": bool, "reason", "text"}],
   "permanent_cleared": [{"code", "scan"}]}
 Reason ids (stable): back_stored, back_pending, mode06_fail, monitor_complete, mode06_pass, went_away,
-  drives_ok, no_scan, monitor_incomplete, not_cleared, few_drives, no_counter.
+  drives_ok, no_scan, monitor_incomplete, not_cleared, few_drives, no_counter, codes_unreadable.
 Permanent reason ids: fault_back, monitor_not_run, needs_another_pass, not_cleared_never_erases, other_fault.
 """
 import argparse
@@ -367,6 +367,14 @@ def judge_code(code, fix, base, post, clear_idx, drives):
         out.update(verdict="not_held", reason="mode06_fail",
                    text=f"the {M['name']}'s Mode 06 test failed after the repair "
                         f"({fail_rows_text(latest, mids)}). The code usually follows within a drive or two.")
+        return out
+
+    unread = [m for m in latest.get("dtc_undecoded") or [] if m in ("03", "07")]
+    if unread:  # the latest scan's stored/pending replies couldn't be decoded: no code list, so no "held"
+        out.update(reason="codes_unreadable",
+                   text=f"can't tell: the latest scan couldn't decode the car's {' and '.join(unread)} reply, "
+                        "so a returned code would not show.")
+        out["missing"].append("A scan whose code replies decode (see Raw DTC replies in the scan).")
         return out
 
     if still_set:  # not cleared since the repair and still set from before it

@@ -30,7 +30,8 @@ from pathlib import Path
 
 import re
 
-from obd_tool import open_adapter, isotp_payloads
+from obd_tool import open_adapter
+from scan_data import ecu_messages, header_kind, pcm_payload
 from platform_util import find_ports, speak, take_port_arg
 
 ECU_OK = re.compile(r"41\s?00")  # positive reply to 0100
@@ -134,10 +135,11 @@ SECONDARY = [0x03, 0x1F, 0x04, 0x0D, 0x0E, 0x0F, 0x11, 0x2E, 0x2F, 0x32, 0x33, 0
 
 
 def supported(e):
+    """PIDs the engine ECU supports (any protocol: CAN 11/29-bit or non-CAN; ATH1 replies)."""
     sup = set()
     for base in (0x00, 0x20, 0x40):
-        p = isotp_payloads(e.cmd(f"01{base:02X}")).get("7E8", [])
-        if len(p) >= 6:
+        p = pcm_payload(e.cmd(f"01{base:02X}"), 0x41)
+        if len(p) >= 6 and p[1] == base:
             bits = int.from_bytes(bytes(p[2:6]), "big")
             sup |= {base + i + 1 for i in range(32) if bits >> (31 - i) & 1}
     return sup
@@ -145,7 +147,7 @@ def supported(e):
 
 def query(e, pids):
     """One multi-PID request (max 6). Returns {pid: value}."""
-    p = isotp_payloads(e.cmd("01" + "".join(f"{x:02X}" for x in pids), wait=2)).get("7E8", [])
+    p = pcm_payload(e.cmd("01" + "".join(f"{x:02X}" for x in pids), wait=2), 0x41)
     out, i = {}, 1 if p and p[0] == 0x41 else len(p)
     while i < len(p):
         pid = p[i]
@@ -182,6 +184,13 @@ def chunks(lst, n=6):
     return [lst[i:i + n] for i in range(0, len(lst), n)]
 
 
+def pids_per_request(lines):
+    """6 PIDs per Mode 01 request on CAN; 1 on J1850 / ISO 9141 / KWP, which allow one PID per request.
+    lines: an ATH1 reply to 0100."""
+    hdrs = list(ecu_messages(lines))
+    return 1 if hdrs and all(header_kind(h) == "noncan" for h in hdrs) else 6
+
+
 def main():
     args, wait, cue = take_flags(take_port_arg(sys.argv[1:]))
     if wait:
@@ -191,6 +200,7 @@ def main():
         e.cmd("ATH1")
         e.cmd("0100", wait=10)  # first request triggers protocol search; absorb it here
     sup = supported(e)
+    per = pids_per_request(e.cmd("0100", wait=2))
     fast = [0x0D, 0x11] if args and "drive" in args[0] else []  # speed, throttle every row on drives
     pri = [p for p in PRIORITY + fast if p in sup]
     sec = [p for p in SECONDARY if p in sup and p not in fast]
@@ -201,7 +211,7 @@ def main():
     if args and args[0] == "--watch":
         try:
             while True:
-                r = flatten(query(e, [0x05, 0x0C, 0x06, 0x07, 0x08, 0x09]))
+                r = flatten({k: v for c in chunks([0x05, 0x0C, 0x06, 0x07, 0x08, 0x09], per) for k, v in query(e, c).items()})
                 t1, t2 = r.get("stft1_pct", 0) + r.get("ltft1_pct", 0), r.get("stft2_pct", 0) + r.get("ltft2_pct", 0)
                 print(f"coolant {r.get('coolant_C')}°C  rpm {r.get('rpm')}  total trim B1 {t1:+.1f}%  B2 {t2:+.1f}%   ", end="\r")
                 time.sleep(1)
@@ -225,10 +235,10 @@ def main():
         try:
             while time.time() - t0 < secs:
                 vals = {}
-                for c in chunks(pri):
+                for c in chunks(pri, per):
                     vals.update(query(e, c))
                 if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
-                    for c in chunks(sec):
+                    for c in chunks(sec, per):
                         vals.update(query(e, c))
                 row = flatten(vals)
                 last_sec.update({k: v for k, v in row.items() if k in sec_cols})

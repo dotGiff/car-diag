@@ -53,6 +53,8 @@ Schema (SCHEMA = 1). Bump it on any change a reader must know about; add fields 
                   unsigned 0x39 (percent, offset -327.68) can still read negative. Absent on rows converted
                   from markdown: the .md never recorded them
   raw_dtc       {"03": [line], "07": [...], "0A": [...]}  ATH1 reply lines as received
+  dtc_undecoded ["03" | "07" | "0A"]  modes whose reply carried data that no ECU's codes could be read from
+                (optional; absent = none). Their code lists are unknown, not empty: never read them as "no codes"
 """
 import ast
 import json
@@ -64,8 +66,11 @@ SCHEMA = 1
 KM_PER_MI = 1.609344
 
 # ----------------------------------------------------------------------------- tables (SAE J1979 / python-OBD)
-ECU_NAMES = {"7E8": "PCM", "7E9": "TCM", "7EA": "ECU#3", "7EB": "ECU#4"}
+ECU_NAMES = {"7E8": "PCM", "7E9": "TCM", "7EA": "ECU#3", "7EB": "ECU#4"}  # CAN 11-bit reply headers
 ECU_HEADERS = {v: k for k, v in ECU_NAMES.items()}
+# CAN 29-bit (18 DA F1 xx) and non-CAN (source byte last) name ECUs by address: 0x10 engine, 0x18 transmission
+# (ISO 15765-4 / SAE J2178 conventions). Other addresses keep their header as the name.
+ECU_ADDR_NAMES = {0x10: "PCM", 0x18: "TCM"}
 DTC_MODES = {"03": "stored", "07": "pending", "0A": "permanent"}
 
 BASE_MONITORS = ["MISFIRE_MONITORING", "FUEL_SYSTEM_MONITORING", "COMPONENT_MONITORING"]
@@ -135,38 +140,131 @@ TID_NAMES = {  # standard TIDs; 0x80+ are manufacturer-defined (python-OBD: "Unk
 
 
 # ----------------------------------------------------------------------------- raw reply decoding (pure)
-def isotp_payloads(lines):
-    """Reassemble CAN ISO-TP frames (needs ATH1) into {ecu_header: payload_bytes}."""
-    msgs = {}
-    for l in lines:
-        parts = l.split()
-        if len(parts) < 2 or len(parts[0]) != 3:
+# ELM327 reply lines with headers on (ATH1) and spaces (ATS1), one per frame, in three shapes:
+#   CAN 11-bit      7E8 06 43 02 04 30 04 57            header "7E8", then the ISO-TP PCI byte and data
+#   CAN 29-bit      18 DA F1 10 06 43 02 04 30 04 57    header "18DAF110" (priority 18, DA, tester F1, ECU 10)
+#   non-CAN         48 6B 10 43 01 33 04 20 00 00 7A    J1850 PWM/VPW, ISO 9141-2, ISO 14230 (KWP): 3 header bytes
+#                                                       (source ECU last), the message, a checksum/CRC byte.
+#                                                       No ISO-TP: one message per line, a long reply is several
+#                                                       lines from one ECU (mode 03: 3 codes per line, no count byte;
+#                                                       mode 09: 49 <infotype> <seq> then 4 data bytes).
+# Headers: 3 hex chars = CAN 11-bit, 8 = CAN 29-bit, 6 = non-CAN. ECU names come from ecu_name().
+STATUS_WORDS = ("SEARCHING", "NO DATA", "ERROR", "STOPPED", "UNABLE", "BUS INIT", "BUS BUSY", "?")
+
+
+def parse_frame(line):
+    """One reply line (ATH1) -> (header, data bytes) or None. CAN data starts at the PCI byte; non-CAN data is
+    the message with the checksum byte dropped."""
+    toks = (line or "").split()
+    if not toks or any(w in line.upper() for w in STATUS_WORDS):
+        return None
+    hdr = None
+    if len(toks[0]) == 3:
+        hdr, toks = toks[0].upper(), toks[1:]
+    if not toks or any(len(t) != 2 for t in toks):
+        return None
+    try:
+        b = [int(t, 16) for t in toks]
+    except ValueError:
+        return None
+    if hdr:
+        return hdr, b
+    if len(b) >= 6 and b[0] == 0x18 and b[1] in (0xDA, 0xDB) and b[2] == 0xF1:  # CAN 29-bit
+        return "".join(f"{x:02X}" for x in b[:4]), b[4:]
+    if len(b) >= 5:  # non-CAN: 3 header bytes, message, checksum
+        h0 = b[0] & 0xC0 if b[0] & 0x80 else b[0]  # a KWP format byte carries the length: key one ECU as one
+        return "".join(f"{x:02X}" for x in [h0] + b[1:3]), b[3:-1]
+    return None
+
+
+def header_kind(hdr):
+    """'can11' | 'can29' | 'noncan' from a header string as parse_frame returns it."""
+    return {3: "can11", 8: "can29", 6: "noncan"}.get(len(hdr or ""))
+
+
+def ecu_messages(lines):
+    """{ecu_header: [message bytes, ...]} in arrival order. CAN: ISO-TP frames reassembled (single, first +
+    consecutive); a message still short at the end is kept as far as it got. Non-CAN: one message per line."""
+    msgs, open_ = {}, {}
+    for line in lines:
+        fr = parse_frame(line)
+        if not fr:
             continue
-        try:
-            hdr, b = parts[0], [int(x, 16) for x in parts[1:]]
-        except ValueError:
+        hdr, b = fr
+        if header_kind(hdr) == "noncan":
+            msgs.setdefault(hdr, []).append(b)
+            continue
+        if not b:
             continue
         pci = b[0] >> 4
         if pci == 0:                      # single frame
-            msgs[hdr] = b[1:1 + (b[0] & 0xF)]
-        elif pci == 1:                    # first frame
-            msgs[hdr] = {"len": ((b[0] & 0xF) << 8) | b[1], "data": b[2:]}
-        elif pci == 2 and isinstance(msgs.get(hdr), dict):
-            msgs[hdr]["data"] += b[1:]
-    return {h: (m["data"][:m["len"]] if isinstance(m, dict) else m) for h, m in msgs.items()}
+            msgs.setdefault(hdr, []).append(b[1:1 + (b[0] & 0xF)])
+        elif pci == 1 and len(b) >= 2:    # first frame
+            m = {"len": ((b[0] & 0xF) << 8) | b[1], "data": b[2:]}
+            open_[hdr] = m
+            msgs.setdefault(hdr, []).append(m)
+        elif pci == 2 and hdr in open_:   # consecutive frame
+            open_[hdr]["data"] += b[1:]
+    return {h: [m["data"][:m["len"]] if isinstance(m, dict) else m for m in ms] for h, ms in msgs.items()}
+
+
+def isotp_payloads(lines):
+    """{ecu_header: payload}: the last message each ECU sent (a 7F xx 78 'busy' then the answer -> the answer).
+    Any reply shape (CAN 11/29-bit, non-CAN); see ecu_messages for every message."""
+    return {h: ms[-1] for h, ms in ecu_messages(lines).items() if ms}
+
+
+def pcm_payload(lines, resp=None):
+    """Payload of the engine ECU (else the first ECU by header) whose reply starts with byte `resp` (any reply
+    when resp is None); [] when none answered. Replaces hard-coded '7E8' lookups, which miss 29-bit CAN and
+    non-CAN cars."""
+    pl = {h: p for h, ms in ecu_messages(lines).items() for p in ms if p and (resp is None or p[0] == resp)}
+    for h in sorted(pl, key=lambda h: (ecu_name(h) != "PCM", h)):
+        return pl[h]
+    return []
+
+
+DTC_RESPONSES = {0x43, 0x47, 0x4A}  # positive replies to modes 03, 07, 0A
 
 
 def decode_dtcs(lines):
-    """Decode mode 03/07/0A replies per ECU: payload = [resp, count, a, b, a, b, ...]."""
+    """Decode mode 03/07/0A replies per ECU -> {header: [codes]}. CAN: [resp, count, a, b, a, b, ...];
+    non-CAN: each line [resp, a, b, a, b, a, b] (3 codes, 00 00 padding). ECUs that sent only a negative
+    reply (7F) are left out. An empty dict with data lines present means "couldn't decode" (dtc_undecoded)."""
     out = {}
-    for hdr, data in isotp_payloads(lines).items():
-        codes = []
-        for i in range(2, len(data) - 1, 2):
-            a, b = data[i], data[i + 1]
-            if a or b:
-                codes.append("PCBU"[a >> 6] + str((a >> 4) & 3) + f"{a & 0xF:X}{b:02X}")
-        out[hdr] = codes
+    for hdr, msgs in ecu_messages(lines).items():
+        start = 1 if header_kind(hdr) == "noncan" else 2
+        codes, answered = [], False
+        for data in msgs:
+            if not data or data[0] not in DTC_RESPONSES:
+                continue
+            answered = True
+            for i in range(start, len(data) - 1, 2):
+                a, b = data[i], data[i + 1]
+                if a or b:
+                    c = "PCBU"[a >> 6] + str((a >> 4) & 3) + f"{a & 0xF:X}{b:02X}"
+                    if c not in codes:
+                        codes.append(c)
+        if answered:
+            out[hdr] = codes
     return out
+
+
+def _data_line(line):
+    toks = (line or "").replace(":", " ").split()
+    return bool(toks) and not any(w in line.upper() for w in STATUS_WORDS) and \
+        all(re.fullmatch(r"[0-9A-Fa-f]{1,3}", t) for t in toks)
+
+
+def dtc_undecoded(lines, per_ecu=None):
+    """True when a mode 03/07/0A reply carried data but no ECU's codes could be read from it. Then the scan
+    must say "couldn't decode", never "none": an unread reply must not look like a code-free car. A reply of
+    only negative responses (7F: mode not supported) or NO DATA is not undecoded."""
+    per_ecu = decode_dtcs(lines) if per_ecu is None else per_ecu
+    if per_ecu or not any(_data_line(l) for l in lines):
+        return False
+    msgs = [m for ms in ecu_messages(lines).values() for m in ms]
+    return not (msgs and all(m[:1] == [0x7F] for m in msgs))
 
 
 def m6_status(v, lo, hi):
@@ -251,7 +349,12 @@ def new_scan(stamp, source="obd_tool"):
 
 
 def ecu_name(hdr):
-    return ECU_NAMES.get(hdr, hdr)
+    """Display name for a reply header: PCM/TCM/ECU#3... for CAN 11-bit, by address for 29-bit and non-CAN."""
+    if hdr in ECU_NAMES:
+        return ECU_NAMES[hdr]
+    if header_kind(hdr) in ("can29", "noncan"):
+        return ECU_ADDR_NAMES.get(int(hdr[-2:], 16), hdr)
+    return hdr
 
 
 def set_battery(rec, text):
@@ -272,13 +375,16 @@ def set_calibration(rec, calid, cvn):
                           "cvn": {ecu_name(h): list(v) for h, v in cvn.items() if v}}
 
 
-def set_dtcs(rec, mode, per_ecu, raw_lines=None):
-    """mode '03'/'07'/'0A'; per_ecu {header or ECU name: [codes]} (decode_dtcs output)."""
+def set_dtcs(rec, mode, per_ecu, raw_lines=None, undecoded=False):
+    """mode '03'/'07'/'0A'; per_ecu {header or ECU name: [codes]} (decode_dtcs output). undecoded: the reply
+    had data but no codes could be read (dtc_undecoded), recorded in rec["dtc_undecoded"]."""
     kind = DTC_MODES[mode]
+    if undecoded and mode not in rec.setdefault("dtc_undecoded", []):
+        rec["dtc_undecoded"].append(mode)
     for key, codes in per_ecu.items():
         name = ecu_name(key)
-        e = rec["ecus"].setdefault(name, {"header": ECU_HEADERS.get(name, key if re.fullmatch(r"[0-9A-F]{3}", key)
-                                                                    else None),
+        hdr = key if header_kind(key) and re.fullmatch(r"[0-9A-F]+", key) else ECU_HEADERS.get(name)
+        e = rec["ecus"].setdefault(name, {"header": hdr,
                                           "stored": [], "pending": [], "permanent": []})
         e[kind] = list(codes)
         for c in codes:
@@ -395,6 +501,7 @@ M6_RE = re.compile(r"val=(?P<v>\S+)(?P<vu>.*?)\smin=(?P<lo>\S+)(?P<lu>.*?)\smax=
                    r"(?P<flag>\s+(?:<-- FAIL|\(not run\)))?\s*$")
 DTC_LINE = re.compile(r"(Stored \(confirmed\)|Pending|Permanent)\s+(.*)$")
 DTC_LABEL_MODE = {"Stored (confirmed)": "03", "Pending": "07", "Permanent": "0A"}
+UNDECODED = "couldn't decode"  # obd_tool prints this instead of "none" when dtc_undecoded
 
 
 def _value_units(text):
@@ -464,7 +571,8 @@ def from_markdown(text, name=None):
             else:
                 dm = DTC_LINE.match(s)
                 if dm:
-                    set_dtcs(rec, DTC_LABEL_MODE[dm.group(1)], _per_ecu(dm.group(2)))
+                    set_dtcs(rec, DTC_LABEL_MODE[dm.group(1)], _per_ecu(dm.group(2)),
+                             undecoded=dm.group(2).startswith(UNDECODED))
         elif section == "status":
             mm = re.match(r"MIL \(check engine light\):\s*(ON|off)\s+DTC count:\s*(\d+)", s, re.I)
             if mm:

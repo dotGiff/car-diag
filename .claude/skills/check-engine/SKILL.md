@@ -9,7 +9,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. The code tables, test recip
 Worked example: `examples/2012-ford-fusion/reports/2026-11-28_report.md`. Trims pointed to a leak, `leak_hunt` found two intake leaks, and the catalyst and evap work waited.
 
 ## Rules for this whole skill
-- **Read-only.** Modes 01/02/03/06/07/09/0A and informational AT/ST commands only. No clears, actuator tests, Mode 22/UDS or programming unless the owner asks for one this session. `raw` already refuses write modes.
+- **Read-only.** Modes 01/02/03/06/07/09/0A and informational AT/ST commands only. No clears, actuator tests, Mode 22/UDS or programming unless the owner asks for one this session. `raw` already refuses anything else (allow-list).
 - **One process owns the serial port.** While `obd_log` or `leak_hunt` runs, no probe, scan or raw: answer from the CSV tail. Run loggers in the background through `./diag` (it keeps the computer awake), with the lid open.
 - **Safety.** Nobody touches the laptop while driving: start the logs while parked, and a passenger or nobody handles the laptop. Run the engine outdoors or with ventilation. Carb cleaner goes in short bursts, away from exhaust manifolds and belts.
 - **Handshake every physical step** ("say ready") and confirm it from the data (RPM, volts). For timed steps, speak each cue (PRESS / LET GO / SPRAY) with a background `./diag $V cue`, e.g. `./diag $V cue "Raise to 2,500" --when <csv> --until 't_s>=120'` or `cue "Hold 2,500" --for 60 --then "Let go"`, and repeat it in chat (voice may be off: `./diag voice`) (reference §Tests), as in `.claude/handoffs/2026-12-01_connect-to-car.md`.

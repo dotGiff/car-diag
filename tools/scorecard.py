@@ -187,7 +187,7 @@ def bank_count(sc, scan=None, log_cols=None):
 # ----------------------------------------------------------------------------- scan parser
 def parse_scan(path):
     """Parse an obd_tool scan_*.md. Missing sections come back empty/None."""
-    out = {"vin": None, "dtcs": {"stored": [], "pending": [], "permanent": []}, "mil": None,
+    out = {"vin": None, "dtcs": {"stored": [], "pending": [], "permanent": []}, "dtcs_undecoded": [], "mil": None,
            "monitors": {}, "distance_km": None, "warmups": None, "minutes_since_clear": None,
            "calid": None, "cvn": None, "mode06": [], "date": None}
     text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -206,6 +206,8 @@ def parse_scan(path):
         elif re.match(r"(Stored \(confirmed\)|Pending|Permanent)\s{2,}", s) or re.match(r"(Stored \(confirmed\)|Pending|Permanent)\s+\S+:", s):
             key = "stored" if s.startswith("Stored") else s.split()[0].lower()
             out["dtcs"][key] += re.findall(r"\b[PBCU][0-9A-F]{4}\b", s)
+            if "couldn't decode" in s:  # obd_tool: reply arrived, codes unknown (never "none")
+                out["dtcs_undecoded"].append(key)
         elif s.startswith("MIL"):
             mm = re.search(r":\s*(ON|OFF)", s, re.I)
             if mm:
@@ -465,10 +467,15 @@ def apply_scan(sc, scan, banks):
         setc(C["stored_codes"], "fail", ", ".join(stored), "Stored: " + ", ".join(stored) + (("; pending: " + ", ".join(pending)) if pending else ""))
     elif pending:
         setc(C["stored_codes"], "warn", ", ".join(pending), "Pending only (not yet confirmed): " + ", ".join(pending))
+    elif {"stored", "pending"} & set(scan.get("dtcs_undecoded") or []):
+        setc(C["stored_codes"], "pending", None, "The car answered, but its code reply couldn't be decoded: "
+             "codes unknown. Read them with another scan tool")
     else:
         setc(C["stored_codes"], "pass", "none", "No stored or pending codes")
     if perm:
         setc(C["permanent_codes"], "fail", f"{len(perm)} permanent", ", ".join(perm) + " stay stored until the faults are fixed and the monitors pass. It fails an emissions inspection")
+    elif "permanent" in (scan.get("dtcs_undecoded") or []):
+        setc(C["permanent_codes"], "pending", None, "The permanent-code reply couldn't be decoded: codes unknown")
     else:
         setc(C["permanent_codes"], "pass", "none", "No permanent codes")
     # calibration
