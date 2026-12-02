@@ -399,6 +399,7 @@ RUN_READS = 5
 def volts_steps(rows, volts):
     """Steps for a log with battery volts only (older car, or the computer never answered): rest = the start,
     crank = a sag of 1 V+ below the starting volts, running = from the first RUN_READS reads in a row at RUN_V+.
+    A log at RUN_V+ from its first reads with no sag = running from the start (no rest, no crank).
     None when the volts never sag or rise (then the whole log is a key-off rest)."""
     rv = [(r["t_s"], volts(r)) for r in rows if volts(r) is not None]
     if len(rv) < 3:
@@ -406,8 +407,10 @@ def volts_steps(rows, volts):
     base = statistics.median(v for _, v in rv[:10])
     i_up = next((i for i in range(len(rv) - RUN_READS + 1)
                  if all(v >= RUN_V for _, v in rv[i:i + RUN_READS])), None)
+    if i_up == 0 and not any(v < base - 1.0 for _, v in rv):
+        return {"running": (rv[0][0], rows[-1]["t_s"] + 1)}  # already running: no battery rests at RUN_V+
     if i_up is not None and rv[i_up][1] < base + 0.5:
-        i_up = None  # high from the start (surface charge or already running): no start seen
+        i_up = None  # high from the start, then a sag: the start isn't clear
     sag = [i for i in range(i_up if i_up is not None else len(rv)) if rv[i][1] < base - 1.0]
     if i_up is None and not sag:
         return None
@@ -527,7 +530,10 @@ def analyse(path, marks=None):
     if rest:
         v = rest["median"]
         kind = "key off" if key_off_rest else "key on, engine off (reads ~0.1–0.2 V lower than key off)"
-        if v > T["surface"]:
+        if v >= RUN_V:  # no battery rests this high: the engine (or a charger) was on
+            b_txt.append(f"the rest step reads {v:.2f} V, too high for a resting battery: the engine was running "
+                         "(or a charger was on). Retest after an hour parked, key off")
+        elif v > T["surface"]:
             b_status.append("ok")
             b_txt.append(f"resting {v:.2f} V ({kind}): surface charge, it was driven or charged recently; "
                          "it reads high, so retest after an hour parked")

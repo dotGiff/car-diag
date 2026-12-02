@@ -380,6 +380,35 @@ class ReviewRound4(unittest.TestCase):
         self.assertIn("isn't charging", r["verdicts"]["alternator"]["text"])
         self.assertFalse(any("didn't start in this log" in n for n in r["notes"]))
 
+    def test_volts_only_running_from_row_0_healthy(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, key_off(120, 14.2)))  # SYNTHETIC: steady 14.2 V, no RPM
+        self.assertNotIn("rest", r["steps"])
+        self.assertAlmostEqual(r["steps"]["running"]["median"], 14.2, delta=0.05)
+        self.assertEqual(r["verdicts"]["battery"]["status"], "na")
+        self.assertNotIn("surface charge", r["verdicts"]["battery"]["text"])
+        self.assertEqual(r["verdicts"]["alternator"]["status"], "ok")
+        self.assertEqual(r["verdicts"]["overcharging"]["status"], "ok")
+
+    def test_volts_only_running_from_row_0_overcharging(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, key_off(120, 15.6)))  # SYNTHETIC: steady 15.6 V, no RPM
+        self.assertNotIn("rest", r["steps"])
+        self.assertEqual(r["verdicts"]["overcharging"]["status"], "bad")
+        self.assertIn("regulator", r["verdicts"]["overcharging"]["text"])
+        self.assertNotIn("surface charge", r["verdicts"]["battery"]["text"])
+
+    def test_rest_step_above_run_v_is_not_a_battery_rest(self):
+        with tempfile.TemporaryDirectory() as d:  # SYNTHETIC: a hand "rest" mark while the engine ran
+            p = write_log(d, key_off(60, 14.2))
+            m = Path(d) / "log_marks.txt"
+            m.write_text("rest 10:00:00\nend 10:00:50\n")
+            r = charging.analyse(p, m)
+        b = r["verdicts"]["battery"]
+        self.assertEqual(b["status"], "na")
+        self.assertIn("engine was running", b["text"])
+        self.assertNotIn("surface charge", b["text"])
+
     def test_flat_volts_only_log_is_still_a_rest(self):
         with tempfile.TemporaryDirectory() as d:
             r = charging.analyse(write_log(d, key_off(60, 12.6)))
