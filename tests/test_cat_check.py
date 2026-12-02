@@ -36,6 +36,14 @@ def fusion_copy(tmp, name="2012-ford-fusion", test_b="normal.csv", test_b_name="
         f.unlink()
     tb = d / "logs" / test_b_name
     shutil.copy(LEAN_FIX / test_b, tb)
+    # A key-on scan from before test B, bank 2 at another value: the 11-28 and 12-01 fails are then provably new
+    # runs (a first fail with nothing earlier to compare is only the baseline).
+    rec = json.loads((FUSION / "scans" / "scan_2026-11-28_1127.json").read_text(encoding="utf-8"))
+    rec.update(file="scan_2026-10-20_0900", taken_at="2026-10-20T09:00")
+    for x in rec["mode06"]:
+        if x.get("mid") == 0x22:
+            x["value"] = 0.40
+    (d / "scans" / "scan_2026-10-20_0900.json").write_text(json.dumps(rec), encoding="utf-8")
     return d, tb
 
 
@@ -224,6 +232,26 @@ class GateExtraBlocks(unittest.TestCase):
 
 
 class RepeatFails(unittest.TestCase):
+    def test_round2_repro_first_fail_after_test_b_is_baseline(self):
+        """Normal test B at 11:00 on 11-28, no earlier scan: the 11:27 fail may predate the fix, so only 12-01
+        (a new value) counts -> NOT YET on both tools."""
+        import parts
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            d = tmp / "2012-ford-fusion"
+            shutil.copytree(FUSION, d)
+            for f in (d / "logs").glob("*2500*.csv"):
+                f.unlink()
+            tb = d / "logs" / "2026-11-28_1100_warm_idle_2500.csv"
+            shutil.copy(LEAN_FIX / "normal.csv", tb)
+            r = cc.analyse(d)
+            self.assertTrue(r["gate"]["clear"], r["gate"]["reasons"])
+            self.assertFalse(r["converter"]["recommend"])
+            self.assertEqual(r["converter"]["confirmed_fails"][2], 1)
+            self.assertFalse(parts.gate(d, "bank 2 catalytic converter")["open"])
+        finally:
+            shutil.rmtree(tmp)
+
     def test_gate_clear_but_one_run_since_test_b_is_not_yet(self):
         """/parts' repeat-fail rule: a test B dated after the 11-28 scan leaves only the 12-01 fail."""
         tmp = Path(tempfile.mkdtemp())

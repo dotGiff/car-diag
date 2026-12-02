@@ -122,8 +122,11 @@ CATEGORY_TABLE = [
 STUB_NORMAL = {"pattern": "normal", "scope": None, "lean": False, "confidence": "high"}
 STUB_LEAK = {"pattern": "vacuum_leak", "scope": "both_banks", "lean": True, "confidence": "high"}
 EVID = {"supported_by": ["cooling_check: thermostat stuck_open"], "evidence": ["logs/2026-12-01_test_drive.csv"]}
-# A new monitor run shows as a new value (a repeated value is Mode 06's leftover), so two runs differ.
-TWO_DAYS = [scan("s1", "2026-12-05T08:00", warmups=70), scan("s2", "2026-12-09T08:00", warmups=78, b2_value=0.57)]
+# A new monitor run shows as a new value (a repeated value is Mode 06's leftover), so two runs differ. The first
+# fail after test B counts only against an earlier, different result: PRE is a scan from before the Fusion's
+# test B (2026-11-28 11:46) with another 0x22 value, so the fails after it are provably new.
+PRE = scan("s0", "2026-11-20T08:00", b2_value=0.50)
+TWO_DAYS = [PRE, scan("s1", "2026-12-05T08:00", warmups=70), scan("s2", "2026-12-09T08:00", warmups=78, b2_value=0.57)]
 # (name, part, gate kwargs, test B verdict stub, scans or None for the real Fusion scans, expected open)
 GATE_TABLE = [
     # stated categories never loosen
@@ -145,7 +148,9 @@ GATE_TABLE = [
     ("two days, same value (a leftover)", "bank 2 catalytic converter", {}, STUB_NORMAL,
      [scan("s1", "2026-12-05T08:00", warmups=70), scan("s2", "2026-12-09T08:00", warmups=78)], False),
     ("same day, new value", "bank 2 catalytic converter", {}, STUB_NORMAL,
-     [scan("k", "2026-12-05T08:00", b2_value=0.55), scan("h", "2026-12-05T18:10", b2_value=0.58)], True),
+     [PRE, scan("k", "2026-12-05T08:00", b2_value=0.55), scan("h", "2026-12-05T18:10", b2_value=0.58)], True),
+    ("no scan before test B: the first fail is only the baseline", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("k", "2026-12-05T08:00", b2_value=0.55), scan("h", "2026-12-05T18:10", b2_value=0.58)], False),
     ("no bank in the text", "passenger side catalytic converter", {}, STUB_NORMAL,
      [scan("s1", "2026-12-05T08:00", cat_b1="FAIL"), scan("s2", "2026-12-09T08:00", cat_b1="FAIL")], False),
     ("downstream converter, bank 1 failing", "downstream catalytic converter", {}, STUB_NORMAL,
@@ -164,7 +169,8 @@ GATE_TABLE = [
     ("misfire counts found by MID alone (no cylinder key)", "bank 2 catalytic converter", {}, STUB_NORMAL,
      [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False, misfire=2.0, b2_value=0.57)], False),
     ("clean car, rows by MID alone", "bank 2 catalytic converter", {}, STUB_NORMAL,
-     [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False, b2_value=0.57)], True),
+     [PRE, scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False, b2_value=0.57)],
+     True),
     # round 4 repro: only 0x21/0x22 rows, monitor complete, no codes, 0x22 FAIL on two days. /misfire says
     # no_data (ruled out, low confidence); a converter needs the counts to exist.
     ("no per-cylinder counts (misfire: no_data)", "bank 2 catalytic converter", {}, STUB_NORMAL,
@@ -238,13 +244,13 @@ class GateTable(unittest.TestCase):
     def test_warn_clear_is_a_caution_not_a_block(self):
         parts.lean_check.analyse_trims = lambda p: {"verdict": dict(STUB_NORMAL)}
         # 300 mi / 30 warm-ups since the clear: clear_check "warn", misfire still "none"
-        sc = [scan("a", "2026-12-20T08:00", warmups=28, km=450), scan("b", "2026-12-22T08:00", warmups=30, km=480, b2_value=0.57)]
+        sc = [PRE, scan("a", "2026-12-20T08:00", warmups=28, km=450), scan("b", "2026-12-22T08:00", warmups=30, km=480, b2_value=0.57)]
         g = parts.gate(FUSION, "bank 2 catalytic converter", scans=sc)
         self.assertTrue(g["open"], g["reasons"])
         self.assertTrue(any("fairly recently" in c for c in g["cautions"]), g)
 
     def test_same_session_counted_once(self):
-        same = [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T09:10", warmups=70)]
+        same = [PRE, scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T09:10", warmups=70)]
         self.assertEqual([f["file"] for f in parts.catalyst_fails(same, 0x22)], ["k"])
 
 
@@ -315,7 +321,7 @@ class GateCatalystRules(unittest.TestCase):
         return parts.gate(FUSION, "bank 2 manifold catalytic converter", scans=scans)
 
     def test_open_after_two_fails(self):
-        r = self.g([scan("s1", "2026-12-05T08:00"), scan("s2", "2026-12-09T08:00", b2_value=0.57)])
+        r = self.g([PRE, scan("s1", "2026-12-05T08:00"), scan("s2", "2026-12-09T08:00", b2_value=0.57)])
         self.assertTrue(r["open"], r["reasons"])
 
     def test_one_fail_is_not_enough(self):
@@ -334,7 +340,39 @@ class GateCatalystRules(unittest.TestCase):
 
     def test_same_day_scan_counts_only_after_test_b_time(self):
         self.assertFalse(self.g([scan("s0", "2026-11-28T11:27"), scan("s1", "2026-12-05T08:00", b2_value=0.57)])["open"])
-        self.assertTrue(self.g([scan("s0", "2026-11-28T12:30"), scan("s1", "2026-12-05T08:00", b2_value=0.57)])["open"])
+        # s0 is after test B but has nothing earlier to compare: only the baseline (it may predate the fix)
+        self.assertFalse(self.g([scan("s0", "2026-11-28T12:30"), scan("s1", "2026-12-05T08:00", b2_value=0.57)])["open"])
+        self.assertTrue(self.g([scan("s0", "2026-11-28T12:30"), scan("s1", "2026-12-05T08:00", b2_value=0.57),
+                                scan("s2", "2026-12-09T08:00", b2_value=0.59)])["open"])
+
+    def test_no_scan_before_test_b_first_fail_is_baseline(self):
+        """Round 2 repro: the first fail after test B can be Mode 06's result from before the fix."""
+        sc = [scan("s1", "2026-12-05T08:00", b2_value=0.55), scan("s2", "2026-12-09T08:00", b2_value=0.57)]
+        self.assertEqual([f["file"] for f in parts.catalyst_fails(sc, 0x22, "2026-11-28T11:46")], ["s2"])
+        r = self.g(sc)
+        self.assertFalse(r["open"])
+        self.assertTrue(any("fails in 1 separate run(s)" in x for x in r["reasons"]), r["reasons"])
+
+    def test_clear_after_test_b_makes_the_first_fail_count(self):
+        since = "2026-11-28T11:46"
+        # since-clear minutes: cleared at 07:00 on 12-05, after test B -> that fail is a fresh run
+        s1 = scan("s1", "2026-12-05T08:00", b2_value=0.55)
+        s1["since_clear"]["minutes"] = 60
+        self.assertEqual([f["why"] for f in parts.catalyst_fails([s1], 0x22, since)], ["cleared"])
+        # minutes put the clear before test B -> still only the baseline
+        s1b = scan("s1", "2026-12-05T08:00", b2_value=0.55)
+        s1b["since_clear"]["minutes"] = 60 * 24 * 30
+        self.assertEqual(parts.catalyst_fails([s1b], 0x22, since), [])
+        # a counter drop between two scans after test B: the clear resets Mode 06, so even the same value counts
+        sc = [scan("a", "2026-12-05T08:00", warmups=70, km=2000, b2_value=0.55),
+              scan("b", "2026-12-07T08:00", warmups=3, km=40, b2_value=0.55),
+              scan("c", "2026-12-09T08:00", warmups=8, km=120, b2_value=0.57)]
+        self.assertEqual([(f["file"], f["why"]) for f in parts.catalyst_fails(sc, 0x22, since)],
+                         [("b", "cleared"), ("c", "new value")])
+        # a counter drop from a scan before test B proves nothing about when the clear happened
+        pre = [scan("a", "2026-11-20T08:00", warmups=70, km=2000, b2_value=0.55),
+               scan("b", "2026-12-07T08:00", warmups=3, km=40, b2_value=0.55)]
+        self.assertEqual(parts.catalyst_fails(pre, 0x22, since), [])
 
     def test_stale_fail_after_test_b_counts_zero(self):
         """The 11-28 key-on read 0.578 before test B; scans after it still showing 0.578 are that same result."""
@@ -347,7 +385,7 @@ class GateCatalystRules(unittest.TestCase):
         self.assertEqual([f["file"] for f in parts.catalyst_fails(fresh, 0x22, "2026-11-28T11:46")], ["s2"])
 
     def test_key_on_and_hot_scan_same_value_is_one_run(self):
-        same = [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T18:10", warmups=71)]
+        same = [PRE, scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T18:10", warmups=71)]
         self.assertEqual([f["file"] for f in parts.catalyst_fails(same, 0x22)], ["k"])
         self.assertFalse(self.g(same)["open"])
 
@@ -364,7 +402,7 @@ class GateCatalystRules(unittest.TestCase):
             s["mode06"].insert(2, {"mid": 0x22, "tid": 0x81, "status": "FAIL", "value": 0.6 if file == "s1" else 0.62,
                                    "max": 0.449})
             return s
-        scans = [two_tids("s1", "2026-12-05T08:00"), two_tids("s2", "2026-12-09T08:00")]
+        scans = [PRE, two_tids("s1", "2026-12-05T08:00"), two_tids("s2", "2026-12-09T08:00")]
         self.assertEqual([f["value"] for f in parts.catalyst_fails(scans, 0x22)], [0.6, 0.62])
         self.assertTrue(self.g(scans)["open"], self.g(scans)["reasons"])
         # and both TIDs passing is not a fail

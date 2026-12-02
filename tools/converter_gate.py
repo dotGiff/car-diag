@@ -23,13 +23,16 @@ lean_check_verdict(tv)   on lean_check.analyse_trims(test B)["verdict"]:
 gate(d, scans=None, trims=None)   both, plus the order: misfires first (raw fuel cooks a converter fastest), but
     a spread misfire is the lean path itself, so lean first then.
 catalyst_fails(scans, mid, since)   separate monitor runs where that catalyst MID failed at or after `since`
-    (the test B log's start). A run counts only when its value is new: Mode 06 keeps the last result until the
-    monitor re-runs, so a fail whose value equals the previous result (the last one before `since`, or the
-    previous scan in the window) is a leftover, whatever the day or warm-up count says. A converter needs
-    CAT_FAILS of them: the fail has to repeat after the mixture is proven right.
+    (the test B log's start). A run counts only when it can be shown to be new: Mode 06 keeps the last result
+    until the monitor re-runs, so a fail is a run only when its value differs from the result before it (the
+    last one before `since`, then the previous scan), or when the codes were cleared after `since` and after the
+    previous scan (a clear resets Mode 06). A first fail with nothing earlier to compare against is the
+    baseline, not a run. A converter needs CAT_FAILS of them: the fail has to repeat after the mixture is
+    proven right.
 """
 import re
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -88,27 +91,51 @@ def mid_result(s, mid):
     return next((x for x in tests if x.get("status") == "FAIL"), tests[0] if tests else None)
 
 
+def _when(t):
+    try:
+        return datetime.fromisoformat(t) if t else None
+    except ValueError:
+        return None
+
+
+def cleared_after(s, since, last):
+    """True when the codes were provably cleared after `since` and after `last` (the previous scan): the scan's
+    since-clear minutes put the clear after both, or a since-clear counter dropped between `last` (itself at or
+    after `since`) and this scan. A clear resets Mode 06, so the next result is a fresh monitor run."""
+    sc = s.get("since_clear") or {}
+    t = _when(s.get("taken_at"))
+    floor = max([x for x in (_when(since), _when((last or {}).get("taken_at"))) if x], default=None)
+    if sc.get("minutes") is not None and t:
+        return floor is None or t - timedelta(minutes=sc["minutes"]) >= floor
+    return bool(last is not None and (last.get("taken_at") or "") >= since and clear_check.counters_dropped(last, s))
+
+
 def catalyst_fails(scans, mid, since=""):
     """Separate monitor runs, at or after `since`, where catalyst MID `mid` FAILS. Mode 06 keeps the last result
-    until the monitor re-runs, so a result counts as a new run only when its value differs from the result before
-    it: the last one before `since` (a stale fail carried over from before test B counts zero), then each previous
-    scan in the window (a key-on and a hot scan with one value are one run, whatever the day or warm-up count)."""
-    out, prev = [], None
+    until the monitor re-runs, so a fail counts only when it can be shown to be new: its value differs from the
+    result before it (the last one before `since`, then each previous scan), or the codes were cleared after
+    `since` and after the previous scan (cleared_after). A first fail with nothing before it to compare is only
+    the baseline (it may be left over from before the fix); a key-on and a hot scan with one value are one run,
+    whatever the day or warm-up count."""
+    out, prev, last, reset = [], None, None, False
     for s in scans:
+        t = s.get("taken_at") or ""
+        if t >= since and cleared_after(s, since, last):
+            reset = True
+        last = s
         r = mid_result(s, mid)
         if not r:
             continue
         v = r.get("value")
-        if (s.get("taken_at") or "") < since:
+        if t < since:
             prev = v
             continue
-        new = prev is None or v != prev
-        prev = v
+        new, why = (True, "cleared") if reset else ((prev is not None and v != prev), "new value")
+        reset, prev = False, v
         if r.get("status") != "FAIL" or not new:
             continue
-        out.append({"file": s["file"], "day": (s.get("taken_at") or "")[:10],
-                    "warmups": (s.get("since_clear") or {}).get("warmups"), "value": v, "max": r.get("max"),
-                    "tid": r.get("tid")})
+        out.append({"file": s["file"], "day": t[:10], "warmups": (s.get("since_clear") or {}).get("warmups"),
+                    "value": v, "max": r.get("max"), "tid": r.get("tid"), "why": why})
     return out
 
 

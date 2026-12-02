@@ -45,8 +45,9 @@ saved files, so it's safe while a logger runs. Five parts:
    Fix first: misfires before lean (a misfire dumps raw fuel into the converter), except a spread misfire,
    which is the lean path itself. Routes: /misfire, /lean-vacuum, /check-engine (rich).
 5. Converter (only when the gate is clear, a bank is failing, and that bank's Mode 06 test failed in
-   CAT_FAILS (2) separate monitor runs at or after the test B log's start, a run counting only when its
-   value is new (the same value as the result before it is Mode 06's leftover): /parts' repeat-fail rule, from
+   CAT_FAILS (2) separate monitor runs at or after the test B log's start, a fail counting only when it is
+   provably new (a different value from the result before it, or a code clear after test B; a first fail with
+   nothing earlier to compare is only the baseline): /parts' repeat-fail rule, from
    converter_gate.catalyst_fails): where it is, from profile.md (the
    "Bank N = ..." line for the bank's position, the line that mentions the converter/catalyst for the
    location), and whether the part is typically dealer-only (a profile line that says so wins; otherwise a
@@ -449,8 +450,8 @@ def converter_part(d, text, banks, g, full):
         since = f" since test B ({g['since']})" if g.get("since") else ""
         conv["text"] = (f"NOT YET for {names}: the root causes are clear, but Mode 06 failed in "
                         + ", ".join(f"{conv['confirmed_fails'][b]} run(s) on bank {b}" for b in short)
-                        + f"{since}; it needs {CAT_FAILS} separate runs (a new Mode 06 value each: the same value again is "
-                        "the old result).")
+                        + f"{since}; it needs {CAT_FAILS} separate runs (each a new Mode 06 value; a first fail with no earlier "
+                        "scan to compare is only the baseline).")
         return conv
     conv["recommend"] = True
     conv["dealer"] = dealer_note(lines, text, kind)
