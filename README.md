@@ -66,6 +66,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
 | `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`) |
+| `brief` | What to bring before a hands-on test (tools, consumables, helper, time, one safety line), one shared definition per test in `tools/briefs.json`: `./diag run brief leak-hunt`. `check` validates the skills against it |
 | `cloud` | Keeps each car in a Google Drive folder (a "car file" Doc plus the raw logs) through Claude's Google Drive connector, so another Claude session can pick it up while the Pi is off |
 | `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG |
 

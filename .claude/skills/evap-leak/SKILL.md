@@ -30,6 +30,7 @@ Purge flow is MID 0x3D. Permanent codes survive a clear and are the best history
 - Codes cleared since last session (by whom, how many miles ago)? Any evap parts replaced?
 - Fuel level now (rough ¼ / ½ / ¾)? Odometer (never guess it).
 - Smell where: at the filler, under the rear, or at the engine? A strong raw-fuel smell is a liquid leak: stop and go to §5.
+Then send what to bring: `./diag run brief evap`.
 
 ## 3. Data
 `E="./diag run evap_check"`: read-only (never opens the port, so it's safe while a logger runs); plain verdict first, details below, `--json` for raw values.
