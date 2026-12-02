@@ -116,7 +116,7 @@ pi/autostart.sh install
 sudo loginctl enable-linger $USER      # once: lets it start without anyone logging in
 sudo reboot
 ```
-After boot it waits for internet (up to 3 min), then starts `claude --remote-control car-diag` in the tmux session `car`. `pi/autostart.sh status` checks it; `uninstall` removes it. If you booted with no signal, Remote Control may not connect: open a Connect shell, `tmux attach -t car`, exit Claude and run `claude --remote-control car-diag` again.
+After boot it waits for internet (up to 3 min), pulls the latest car-diag from GitHub (fast-forward only; your `vehicles/` data is never touched; skipped if offline; `CAR_DIAG_NO_PULL=1` turns it off), then starts `claude --remote-control car-diag` in the tmux session `car`. `pi/autostart.sh status` checks it; `uninstall` removes it. If you booted with no signal, Remote Control may not connect: open a Connect shell, `tmux attach -t car`, exit Claude and run `claude --remote-control car-diag` again.
 
 **Shutting down:** never just unplug. Run `pi/power.sh setup` once (asks your password); after that `pi/power.sh off` (or tell Claude in the app "shut down the Pi") powers off with no password. Wait for the green light to stop blinking, then unplug. Without setup: `sudo shutdown -h now`. Claude always asks you to confirm before it shuts down or reboots (a rule in the repo's `.claude/settings.json`; the confirmation pops up in the phone app). The same rule asks before it clears codes. Don't run Claude in bypass-permissions mode on the Pi, or you lose that check.
 
