@@ -27,6 +27,8 @@ Thresholds (override with --watch key=value):
   lambda_max=1.10  lambda_secs=10  lambda_mph=30   (wideband 0.5–1.9 only, commanded λ ≈ 1, so decel
                                                     fuel cut, which reads λ 2.0, doesn't trigger it)
   stall=60  end=180  (seconds without new rows)     poll=1 (seconds between file checks)
+  first=900 (before the FIRST row only: no stall alert, and wait this long before giving up; so it can be
+             armed before the logger, adapter or key is ready)
 """
 import argparse
 import csv
@@ -41,7 +43,7 @@ import platform_util as pu  # noqa: E402
 
 KPH_MPH = 0.621371
 DEFAULTS = {"coolant_max": 108.0, "volts_min": 12.8, "volts_max": 15.0, "lambda_max": 1.10,
-            "lambda_secs": 10.0, "lambda_mph": 30.0, "stall": 60.0, "end": 180.0, "poll": 1.0}
+            "lambda_secs": 10.0, "lambda_mph": 30.0, "stall": 60.0, "end": 180.0, "first": 900.0, "poll": 1.0}
 BANKS = (("B1", "stft1_pct", "ltft1_pct", "b1s1_lambda", "o2_b1s2_V"),
          ("B2", "stft2_pct", "ltft2_pct", "b2s1_lambda", "o2_b2s2_V"))
 
@@ -286,7 +288,8 @@ def main():
     tail, w = Tail(a.csv), Watch(th, evap=a.evap, speak=a.speak)
     tail.ready()
     emit(f"WATCHING {a.csv} ({'from current end' if tail.header else 'waiting for file'}); "
-         f"SUMMARY every {a.every:.0f}s, ENDED after {th['end']:.0f}s without rows")
+         f"SUMMARY every {a.every:.0f}s, ENDED after {th['end']:.0f}s without rows "
+         f"(up to {th['first']:.0f}s for the first row)")
     now = time.time()
     last_row = last_sum = now
     stalled, flowing = False, False
@@ -306,6 +309,11 @@ def main():
             for r in new:
                 w.add(r)
         quiet = now - last_row
+        if not w.n_all:  # nothing yet: the logger may still be waiting for the adapter / key on
+            if quiet >= th["first"]:
+                emit(w.ended(quiet))
+                return 0
+            continue
         if quiet >= th["end"]:
             w.summary(now - last_sum)
             emit(w.ended(quiet))

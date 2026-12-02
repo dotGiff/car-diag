@@ -32,7 +32,7 @@ car-diag/
 | `obd_tool probe` | Adapter only (key off OK): port, firmware, battery voltage |
 | `obd_tool scan` | Key ON: VIN, stored/pending/permanent DTCs per ECU, readiness, freeze frame, Mode 06 → `scans/scan_*.md` |
 | `obd_tool raw <cmds…>` | Raw ELM/OBD commands (read-only modes only) |
-| `obd_log <test> [secs]` | Fast multi-PID Mode 01 logger (~2 Hz): trims, MAF, λ, O2, etc. → `logs/YYYY-MM-DD_<test>.csv` (adds `_HHMM` if that exists); also logs evap 0x53/0x54 when supported. `--watch` for a quick look (holds the port until killed) |
+| `obd_log <test> [secs]` | Fast multi-PID Mode 01 logger (~2 Hz): trims, MAF, λ, O2, etc. → `logs/YYYY-MM-DD_<test>.csv` (adds `_HHMM` if that exists); also logs evap 0x53/0x54 when supported. `--watch` for a quick look (holds the port until killed). `--wait [S]`: wait for the adapter and key-on instead of failing; `--cue TEXT`: speak TEXT when the first row is saved (use both for cold starts) |
 | `drive start [--mic [DEV]] / status / stop [--apply] / mics` | One-command drive: logger + spoken alerts (`drive_watch --speak`) + cabin-mic recording in the background; `stop` stops all three and transcribes the recording against the log (no `--start` needed). For no-screen drives (Pi, passenger seat) |
 | `leak_hunt [min]` | Spoken vacuum-leak detector: says "Hit, bank N" when STFT or wideband λ drops while MAF is steady. Ignores idle-up/fan cycles. **Needs two banks with wideband λ (PIDs 06/08/34/38)**; on other cars run `obd_log` and read STFT around each spray |
 | `cue "TEXT" [--when GLOB --until COND] [--delay S] [--for S --then TEXT] [--confirm COND]` | Spoken cue for a hands-on step ("Spray the purge hose now", "Hold 2,500" with a countdown, then "Let go"). Waits on a log condition first if asked; prints `CUE HH:MM:SS text`. Works as `./diag <vehicle> cue` or `./diag run cue` |
@@ -44,7 +44,7 @@ Tools that take paths instead of a vehicle: run from the repo root with `./diag 
 |---|---|
 | `scorecard init/fill-obd/set/status/grade/render <dir>` | Purchase-check scorecard (`<dir>/scorecard.json`): create, fill OBD checks from a scan + log, set manual checks, show status, grade by price, render the HTML report |
 | `nhtsa decode <VIN>` / `recalls <make> <model> <year>` / `complaints …` | NHTSA VIN decode, recalls, and complaint counts by component (JSON) |
-| `drive_watch <csv> [--every 300]` | Live drive watcher for the Monitor tool: `ALERT` lines (overheat, charging, lean at speed, data stopped) and a `SUMMARY` every 5 min. `--evap`: one WATCH line if fuel leaves 25–75% (evap monitor won't run). `--speak`: says alerts out loud |
+| `drive_watch <csv> [--every 300]` | Live drive watcher for the Monitor tool: `ALERT` lines (overheat, charging, lean at speed, data stopped) and a `SUMMARY` every 5 min. `--evap`: one WATCH line if fuel leaves 25–75% (evap monitor won't run). `--speak`: says alerts out loud. Safe to arm before the logger: it waits up to 15 min for the first row (`first=900`) |
 | `evap_check scan/log/monitor <dir> [file] [--json]` | EVAP verdicts from saved data (no adapter): evap codes + Mode 06 evap tests in plain words; purge windows vs tank pressure with a pattern verdict; why the evap monitor is incomplete (clears, fuel ¼–¾, soak estimate) |
 | `drive_notes run <dir> <recording> --start HH:MM:SS [--apply]` | Driver narration: transcribes a phone voice recording locally (faster-whisper), aligns remarks to the drive log, checks idle/accel/brake/cruise/reverse against the data → `reports/<date>_drive-notes.md`, `<log>_annotated.csv`; `--apply` writes what the driver felt into scorecard.json |
 | `photo <in> <out.jpg> [--max 1400]` | Convert a phone photo/screenshot (HEIC, PNG…) to a JPEG you can read: `sips` on macOS, else Pillow + pillow-heif (`requirements-optional.txt`) |
@@ -86,7 +86,7 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 3. **Live tests** with `obd_log`, easiest first:
    - **B. Warm idle → 2,500 → idle** (coolant ≥ 85 °C): 2 min idle, 60 s at ~2,500 RPM, 2 min idle.
    - **C. Cruise:** 10+ min including 5+ min steady at 45–65 mph. Have a passenger mark the steady start and end times.
-   - **A. Cold start:** after a 6+ hour soak, start the logger before starting the engine, then 3 min at idle.
+   - **A. Cold start:** after a 6+ hour soak. Get the car and odometer, and do the key-on scan, **before** anything else. Then `./diag <v> obd_log cold_start 600 --wait --cue "Logging. Start the engine."` in the background, and tell the owner to crank **only after they hear the cue** (or you see the first row). 3 min at idle.
 4. **Pinpoint** (if a vacuum leak shows): `leak_hunt` at warm idle while spraying carb cleaner at one suspect spot at a time. Confirm any hit with a repeat spray.
 5. **Report:** write `reports/YYYY-MM-DD_report.md`, append to `repair-log.csv`, update the profile's **Current status**.
 
@@ -118,6 +118,8 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 - **Spray drift:** carb cleaner reaches neighboring joints, so a hit at one spot can come from a nearby leak. Confirm the location with a repeat spray, a press/wiggle test, or by taping the joint and re-spraying.
 - Cue timers should look for the log file only after it exists. Better: cue by hand from the latest log row, which must show no `fan-cycle` event.
 - **One process owns the serial port.** While a logger runs, no `probe`/`scan`/`raw`: answer questions from the CSV tail. Run loggers in the background (`run_in_background`) through `./diag`, which keeps the computer awake. The harness blocks foreground `sleep`; wait with a background `./diag <v> wait …` or the Monitor tool.
+- **Don't hand-roll adapter wait loops.** A Pi test (2026-12-01) used `until ls /dev/ttyUSB* /dev/ttyACM*`; `ls` fails if *any* glob has no match, so it waited forever and missed the cold start. Use `obd_log --wait`.
+- **Stopping a background tool:** TaskStop, `drive stop`, or kill by PID. `pkill -f "<pattern>"` run inside `bash -c` matches its own shell and kills itself first (exit 144). If you must, use `pkill -f '[o]bd_log'`.
 - **Monitor expires after 30 min max.** Re-arm it on expiry; the watcher must start at the current end of the file, not replay old rows.
 - **Live drives: alert-only messages.** A per-minute summary in chat was noisy (2026-12-01). Message on alerts and watchlist hits; stay silent on quiet ticks.
 - **Slow PIDs (speed, coolant, volts) are read about 1 row in 4.** Forward-fill them before windowing by speed, or idle/cruise windows come out wrong (the first idle analysis on 2026-12-01 was skewed this way).

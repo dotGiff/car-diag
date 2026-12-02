@@ -61,7 +61,7 @@ Read: idle vs 2,500 trims and λ per bank, MAF at idle, MAP at idle vs baro (0x3
 Read: cruise trims and λ, downstream O2 0.45 V crossings vs upstream activity per bank, coolant holding steady, volts. Optional, driver's choice and only where it's safe and legal: one firm full-throttle pull from about 20 to 50 mph for the MAF check.
 
 **A. Cold start** (after a 6+ h soak; start the logger key-on before cranking):
-`./diag $V obd_log cold_start 600`. Handshake: "say ready, then start it".
+`./diag $V obd_log cold_start 600 --wait --cue "Logging. Start the engine."` (background). Crank only after the cue or the first row; never tell the owner to start before then.
 Read: coolant rise (it should climb steadily to about 85–95 °C and level off; stalling in the 70s °C = thermostat stuck open), cold-idle trims and λ, when the trims start moving (closed loop), and roughness or a P0316-type misfire (re-scan M6 after). Volts are read every 4th row, so the cranking dip is usually missed.
 
 **LH. leak_hunt** (warm idle, one spot per spray): `./diag $V leak_hunt 20`.

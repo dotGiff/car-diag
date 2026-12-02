@@ -33,8 +33,8 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 5. Compare against the seller's claims (e.g. "no check engine light").
 
 ## 3. Cold start (only if the engine is cold)
-1. Start the logger first, in the background: `./diag $V obd_log cold_start 180` (`run_in_background: true`).
-2. Wait until the CSV exists (`./diag $V wait "logs/*cold_start*.csv" --active --timeout 60`), then: "Start the engine now. Listen for rattles in the first 2 seconds, watch the tailpipe for blue or white smoke."
+1. Start the logger first, in the background: `./diag $V obd_log cold_start 180 --wait --cue "Logging. Start the engine."` (`run_in_background: true`). It waits for the adapter and key-on by itself.
+2. Only after the spoken cue (or the CSV's first row: `./diag $V wait "logs/*cold_start*.csv" --until 't_s>=0' --timeout 120`): "Start the engine now. Listen for rattles in the first 2 seconds, watch the tailpipe for blue or white smoke."
 3. Ask what they heard and saw. `$SC set $D cold_start pass|warn|fail --detail "..."`. Brief chain rattle that stops in 1–2 s: warn. Blue smoke: fail. Thick white sweet-smelling smoke: fail (coolant), and check `oil_condition` carefully later.
 4. Let the logger finish (or TaskStop it) before starting the drive logger.
 

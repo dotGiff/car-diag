@@ -4,6 +4,11 @@
   ./diag <vehicle> obd_log <test_name> [seconds]     # e.g. warm_idle_2500 300
   ./diag <vehicle> obd_log --watch                   # print coolant/RPM/trims once a second
   (either form takes --port PORT; ./diag keeps the computer awake while it runs)
+  ./diag <vehicle> obd_log cold_start 600 --wait --cue "Logging. Start the engine."
+      --wait [S]   wait (default up to 600 s) for the adapter to be plugged in AND the ECU to answer (key on)
+                   before logging, instead of failing. Use this for cold starts: start it, then plug in / key on.
+      --cue TEXT   speak TEXT once the first row is saved (follows `diag voice`). Tell the owner to crank
+                   only after this cue: then the logger is guaranteed to catch the start.
 
 Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv. Read-only: only sends mode 01 requests.
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
@@ -21,8 +26,59 @@ import sys
 import time
 from pathlib import Path
 
+import re
+
 from obd_tool import open_adapter, isotp_payloads
-from platform_util import take_port_arg
+from platform_util import find_ports, speak, take_port_arg
+
+ECU_OK = re.compile(r"41\s?00")  # positive reply to 0100
+
+
+def take_flags(args):
+    """Strip --wait [S] and --cue TEXT from args. Returns (args, wait_s or 0, cue or None)."""
+    out, wait, cue, i = [], 0.0, None, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--wait":
+            wait = 600.0
+            if i + 1 < len(args) and re.fullmatch(r"\d+(\.\d+)?", args[i + 1]):
+                wait = float(args[i + 1]); i += 1
+        elif a.startswith("--wait="):
+            wait = float(a.split("=", 1)[1])
+        elif a == "--cue" and i + 1 < len(args):
+            cue = args[i + 1]; i += 1
+        elif a.startswith("--cue="):
+            cue = a.split("=", 1)[1]
+        else:
+            out.append(a)
+        i += 1
+    return out, wait, cue
+
+
+def wait_for_car(limit):
+    """Block until an adapter port exists and the ECU answers 0100 (key on). Returns the open adapter."""
+    end = time.time() + limit
+    if not find_ports():
+        print("Waiting for the OBD adapter to be plugged in...", flush=True)
+        while not find_ports():
+            if time.time() > end:
+                sys.exit(f"No adapter after {limit:.0f}s.")
+            time.sleep(1)
+        time.sleep(2)  # let the port settle after it appears
+    e = open_adapter(verbose=False)
+    e.cmd("ATH1")
+    said = False
+    while True:
+        r = e.cmd("0100", wait=10)
+        if ECU_OK.search(" ".join(r)):
+            print("Car answered (key on).", flush=True)
+            return e
+        if not said:
+            print(f"Adapter ready; waiting for key ON ({' '.join(r)[:40] or 'no reply'})...", flush=True)
+            said = True
+        if time.time() > end:
+            sys.exit(f"The car never answered within {limit:.0f}s: is the key on?")
+        time.sleep(2)
 
 
 def u16(a, b):
@@ -119,10 +175,13 @@ def chunks(lst, n=6):
 
 
 def main():
-    args = take_port_arg(sys.argv[1:])
-    e = open_adapter(verbose=False)
-    e.cmd("ATH1")
-    e.cmd("0100", wait=10)  # first request triggers protocol search; absorb it here
+    args, wait, cue = take_flags(take_port_arg(sys.argv[1:]))
+    if wait:
+        e = wait_for_car(wait)
+    else:
+        e = open_adapter(verbose=False)
+        e.cmd("ATH1")
+        e.cmd("0100", wait=10)  # first request triggers protocol search; absorb it here
     sup = supported(e)
     fast = [0x0D, 0x11] if args and "drive" in args[0] else []  # speed, throttle every row on drives
     pri = [p for p in PRIORITY + fast if p in sup]
@@ -170,6 +229,11 @@ def main():
                 w.writerow(row)
                 f.flush()
                 n += 1
+                if n == 1:
+                    print(f"\nFirst row saved {row['wall']}.", flush=True)
+                    if cue:
+                        print(f"CUE {row['wall']} {cue}", flush=True)
+                        speak(cue)
                 t1 = row.get("stft1_pct", 0) + row.get("ltft1_pct", 0)
                 t2 = row.get("stft2_pct", 0) + row.get("ltft2_pct", 0)
                 print(f"  {row['t_s']:6.0f}s rpm {row.get('rpm', '?'):>6}  maf {row.get('maf_gps', '?'):>5}  "
