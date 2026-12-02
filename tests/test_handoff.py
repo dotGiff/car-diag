@@ -4,6 +4,7 @@ one printed page, nothing pending dropped silently.
 
 Run: python -m unittest discover -s tests
 """
+import contextlib
 import copy
 import json
 import os
@@ -493,6 +494,50 @@ class ScanProvesTheCar(unittest.TestCase):
             h = handoff.handoff_data(sc, self.d)
             self.assertEqual(h["cleared"], [], st)
             self.assertIn("re-check everything", h["vin_warning"], st)
+
+
+class WalkthroughNeverPrinted(unittest.TestCase):
+    """#15's photo walkthrough: step reasons, photo file names, step history, `inspection` text and the
+    set_by/set_at stamps are free text or bookkeeping; none of it reaches the handoff."""
+
+    def test_reasons_photos_and_stamps_stay_out(self):
+        import inspection
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        d = tmp / "car"
+        shutil.copytree(FUSION, d)
+        photos = ROOT / "tests" / "fixtures" / "inspection"
+        steps = [("oil_dipstick", "pass", "ReasonOil Dwight said fine", "towel.jpg"),
+                 ("tire_front", "concern", "ReasonTire call 801 555 0100", "tread.jpg"),
+                 ("issue_6f35_transmission", "fail", "ReasonTrans $1,800 quote at 123 N 400 W", "dark.jpg"),
+                 ("coolant_tank", "not-checked", "ReasonCoolant too dark", None)]
+        sc = json.loads((d / "scorecard.json").read_text(encoding="utf-8"))
+        for m in sc["model_issues"]:
+            if isinstance(m.get("inspect"), dict):
+                m["inspect"].update(ask="InspectAsk call Dwight", look_for="InspectLook $900 fix")
+        (d / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+        with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
+            inspection.main(["plan", str(d)])
+        for sid, res, why, img in steps:
+            argv = ["record", str(d), sid, "--result", res, "--reason", why]
+            argv += ["--photo", str(photos / img)] if img else []
+            with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
+                inspection.main(argv)
+        sc = json.loads((d / "scorecard.json").read_text(encoding="utf-8"))
+        sc["inspection"]["note"] = "InspectionNote jdoe@mail.com"
+        self.assertTrue(any(c.get("set_by") for c in sc["checks"]))
+        h, out = build(sc, d)
+        for s in ("Reason", "InspectAsk", "InspectLook", "Dwight", "555 0100", "1,800", "400 W", "InspectionNote", "jdoe", ".jpg", "inspection/",
+                  "walkthrough", "Walkthrough", "set_by", "set_at", "Superseded", "Buyer's word"):
+            self.assertNotIn(s, out, s)
+        for c in sc["checks"]:
+            if c.get("set_at"):
+                self.assertNotIn(c["set_at"], out)
+        self.assertIn("Tire wear: needs a look", out)  # the concern still shows, as fixed text
+        flags = json.dumps(handoff.red_flags(sc, scorecard.compute_grade(sc)), ensure_ascii=False)
+        self.assertIn("6F35 transmission", flags)  # the weak spot it found is kept (past the cap here), by area only
+        self.assertNotIn("Reason", flags)
+        self.assertEqual(h["flags_more"], 1)
 
 
 class RealisticPrint(unittest.TestCase):
