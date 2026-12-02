@@ -51,8 +51,8 @@
       "helper": "no",
       "optional": ["spark plug socket + extension if the plug moves too", "phone photo before unplugging anything"],
       "safety": "Engine cool before pulling plugs. Light flashing: no drive, idle only.",
-      "skills": ["check-engine"],
-      "planned": ["misfire"],
+      "skills": ["check-engine", "misfire"],
+      "planned": [],
       "source": "check-engine SKILL §4 M6 + §1 (flashing light), reference §Families P0301–P0312"
     },
     "cold-start": {
