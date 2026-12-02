@@ -41,7 +41,7 @@ status --json (schema 1): {"schema", "vehicle", "fix": {the record}, "baseline":
   "drives_since_repair": int | null, "verdict": "held" | "not_held" | "waiting",
   "codes": [{"code", "monitor", "monitor_name", "continuous", "readiness", "verdict", "reason", "text",
              "missing": [str], "recipe": str, "mode06": "pass" | "fail" | "partial" | "not_run" | "stale" | null,
-             "permanent": bool}],
+             "permanent": bool | null}],   null: the latest scan couldn't decode its permanent-code reply
   "permanent": [{"code", "targeted": bool, "reason", "text"}],
   "permanent_cleared": [{"code", "scan"}],
   "permanent_unreadable": bool}  true: the latest scan couldn't decode its permanent-code reply, so "permanent"

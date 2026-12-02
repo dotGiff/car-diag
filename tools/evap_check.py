@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scan_data import mode06_tests  # noqa: E402
-from scorecard import parse_scan, resolve_dir  # noqa: E402  (stdlib-only module, same folder)
+from scorecard import PARTIAL, parse_scan, resolve_dir  # noqa: E402  (stdlib-only module, same folder)
 from cold_check import COLD_MAX, SOAK_GAP  # noqa: E402  (stdlib-only: cold engine ≤ COLD_MAX; soaked = coolant within SOAK_GAP of intake air)
 
 PA_PER_INH2O = 249.089
@@ -351,7 +351,7 @@ def print_scan(r):
     none_txt = ("codes unreadable (the scan couldn't decode the reply)" if unread & {"stored", "pending"}
                 else "no evap codes stored/pending")
     print(f"EVAP from {Path(r['scan']).name}")
-    part = " (couldn't decode the rest: more may be missing)"
+    part = f" {PARTIAL}"
     print(f"• Codes: {(', '.join(active) + (part if unread & {'stored', 'pending'} else '')) if active else none_txt}"
           + (f"; permanent {', '.join(c['permanent'])}" + (part if "permanent" in unread else "")
              if c["permanent"] else "")

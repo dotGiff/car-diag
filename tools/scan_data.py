@@ -208,12 +208,6 @@ def ecu_messages(lines):
     return {h: [m["data"][:m["len"]] if isinstance(m, dict) else m for m in ms] for h, ms in msgs.items()}
 
 
-def isotp_payloads(lines):
-    """{ecu_header: payload}: the last message each ECU sent (a 7F xx 78 'busy' then the answer -> the answer).
-    Any reply shape (CAN 11/29-bit, non-CAN); see ecu_messages for every message."""
-    return {h: ms[-1] for h, ms in ecu_messages(lines).items() if ms}
-
-
 def pcm_payload(lines, resp=None):
     """Payload of the engine ECU (else the first ECU by header) whose reply starts with byte `resp` (any reply
     when resp is None); [] when none answered. Replaces hard-coded '7E8' lookups, which miss 29-bit CAN and

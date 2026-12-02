@@ -93,7 +93,7 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 - At the end of the session, update `devlog/product-insights.md`.
 
 ## Ground rules
-1. **Read-only by default.** Modes 01, 02, 03, 06, 07, 09, 0A and informational `AT`/`ST` commands only. Never clear codes, run actuator tests, or send Mode 22/UDS/programming commands unless the owner explicitly asks in this session. Clearing codes resets the monitors and erases history. Clear once, after a repair, with approval.
+1. **Read-only by default.** Modes 01, 02, 03, 05, 06, 07, 09, 0A and informational `AT`/`ST` commands only. Never clear codes, run actuator tests, or send Mode 22/UDS/programming commands unless the owner explicitly asks in this session. Clearing codes resets the monitors and erases history. Clear once, after a repair, with approval.
 2. **Safety:** nobody operates the laptop while driving. Start the logger before driving and stop it after parking, or let a passenger run it. Run the engine only outdoors or with ventilation. When spraying carb cleaner on a hot engine: short bursts, away from exhaust manifolds and belts.
 3. **Verify the VIN** against the profile every session. Get the **odometer from the owner** (it isn't available over OBD), and never guess it.
 
