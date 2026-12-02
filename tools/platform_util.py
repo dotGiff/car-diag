@@ -9,6 +9,7 @@
                          Prints only (no sound) when voice is off: `diag voice off`, or CAR_DIAG_VOICE=0
   voice_enabled()       the on/off setting: CAR_DIAG_VOICE env (1/0, on/off) > .car-diag.json > on
   keep_awake(pid)       stop the computer sleeping while a long run is going (see diag.py)
+  open_new(path)        open a new log file for writing, never replacing one: <stem>_2, _3 ... if taken
 
 Nothing here opens a serial port.
 """
@@ -22,6 +23,22 @@ from pathlib import Path
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
+
+# ---------------------------------------------------------------------------------------- log files
+def open_new(path, **kw):
+    """Open a NEW text file for writing; never replaces an existing one (a restart in the same minute once
+    wiped a 20-minute log). If `path` is taken, tries <stem>_2<suffix>, <stem>_3 ... Exclusive create ("x"),
+    so two processes can't get the same name. Returns (file, path)."""
+    path = Path(path)
+    kw.setdefault("encoding", "utf-8")
+    n = 1
+    while True:
+        cand = path if n == 1 else path.with_name(f"{path.stem}_{n}{path.suffix}")
+        try:
+            return open(cand, "x", **kw), cand
+        except FileExistsError:
+            n += 1
+
 
 # ---------------------------------------------------------------------------------------- ports
 # USB VID -> chip family. FTDI first: the OBDLink EX is an FTDI FT231X/STN2232 (0403:6015).
