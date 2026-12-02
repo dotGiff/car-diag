@@ -42,8 +42,8 @@ Bank 1 is the side with cylinder 1. The profile's "Bank N = ..." line says which
    - **Verdict per bank:** `failing` / `weak` / `ok` / `unknown`.
 
 ## 4. The gate: fix root causes first
-`cat_check` runs both checks itself and reads their JSON. When it says `NOT clear`, hand over to the real skill and stop here:
-- **Misfires** (`./diag run misfire check $D --json`, `misfires_ruled_out`): not ruled out → **`/misfire`**. A clear_check warning (codes cleared fairly recently) leaves it clear with a caution: rescan after a few more drives.
+`cat_check` runs both checks itself through `tools/converter_gate.py`, the same gate `/parts` uses, so the two never disagree. When it says `NOT clear`, hand over to the real skill and stop here:
+- **Misfires** (`./diag run misfire check $D --json`, `misfires_ruled_out`): not ruled out → **`/misfire`**. No per-cylinder counts at all (verdict `no_data`) or any count above 0 blocks too: a converter needs the counts to exist and read 0. A clear_check warning (codes cleared fairly recently) leaves it clear with a caution: rescan after a few more drives.
 - **Lean running** (`./diag run lean_check trims $D --json`): clear only on pattern `normal`, `lean` false, confidence not low. `vacuum_leak`, `fuel_or_maf`, `borderline`, `inconclusive` (cold) or no test B → **`/lean-vacuum`**. `rich` blocks too (a rich mixture overheats a converter) → `/check-engine` rich branch.
 - **Order:** misfires first (raw fuel cooks the converter fastest), then lean. A misfire spread across cylinders is the lean path itself: `/lean-vacuum` first.
 - Tell the owner in one line why: "the leak can fail the catalyst test on a good converter, and it would ruin a new one."
@@ -56,7 +56,9 @@ After the fix: re-run test B (`/lean-vacuum`) or `misfire check`, drive 2–4 wa
 4. Then `cat_check` names the location and the part note (below).
 
 ## 6. Converter location and the part
-When the gate is clear and a bank is failing, `cat_check` says where that bank's converter sits (from the profile's engine facts) and whether the part is typically dealer-only. **Built into the exhaust manifold** (Fusion 3.0 V6, many transverse V6s) → the part is the whole manifold: OEM usually dealer-only, aftermarket direct-fit often exists; manifold studs often break, so it may be a shop job. Not in the profile → look it up and add it under Engine facts first. Legal part: EPA in most states, CARB-approved in CARB states (the profile says which). Part lookup: **`/parts`**, once the gate is clear.
+**Repeat fail first:** the bank's Mode 06 catalyst test must fail in **2 separate monitor runs** at or after the test B log that proved the mixture right (another day, more warm-ups or a new value; a key-on and a hot scan of one session count once). Fewer → `NOT YET`: drive 2+ warm drives on separate days, rescan each time, re-run `cat_check`. This is `/parts`' rule, from the same function.
+
+When the gate is clear and a bank has failed twice, `cat_check` says where that bank's converter sits (from the profile's engine facts) and whether the part is typically dealer-only. **Built into the exhaust manifold** (Fusion 3.0 V6, many transverse V6s) → the part is the whole manifold: OEM usually dealer-only, aftermarket direct-fit often exists; manifold studs often break, so it may be a shop job. Not in the profile → look it up and add it under Engine facts first. Legal part: EPA in most states, CARB-approved in CARB states (the profile says which). Part lookup: **`/parts`**, once the gate is clear.
 
 ## 7. Confirm the fix
 After a converter (or the root-cause fix): `/fix-check` with the catalyst code. The catalyst monitor needs a warm engine and 5+ min steady at 40–60 mph, usually 2–4 drives, after the O2 monitor. Mode 06 0x21/0x22 should drop well under the limit; `./diag $V trend` shows it.

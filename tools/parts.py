@@ -21,8 +21,9 @@ always gates the lookup's own part (a different --part is refused).
                pattern vacuum_leak with confidence not low, AND at least one --confirmed physical check
                (a spray hit that survived the drift checks, a crack, a snapped bolt). Pattern + physical = two
                independent pieces of evidence, as /lean-vacuum requires.
-  catalyst     (catalytic converter, pre-cat, exhaust manifold other than its gasket/studs): lean_check says no lean running (lean false, pattern
-               normal or rich, confidence not low); misfire.analyse() on the newest scan says
+  catalyst     (catalytic converter, pre-cat, exhaust manifold other than its gasket/studs): the shared converter_gate (the same gate
+               cat_check / /catalyst uses) says no lean running (lean false, pattern normal, confidence not
+               low; rich blocks too); misfire.analyse() on the newest scan says
                misfires_ruled_out (so no recent clear, no permanent misfire code, misfire monitor complete),
                and per-cylinder Mode 06 misfire counts exist and all read 0 (misfire verdict "no_data", no
                per-cylinder counts, blocks a converter; a clear_check "warn" clear is a caution, not a block); and the catalyst Mode 06 test for that bank (0x21 bank 1,
@@ -56,14 +57,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import clear_check  # noqa: E402
+import converter_gate  # noqa: E402
 import lean_check  # noqa: E402
-import misfire  # noqa: E402
-from scan_data import load_scans, mode06_tests  # noqa: E402
+from scan_data import load_scans  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PARTS_SCHEMA = 1
-CAT_FAILS = 2              # catalyst must fail in this many scans after the mixture is proven right
+CAT_FAILS = converter_gate.CAT_FAILS  # catalyst must fail in this many runs after the mixture is proven right
 PRICE_LABEL = "approximate"
 CAT_MID = {1: 0x21, 2: 0x22}
 
@@ -182,68 +182,13 @@ def identity(d):
     return desc, vin6
 
 
-def trims_log(d, given):
-    if given:
-        p = Path(given).expanduser()
-        if not p.exists() and (d / given).exists():
-            p = d / given
-        return p if p.exists() else None
-    return lean_check.newest(d, ["2500"]) if (d / "logs").is_dir() else None
+trims_log = converter_gate.trims_log
 
 
 # ------------------------------------------------------------------------------------- gate
-def log_start(path):
-    """'YYYY-MM-DDTHH:MM' when a log started: the name's date, and its HHMM or else the first row's wall clock."""
-    p = Path(path)
-    m = re.match(r"(\d{4}-\d{2}-\d{2})(?:_(\d{2})(\d{2}))?_", p.name)
-    if not m:
-        return ""
-    if m.group(2):
-        return f"{m.group(1)}T{m.group(2)}:{m.group(3)}"
-    try:
-        with open(p, encoding="utf-8") as fh:
-            head = fh.readline().strip().split(",")
-            row = fh.readline().strip().split(",")
-        w = row[head.index("wall")] if "wall" in head else ""
-        t = lean_check.TIME_RE.search(w)
-        if t:
-            return f"{m.group(1)}T{int(t.group(1)):02d}:{t.group(2)}"
-    except (OSError, IndexError, ValueError):
-        pass
-    return m.group(1)
-
-
-def _mid_result(s, mid):
-    """MID `mid`'s result in one scan, judged over every test of that MID (scan_data.mode06_tests, one test per
-    row for non-split MIDs): any FAIL makes it a FAIL (that test is returned), else the first test; None when
-    the MID is missing."""
-    tests = [x for x in mode06_tests(s) if x.get("mid") == mid]
-    return next((x for x in tests if x.get("status") == "FAIL"), tests[0] if tests else None)
-
-
-def catalyst_fails(scans, mid, since=""):
-    """Scans (at or after `since`) where catalyst MID `mid` FAILS, counting a result once: Mode 06 keeps the last
-    result until the monitor re-runs, so a scan counts only on a different day, after more warm-ups, or with a
-    changed value than the last counted one."""
-    out, last = [], None
-    for s in scans:
-        if (s.get("taken_at") or "") < since:
-            continue
-        r = _mid_result(s, mid)
-        if not r or r.get("status") != "FAIL":
-            continue
-        wu = (s.get("since_clear") or {}).get("warmups")
-        cur = {"file": s["file"], "day": (s.get("taken_at") or "")[:10], "warmups": wu, "value": r.get("value"),
-               "max": r.get("max")}
-        if last is not None:
-            reran = (cur["day"] != last["day"]
-                     or (wu is not None and last["warmups"] is not None and wu > last["warmups"])
-                     or cur["value"] != last["value"])
-            if not reran:
-                continue
-        out.append(cur)
-        last = cur
-    return out
+log_start = converter_gate.log_start
+_mid_result = converter_gate.mid_result
+catalyst_fails = converter_gate.catalyst_fails
 
 
 def _check_intake(tv, confirmed, reasons, ev):
@@ -255,47 +200,24 @@ def _check_intake(tv, confirmed, reasons, ev):
     ev += [f"confirmed: {c}" for c in confirmed]
 
 
-def _check_catalyst(d, part, tv, tlog, scans, reasons, ev, cautions):
-    if tv is not None and not (tv["lean"] is False and tv["pattern"] in ("normal", "rich")
-                               and tv["confidence"] != "low"):
-        reasons.append(f"lean running not ruled out (test B: {tv['pattern']}, lean {json.dumps(tv['lean'])}): "
-                       "fix that first, a lean engine kills converters")
-    if not scans:
-        reasons.append("no scans: run obd_tool scan")
+def _check_catalyst(d, part, scans, trims, reasons, ev, cautions):
+    # The root-cause gate is converter_gate.gate, the same function cat_check (/catalyst) uses, so the two
+    # tools never disagree: misfires ruled out with per-cylinder counts that exist and read 0, lean_check
+    # pattern normal (rich blocks too), a clear_check "warn" only a caution.
+    g = converter_gate.gate(d, scans=scans, trims=trims)
+    reasons += g["reasons"]
+    ev += g["evidence"]
+    cautions += g["cautions"]
+    if not g["scans"]:
         return
-    last = scans[-1]
-    # Misfires: /misfire's verdict decides (recent clears, permanent codes, monitor incomplete...), so the gate
-    # and /misfire never disagree. On top, stricter: any count above 0 on any cylinder blocks too.
-    m = misfire.analyse(last)
-    if not m["misfires_ruled_out"]:
-        reasons.append(f"misfires not ruled out ({last['file']}: misfire verdict {m['verdict']}; "
-                       f"{m.get('ruled_out_basis') or m.get('summary') or ''}): /misfire first")
-    else:
-        ev.append(f"{last['file']}: misfire verdict {m['verdict']} ({m.get('ruled_out_basis') or ''}), "
-                  f"confidence {m.get('confidence')}")
-    cyls = misfire.cylinder_counts(last)
-    # Converters only: misfire's "no_data" (monitor complete, no codes, but no per-cylinder counts) rules
-    # misfires out for /misfire with low confidence. That isn't enough for the most expensive part: the counts
-    # must exist.
-    if m["verdict"] == "no_data" or not any(x.get("current") is not None or x.get("avg10") is not None
-                                            for x in cyls.values()):
-        reasons.append("no per-cylinder misfire counts on this car: can't rule out misfires from Mode 06. "
-                       "Clear misfire codes and a smooth idle aren't proof; get a shop misfire check")
-    busy = sorted(c for c, x in cyls.items() if (x["current"] or 0) > 0 or (x["avg10"] or 0) > 0)
-    if busy:
-        reasons.append(f"Mode 06 misfire counts above 0 on cylinder {', '.join(map(str, busy))}")
-    cl = clear_check.verdict(last)
-    if cl.get("verdict") == "recent" and cl.get("level") == "warn":
-        cautions.append(f"codes cleared fairly recently ({clear_check._since(cl.get('miles'), cl.get('warmups'))}"
-                        "): the misfire and catalyst monitors have had few runs; re-scan after more driving")
     b = bank_of(part, d)
     if b is None:
         reasons.append("say which bank (bank 1 = the cylinder 1 side; see the profile's Engine facts), e.g. "
                        "'bank 2 catalytic converter': each bank's converter has its own Mode 06 test")
         return
     mid = CAT_MID[b]
-    since = log_start(tlog) if tlog else ""
-    fails = catalyst_fails(scans, mid, since)
+    since = g["since"]
+    fails = converter_gate.bank_fails(g, b)
     tag = f"MID 0x{mid:02X} (bank {b} catalyst)"
     if fails:
         ev.append(f"{tag} FAIL: " + ", ".join(
@@ -346,10 +268,10 @@ def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=
     if cat == "intake_leak":
         _check_intake(tv, confirmed, reasons, ev)
     elif cat == "catalyst":
-        _check_catalyst(d, part, tv, tlog, load_scans(d) if scans is None else scans, reasons, ev, cautions)
+        _check_catalyst(d, part, load_scans(d) if scans is None else scans, trims, reasons, ev, cautions)
     if cat == "other" or also_other:
         _check_other(d, supported_by, evidence, confirmed, reasons, ev)
-    reasons = list(dict.fromkeys(reasons))
+    reasons, ev = list(dict.fromkeys(reasons)), list(dict.fromkeys(ev))
     return {"open": not reasons, "category": cat, "part": part, "reasons": reasons, "evidence": ev,
             "cautions": cautions}
 

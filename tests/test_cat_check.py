@@ -114,7 +114,7 @@ class GateClear(unittest.TestCase):
         self.assertIn("dealer-only", cv["dealer"])
         self.assertIn("CARB", cv["dealer"])  # the profile's CARB line
         self.assertIn("front bank", cv["text"])
-        self.assertEqual(cv["confirmed_fails"][2], 3)
+        self.assertEqual(cv["confirmed_fails"][2], 2)  # 11-28 and 12-01: two runs, /parts' CAT_FAILS
         self.assertIn("/parts", r["next"])
         txt = cc.render(r)
         self.assertIn("Where: The front catalytic converters are built into the exhaust manifolds.", txt)
@@ -124,6 +124,25 @@ class GateClear(unittest.TestCase):
         self.assertFalse(r["gate"]["clear"])
         self.assertEqual(r["gate"]["fix_first"], "/check-engine")
         self.assertFalse(r["converter"]["recommend"])
+
+
+class RepeatFails(unittest.TestCase):
+    def test_gate_clear_but_one_run_since_test_b_is_not_yet(self):
+        """/parts' repeat-fail rule: a test B dated after the 11-28 scan leaves only the 12-01 fail."""
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            tb = tmp / "2026-11-30_1200_warm_idle_2500.csv"
+            shutil.copy(LEAN_FIX / "normal.csv", tb)
+            r = cc.analyse(FUSION, test_b=tb)
+            self.assertTrue(r["gate"]["clear"])
+            cv = r["converter"]
+            self.assertFalse(cv["recommend"])
+            self.assertEqual(cv["confirmed_fails"][2], 1)
+            self.assertIn("NOT YET", cv["text"])
+            self.assertIn("needs 2 separate runs", cv["text"])
+            self.assertIn("Confirm it", r["next"])
+        finally:
+            shutil.rmtree(tmp)
 
 
 class GateMisfire(unittest.TestCase):
@@ -139,7 +158,7 @@ class GateMisfire(unittest.TestCase):
         return d
 
     def test_single_misfire_and_no_test_b_misfire_first(self):
-        g = cc.gate(cc.misfire_gate(self.car("one_cylinder")), cc.lean_gate(self.tmp / "one_cylinder"))
+        g, _ = cc.gate(self.car("one_cylinder"))
         self.assertFalse(g["clear"])
         self.assertEqual(g["misfire"]["status"], "blocked")
         self.assertEqual(g["lean"]["pattern"], "not_tested")
@@ -148,8 +167,7 @@ class GateMisfire(unittest.TestCase):
         self.assertEqual(cc.blocker(g), "Fix the misfire")
 
     def test_spread_misfire_goes_lean_first(self):
-        d = self.car("spread")
-        g = cc.gate(cc.misfire_gate(d), cc.lean_gate(d))
+        g, _ = cc.gate(self.car("spread"))
         self.assertEqual(g["misfire"]["route"], "/lean-vacuum")
         self.assertEqual(g["order"], ["lean", "misfire"])
         self.assertEqual(g["fix_first"], "/lean-vacuum")
@@ -157,7 +175,7 @@ class GateMisfire(unittest.TestCase):
     def test_no_scan_blocks(self):
         d = self.tmp / "empty"
         d.mkdir()
-        m = cc.misfire_gate(d)
+        m = cc.gate(d)[0]["misfire"]
         self.assertEqual(m["status"], "blocked")
         self.assertEqual(m["route"], "/misfire")
 
@@ -280,6 +298,46 @@ class Profile(unittest.TestCase):
     def test_status_lines_are_not_location(self):
         text = "- **Bank 2 catalytic converter is failing on its own** (manifold). Don't buy one yet.\n"
         self.assertEqual(cc.converter_lines(text), [])
+
+
+def no_data_car(tmp):
+    """The Fusion with its per-cylinder misfire rows removed: /misfire says no_data (ruled out, low
+    confidence), which a converter must not accept."""
+    d = tmp / "2012-ford-fusion"
+    shutil.copytree(FUSION, d)
+    for f in (d / "scans").glob("scan_*.json"):
+        rec = json.loads(f.read_text(encoding="utf-8"))
+        rec["mode06"] = [r for r in rec["mode06"] if not (r.get("mid") or 0) >= 0xA1]
+        f.write_text(json.dumps(rec), encoding="utf-8")
+    for f in (d / "scans").glob("scan_*.md"):
+        f.unlink()
+    return d
+
+
+class AgreesWithParts(unittest.TestCase):
+    """One converter gate: cat_check and /parts must give the same open/blocked answer on the same data."""
+
+    def test_same_answer(self):
+        import parts
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            cases = [  # (name, vehicle dir, test B log or None, expected open)
+                ("fusion: vacuum leak", FUSION, None, False),
+                ("rich test B", FUSION, LEAN_FIX / "rich.csv", False),
+                ("normal test B", FUSION, LEAN_FIX / "normal.csv", True),
+                ("no_data misfire", no_data_car(tmp), LEAN_FIX / "normal.csv", False),
+            ]
+            for name, d, tb, want in cases:
+                r = cc.analyse(d, test_b=tb)
+                g = parts.gate(d, "bank 2 catalytic converter", trims=str(tb) if tb else None)
+                self.assertEqual(r["converter"]["recommend"], want, (name, r["converter"]["text"]))
+                self.assertEqual(g["open"], want, (name, g["reasons"]))
+                self.assertEqual(r["converter"]["recommend"], g["open"], name)
+            r = cc.analyse(cases[3][1], test_b=LEAN_FIX / "normal.csv")
+            self.assertEqual(r["gate"]["misfire"]["verdict"], "no_data")
+            self.assertEqual(r["gate"]["misfire"]["status"], "blocked")
+        finally:
+            shutil.rmtree(tmp)
 
 
 class Cli(unittest.TestCase):

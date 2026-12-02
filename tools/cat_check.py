@@ -33,18 +33,19 @@ saved files, so it's safe while a logger runs. Five parts:
    only the banks are compared. Banks compared: one bank's downstream switching >= 2x the other's (and
    >= 5 per minute) is named. Downstream stuck under 0.1 V for most of the cruise = "stuck_low" (sensor or
    an exhaust leak ahead of it), not a converter verdict.
-4. The gate (CLAUDE.md: no converter until misfires and lean running are fixed). It runs the real checks
-   as separate processes and reads their JSON:
-     misfire   `misfire check <dir> --json`: clear only when misfires_ruled_out is true. A clear_check
-               "warn" (codes cleared fairly recently) leaves it clear but with a caution (misfire reference).
-     lean      `lean_check trims <dir> [--test-b LOG] --json` (newest *2500* log): clear only when
-               verdict.lean is false, pattern "normal" and confidence not "low" (lean-vacuum's rule).
-               Stricter than that rule on one point: pattern "rich" blocks too (a rich mixture overheats
-               and fouls a converter, new or old) and goes to /check-engine's rich branch. No test B log
-               = not tested = blocked.
+4. The gate (CLAUDE.md: no converter until misfires and lean running are fixed): converter_gate.gate, the
+   same function /parts uses, so the two never disagree (rules in tools/converter_gate.py):
+     misfire   misfire.analyse() on the newest scan: misfires_ruled_out, AND per-cylinder counts that exist
+               (verdict "no_data" blocks) and all read 0. A clear_check "warn" is a caution, not a block.
+     lean      lean_check.analyse_trims() on the test B log (--test-b, else the newest *2500* log): clear
+               only when lean is false, pattern "normal" and confidence not "low". "rich" blocks too (a rich
+               mixture overheats and fouls a converter) and goes to /check-engine's rich branch. No test B
+               log = not tested = blocked.
    Fix first: misfires before lean (a misfire dumps raw fuel into the converter), except a spread misfire,
    which is the lean path itself. Routes: /misfire, /lean-vacuum, /check-engine (rich).
-5. Converter (only when the gate is clear and a bank is failing): where it is, from profile.md (the
+5. Converter (only when the gate is clear, a bank is failing, and that bank's Mode 06 test failed in
+   CAT_FAILS (2) separate monitor runs at or after the test B log's start: /parts' repeat-fail rule, from
+   converter_gate.catalyst_fails): where it is, from profile.md (the
    "Bank N = ..." line for the bank's position, the line that mentions the converter/catalyst for the
    location), and whether the part is typically dealer-only (a profile line that says so wins; otherwise a
    rule by location: built into the manifold -> OEM usually dealer-only, aftermarket direct-fit often
@@ -65,10 +66,12 @@ below that and no worse O2 evidence), "unknown".
           "ratio", "verdict"}], "compare", "note"} | null,
    "banks": [{"bank", "position", "verdict", "evidence": [str]}],
    "gate": {"clear": bool, "fix_first": "/misfire" | "/lean-vacuum" | "/check-engine" | null, "order": [...],
-            "misfire": {"status": "clear" | "caution" | "blocked", "verdict", "summary", "route", ...},
-            "lean": {"status": "clear" | "blocked", "pattern", "confidence", "log", "summary", "route"}},
+            "misfire": {"status": "clear" | "caution" | "blocked", "verdict", "summary", "route", "reasons", ...},
+            "lean": {"status": "clear" | "blocked", "pattern", "confidence", "log", "summary", "route", ...},
+            "reasons", "evidence", "cautions", "test_b", "since"},
    "converter": {"recommend": bool, "banks": [int], "text", "location", "location_kind",
-                 "profile_lines": [str], "dealer"},
+                 "profile_lines": [str], "dealer", "confirmed_fails": {bank: int}, "need_fails": int,
+                 "since": test B start | null},
    "summary", "next", "after"}
 Stdlib only.
 """
@@ -83,6 +86,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scan_data import load_scan, mode06_tests, scan_files  # noqa: E402
 from scorecard import is_cruise, load_log  # noqa: E402
+import converter_gate  # noqa: E402  (the one converter gate, shared with parts / /parts)
+from converter_gate import CAT_FAILS  # noqa: E402
 
 SCHEMA = 1
 TOOLS = Path(__file__).resolve().parent
@@ -345,51 +350,12 @@ def trend_part(d):
 
 
 # ----------------------------------------------------------------------------- gate
-def misfire_gate(d):
-    m, err = run_json([TOOLS / "misfire.py", "check", d, "--json"])
-    if not m:
-        return {"status": "blocked", "verdict": "not_checked", "route": "/misfire",
-                "summary": f"Misfires not checked: {err[0] if err else 'no scan'}. Scan after a drive first."}
-    g = {"verdict": m.get("verdict"), "summary": m.get("summary"), "scan": m.get("scan"),
-         "route": None if m.get("misfires_ruled_out") else (m.get("route") or "/misfire")}
-    if g["route"] and g["route"].startswith("/misfire"):
-        g["route"] = "/misfire"
-    if not m.get("misfires_ruled_out"):
-        g["status"] = "blocked"
-        return g
-    g["status"] = "clear"
-    cc, _ = run_json([TOOLS / "clear_check.py", d, "--json"])
-    if cc and cc.get("level") == "warn":
-        g["status"] = "caution"
-        g["summary"] += f" Codes were cleared fairly recently ({cc.get('value')}): rescan after a few more drives."
-    return g
-
-
-def lean_gate(d, test_b=None):
-    args = [TOOLS / "lean_check.py", "trims", d] + ([test_b] if test_b else []) + ["--json"]
-    r, err = run_json(args)
-    if not r:
-        return {"status": "blocked", "pattern": "not_tested", "confidence": None, "log": None, "route": "/lean-vacuum",
-                "summary": "Lean running not checked: no test B log (warm idle → 2,500 → idle)."}
-    v = r.get("verdict") or {}
-    g = {"pattern": v.get("pattern"), "confidence": v.get("confidence"), "lean": v.get("lean"),
-         "log": Path(r.get("log") or "").name or None, "summary": v.get("summary"),
-         "idle_total_pct": v.get("idle_total_pct"), "load_total_pct": v.get("load_total_pct")}
-    if v.get("lean") is False and v.get("pattern") == "normal" and v.get("confidence") != "low":
-        g.update(status="clear", route=None)
-    elif v.get("pattern") == "rich":
-        g.update(status="blocked", route="/check-engine")
-    else:
-        g.update(status="blocked", route="/lean-vacuum")
-    return g
-
-
-def gate(mis, lean):
-    blocked = [k for k, g in (("misfire", mis), ("lean", lean)) if g["status"] == "blocked"]
-    if "misfire" in blocked and "lean" in blocked and mis.get("route") == "/lean-vacuum":
-        blocked = ["lean", "misfire"]  # a spread misfire is the lean path itself
-    first = {"misfire": mis, "lean": lean}[blocked[0]]["route"] if blocked else None
-    return {"clear": not blocked, "fix_first": first, "order": blocked, "misfire": mis, "lean": lean}
+def gate(d, test_b=None):
+    """converter_gate.gate (the same gate /parts uses), with the loaded scans kept aside for the repeat-fail
+    count. Returns (public gate dict, the full gate)."""
+    full = converter_gate.gate(d, trims=test_b)
+    pub = {k: v for k, v in full.items() if k != "scans"}
+    return pub, full
 
 
 # ----------------------------------------------------------------------------- verdicts
@@ -445,13 +411,14 @@ def bank_label(b, pos):
     return f"bank {b}" + (f", the {pos[b]}" if pos.get(b) else "")
 
 
-def converter_part(d, text, banks, trend, g):
+def converter_part(d, text, banks, g, full):
     failing = [x["bank"] for x in banks if x["verdict"] == "failing"]
     lines = converter_lines(text)
     kind = location_kind(lines)
     pos = bank_positions(text)
     conv = {"recommend": False, "banks": failing, "location": lines[0] if lines else None, "location_kind": kind,
-            "profile_lines": lines, "dealer": None, "confirmed_fails": {}, "text": ""}
+            "profile_lines": lines, "dealer": None, "confirmed_fails": {}, "need_fails": CAT_FAILS,
+            "since": g.get("since") or None, "text": ""}
     if not failing:
         conv["text"] = "No converter needed: no bank is failing."
         return conv
@@ -460,11 +427,19 @@ def converter_part(d, text, banks, trend, g):
         conv["text"] = (f"NOT YET for {names}. {blocker(g)} first ({g['fix_first']}). Misfires and a wrong "
                         "mixture can fail the catalyst test on a good converter, and they ruin a new one.")
         return conv
+    # /parts' repeat-fail rule, from the same function: the fail must repeat in CAT_FAILS separate monitor runs
+    # at or after the test B log that proved the mixture right.
+    for b in failing:
+        conv["confirmed_fails"][b] = len(converter_gate.bank_fails(full, b)) if b in converter_gate.CAT_MID else 0
+    short = [b for b, n in conv["confirmed_fails"].items() if n < CAT_FAILS]
+    if short:
+        since = f" since test B ({g['since']})" if g.get("since") else ""
+        conv["text"] = (f"NOT YET for {names}: the root causes are clear, but Mode 06 failed in "
+                        + ", ".join(f"{conv['confirmed_fails'][b]} run(s) on bank {b}" for b in short)
+                        + f"{since}; it needs {CAT_FAILS} separate runs (another day or more warm-ups).")
+        return conv
     conv["recommend"] = True
     conv["dealer"] = dealer_note(lines, text, kind)
-    for b in failing:
-        t = next((t for t in trend if t["bank"] == b), None)
-        conv["confirmed_fails"][b] = sum(p["status"] == "fail" for p in t["points"]) if t else None
     conv["text"] = f"Replace the converter on {names}."
     return conv
 
@@ -481,8 +456,8 @@ def analyse(d, log=None, test_b=None):
         log = d / "logs" / log.name
     o2 = o2_switching(log) if log else None
     banks = bank_verdicts(scan, trend, o2, positions)
-    g = gate(misfire_gate(d), lean_gate(d, test_b))
-    conv = converter_part(d, text, banks, trend, g)
+    g, full = gate(d, test_b)
+    conv = converter_part(d, text, banks, g, full)
     failing = [x["bank"] for x in banks if x["verdict"] == "failing"]
     weak = [x["bank"] for x in banks if x["verdict"] == "weak"]
     if failing:
@@ -499,11 +474,12 @@ def analyse(d, log=None, test_b=None):
             "/check-engine": ", rich branch (purge stuck open, leaking injector, coolant sensor, MAF)."}[g["fix_first"]]
         after = ("Re-run test B (lean_check normal) and misfire check, drive 2–4 warm drives with 5+ min at "
                  "40–60 mph, rescan, re-run cat_check.")
+    elif failing and not conv["recommend"]:
+        nxt = ("Confirm it: drive 2+ warm drives (5+ min at 40–60 mph) on separate days, rescan each time, "
+               "re-run cat_check.")
+        after = "When Mode 06 has failed in 2 separate runs: look up the exact part with /parts."
     elif failing:
-        n = [v for v in conv["confirmed_fails"].values() if v is not None]
-        nxt = ("Confirm it: Mode 06 has to fail again on a scan after the fixes (2+ warm drives), then look up "
-               "the exact part with /parts." if not n or min(n) < 2 else
-               "Look up the exact part with /parts (fitment, stock near you, dealer-only or not).")
+        nxt = "Look up the exact part with /parts (fitment, stock near you, dealer-only or not)."
         after = "After the new converter: /fix-check on the catalyst code."
     elif not g["clear"]:
         nxt = f"Converters look OK, but {g['fix_first']} has work to do first."

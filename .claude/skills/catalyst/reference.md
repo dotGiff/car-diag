@@ -34,10 +34,11 @@ A healthy converter stores oxygen and smooths out the upstream swings, so the do
 ## Gate*
 | Check | Clear when | Else |
 |---|---|---|
-| Misfire (`misfire check --json`) | `misfires_ruled_out` true (verdict `none`/`no_data`, Mode 06 answered, misfire monitor complete, no recent clear) | `/misfire` (spread → `/lean-vacuum`) |
+| Misfire (`misfire.analyse()` on the newest scan) | `misfires_ruled_out` true (Mode 06 answered, misfire monitor complete, no recent clear) **and** per-cylinder counts exist (verdict `no_data` blocks) and all read 0 | `/misfire` (spread → `/lean-vacuum`) |
 | Recent clear (`clear_check --json`) | not `warn` | `warn` = caution only: rescan after a few drives |
-| Lean (`lean_check trims --json`, newest `*2500*` log, or `--test-b LOG`) | `lean` false, pattern `normal`, confidence not `low` | `/lean-vacuum`; `rich` → `/check-engine` (stricter than lean-vacuum's own rule, on purpose: rich mixture overheats and fouls converters); no test B → run it |
-Order: misfire first, then lean; spread misfire → lean first. Each runs as a separate process, so `cat_check` reads only their JSON.
+| Lean (`lean_check.analyse_trims()`, newest `*2500*` log, or `--test-b LOG`) | `lean` false, pattern `normal`, confidence not `low` | `/lean-vacuum`; `rich` → `/check-engine` (rich mixture overheats and fouls converters); no test B → run it |
+| Repeat fail (only for the converter line) | that bank's catalyst MID failed in 2+ separate monitor runs at or after test B's start (`converter_gate.catalyst_fails`, a scan counts once per run) | `NOT YET`: 2+ warm drives on separate days, rescan each |
+Order: misfire first, then lean; spread misfire → lean first. All of it is `tools/converter_gate.py`, shared with `parts gate`, so `/catalyst` and `/parts` give the same open/blocked answer (`tests/test_cat_check.py` `AgreesWithParts`).
 
 ## Converter location and part
 From profile.md: the `Bank N = ...` line (which bank is front/rear) and the engine-facts line that mentions the converter with a place word (manifold, underbody, downpipe, front pipe, Y-pipe). A profile line that says "dealer" or "aftermarket" wins over the generic note.
