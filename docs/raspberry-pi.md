@@ -9,6 +9,21 @@ Run car-diag on a Raspberry Pi 4 tucked in the footwell instead of a laptop on y
  12 V socket ── USB-C car charger ───────┘        phone: Claude app (Remote Control) or an SSH app
 ```
 
+## How it reaches Claude
+Claude doesn't run on the Pi. The Pi runs **Claude Code** (the same program as on a laptop), and the model runs on Anthropic's servers. All the Pi needs is internet, which it gets from your phone's hotspot.
+
+```
+Pi (Claude Code + car-diag tools) ── Wi-Fi ── phone hotspot ── internet ── Anthropic (the model)
+        │
+     OBDLink EX → car
+```
+
+1. **Install and log in once** on the Pi (step 5). It stays signed in.
+2. **Talk to it from your phone.** The Pi has no screen. Use the Claude app (Remote Control), or an SSH app attached to the same `tmux` session.
+3. When you message it, Claude runs the car-diag tools **on the Pi**, which reads the car. The commands and their output go to Anthropic as part of the conversation, the same as on a laptop.
+
+**No signal?** The tools are all local: `drive start/stop`, the logger, spoken alerts, cues and voice-note transcription keep working. You just can't chat with Claude until you're back online. Then it reads the saved logs and reports.
+
 > **Status:** this guide was written before anyone tested it in a car. Every step uses standard Raspberry Pi OS tools, but expect to adjust. Please report what breaks.
 
 ## Parts
