@@ -101,6 +101,7 @@ def check_data(data):
     for bid, b in briefs.items():
         if not ID_RE.match(bid) or bid in SUBCOMMANDS:
             errs.append(f"{bid}: id must be lowercase-with-dashes and not {'/'.join(SUBCOMMANDS)}")
+        bad = False
         for f in FIELDS:
             if f not in b:
                 errs.append(f"{bid}: missing field '{f}'")
@@ -108,7 +109,10 @@ def check_data(data):
                 errs.append(f"{bid}: '{f}' must be a list")
             elif f not in LIST_FIELDS and (not isinstance(b[f], str) or not b[f].strip()):
                 errs.append(f"{bid}: '{f}' must be a non-empty string")
-        if any(f not in b for f in FIELDS):
+            else:
+                continue
+            bad = True
+        if bad:  # don't render a brief whose fields failed validation
             continue
         if "\n" in b["safety"] or len(b["safety"]) > MAX_SAFETY:
             errs.append(f"{bid}: safety must be one line of {MAX_SAFETY} characters or less")
@@ -167,7 +171,13 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="raw definitions (or check results) as JSON")
     a = ap.parse_args(argv)
     data = load()
-    briefs = data["briefs"]
+    briefs = data.get("briefs") or {}
+
+    subs = [w for w in a.what if w in SUBCOMMANDS]
+    if subs and len(a.what) > 1:
+        print(f"'{subs[0]}' takes no test ids. Usage: brief <test> [<test> ...] | brief list | brief check",
+              file=sys.stderr)
+        return 2
 
     if a.what == ["check"]:
         errs, shown = check(data)
