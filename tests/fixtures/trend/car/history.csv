@@ -1,0 +1,4 @@
+date,measure,value,min,max,source,note
+2025-12-01,mode06:0x21,0.05,,,another scan tool,before this workspace
+2026-01-05,mode06:21,0.9,,,another scan tool,loses to the scan on the same day
+not-a-date,idle_trim_b1,5,,,,bad line

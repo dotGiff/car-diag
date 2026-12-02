@@ -207,9 +207,15 @@ def fake_obd_responses():
     return resp
 
 
+class FakeMsg:
+    def __init__(self, data):
+        self.data = bytearray(data)
+
+
 class FakeResp:
-    def __init__(self, value):
+    def __init__(self, value, messages=()):
         self.value = value
+        self.messages = list(messages)
 
     def is_null(self):
         return self.value is None
@@ -226,7 +232,8 @@ class FakeOBD:
         return cmd in self.resp
 
     def query(self, cmd, force=False):
-        return FakeResp(self.resp.get(cmd))
+        raw = M06.get(int(cmd.command[2:4], 16)) if cmd.command[:2] == b"06" else None
+        return FakeResp(self.resp.get(cmd), [FakeMsg([0x46] + [x for rec in raw for x in rec])] if raw else ())
 
     def close(self):
         pass
@@ -254,6 +261,11 @@ class LiveScanPath(unittest.TestCase):
             conv = sd.from_markdown(md.read_text(encoding="utf-8"), md.name)
             self.assertEqual(live.pop("source"), "obd_tool")
             conv.pop("source")
+            # unit/scaling IDs come only from the live raw reply (the .md never had them)
+            uas = [(r.pop("uas"), r.pop("signed")) for r in live["mode06"]]
+            self.assertIn((0xFE, True), uas)    # 0x3A evap: signed pascal
+            self.assertIn((0x0A, False), uas)   # 0x01: unsigned millivolt
+            self.assertTrue(all("uas" not in r for r in conv["mode06"]))
             self.assertEqual(live, conv)
             self.assertEqual(live["vin_last6"], "123456")
             self.assertEqual(live["since_clear"], {"distance_km": 312.0, "warmups": 14, "minutes": 420.0})

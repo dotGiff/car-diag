@@ -261,19 +261,33 @@ def load_log(path):
     return cols, rows
 
 
+def mph(r):
+    return r["speed_kph"] * KM_TO_MI if r.get("speed_kph") is not None else None
+
+
+def is_warm_idle(r):
+    """Warm idle: stopped (< 1 mph), under 1,000 RPM, coolant at least 80 °C. Rows must be forward-filled."""
+    m = mph(r)
+    return m is not None and m < 1 and (r.get("rpm") or 9e9) < 1000 and (r.get("coolant_C") or -99) >= 80
+
+
+def is_cruise(r):
+    """Cruise: 45–75 mph. Rows must be forward-filled (speed is a slow PID outside drive logs)."""
+    m = mph(r)
+    return m is not None and 45 <= m <= 75
+
+
 def analyze_log(path):
     cols, rows = load_log(path)
     has = lambda c: c in cols and any(r.get(c) is not None for r in rows)
-    mph = lambda r: r["speed_kph"] * KM_TO_MI if r.get("speed_kph") is not None else None
 
     def total(r, b):
         s, l = r.get(f"stft{b}_pct"), r.get(f"ltft{b}_pct")
         return s + l if s is not None and l is not None else None
 
     b2_trims = has("stft2_pct") and has("ltft2_pct")
-    idle = [r for r in rows if mph(r) is not None and mph(r) < 1 and (r.get("rpm") or 9e9) < 1000
-            and (r.get("coolant_C") or -99) >= 80]
-    cruise_mask = [mph(r) is not None and 45 <= mph(r) <= 75 for r in rows]
+    idle = [r for r in rows if is_warm_idle(r)]
+    cruise_mask = [is_cruise(r) for r in rows]
     cruise = [r for r, m in zip(rows, cruise_mask) if m]
 
     def trims(win):
