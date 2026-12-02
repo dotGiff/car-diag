@@ -292,6 +292,15 @@ footer ul { margin: 0; padding-left: 18px; }
       </div>
     </section>
 
+    <section class="panel span-12" id="inspPanel" hidden>
+      <header>
+        <div class="eyebrow">Photo walkthrough</div>
+        <h2>What the photos showed</h2>
+        <p class="lead" id="inspLead"></p>
+      </header>
+      <ul class="checks" id="inspList"></ul>
+    </section>
+
     <section class="panel span-12" id="pendPanel" hidden>
       <header>
         <div class="eyebrow">Not checked yet</div>
@@ -716,6 +725,24 @@ footer ul { margin: 0; padding-left: 18px; }
     $("payList").innerHTML = pay.map(function (t) { return "<li><span>" + rich(t) + "</span></li>"; }).join("");
     if (!pay.length) show("payList", false);
     if (ask.length) { show("askBox", true); $("askList").innerHTML = ask.map(function (t) { return "<li>" + rich(t) + "</li>"; }).join(""); }
+  }
+
+  /* ---------- inspection walkthrough (tools/inspection.py): not checked never reads as a pass ---------- */
+  var steps = (S.inspection && S.inspection.steps) || [];
+  if (steps.length) {
+    show("inspPanel", true);
+    var IM = { pass: ["ok", "✓", "Pass", "good"], concern: ["wn", "!", "Concern", "warn"], fail: ["no", "✕", "Fail", "bad"] };
+    var nc = steps.filter(function (s) { return !IM[s.status]; }).length;
+    $("inspLead").textContent = (steps.length - nc) + " of " + steps.length + " steps checked" +
+      (nc ? ". " + nc + " not checked: they count as unknown, not as a pass." : ".");
+    $("inspList").innerHTML = steps.map(function (s) {
+      var m = IM[s.status] || ["pd", "?", "Not checked", "info"];
+      var pill = '<span class="pill ' + m[3] + '">' + esc(m[2]) + "</span>" + (s.issue ? ' <span class="pill info">Known weak spot</span>' : "");
+      var d = s.reason || (IM[s.status] ? "" : "Not answered");
+      if (s.evidence === "owner" && IM[s.status]) d += " (buyer's word, no photo)";
+      return '<li class="' + m[0] + '"><span class="mark">' + m[1] + '</span><div><div class="t">' + esc(s.title) + " " + pill + "</div>" +
+        '<div class="d">' + esc(d) + '</div></div><span class="val"></span></li>";
+    }).join("");
   }
 
   /* ---------- pending checks ---------- */

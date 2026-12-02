@@ -356,8 +356,15 @@ def analyze_log(path):
 
 
 # ----------------------------------------------------------------------------- fill-obd rules
-def setc(ch, status, value=None, detail=None):
+def stamp(ch, by):
+    """Who last wrote this check, and when (`set_by`, `set_at`). `source` is taken: it is the check's category.
+    Writers: obd (fill-obd), manual (scorecard set), listing (init), previsit, drive_notes, walkthrough."""
+    ch["set_by"], ch["set_at"] = by, dt.datetime.now().isoformat(timespec="seconds")
+
+
+def setc(ch, status, value=None, detail=None, by="obd"):
     ch["status"], ch["value"], ch["detail"] = status, value, detail
+    stamp(ch, by)
 
 
 def band(x, ok, warn):
@@ -570,6 +577,7 @@ def apply_log(sc, drive, extra, banks):
                 extra_txt = f"Downstream O2 crossed 0.45 V {n:,} times in {xs['samples']:,} cruise samples"
                 base = (ch["detail"] or "").split(". Downstream O2")[0]
                 ch["detail"] = (base + ". " if base else "") + extra_txt
+                stamp(ch, "obd")
 
 
 def cmd_fill_obd(a):
@@ -645,11 +653,11 @@ def cmd_init(a):
     }
     ts = sc["listing"]["title_status"]
     if ts == "clean":
-        setc(check_map(sc)["title_clean"], "pass", "clean", "Listing says clean title. Confirm on the paper title")
+        setc(check_map(sc)["title_clean"], "pass", "clean", "Listing says clean title. Confirm on the paper title", by="listing")
     elif ts in ("salvage", "rebuilt"):
-        setc(check_map(sc)["title_clean"], "fail", ts, f"{ts.capitalize()} title")
+        setc(check_map(sc)["title_clean"], "fail", ts, f"{ts.capitalize()} title", by="listing")
     elif ts == "lien":
-        setc(check_map(sc)["title_clean"], "warn", "lien", "Lien on the title: pay through the lender")
+        setc(check_map(sc)["title_clean"], "warn", "lien", "Lien on the title: pay through the lender", by="listing")
     save(d, sc)
     print(f"created {sc_path(d)}  ({len(sc['checks'])} checks pending)")
 
@@ -666,6 +674,7 @@ def cmd_set(a):
         ch["value"] = a.value
     if a.detail is not None:
         ch["detail"] = a.detail
+    stamp(ch, "manual")
     save(d, sc)
     print(f"{ch['id']}: {ch['status']}" + (f" ({ch['value']})" if ch["value"] else "") + (f" · {ch['detail']}" if ch["detail"] else ""))
 
@@ -861,6 +870,28 @@ def cmd_status(a):
             print(f" ? {c['label']} ({c['severity']})")
     elif rest:
         print(f"+ {len(rest)} medium/low pending (status --all to list)")
+    ins = inspection_summary(sc)
+    if ins:
+        print(ins["line"])
+
+
+# ----------------------------------------------------------------------------- inspection walkthrough
+def soft_lower(t):
+    """Lowercase only plain words, so "Weak spot: 6F35 transmission" keeps 6F35 and "A/C" stays A/C."""
+    return " ".join(w if any(ch.isdigit() for ch in w) or (len(w) > 1 and w.isupper()) else w.lower() for w in str(t).split(" "))
+
+
+def inspection_summary(sc):
+    """Counts and the not-checked list from the photo walkthrough (tools/inspection.py). None without one.
+    A step nobody answered, or answered "not checked", is never counted as a pass."""
+    steps = (sc.get("inspection") or {}).get("steps") or []
+    if not steps:
+        return None
+    cnt = {k: sum(1 for s in steps if s.get("status") == k) for k in ("pass", "concern", "fail", "not_checked")}
+    missing = [s.get("title") or s.get("id") for s in steps if s.get("status") not in ("pass", "concern", "fail")]
+    line = (f"Walkthrough: {len(steps) - cnt['not_checked']}/{len(steps)} photo steps checked · ✓{cnt['pass']} "
+            f"!{cnt['concern']} ✕{cnt['fail']}" + (f" · not checked: {', '.join(soft_lower(m) for m in missing)}" if missing else ""))
+    return {"total": len(steps), "counts": cnt, "not_checked": missing, "line": line}
 
 
 # ----------------------------------------------------------------------------- render
@@ -973,7 +1004,8 @@ def sheet_data(sc, g=None):
             "pending_high": [C[i]["label"] if i in C else i for i in g["pending_high"]], "pre_drive": g.get("pre_drive"),
             "dealbreakers": [C[i]["label"] if i in C else i for i in g["dealbreakers"]],
             "negotiation": negotiation(g), "flags": flags, "hidden": hidden,
-            "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None}
+            "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None,
+            "inspection": inspection_summary(sc)}
 
 
 UPSIDE_DOWN = "Repairs cost more than the car is worth: walk away, or parts-car price only."
@@ -1012,7 +1044,15 @@ def sheet_text(s):
         lines.append(f"Repairs total: shop {mrange(sh)} · DIY {mrange(dy)}")
     if s["codes"]:
         lines.append(f"Show the seller: codes {s['codes']}")
+    if s.get("inspection") and s["inspection"]["not_checked"]:
+        lines.append(inspection_gap_text(s["inspection"]))
     return "\n".join(lines)
+
+
+def inspection_gap_text(ins):
+    miss = ins["not_checked"]
+    return (f"Not checked in the walkthrough ({len(miss)} of {ins['total']}): " + ", ".join(soft_lower(m) for m in miss[:6])
+            + (f" + {len(miss) - 6} more" if len(miss) > 6 else ""))
 
 
 SHEET_CSS = """
@@ -1095,6 +1135,8 @@ def sheet_html(s, title):
         notes.append("Before the drive: assumes the drive and inspection come out clean.")
     if s["provisional"] and s["pending_high"]:
         notes.append("Not checked yet: " + ", ".join(x.lower() for x in s["pending_high"]) + ".")
+    if s.get("inspection") and s["inspection"]["not_checked"]:
+        notes.append(inspection_gap_text(s["inspection"]) + ".")
     for t in notes:
         out.append(f'<p class="muted">{e(t)}</p>')
     out += ["</main>", "</body>", "</html>"]

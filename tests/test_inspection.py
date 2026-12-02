@@ -1,0 +1,776 @@
+"""Inspection photo walkthrough (tools/inspection.py): ordered checklist per model, typed results into
+scorecard.json, not-checked never reads as a pass, photos stored without EXIF/GPS.
+
+Sample photos in tests/fixtures/inspection/ are synthetic (flat-color drawings made from a BMP with sips,
+metadata stripped): towel (oil on a paper towel), tread, coolant (overflow tank) and dark (too dark to read).
+
+Run: python -m unittest discover -s tests
+"""
+import contextlib
+import io
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import inspection  # noqa: E402
+import photo  # noqa: E402
+import scorecard  # noqa: E402
+
+FUSION = ROOT / "examples" / "2012-ford-fusion"
+PHOTOS = ROOT / "tests" / "fixtures" / "inspection"
+
+
+def run(argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        inspection.main(argv)
+    return buf.getvalue()
+
+
+def gps_jpeg(src, orientation=6):
+    """A copy of a fixture with a planted EXIF block (GPS IFD + a location string), a comment, XMP and
+    trailing bytes after the end marker, the way phone photos carry them."""
+    data = (PHOTOS / src).read_bytes()
+    # little-endian TIFF: IFD0 with Orientation and a GPS IFD pointer; GPS IFD with GPSLatitudeRef 'N'
+    t = bytearray(b"II*\0" + (8).to_bytes(4, "little"))
+    t += (2).to_bytes(2, "little")
+    t += (0x0112).to_bytes(2, "little") + (3).to_bytes(2, "little") + (1).to_bytes(4, "little") + orientation.to_bytes(2, "little") + b"\0\0"
+    t += (0x8825).to_bytes(2, "little") + (4).to_bytes(2, "little") + (1).to_bytes(4, "little") + (38).to_bytes(4, "little")
+    t += (0).to_bytes(4, "little")
+    t += (1).to_bytes(2, "little") + (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (2).to_bytes(4, "little") + b"N\0\0\0"
+    t += (0).to_bytes(4, "little") + b"GPSSECRET 37.7749N 122.4194W"
+    exif = b"Exif\0\0" + bytes(t)
+    app1 = b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif
+    xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>GPSSECRET</x:xmpmeta>"
+    app1x = b"\xff\xe1" + (len(xmp) + 2).to_bytes(2, "big") + xmp
+    com = b"\xff\xfe" + (len(b"GPSSECRET owner") + 2).to_bytes(2, "big") + b"GPSSECRET owner"
+    return data[:2] + app1 + app1x + com + data[2:] + b"GPSSECRET trailing"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.d = self.tmp / "car"
+        self.d.mkdir()
+        shutil.copy(FUSION / "scorecard.json", self.d / "scorecard.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def sc(self):
+        return json.loads((self.d / "scorecard.json").read_text(encoding="utf-8"))
+
+    def step(self, sid):
+        return next(s for s in self.sc()["inspection"]["steps"] if s["id"] == sid)
+
+    def check(self, cid):
+        return scorecard.check_map(self.sc())[cid]
+
+
+class TestChecklist(Base):
+    def test_ordered_by_zone_with_fusion_weak_spots(self):
+        run(["plan", str(self.d)])
+        steps = self.sc()["inspection"]["steps"]
+        zones = [s["zone"] for s in steps]
+        self.assertEqual(zones, sorted(zones, key=inspection.ZONES.index), "steps grouped engine bay → inside")
+        ids = [s["id"] for s in steps]
+        self.assertIn("issue_6f35_transmission", ids, "the 6F35 left halfshaft seal is a step")
+        seal = self.step("issue_6f35_transmission")
+        self.assertEqual((seal["zone"], seal["check"], seal["source"]), ("underneath", "leaks", "model_issue"))
+        self.assertIn("halfshaft", seal["ask"])
+        # weak spot first in its zone
+        under = [s["id"] for s in steps if s["zone"] == "underneath"]
+        self.assertEqual(under[0], "issue_6f35_transmission")
+        # non-visual issues (vacuum leak, evap, converters, throttle) get no photo step
+        for area in ("upper_intake_and_pcv", "evap_purge_valve_and_capless_filler", "electronic_throttle_body"):
+            self.assertNotIn("issue_" + area, ids)
+        self.assertTrue(all(s["status"] == "not_checked" and s["recorded_at"] is None for s in steps))
+
+    def test_only_explicit_inspect_makes_a_step(self):
+        sc = self.sc()
+        sc["vehicle"]["drivetrain"] = "AWD"
+        # rust words but no inspect block: no keyword guessing, so no step, and plan says so
+        sc["model_issues"] = [{"area": "Rear subframe", "problem": "Rust-through at the rear subframe mounts", "signs": "Flaking metal"},
+                              {"area": "Rocker seams", "problem": "Rust", "signs": "Bubbles",
+                               "inspect": {"check": "rust", "zone": "underneath", "ask": "Photo: rocker seams", "look_for": "..."}},
+                              {"area": "TPMS", "problem": "Sensor leaks air", "signs": "TPMS light", "inspect": False}]
+        (self.d / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+        out = run(["plan", str(self.d)])
+        ids = [s["id"] for s in self.sc()["inspection"]["steps"]]
+        self.assertIn("rear_diff", ids)
+        self.assertNotIn("issue_rear_subframe", ids)
+        self.assertNotIn("issue_tpms", ids)
+        self.assertEqual(self.step("issue_rocker_seams")["check"], "rust")
+        self.assertIn("Not planned", out)
+        self.assertIn("Rear subframe", out)
+        self.assertNotIn("TPMS", out.split("Not planned")[1])
+
+    def test_no_weak_spot_step_without_inspect(self):
+        run(["plan", str(self.d)])
+        issues = {m["area"]: m for m in self.sc()["model_issues"]}
+        weak = [s for s in self.sc()["inspection"]["steps"] if s["source"] == "model_issue"]
+        self.assertEqual(sorted(s["issue"] for s in weak), ["6F35 transmission", "Water pump"])
+        for s in weak:
+            self.assertIsInstance(issues[s["issue"]].get("inspect"), dict)
+
+    def test_replan_keeps_answers(self):
+        run(["plan", str(self.d)])
+        run(["record", str(self.d), "oil_dipstick", "--result", "pass", "--reason", "brown oil", "--photo", str(PHOTOS / "towel.jpg")])
+        run(["plan", str(self.d)])
+        self.assertEqual(self.step("oil_dipstick")["status"], "pass")
+
+
+class TestRecord(Base):
+    def setUp(self):
+        super().setUp()
+        run(["plan", str(self.d)])
+
+    def test_each_sample_photo_records_a_result(self):
+        cases = [("oil_dipstick", "towel.jpg", "pass", "Brown oil on the towel, not milky"),
+                 ("tire_front", "tread.jpg", "concern", "Inner edge worn"),
+                 ("coolant_tank", "coolant.jpg", "pass", "Orange coolant between the marks"),
+                 ("issue_6f35_transmission", "dark.jpg", "not-checked", "Too dark to see the seal")]
+        for sid, img, result, reason in cases:
+            out = run(["record", str(self.d), sid, "--result", result, "--reason", reason, "--photo", str(PHOTOS / img)])
+            self.assertIn(reason, out)
+            s = self.step(sid)
+            self.assertEqual(s["status"], result.replace("-", "_"))
+            self.assertEqual(s["reason"], reason)
+            self.assertEqual(s["evidence"], "photo")
+            self.assertTrue(s["recorded_at"])
+            self.assertTrue((self.d / s["photos"][0]).is_file(), "photo copied into the vehicle dir")
+        self.assertEqual(self.check("coolant_condition")["status"], "pass")
+        self.assertEqual(self.check("tires")["status"], "warn")
+        self.assertEqual(self.check("oil_condition")["status"], "pending", "oil cap step not answered yet")
+        self.assertEqual(self.check("leaks")["status"], "pending", "a too-dark photo is not a pass")
+        self.assertIn("Too dark", self.check("leaks")["detail"])
+
+    def test_fail_beats_unanswered_and_sets_model_issue(self):
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "fail", "--reason", "Red drips under the left axle seal",
+             "--photo", str(PHOTOS / "tread.jpg")])
+        self.assertEqual(self.check("leaks")["status"], "fail")
+        m = next(m for m in self.sc()["model_issues"] if m["area"] == "6F35 transmission")
+        self.assertEqual((m["this_car"], m["this_car_note"]), ("yes", "Red drips under the left axle seal"))
+
+    def trans(self):
+        return next(m for m in self.sc()["model_issues"] if m["area"] == "6F35 transmission")
+
+    def test_superseding_pass_resets_a_yes_the_walkthrough_set(self):
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "concern", "--reason", "seep at seal",
+             "--photo", str(PHOTOS / "dark.jpg")])
+        self.assertEqual((self.trans()["this_car"], self.trans()["this_car_by"]), ("yes", "walkthrough"))
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "pass", "--reason", "dry seal, clearer retake",
+             "--photo", str(PHOTOS / "tread.jpg"), "--supersede", "clearer retake"])
+        m = self.trans()
+        self.assertEqual((m["this_car"], m["this_car_note"]), ("no_sign", "dry seal, clearer retake"))
+        self.assertNotIn("this_car_by", m)
+
+    def test_superseding_pass_never_clears_a_seller_yes(self):
+        import previsit
+        sc = self.sc()
+        iid = next(k for k, m in previsit.issue_map(sc).items() if m["area"] == "6F35 transmission")
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "concern", "--reason", "seep at seal",
+             "--photo", str(PHOTOS / "dark.jpg")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            previsit.main(["answer", str(self.d), "--from", "seller", "--quote", "it drips a bit", "--issue", iid, "yes"])
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "pass", "--reason", "dry seal",
+             "--photo", str(PHOTOS / "tread.jpg"), "--supersede", "clearer retake"])
+        self.assertEqual(self.trans()["this_car"], "yes")
+
+    def test_pass_never_clears_a_yes_set_by_hand(self):
+        sc = self.sc()
+        m = next(m for m in sc["model_issues"] if m["area"] == "6F35 transmission")
+        m["this_car"], m["this_car_note"] = "yes", "Owner saw red drips"
+        scorecard.save(self.d, sc)
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "concern", "--reason", "seep at seal",
+             "--photo", str(PHOTOS / "dark.jpg")])
+        self.assertNotIn("this_car_by", self.trans())
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "pass", "--reason", "dry seal",
+             "--photo", str(PHOTOS / "tread.jpg"), "--supersede", "clearer retake"])
+        self.assertEqual(self.trans()["this_car"], "yes")
+
+    def test_reason_over_200_chars_refused(self):
+        with self.assertRaises(SystemExit) as cm:
+            run(["record", str(self.d), "oil_cap", "--result", "concern", "--reason", "x" * 250, "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertIn("over 200 characters", str(cm.exception))
+        self.assertIsNone(self.step("oil_cap")["recorded_at"])
+        run(["record", str(self.d), "oil_cap", "--result", "concern", "--reason", "y" * 200, "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertEqual(self.step("oil_cap")["reason"], "y" * 200)
+
+    def test_all_steps_pass_makes_check_pass(self):
+        for sid in ("rust_rockers", "rust_subframe"):
+            run(["record", str(self.d), sid, "--result", "pass", "--reason", "surface rust only", "--photo", str(PHOTOS / "tread.jpg")])
+        self.assertEqual(self.check("rust")["status"], "pass")
+
+    def test_pass_needs_photo_or_by_eye(self):
+        with self.assertRaises(SystemExit):
+            run(["record", str(self.d), "tire_date", "--result", "pass", "--reason", "looks fine"])
+        self.assertIsNone(self.step("tire_date")["recorded_at"])
+        run(["record", str(self.d), "tire_date", "--result", "pass", "--reason", "DOT 2223", "--by-eye"])
+        self.assertEqual(self.step("tire_date")["evidence"], "owner")
+
+    def test_rejects_non_jpeg(self):
+        png = self.tmp / "x.png"
+        png.write_bytes(b"\x89PNG\r\n\x1a\nxxxx")
+        with self.assertRaises(SystemExit):
+            run(["record", str(self.d), "oil_cap", "--result", "pass", "--reason", "clean", "--photo", str(png)])
+
+    def test_warn_from_elsewhere_kept(self):
+        scorecard_cli(["set", str(self.d), "brakes", "warn", "--detail", "Driver felt a pulse"])
+        run(["record", str(self.d), "brake_rotor", "--result", "pass", "--reason", "smooth rotor", "--photo", str(PHOTOS / "tread.jpg")])
+        self.assertEqual(self.check("brakes")["status"], "warn")
+        self.assertTrue(self.check("brakes")["detail"].startswith("Driver felt a pulse · Walkthrough: "))
+
+    def test_assumed_pass_is_no_verdict(self):
+        # the Fusion example's visual checks are "Not inspected; assume it passes": an unanswered step leaves pending
+        self.assertTrue(scorecard.is_assumed(self.check("oil_condition")) or self.check("oil_condition")["status"] == "pending")
+        run(["record", str(self.d), "oil_dipstick", "--result", "pass", "--reason", "brown", "--photo", str(PHOTOS / "towel.jpg")])
+        ch = self.check("oil_condition")
+        self.assertEqual(ch["status"], "pending")
+        self.assertNotIn("Not inspected", ch["detail"])
+
+
+LEAK_STEPS = ("issue_water_pump", "engine_top", "issue_6f35_transmission", "ground_spot", "under_engine")
+
+
+def scorecard_cli(argv):
+    saved = sys.argv
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            sys.argv = ["scorecard.py"] + argv
+            scorecard.main()
+    finally:
+        sys.argv = saved
+
+
+class TestOnlyWorse(Base):
+    """Rule A: the walkthrough only makes a check worse, or moves it from pending to pass."""
+
+    def setUp(self):
+        super().setUp()
+        run(["plan", str(self.d)])
+
+    def rec(self, sid, result, reason="ok", img="tread.jpg", *extra):
+        args = ["record", str(self.d), sid, "--result", result, "--reason", reason]
+        if img:
+            args += ["--photo", str(PHOTOS / img)]
+        return run(args + list(extra))
+
+    def test_all_leak_steps_pass(self):
+        for sid in LEAK_STEPS:
+            self.rec(sid, "pass", "dry")
+        self.assertEqual(self.check("leaks")["status"], "pass")
+
+    def test_live_warn_set_after_plan_is_kept(self):
+        scorecard_cli(["set", str(self.d), "leaks", "warn", "--detail", "Seller admits a slow oil leak"])
+        for sid in LEAK_STEPS:
+            self.rec(sid, "pass", "dry")
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "warn")
+        self.assertIn("Seller admits a slow oil leak", ch["detail"])
+
+    def test_live_fail_set_mid_walkthrough_is_kept(self):
+        self.rec("engine_top", "pass", "dry")
+        scorecard_cli(["set", str(self.d), "leaks", "fail", "--detail", "Puddle seen on arrival"])
+        for sid in LEAK_STEPS:
+            self.rec(sid, "pass", "dry")
+        self.assertEqual(self.check("leaks")["status"], "fail")
+        self.assertIn("Puddle seen on arrival", self.check("leaks")["detail"])
+
+    def test_rerecord_pass_after_fail_does_not_lift(self):
+        self.rec("oil_dipstick", "fail", "Milky tan oil on the towel", "towel.jpg")
+        with self.assertRaises(SystemExit):
+            self.rec("oil_dipstick", "pass", "looks fine now", "towel.jpg")
+        self.assertEqual(self.step("oil_dipstick")["status"], "fail")
+        self.assertEqual(self.check("oil_condition")["status"], "fail")
+
+    def test_supersede_needs_photo_when_old_had_one(self):
+        self.rec("oil_dipstick", "fail", "Milky tan oil", "towel.jpg")
+        with self.assertRaises(SystemExit):
+            self.rec("oil_dipstick", "pass", "buyer says brown", None, "--by-eye", "--supersede", "buyer looked again")
+        self.assertEqual(self.step("oil_dipstick")["status"], "fail")
+
+    def test_supersede_with_photo(self):
+        self.rec("tire_front", "concern", "Inner edge worn?", "dark.jpg")
+        self.rec("tire_front", "pass", "Even wear, about 6/32 in", "tread.jpg", "--supersede", "first photo too dark to judge")
+        s = self.step("tire_front")
+        self.assertEqual(s["status"], "pass")
+        self.assertEqual([e["result"] for e in s["history"]], ["concern", "pass"])
+        self.assertEqual(len(s["history"][0]["photos"]), 1)
+        self.assertEqual(len(s["history"][1]["photos"]), 1)
+        self.assertNotEqual(s["history"][0]["photos"], s["history"][1]["photos"])
+        detail = self.check("tires")["detail"]
+        self.assertIn("Superseded ! Front tire tread: Inner edge worn?", detail)
+        self.assertIn("first photo too dark", detail)
+
+    def test_worse_answer_needs_no_supersede(self):
+        self.rec("under_engine", "pass", "dry")
+        self.rec("under_engine", "concern", "Damp at the pan on the retake")
+        self.assertEqual(self.step("under_engine")["status"], "concern")
+
+    def test_partial_steps_never_pass(self):
+        self.rec("brake_rotor", "pass", "smooth rotor")
+        self.rec("dash_lights", "pass", "no lights")
+        self.assertEqual(self.check("brakes")["status"], "pending")
+        self.assertEqual(self.check("electrics_ac")["status"], "pending")
+        self.assertIn("only part", self.check("brakes")["detail"])
+        # the manual half (pedal feel from the drive) passes it by hand; a later photo pass doesn't undo that
+        scorecard_cli(["set", str(self.d), "brakes", "pass", "--detail", "Pedal firm, no pulse"])
+        self.rec("brake_rotor", "pass", "smooth rotor, retake")
+        self.assertEqual(self.check("brakes")["status"], "pass")
+        self.rec("brake_rotor", "fail", "Deep scoring")
+        self.assertEqual(self.check("brakes")["status"], "fail")
+
+    def test_non_visual_check_is_not_planned(self):
+        sc = self.sc()
+        sc["model_issues"].append({"area": "Strut mounts", "problem": "Cracked rubber", "signs": "Clunk",
+                                   "inspect": {"check": "steering_suspension", "zone": "outside", "ask": "Photo", "look_for": "x"}})
+        (self.d / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+        out = run(["plan", str(self.d)])
+        self.assertNotIn("issue_strut_mounts", [s["id"] for s in self.sc()["inspection"]["steps"]])
+        self.assertIn("Not planned / invalid: Strut mounts (check 'steering_suspension' isn't a photo check", out)
+
+
+class TestNotCheckedShows(Base):
+    def setUp(self):
+        super().setUp()
+        run(["plan", str(self.d)])
+        run(["record", str(self.d), "oil_dipstick", "--result", "pass", "--reason", "brown oil", "--photo", str(PHOTOS / "towel.jpg")])
+
+    def test_sheet_and_status_list_unanswered(self):
+        sc = self.sc()
+        text = scorecard.sheet_text(scorecard.sheet_data(sc))
+        self.assertIn("Not checked in the walkthrough (16 of 17)", text)
+        html = scorecard.sheet_html(scorecard.sheet_data(sc), "t")
+        self.assertIn("Not checked in the walkthrough", html)
+        out = run(["status", str(self.d)])
+        self.assertIn("1/17 photo steps checked", out)
+        self.assertIn("? Tire date code (not answered)", out)
+
+    def test_report_has_walkthrough_panel(self):
+        out = self.tmp / "r.html"
+        with contextlib.redirect_stdout(io.StringIO()):
+            scorecard.cmd_render(type("A", (), {"dir": str(self.d), "out": str(out)})())
+        html = out.read_text(encoding="utf-8")
+        self.assertIn('id="inspPanel"', html)
+        self.assertIn('"Not checked"', html)
+        self.assertIn('"status": "not_checked"'.replace(" ", ""), html.replace(" ", ""))
+
+
+class TestPhotoPrivacy(Base):
+    def test_strip_removes_exif_gps_xmp_comment_trailer(self):
+        dirty = gps_jpeg("towel.jpg")
+        self.assertIn(b"GPSSECRET", dirty)
+        clean = photo.strip_jpeg_metadata(dirty)
+        self.assertNotIn(b"GPSSECRET", clean)
+        self.assertNotIn(b"\x25\x88", clean, "no GPS IFD pointer tag")
+        self.assertNotIn(b"xap/1.0", clean)
+        self.assertTrue(clean.endswith(b"\xff\xd9"))
+        self.assertIn(b"Exif\0\0MM", clean, "orientation kept in a minimal EXIF block")
+        self.assertEqual(photo._orientation(clean[clean.index(b"Exif") + 6:]), 6)
+
+    def test_recorded_photo_has_no_gps(self):
+        run(["plan", str(self.d)])
+        src = self.tmp / "phone.jpg"
+        src.write_bytes(gps_jpeg("coolant.jpg", orientation=1))
+        run(["record", str(self.d), "coolant_tank", "--result", "pass", "--reason", "full", "--photo", str(src)])
+        stored = (self.d / self.step("coolant_tank")["photos"][0]).read_bytes()
+        self.assertNotIn(b"GPSSECRET", stored)
+        self.assertNotIn(b"Exif", stored, "orientation 1 needs no EXIF at all")
+
+    def test_fixtures_carry_no_metadata(self):
+        for p in PHOTOS.glob("*.jpg"):
+            b = p.read_bytes()
+            self.assertNotIn(b"Exif", b, p.name)
+            self.assertEqual(photo.strip_jpeg_metadata(b), b, p.name)
+
+    @unittest.skipUnless(shutil.which("sips"), "sips (macOS) decodes the stripped JPEG")
+    def test_stripped_jpeg_still_decodes(self):
+        import subprocess
+        f = self.tmp / "s.jpg"
+        f.write_bytes(photo.strip_jpeg_metadata(gps_jpeg("tread.jpg")))
+        r = subprocess.run(["sips", "-g", "pixelWidth", str(f)], capture_output=True, text=True)
+        self.assertIn("pixelWidth: 96", r.stdout)
+
+
+# ----------------------------------------------------------------------------- round-2 review probes
+LEAKS = ("engine_top", "ground_spot", "under_engine")
+
+
+class Fresh(unittest.TestCase):
+    """A fresh `scorecard init` car (every check pending, no assumed passes), with optional model issues."""
+    issues = []
+    drivetrain = None
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.d = self.tmp / "car"
+        argv = ["init", str(self.d), "--year", "2012", "--make", "Ford", "--model", "Fusion"]
+        scorecard_cli(argv + (["--drivetrain", self.drivetrain] if self.drivetrain else []))
+        if self.issues:
+            self.set_issues(self.issues)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def set_issues(self, issues):
+        sc = scorecard.load(self.d)
+        sc["model_issues"] = json.loads(json.dumps(issues))
+        scorecard.save(self.d, sc)
+
+    def sc(self):
+        return scorecard.load(self.d)
+
+    def check(self, cid):
+        return scorecard.check_map(self.sc())[cid]
+
+    def step(self, sid):
+        return next(s for s in self.sc()["inspection"]["steps"] if s["id"] == sid)
+
+    def plan(self):
+        return run(["plan", str(self.d)])
+
+    def set(self, cid, status, detail=None):
+        scorecard_cli(["set", str(self.d), cid, status] + (["--detail", detail] if detail else []))
+
+    def rec(self, sid, result, photo=True, sup=None, reason="r"):
+        args = ["record", str(self.d), sid, "--result", result, "--reason", reason]
+        args += ["--photo", str(PHOTOS / "tread.jpg")] if photo else ["--by-eye"]
+        if sup is not None:
+            args += ["--supersede", sup]
+        return run(args)
+
+    def pass_all(self, steps=LEAKS):
+        for s in steps:
+            self.rec(s, "pass")
+
+
+class TestBaseAndSource(Fresh):
+    """Finding A: every writer stamps set_by; another writer's check is the base; effective = combine(base, walkthrough)."""
+
+    def test_writers_stamp(self):
+        import previsit
+        self.set("leaks", "warn")
+        self.assertEqual(self.check("leaks")["set_by"], "manual")
+        self.assertTrue(self.check("leaks")["set_at"])
+        sc = self.sc()
+        scorecard.setc(scorecard.check_map(sc)["rust"], "pass", "x", "y")
+        previsit.worsen(sc, "body_accident", "warn", "minor accident", "per seller")
+        self.assertEqual(scorecard.check_map(sc)["rust"]["set_by"], "obd")
+        self.assertEqual(scorecard.check_map(sc)["body_accident"]["set_by"], "previsit")
+        self.plan()
+        self.rec("tire_front", "concern")
+        self.assertEqual(self.check("tires")["set_by"], "walkthrough")
+
+    def test_t1_warn_before_plan_survives_all_pass(self):
+        self.set("leaks", "warn", "seller: drips")
+        self.plan()
+        self.pass_all()
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "warn")
+        self.assertTrue(ch["detail"].startswith("seller: drips · Walkthrough: "))
+
+    def test_t2_t3_warn_after_plan_no_detail(self):
+        self.plan()
+        self.rec("engine_top", "pass")
+        self.set("leaks", "warn")
+        self.pass_all(LEAKS[1:])
+        ch = self.check("leaks")
+        self.assertEqual((ch["status"], ch["value"]), ("warn", "set by hand"))
+        self.assertTrue(ch["detail"].startswith("Warn set by hand · Walkthrough: "))
+        self.assertEqual(self.sc()["inspection"]["base"]["leaks"]["set_by"], "manual")
+
+    def test_t3b_fail_after_all_pass_not_lifted_by_rerecord(self):
+        self.plan()
+        self.pass_all()
+        self.assertEqual(self.check("leaks")["status"], "pass")
+        self.set("leaks", "fail")
+        self.rec("engine_top", "pass")
+        self.assertEqual(self.check("leaks")["status"], "fail")
+
+    def test_t4_concern_beats_hand_pass(self):
+        self.plan()
+        self.set("leaks", "pass", "hand")
+        self.rec("engine_top", "concern")
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "warn")
+        self.assertTrue(ch["detail"].startswith("hand · Walkthrough: ! Engine from above"))
+
+    def test_t4b_concern_beats_pass_before_plan(self):
+        self.set("leaks", "pass")
+        self.plan()
+        self.rec("engine_top", "concern")
+        self.assertEqual(self.check("leaks")["status"], "warn")
+
+    def test_t5_t6_later_hand_pass_is_the_new_base(self):
+        for when in ("before_plan", "after_plan", "after_a_step"):
+            with self.subTest(when=when):
+                self.tearDown()
+                self.setUp()
+                if when == "before_plan":
+                    self.set("leaks", "fail", "seller")
+                    self.set("leaks", "pass", "owner lifted")
+                    self.plan()
+                else:
+                    self.set("leaks", "fail", "seller")
+                    self.plan()
+                    if when == "after_a_step":
+                        self.rec("engine_top", "pass")
+                    self.set("leaks", "pass", "owner lifted")
+                self.pass_all()
+                ch = self.check("leaks")
+                self.assertEqual(ch["status"], "pass")
+                self.assertTrue(ch["detail"].startswith("owner lifted · Walkthrough: "))
+                self.assertNotIn("seller", ch["detail"])
+
+    def test_t7_brakes_hand_pass_kept_by_partial_rotor(self):
+        for before in (True, False):
+            with self.subTest(before_plan=before):
+                self.tearDown()
+                self.setUp()
+                if before:
+                    self.set("brakes", "pass", "drive: firm pedal")
+                self.plan()
+                if not before:
+                    self.set("brakes", "pass", "drive: firm pedal")
+                self.rec("brake_rotor", "pass")
+                ch = self.check("brakes")
+                self.assertEqual(ch["status"], "pass")
+                self.assertIn("drive: firm pedal", ch["detail"])
+
+    def test_t7c_stale_walkthrough_fail_recomputed(self):
+        self.plan()
+        self.set("brakes", "pass", "drive")
+        self.rec("brake_rotor", "fail")
+        self.assertEqual(self.check("brakes")["status"], "fail")
+        self.rec("brake_rotor", "pass", sup="retake")
+        ch = self.check("brakes")
+        self.assertEqual(ch["status"], "pass")
+        self.assertIn("Superseded ✕ Front brake rotor", ch["detail"])
+
+    def test_t8_set_with_no_detail_change_still_counts(self):
+        for detail in (None, "narration: smelled ATF"):
+            with self.subTest(detail=detail):
+                self.tearDown()
+                self.setUp()
+                self.plan()
+                self.rec("engine_top", "concern")
+                self.set("leaks", "warn", detail)  # same status the walkthrough wrote; stamped manual
+                self.rec("engine_top", "pass", sup="retake")
+                self.pass_all(LEAKS[1:])
+                ch = self.check("leaks")
+                self.assertEqual(ch["status"], "warn")
+                self.assertEqual(self.sc()["inspection"]["base"]["leaks"]["set_by"], "manual")
+                self.assertNotEqual(ch["value"], "engine from above", "the walkthrough's old value isn't the base's")
+                if detail:
+                    self.assertTrue(ch["detail"].startswith(detail + " · Walkthrough: "))
+
+    def test_detail_rewritten_not_stacked(self):
+        self.plan()
+        self.rec("engine_top", "concern")
+        self.set("leaks", "warn")  # keeps the walkthrough's detail; the base strips it
+        self.rec("ground_spot", "pass")
+        self.rec("under_engine", "pass")
+        self.assertEqual(self.check("leaks")["detail"].count("Walkthrough:"), 1)
+
+    def test_unstamped_hand_edit_is_a_base(self):
+        self.plan()
+        self.pass_all()
+        sc = self.sc()
+        scorecard.check_map(sc)["leaks"].update(status="fail", detail="edited by hand")  # no set_by change
+        scorecard.save(self.d, sc)
+        self.rec("engine_top", "pass")
+        self.assertEqual(self.check("leaks")["status"], "fail")
+        self.assertEqual(self.sc()["inspection"]["base"]["leaks"]["set_by"], "unstamped")
+
+
+class TestSupersedeAudit(Fresh):
+    """Finding E and the supersede edge cases (probe t2)."""
+
+    def setUp(self):
+        super().setUp()
+        self.plan()
+
+    def test_s1_empty_supersede_is_none(self):
+        self.rec("oil_dipstick", "fail")
+        for sup in ("", "   "):
+            with self.assertRaises(SystemExit):
+                self.rec("oil_dipstick", "pass", sup=sup)
+        self.assertEqual(self.step("oil_dipstick")["status"], "fail")
+
+    def test_s1_by_eye_cannot_supersede_photo(self):
+        self.rec("oil_dipstick", "fail")
+        with self.assertRaises(SystemExit):
+            self.rec("oil_dipstick", "pass", photo=False, sup="looked again")
+
+    def test_s2_each_superseded_entry_has_its_own_reason(self):
+        self.rec("oil_dipstick", "fail", reason="milky")
+        self.rec("oil_dipstick", "concern", sup="retake A", reason="tan")
+        with self.assertRaises(SystemExit):
+            self.rec("oil_dipstick", "pass", photo=False, sup="B")
+        self.rec("oil_dipstick", "pass", sup="retake B", reason="brown")
+        detail = self.check("oil_condition")["detail"]
+        self.assertIn("Superseded ✕ Engine oil on the dipstick: milky (replaced: retake A)", detail)
+        self.assertIn("Superseded ! Engine oil on the dipstick: tan (replaced: retake B)", detail)
+
+    def test_s3_s6_not_checked_cannot_bridge_a_supersede(self):
+        self.rec("oil_dipstick", "fail")
+        self.rec("oil_dipstick", "not-checked", sup="bridge")
+        self.assertEqual(self.step("oil_dipstick")["status"], "fail")
+        self.assertIsNone(self.step("oil_dipstick")["history"][-1]["supersede"])
+        with self.assertRaises(SystemExit):
+            self.rec("oil_dipstick", "pass", photo=False, sup="eye")
+        self.assertEqual(self.check("oil_condition")["status"], "fail")
+
+    def test_s4_s5_photo_in_window_blocks_by_eye(self):
+        self.rec("oil_dipstick", "fail")
+        self.rec("oil_dipstick", "fail", photo=False)
+        with self.assertRaises(SystemExit):
+            self.rec("oil_dipstick", "pass", photo=False, sup="x")
+        self.rec("oil_cap", "fail", photo=False)
+        self.rec("oil_cap", "concern", sup="pic")
+        with self.assertRaises(SystemExit):
+            self.rec("oil_cap", "pass", photo=False, sup="eye")
+        self.assertEqual(self.step("oil_cap")["status"], "concern")
+
+
+class TestScope(Fresh):
+    """Finding C: weak spots are always partial; brakes and electrics_ac never pass from photos (probe t3 P*)."""
+
+    def ws(self, area, check, zone, **extra):
+        return {"area": area, "problem": "p", "signs": "s", "this_car": "not_checked",
+                "inspect": dict({"check": check, "zone": zone, "ask": "a", "look_for": "l"}, **extra)}
+
+    def test_p1_p2_partial_standard_steps(self):
+        self.plan()
+        self.rec("brake_rotor", "pass")
+        self.rec("dash_lights", "pass")
+        self.assertEqual(self.check("brakes")["status"], "pending")
+        self.assertEqual(self.check("electrics_ac")["status"], "pending")
+
+    def test_p3_covers_full_ignored_on_brakes_and_electrics(self):
+        self.set_issues([self.ws("Rear calipers", "brakes", "outside", covers="full"),
+                         self.ws("Blend door", "electrics_ac", "inside", covers="full")])
+        self.plan()
+        self.assertEqual(self.step("issue_rear_calipers")["covers"], "partial")
+        for s in ("issue_rear_calipers", "brake_rotor"):
+            self.rec(s, "pass")
+        self.rec("issue_blend_door", "pass", photo=False)
+        self.rec("dash_lights", "pass", photo=False)
+        self.assertEqual(self.check("brakes")["status"], "pending")
+        self.assertEqual(self.check("electrics_ac")["status"], "pending")
+
+    def test_p4_weak_spot_alone_never_passes(self):
+        self.set_issues([self.ws("Seal", "leaks", "underneath", covers="full")])
+        self.plan()
+        self.rec("issue_seal", "pass")
+        self.assertEqual(self.check("leaks")["status"], "pending")
+
+    def test_p5_non_visual_check_invalid(self):
+        self.set_issues([self.ws("Trans", "trans_shifts", "underneath"),
+                         self.ws("Trans 2", "trans_shifts", "underneath", covers="full")])
+        out = self.plan()
+        self.assertFalse([s for s in self.sc()["inspection"]["steps"] if s["source"] == "model_issue"])
+        self.assertIn("Trans (check 'trans_shifts' isn't a photo check", out)
+        self.assertEqual(self.check("trans_shifts")["status"], "pending")
+
+
+class TestMalformedInspect(Fresh):
+    """Finding D: a malformed inspect fails safe: listed, never planned on a default (probe t3 M*)."""
+
+    def issue(self, area, ins=...):
+        m = {"area": area, "problem": "p", "signs": "s", "this_car": "not_checked"}
+        if ins is not ...:
+            m["inspect"] = ins
+        return m
+
+    def planned(self, issues):
+        self.set_issues(issues)
+        out = self.plan()
+        weak = [s["id"] for s in self.sc()["inspection"]["steps"] if s["source"] == "model_issue"]
+        return out, weak
+
+    def test_m1_m6_invalid_blocks(self):
+        cases = [({"zone": "underneath", "ask": "a", "look_for": "l"}, "no check"),
+                 ({"check": "transmision", "zone": "underneath", "ask": "a", "look_for": "l"}, "isn't a photo check"),
+                 (True, "inspect must be an object or false, not true"),
+                 (None, "inspect must be an object or false, not null"),
+                 ({}, "no check; zone must be one of"),
+                 ({"check": "leaks", "zone": "under", "ask": "a", "look_for": "l"}, "zone must be one of"),
+                 ({"check": "leaks", "zone": "underneath", "ask": " ", "look_for": "l"}, "no ask"),
+                 ({"check": "leaks", "zone": "underneath", "ask": "a"}, "no look_for")]
+        for ins, why in cases:
+            with self.subTest(inspect=ins):
+                out, weak = self.planned([self.issue("Trans seal", ins)])
+                self.assertEqual(weak, [])
+                self.assertIn("Not planned / invalid: Trans seal (", out)
+                self.assertIn(why, out.split("Not planned / invalid:")[1])
+
+    def test_m5_false_is_silent_missing_is_listed(self):
+        out, weak = self.planned([self.issue("A", False), self.issue("B")])
+        self.assertEqual(weak, [])
+        self.assertIn("Not planned / invalid: B (no inspect yet", out)
+        self.assertNotIn("A (", out.split("Not planned / invalid:")[1])
+
+    def test_m7_unique_ids_on_slug_collision(self):
+        a = "Transmission left halfshaft seal and case area"
+        out, weak = self.planned([self.issue(a + " one", {"check": "leaks", "zone": "underneath", "ask": "a", "look_for": "l"}),
+                                  self.issue(a + " two", {"check": "rust", "zone": "underneath", "ask": "a", "look_for": "l"})])
+        self.assertEqual(len(weak), 2)
+        self.assertEqual(len(set(weak)), 2)
+        self.assertTrue(weak[1].endswith("_2"))
+        steps = {s["id"]: s for s in self.sc()["inspection"]["steps"]}
+        self.assertEqual({steps[w]["check"] for w in weak}, {"leaks", "rust"})
+
+
+class TestReplanKeepsAnswers(Fresh):
+    """Finding B: a re-plan never drops an answered step (probe t4)."""
+    issues = [{"area": "Trans seal", "problem": "p", "signs": "s", "this_car": "not_checked",
+               "inspect": {"check": "leaks", "zone": "underneath", "ask": "a", "look_for": "l"}}]
+
+    def test_leaks_stay_fail(self):
+        for variant in ("false", "rename", "recheck"):
+            with self.subTest(variant=variant):
+                self.tearDown()
+                self.setUp()
+                self.plan()
+                self.rec("issue_trans_seal", "fail", reason="red drips at seal")
+                self.assertEqual(self.check("leaks")["status"], "fail")
+                sc = self.sc()
+                m = sc["model_issues"][0]
+                if variant == "false":
+                    m["inspect"] = False
+                elif variant == "rename":
+                    m["area"] = "6F35 transmission seal"
+                else:
+                    m["inspect"]["check"] = "rust"
+                scorecard.save(self.d, sc)
+                out = self.plan()
+                self.assertIn("Kept from earlier: Weak spot: Trans seal [issue_trans_seal → leaks, fail]", out)
+                old = self.step("issue_trans_seal")
+                self.assertTrue(old["orphaned"])
+                self.assertEqual((old["check"], old["status"]), ("leaks", "fail"))
+                self.pass_all()
+                self.assertEqual(self.check("leaks")["status"], "fail")
+                self.assertIn("red drips at seal", self.check("leaks")["detail"])
+                self.assertEqual(self.sc()["model_issues"][0]["this_car"], "yes")
+                ids = [s["id"] for s in self.sc()["inspection"]["steps"]]
+                self.assertEqual(len(ids), len(set(ids)), "step ids stay unique")
+                if variant == "recheck":
+                    self.assertEqual(self.step("issue_trans_seal_2")["check"], "rust")
+
+    def test_unanswered_step_dropped_quietly(self):
+        self.plan()
+        self.set_issues([dict(self.issues[0], inspect=False)])
+        out = self.plan()
+        self.assertNotIn("Kept from earlier", out)
+        self.assertNotIn("issue_trans_seal", [s["id"] for s in self.sc()["inspection"]["steps"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

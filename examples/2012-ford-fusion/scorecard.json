@@ -72,7 +72,8 @@
       "source": {
         "label": "CarComplaints",
         "url": "https://www.carcomplaints.com/Ford/Fusion/2012/engine/throttle_body_failure.shtml"
-      }
+      },
+      "inspect": false
     },
     {
       "area": "6F35 transmission",
@@ -80,6 +81,12 @@
       "signs": "Red drips at the driver-side axle, harsh 1–2 shift",
       "this_car": "not_checked",
       "watch_on_drive": "Shift feel 1–2 and 2–3",
+      "inspect": {
+        "check": "leaks",
+        "zone": "underneath",
+        "ask": "Flashlight. Photo from behind the front left (driver-side) wheel: where the axle enters the transmission (left halfshaft seal).",
+        "look_for": "Dry: pass. Damp red film around the seal: concern. Red drips or a wet transmission case below the seal: fail."
+      },
       "source": [
         {
           "label": "TrueDelta",
@@ -98,6 +105,12 @@
       "this_car": "no_sign",
       "this_car_note": "Cooling normal",
       "watch_on_drive": "Coolant temperature steady",
+      "inspect": {
+        "check": "leaks",
+        "zone": "engine bay",
+        "ask": "Engine off. Flashlight. Photo: the water pump pulley on the belt side of the engine and the area just below it.",
+        "look_for": "Clean and dry: pass. Light dried crust (white, green or orange) at the pump: concern. Wet coolant or drips from the pump: fail."
+      },
       "source": {
         "label": "CarComplaints",
         "url": "https://www.carcomplaints.com/Ford/Fusion/2012/cooling_system/leaking_coolant.shtml"
@@ -113,7 +126,8 @@
       "source": {
         "label": "YouCanic",
         "url": "https://www.youcanic.com/ford-30-v6-duratec-engine-overview-problems/"
-      }
+      },
+      "inspect": false
     },
     {
       "area": "Upper intake and PCV",
@@ -121,7 +135,8 @@
       "signs": "High fuel trims at idle",
       "this_car": "yes",
       "watch_on_drive": "Idle fuel trims",
-      "source": null
+      "source": null,
+      "inspect": false
     },
     {
       "area": "Evap: purge valve and capless filler",
@@ -129,7 +144,8 @@
       "signs": "P0455 / P0456 / P0457",
       "this_car": "yes",
       "watch_on_drive": "Evap codes, Mode 06 evap",
-      "source": null
+      "source": null,
+      "inspect": false
     },
     {
       "area": "Converters in the exhaust manifolds",
@@ -138,7 +154,8 @@
       "this_car": "yes",
       "this_car_note": "Bank 2",
       "watch_on_drive": "Mode 06 catalyst, downstream O2",
-      "source": null
+      "source": null,
+      "inspect": false
     },
     {
       "area": "Electric power steering",
@@ -149,7 +166,8 @@
       "source": {
         "label": "Consumer Reports",
         "url": "https://www.consumerreports.org/cars/ford/fusion/2012/reliability/"
-      }
+      },
+      "inspect": false
     }
   ],
   "recalls": [],
