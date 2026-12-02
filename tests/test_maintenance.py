@@ -124,6 +124,37 @@ PHRASINGS = [
     ("Codes cleared (Mode 04) at owner request, no repair done", set()),
     ("Purge valve replaced", set()),
     ("Battery replaced", set()),
+    # round 2: declined / recommended / only inspected is not done (shared veto, either word order)
+    ("Cabin air filter checked, OK", set()),                                # repro
+    ("Inspect cabin air filter", set()),                                    # repro
+    ("Engine air filter checked", set()),                                   # repro
+    ("Air filter inspected, recommend replacement", set()),                 # repro
+    ("Spark plugs inspected", set()),                                       # repro
+    ("Oil change declined", set()),                                         # repro
+    ("Customer declined coolant flush", set()),                             # repro
+    ("Transmission flush declined", set()),                                 # repro
+    ("Recommended spark plugs", set()),                                     # repro
+    ("Multi-point inspection, no oil change", {"tires"}),                   # repro (the inspection was done)
+    ("Multi-point inspection; oil change declined; recommend coolant flush and spark plugs", {"tires"}),  # repro
+    ("oil change; declined coolant flush", {"oil"}),                        # repro: clauses judged alone
+    ("Oil change done, customer declined cabin air filter", {"oil"}),
+    ("Coolant flush due", set()),
+    ("Needs spark plugs", set()),
+    ("Spark plugs not replaced", set()),
+    ("No new spark plugs this visit", set()),
+    ("Quoted transmission fluid change", set()),
+    ("Replaced spark plugs to fix check engine light", {"spark_plugs"}),
+    ("Drive belt inspected OK", {"belt_inspect"}),
+    ("Serpentine belt replacement recommended", set()),
+    ("Tire rotation declined", set()),
+    # round 2: common phrasings that must count
+    ("Oil/filter change", {"oil"}),                                         # repro
+    ("Radiator flush", {"coolant"}),                                        # repro
+    ("Flushed radiator and refilled", {"coolant"}),
+    ("Replaced radiator cap", set()),
+    ("R&R serpentine belt", {"belt_replace", "belt_inspect"}),              # repro
+    ("R&R drive belt", {"belt_replace", "belt_inspect"}),                   # repro
+    ("R&R drive belt tensioner", set()),
 ]
 
 

@@ -1,5 +1,5 @@
 {
-  "_about": "Factory maintenance schedule for this car's engine, read by `./diag <vehicle> maintenance due --odometer N`. Every item cites the page it came from (sources). Intervals: miles and/or months, whichever comes first; `first` = a different first interval (counted from 0 mi and the in-service date); `at` = one-time services at those odometers. `severe` = the special operating conditions schedule (used with --severe). `match` = regexes (case-insensitive) that find the job in repair-log.csv's work_done column; `exclude` = regexes that veto a row. Every phrasing they must accept or reject is in tests/test_maintenance.py PHRASINGS: add a row there before changing a regex. Built 2026-12-02 from the 2012 Fusion Owner's Guide (Scheduled Maintenance chapter).",
+  "_about": "Factory maintenance schedule for this car's engine, read by `./diag <vehicle> maintenance due --odometer N`. Every item cites the page it came from (sources). Intervals: miles and/or months, whichever comes first; `first` = a different first interval (counted from 0 mi and the in-service date); `at` = one-time services at those odometers. `severe` = the special operating conditions schedule (used with --severe). `match` = regexes (case-insensitive) that find the job in repair-log.csv's work_done column; `exclude` = regexes that veto a row. The tool also vetoes, for every item, a clause that declines, recommends, or only checks/inspects the job (`inspection: true` = the job is an inspection, so checked/inspected/OK don't veto it). Every phrasing they must accept or reject is in tests/test_maintenance.py PHRASINGS: add a row there before changing a regex. Built 2026-12-02 from the 2012 Fusion Owner's Guide (Scheduled Maintenance chapter).",
   "vehicle": "2012 Ford Fusion SE",
   "engine": "3.0L V6 Duratec 30 (flex fuel), timing chain",
   "transmission": "6F35 6-speed automatic",
@@ -51,7 +51,7 @@
       },
       "match": [
         "\\boil change\\b",
-        "\\boil (and|&) filter\\b",
+        "\\boil\\s*(and|&|/)\\s*filter\\b",
         "\\bchang\\w*\\s+(the\\s+)?(engine\\s+)?oil\\b(?!\\s*(pressure|pan|cooler|level|leak|sensor|switch|sender|filter housing|line|seal|pump))",
         "\\bLOF\\b",
         "\\boil service\\b"
@@ -81,7 +81,8 @@
         "om-p356",
         "om-p362"
       ],
-      "note": "Done at every oil change on the factory schedule."
+      "note": "Done at every oil change on the factory schedule.",
+      "inspection": true
     },
     {
       "id": "cabin_filter",
@@ -150,7 +151,9 @@
         "\\b(coolant|antifreeze)\\s+(flush|change|exchange|drain|replacement|service)",
         "\\b(flush|drain|chang|replac|exchang)\\w*(\\s+and\\s+(fill|refill)\\w*)?(\\s+the)?(\\s+engine)?\\s+(coolant|antifreeze)\\b(?!\\s*(temp|sensor|reservoir|hose|tank|cap|bottle|level|leak|pump))",
         "\\bcooling system\\s+(flush|drain)",
-        "\\b(flush|drain)\\w*\\s+(the\\s+)?cooling system"
+        "\\b(flush|drain)\\w*\\s+(the\\s+)?cooling system",
+        "\\bradiator\\s+(flush|drain)",
+        "\\b(flush|drain)\\w*\\s+(the\\s+)?radiator\\b(?!\\s*(cap|hose|petcock|plug))"
       ],
       "source": [
         "om-p357",
@@ -193,7 +196,8 @@
         "om-p357",
         "om2011-p354"
       ],
-      "note": "Inspect at 100,000 mi with a follow-up at 120,000 mi."
+      "note": "Inspect at 100,000 mi with a follow-up at 120,000 mi.",
+      "inspection": true
     },
     {
       "id": "belt_replace",
@@ -204,7 +208,8 @@
       "miles": 100000,
       "match": [
         "\\b(replac\\w*|new|install\\w*)\\s+(the\\s+)?(accessory\\s+|serpentine\\s+|drive\\s+)+belts?\\b(?!\\s*(tensioner|idler|pulley))",
-        "\\b(accessory|serpentine|drive)\\s+belts?\\s+(replaced|replacement|renewed)"
+        "\\b(accessory|serpentine|drive)\\s+belts?\\s+(replaced|replacement|renewed)",
+        "\\bR\\s*&\\s*R\\s+(the\\s+)?(accessory\\s+|serpentine\\s+|drive\\s+)+belts?\\b(?!\\s*(tensioner|idler|pulley))"
       ],
       "source": [
         "om-p357",

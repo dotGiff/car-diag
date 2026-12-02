@@ -11,6 +11,8 @@ for every interval; format in the file's _about and in examples/2012-ford-fusion
 The history is <dir>/repair-log.csv: each item's `match` regexes are searched in the work_done column,
 and the latest matching row is the last time it was done (highest odometer when both rows have one,
 else newest date). Name the job plainly in work_done ("Oil change", "Spark plugs", "Coolant flush").
+Each row is split into clauses (; , ". " " - " "but"); a clause that declines, recommends, says due/needs/
+not/no <job>, or only checks/inspects it doesn't count (except for inspection items like the belt check).
 --explain prints which row each item matched, and the rows that matched nothing, to spot a wrong match.
 
 The odometer always comes from the owner (--odometer). It isn't available over OBD, and this tool never
@@ -96,10 +98,32 @@ def load_log(path):
     return rows
 
 
-def matches(item, text):
-    if any(re.search(x, text, re.I) for x in item.get("exclude", [])):
+# Shared veto: a clause that only declines, recommends or looks at a job doesn't mean it was done.
+# Applied to every item, per clause, in either word order.
+VETO = [r"\bdeclin", r"\brecommend", r"\bsuggest", r"\badvis", r"\bquot(e|ed)\b", r"\bestimate",
+        r"\bdue\b(?!\s+to\b)", r"\bneeds?\b", r"\bnot\b", r"\bskipped\b", r"\bpostpone"]
+# Looking at it: vetoes everything except items whose job IS an inspection ("inspection": true).
+INSPECT_VETO = [r"\bcheck(ed|s|ing)?\b(?!\s+engine)", r"\binspect", r"\bOK\b", r"\blooked at\b"]
+NO_BEFORE = re.compile(r"\b(no|without)\s+(\S+\s+){0,3}$", re.I)   # "no oil change", "no new spark plugs"
+CLAUSES = re.compile(r"[;,]|\.\s|\s+-\s+|\bbut\b", re.I)
+
+
+def clause_matches(item, clause):
+    if any(re.search(x, clause, re.I) for x in item.get("exclude", [])):
         return False
-    return any(re.search(x, text, re.I) for x in item.get("match", []))
+    vetoes = VETO + ([] if item.get("inspection") else INSPECT_VETO)
+    if any(re.search(x, clause, re.I) for x in vetoes):
+        return False
+    for x in item.get("match", []):
+        for m in re.finditer(x, clause, re.I):
+            if not NO_BEFORE.search(clause[:m.start()]):
+                return True
+    return False
+
+
+def matches(item, text):
+    """True when some clause of a work_done text (split on ; , '. ' ' - ' 'but') says the job was done."""
+    return any(clause_matches(item, c) for c in CLAUSES.split(text or "") if c and c.strip())
 
 
 def _later(a, b):
