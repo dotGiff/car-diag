@@ -4,11 +4,13 @@ Read-only, no adapter, stdlib only, offline.
 
     ./diag <vehicle> maintenance due --odometer 162205 [--date YYYY-MM-DD] [--severe] [--explain] [--json]
     ./diag <vehicle> maintenance show                       # the schedule with its sources
+    ./diag <vehicle> maintenance log <item> --odometer N [--date D] [--note TEXT]   # log done work exactly
     ./diag run maintenance due <dir> --odometer N [--log repair-log.csv] [--schedule maintenance.json]
 
 The schedule is <dir>/maintenance.json (one per vehicle, built from the owner's manual with a source URL
 for every interval; format in the file's _about and in examples/2012-ford-fusion/maintenance.json).
-The history is <dir>/repair-log.csv. A row counts for an item only with positive evidence in work_done
+The history is <dir>/repair-log.csv. Rows written by `maintenance log` start with a `[maint:<item>]` tag
+and are read exactly (the best way to log done work). Other rows go through a free-text reader. A row counts for an item only with positive evidence in work_done
 that the work was DONE: one of the item's `done_forms` ("Oil change", "LOF", "Coolant flush", "Tire
 rotation"), or one of its `nouns` with a done verb (replaced, changed, installed, flushed, rotated, new,
 done, performed, serviced, R&R...) close by in the same clause ("Replaced spark plugs", "Air filter
@@ -44,6 +46,9 @@ from pathlib import Path
 DUE_SOON = {"miles": 1000, "days": 30}
 AT_WINDOW = 3000  # a one-time service done within this many miles before its milestone counts (Ford: 3,000 mi)
 ORDER = {"overdue": 0, "due": 1, "unknown": 2, "ok": 3, "no interval": 4}
+LOG_HINT = ("Log done work with `./diag <vehicle> maintenance log <item> --odometer N [--date D]` "
+            "so it's read exactly (items: `maintenance show`).")
+LOG_COLUMNS = ["date", "odometer", "work_done", "codes_before", "codes_after", "parts_cost", "notes"]
 ASK = ("Ask the owner for the odometer reading (it isn't available over OBD), then run:\n"
        "  ./diag <vehicle> maintenance due --odometer <miles>")
 
@@ -113,7 +118,7 @@ VERB_AFTER = 3    # "Timing chain and guides replaced": or up to 3 words after i
 CLAUSES = re.compile(r"[;,:]|\.\s")
 # A verb AFTER the noun only counts when it ends the clause or is followed by a detail word, so
 # "Coolant replaced the hose" doesn't count but "Spark plugs changed at 160k" does.
-AFTER_OK = re.compile(r"^\s*($|(at|on|with|by|per|today|and|for|in|using|ok|good|fine|no)\b|[-(\d#@])", re.I)
+AFTER_OK = re.compile(r"^\s*($|(at|on|with|by|per|today|and|for|in|using|ok|good|fine|no)\b|[-(\d#@&])", re.I)
 
 # Row veto: a row that says a job was declined, recommended, planned, bought or not done counts for NO item,
 # even if it also names done work. That can only under-count: log each done job on its own row.
@@ -123,18 +128,57 @@ ROW_VETO = re.compile(
     r"|needs?|needed|not|never|refus\w*|waiv\w*|pending|scheduled|todo|to\s+do|will|later|next|reset|light"
     r"|reminders?|reinstall\w*|bought|ordered|on\s+order|purchased|parts\s+only|" + NT + r"|due(?!\s+to\b))\b"
     r"|-\s*(no|none)\s*\W*$", re.I)
-NO_BEFORE = re.compile(r"\b(no|without)\s+(\S+\s+){0,3}$", re.I)   # "no oil change", "no new spark plugs"
+# Spans where a veto word doesn't mean "not done":
+#   "next (due) (at) 172,000"             a sticker's next-service mileage
+#   "(not coils)"                         ruling out another part, unless it says "(not done)" and the like
+#   "reset oil life / maintenance reminder / oil change light", "oil life reset"
+#                                         only when the row also has an oil done-form (OIL_DONE)
+VETO_OK = [re.compile(r"\bnext\s+(due\s+)?(at\s+|@\s*)?\d[\d,]*\s*k?\b", re.I),
+           re.compile(r"\(\s*not\s+(?!(done|perform|replac|chang|install|complet|flush|servic|yet|this|today)\w*)"
+                      r"[^)]*\)", re.I)]
+OIL_RESET = re.compile(r"\breset\s+(the\s+)?(oil\s+life(\s+monitor)?|IOLM|maintenance\s+reminders?"
+                       r"|oil\s+(change\s+)?(light|reminders?))\b|\boil\s+life(\s+monitor)?\s+reset\b", re.I)
+OIL_DONE = re.compile(r"\boil\s+change\b|\boil\s*(and|&|/)\s*filter\b|\bLOF\b|\b(changed?|replaced)\s+(the\s+)?"
+                      r"(engine\s+)?oil\b(?!\s+\w)", re.I)
+NO_BEFORE = re.compile(r"\b(no|not|without)\s+(\S+\s+){0,3}$", re.I)   # "no oil change", "(not the plugs)"
+TAG = re.compile(r"^\s*\[maint:([\w-]+)\]", re.I)
+
+
+def _blank_resets(text):
+    """The text with "reset oil life / oil change light" spans blanked, so they never count as the job."""
+    return OIL_RESET.sub(lambda m: " " * len(m.group(0)), text)
 
 
 def row_veto(text):
     """The not-done word that disqualifies the whole row, or None."""
-    m = ROW_VETO.search(text or "")
-    return m.group(0).strip() if m else None
+    text = text or ""
+    if TAG.match(text):
+        return None
+    ok = [m.span() for rx in VETO_OK for m in rx.finditer(text)]
+    if OIL_DONE.search(_blank_resets(text)):  # "Reset oil change light" alone is not an oil change
+        ok += [m.span() for m in OIL_RESET.finditer(text)]
+    for m in ROW_VETO.finditer(text):
+        if not any(a <= m.start() and m.end() <= b for a, b in ok):
+            return m.group(0).strip()
+    return None
+
+
+def _verbs(item):
+    return re.compile(r"(?<![\w&])(" + DONE_VERBS + "".join("|" + v for v in item.get("verbs", [])) + r")(?![\w&])",
+                      re.I)
+
+
+def _is_head(item, rest):
+    """The noun is the head of its phrase: nothing follows it but the clause end, and/&, a done verb or a
+    detail word. "Replaced coolant degas bottle" isn't a coolant change."""
+    if AFTER_OK.match(rest):
+        return True
+    m = _verbs(item).match(rest.lstrip())
+    return bool(m)
 
 
 def _verb_near(item, clause, m):
-    verbs = DONE_VERBS + "".join("|" + v for v in item.get("verbs", []))
-    rx = re.compile(r"(?<![\w&])(" + verbs + r")(?![\w&])", re.I)
+    rx = _verbs(item)
     before = " ".join(re.findall(r"\S+", clause[:m.start()])[-VERB_BEFORE:])
     if rx.search(before):
         return True
@@ -144,19 +188,35 @@ def _verb_near(item, clause, m):
     return any(AFTER_OK.match(rest[v.end():]) for v in rx.finditer(window))
 
 
+def tag_of(text):
+    m = TAG.match(text or "")
+    return m.group(1).lower() if m else None
+
+
 def matches(item, text):
-    """True when the work_done text carries done-evidence for this item's job (and no row veto)."""
+    """True when the work_done text says this item's job was done: a `[maint:<id>]` tag (read exactly), or
+    free text with done-evidence (and no row veto)."""
     text = text or ""
+    tag = tag_of(text)
+    if tag is not None:
+        return tag == item["id"].lower()
     if row_veto(text) or any(re.search(x, text, re.I) for x in item.get("exclude", [])):
         return False
-    for clause in CLAUSES.split(text):
-        for kind in ("done_forms", "nouns"):
-            for x in item.get(kind, []):
-                for m in re.finditer(x, clause, re.I):
-                    if NO_BEFORE.search(clause[:m.start()]):
-                        continue
-                    if kind == "done_forms" or _verb_near(item, clause, m):
-                        return True
+    for clause in CLAUSES.split(_blank_resets(text)):
+        for x in item.get("done_forms", []):
+            for m in re.finditer(x, clause, re.I):
+                if not NO_BEFORE.search(clause[:m.start()]):
+                    return True
+        for noun in item.get("nouns", []):
+            rx, prev = (noun, None) if isinstance(noun, str) else (noun["rx"], noun.get("prev"))
+            for m in re.finditer(rx, clause, re.I):
+                before_words = re.findall(r"\S+", clause[:m.start()])
+                if prev and before_words and not re.match(prev, before_words[-1], re.I):
+                    continue  # "vacuum plugs", "cam plugs": another part's plugs
+                if NO_BEFORE.search(clause[:m.start()]) or not _is_head(item, clause[m.end():]):
+                    continue
+                if _verb_near(item, clause, m):
+                    return True
     return False
 
 
@@ -215,7 +275,8 @@ def judge(odo, today, next_miles, next_date, soon):
 
 def row_json(r):
     return {"line": r.get("line"), "date": r["date"].isoformat() if r["date"] else None,
-            "odometer": r["odometer"], "work_done": r["work_done"]}
+            "odometer": r["odometer"], "work_done": r["work_done"],
+            "how": "tag" if tag_of(r["work_done"]) else "text"}
 
 
 def assess(item, log, odo, today, severe=False, in_service=None, soon=DUE_SOON):
@@ -347,7 +408,8 @@ def render(res, explain=False):
                 lines.append("            matched: no repair-log row")
             for r in a["matched"]:
                 mark = "matched*" if a["last"] and r["line"] == a["last"]["line"] else "matched "
-                lines.append(f"            {mark} {_row(r)}")
+                src = " (from free text)" if r["how"] == "text" else ""
+                lines.append(f"            {mark} {_row(r)}{src}")
     if explain:
         lines += ["", "* = the row used as the last time it was done.",
                   "Repair-log rows that matched no item (fine for diagnostics and off-schedule repairs):"]
@@ -355,11 +417,37 @@ def render(res, explain=False):
         for r in res["skipped"]:
             lines.append(f"  {_row(r)}\n    row skipped: says \"{r['veto']}\" (declined/recommended/not done)"
                          " - log done work on its own row")
+    if any(a["status"] == "unknown" or (a["last"] and a["last"]["how"] == "text") for a in res["items"]):
+        lines += ["", LOG_HINT]
     lines += ["", "unknown = no record in repair-log.csv: add a row when you find a receipt or sticker.",
               "Intervals are whichever comes first. Sources: `maintenance show`."]
     if res["schedule"] == "normal" and any(a["severe_note"] for a in res["items"]):
         lines.append("Dusty roads, towing or lots of idling? Re-run with --severe.")
     return "\n".join(lines)
+
+
+def log_service(vdir, item_id, odometer, when=None, note="", schedule=None, log=None):
+    """Append a `[maint:<item>]` row to repair-log.csv. Returns (path, line number, work_done)."""
+    vdir = Path(vdir)
+    sched = load_schedule(schedule or vdir / "maintenance.json")
+    items = {it["id"]: it for it in sched["items"]}
+    if item_id not in items:
+        raise ValueError(f"unknown item '{item_id}'. Valid items: " + ", ".join(items))
+    path = Path(log or vdir / "repair-log.csv")
+    work = f"[maint:{item_id}] {items[item_id]['name']}"
+    new = not path.exists() or path.stat().st_size == 0
+    if not new:
+        with open(path, "rb") as f:
+            f.seek(-1, 2)
+            needs_nl = f.read(1) not in (b"\n", b"\r")
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        if not new and needs_nl:
+            f.write("\n")
+        w = csv.writer(f, lineterminator="\n")
+        if new:
+            w.writerow(LOG_COLUMNS)
+        w.writerow([(when or dt.date.today()).isoformat(), odometer, work, "", "", "", note or ""])
+    return path, len(load_log(path)) + 1, work
 
 
 def show(sched):
@@ -399,6 +487,13 @@ def main(argv=None):
     d.add_argument("--log", help="repair log CSV (default <dir>/repair-log.csv)")
     d.add_argument("--explain", action="store_true", help="show which repair-log row each item matched")
     d.add_argument("--json", action="store_true")
+    lg = sub.add_parser("log", help="append a done service as a [maint:<item>] repair-log row (read exactly)")
+    lg.add_argument("args", nargs="+", metavar="[dir] item", help="item id from `maintenance show` / the schedule")
+    lg.add_argument("--odometer", help="odometer when the work was done, from the owner or the receipt (required)")
+    lg.add_argument("--date", help="date the work was done (YYYY-MM-DD), default today")
+    lg.add_argument("--note", default="", help="free text for the notes column (shop, parts, price)")
+    lg.add_argument("--schedule")
+    lg.add_argument("--log")
     s = sub.add_parser("show", help="print the schedule with its sources")
     s.add_argument("dir", nargs="?", default=".")
     s.add_argument("--schedule")
@@ -411,6 +506,32 @@ def main(argv=None):
                   "maintenance.json).", file=sys.stderr)
             return 2
         print(show(load_schedule(path)))
+        return 0
+
+    if a.cmd == "log":
+        if len(a.args) > 2:
+            print("usage: maintenance log [dir] <item> --odometer N [--date D] [--note TEXT]", file=sys.stderr)
+            return 2
+        vdir, item_id = (a.args if len(a.args) == 2 else [".", a.args[0]])
+        odo = parse_miles(a.odometer) if a.odometer is not None else None
+        if odo is None or odo <= 0:
+            print("--odometer is required: the reading when the work was done, from the owner or the receipt "
+                  "(it isn't available over OBD).", file=sys.stderr)
+            return 2
+        when = parse_date(a.date) if a.date else None
+        if a.date and when is None:
+            print(f"--date must be YYYY-MM-DD, got {a.date!r}", file=sys.stderr)
+            return 2
+        path = Path(a.schedule or Path(vdir) / "maintenance.json")
+        if not path.exists():
+            print(f"no schedule: {path}", file=sys.stderr)
+            return 2
+        try:
+            log_path, line, work = log_service(vdir, item_id, odo, when, a.note, path, a.log)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        print(f"Logged line {line} of {log_path}: {(when or dt.date.today()).isoformat()}, {odo:,} mi, {work}")
         return 0
 
     if a.odometer is None:

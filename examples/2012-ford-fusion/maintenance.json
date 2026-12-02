@@ -1,5 +1,5 @@
 {
-  "_about": "Factory maintenance schedule for this car's engine, read by `./diag <vehicle> maintenance due --odometer N`. Every item cites the page it came from (sources). Intervals: miles and/or months, whichever comes first; `first` = a different first interval (counted from 0 mi and the in-service date); `at` = one-time services at those odometers. `severe` = the special operating conditions schedule (used with --severe). Matching repair-log.csv's work_done needs positive evidence the work was done: `done_forms` = regexes that count on their own (\"oil change\", \"coolant flush\", \"LOF\"); `nouns` = the part, which counts only with a done verb (replaced, changed, installed, flushed, rotated, new, done, performed, serviced, R&R...) within a few words in the same clause; `verbs` = extra done verbs for this item (an inspection item accepts inspected/checked); `exclude` = regexes that veto a row. Log ONE done job per row: a row that says declined, recommended, needed, scheduled, next, bought, not done and the like counts for no item at all. Every phrasing they must accept or reject is in tests/test_maintenance.py PHRASINGS: add a row there before changing a regex. Built 2026-12-02 from the 2012 Fusion Owner's Guide (Scheduled Maintenance chapter).",
+  "_about": "Factory maintenance schedule for this car's engine, read by `./diag <vehicle> maintenance due --odometer N`. Every item cites the page it came from (sources). Intervals: miles and/or months, whichever comes first; `first` = a different first interval (counted from 0 mi and the in-service date); `at` = one-time services at those odometers. `severe` = the special operating conditions schedule (used with --severe). Matching repair-log.csv's work_done needs positive evidence the work was done: `done_forms` = regexes that count on their own (\"oil change\", \"coolant flush\", \"LOF\"); `nouns` = the part (a regex, or {rx, prev} where prev must match the word right before it), which counts only as the head of its phrase (\"coolant degas bottle\" is not coolant) and only with a done verb (replaced, changed, installed, flushed, rotated, new, done, performed, serviced, R&R...) within a few words in the same clause; `verbs` = extra done verbs for this item (an inspection item accepts inspected/checked); `exclude` = regexes that veto a row. Best: log done work with `maintenance log <item> --odometer N`, which writes a `[maint:<item>]` tag that is read exactly. Free text: log ONE done job per row: a row that says declined, recommended, needed, scheduled, next, bought, not done and the like counts for no item at all. Every phrasing they must accept or reject is in tests/test_maintenance.py PHRASINGS: add a row there before changing a regex. Built 2026-12-02 from the 2012 Fusion Owner's Guide (Scheduled Maintenance chapter).",
   "vehicle": "2012 Ford Fusion SE",
   "engine": "3.0L V6 Duratec 30 (flex fuel), timing chain",
   "transmission": "6F35 6-speed automatic",
@@ -67,7 +67,7 @@
     },
     {
       "id": "tires",
-      "name": "Tire rotation and multi-point inspection (brakes, cooling hoses, exhaust, steering, boots)",
+      "name": "Tire rotation",
       "miles": 10000,
       "months": 12,
       "severe": {
@@ -78,11 +78,10 @@
         "om-p356",
         "om-p362"
       ],
-      "note": "Done at every oil change on the factory schedule.",
+      "note": "Done at every oil change on the factory schedule, with a multi-point inspection (brakes, cooling hoses, exhaust, steering, boots). A multi-point inspection alone doesn't count as a rotation.",
       "done_forms": [
         "\\btires?\\s+rotation\\b",
-        "\\brotat\\w*\\s+(the\\s+)?tires\\b",
-        "\\bmulti-point(\\s+inspection)?\\b"
+        "\\brotat\\w*\\s+(the\\s+)?tires\\b"
       ]
     },
     {
@@ -133,7 +132,11 @@
         "om-p361"
       ],
       "nouns": [
-        "(?<!drain )(?<!freeze )(?<!glow )(?<!core )\\bplugs\\b(?!\\s*(wires?|leads?|boots?|tubes?|seals?|cables?))"
+        "\\bspark\\s+plugs\\b(?!\\s*(wires?|leads?|boots?|tubes?|seals?|cables?))",
+        {
+          "rx": "\\bplugs\\b(?!\\s*(wires?|leads?|boots?|tubes?|seals?|cables?))",
+          "prev": "^(and|&|the|all|new|\\d+|four|six|eight|replac\\w*|chang\\w*|install\\w*|renew\\w*|in|R&R)$"
+        }
       ],
       "exclude": [
         "\\bswap"

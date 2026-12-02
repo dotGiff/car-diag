@@ -134,7 +134,7 @@ PHRASINGS = [
     ("Customer declined coolant flush", set()),                             # repro
     ("Transmission flush declined", set()),                                 # repro
     ("Recommended spark plugs", set()),                                     # repro
-    ("Multi-point inspection, no oil change", {"tires"}),                   # repro (the inspection was done)
+    ("Multi-point inspection, no oil change", set()),                       # MPI alone is not a rotation (round 5)
     ("Multi-point inspection; oil change declined; recommend coolant flush and spark plugs", set()),  # repro: row veto
     ("oil change; declined coolant flush", set()),  # row veto: log done work on its own row
     ("Oil change done, customer declined cabin air filter", set()),
@@ -171,7 +171,7 @@ PHRASINGS = [
     ("Estimate: transmission fluid change", set()),
     ("Oil change due to leak repair", {"oil"}),                           # 'due to' isn't 'due'
     # round 3: looking-only words only count when they sit next to the job
-    ("Oil change and multi-point inspection", {"oil", "tires"}),          # repro
+    ("Oil change and multi-point inspection", {"oil"}),                   # MPI is not a rotation (round 5)
     ("Oil change and inspection", {"oil"}),                               # repro
     ("Oil and filter change and inspect brakes", {"oil"}),                # repro
     ("Replaced spark plugs, checked tire pressure", {"spark_plugs"}),
@@ -230,6 +230,49 @@ PHRASINGS = [
     ("Serpentine belt renewed", {"belt_replace", "belt_inspect"}),
     ("Checked serpentine belt", {"belt_inspect"}),
     ("Plugs performed", {"spark_plugs"}),
+    # round 5: a noun that only modifies another part is not the service (head-noun rule)
+    ("Replaced coolant degas bottle (cracked)", set()),                     # repro
+    ("Replaced coolant overflow bottle", set()),                            # repro
+    ("Replaced coolant bypass hose", set()),                                # repro
+    ("Replaced coolant thermostat housing", set()),                         # repro
+    ("Replaced oil filler cap", set()),                                     # repro
+    ("Replaced VCT oil control solenoid", set()),                           # repro
+    ("Replaced oil filter adapter gasket", set()),                          # repro
+    ("Replaced oil sending unit", set()),                                   # repro
+    ("New oil filter cap", set()),                                          # repro
+    ("Replaced transmission fluid temperature sensor", set()),              # repro
+    ("Replaced trans fluid pressure switch", set()),                        # repro
+    ("Replaced trans fluid dipstick tube", set()),                          # repro
+    ("Replaced vacuum plugs", set()),                                       # repro
+    ("Replaced expansion plugs", set()),                                    # repro
+    ("Replaced cam plugs", set()),                                          # repro
+    ("Replaced connector plugs", set()),                                    # repro
+    ("Replaced air filter intake tube", set()),                             # repro
+    ("Replaced cabin filter blower motor", set()),                          # repro
+    ("Coolant bypass hose replaced", set()),
+    ("Replaced coils (not the plugs)", set()),
+    ("Multi-point inspection", set()),                                      # repro: MPI alone
+    ("Replaced 6 plugs", {"spark_plugs"}),
+    ("Replaced coolant and thermostat", {"coolant"}),
+    ("Replaced spark plugs & coils", {"spark_plugs"}),
+    # round 5: common owner phrasings that must count (veto exemptions)
+    ("Oil change, reset oil life", {"oil"}),
+    ("Oil change & filter, reset oil life monitor", {"oil"}),
+    ("LOF, reset maintenance reminder", {"oil"}),
+    ("Oil change, oil life reset to 100%", {"oil"}),
+    ("Oil change, reset oil change light", {"oil"}),
+    ("Reset oil change light", set()),                                      # no done-form: still nothing
+    ("Reset oil life", set()),
+    ("Oil change, next due 172,000", {"oil"}),
+    ("Oil change - next at 172000", {"oil"}),
+    ("Oil change, next 172k", {"oil"}),
+    ("Replaced spark plugs (not coils)", {"spark_plugs"}),
+    ("Replaced spark plugs (not done)", set()),
+    ("Replaced spark plugs, check engine light on", set()),                 # "light" still vetoes
+    # round 5: structured tag rows are read exactly (see `maintenance log`)
+    ("[maint:spark_plugs] Spark plugs", {"spark_plugs"}),
+    ("[maint:coolant] Engine coolant change, declined nothing", {"coolant"}),
+    ("[maint:bogus] Spark plugs replaced", set()),
 ]
 
 
@@ -343,6 +386,61 @@ class MissingOdometer(unittest.TestCase):
         a = by_id(mt.due_list(FUSION, 162205, TODAY, schedule=SCHEDULE, log=log))["oil"]
         self.assertEqual(a["status"], "ok")
         self.assertEqual(a["why"], "last record has no odometer: judged by date only")
+
+
+class LogCommand(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        shutil.copy(SCHEDULE, self.dir / "maintenance.json")
+        (self.dir / "repair-log.csv").write_text(
+            "date,odometer,work_done,codes_before,codes_after,parts_cost,notes\n"
+            "2026-11-28,162017,Diagnostic only: scan,,,0,")  # no trailing newline on purpose
+
+    def test_appends_a_tagged_row_read_exactly(self):
+        code, out, _ = run("log", str(self.dir), "spark_plugs", "--odometer", "162,300", "--date", "2026-12-03",
+                           "--note", "Motorcraft SP-515, $60")
+        self.assertEqual(code, 0)
+        self.assertIn("Logged line 3", out)
+        rows = mt.load_log(self.dir / "repair-log.csv")
+        self.assertEqual(rows[-1]["work_done"], "[maint:spark_plugs] Spark plugs")
+        self.assertEqual((rows[-1]["odometer"], rows[-1]["date"]), (162300, dt.date(2026, 12, 3)))
+        self.assertEqual(len(rows), 2)  # the missing newline was repaired, not glued onto the last row
+        res = mt.due_list(self.dir, 162400, TODAY)
+        plugs = by_id(res)["spark_plugs"]
+        self.assertEqual((plugs["status"], plugs["next_miles"]), ("ok", 262300))
+        self.assertEqual(plugs["last"]["how"], "tag")
+        # the tag is the only thing read: no other item picks the row up
+        self.assertEqual([a["id"] for a in res["items"] if a["last"]], ["spark_plugs"])
+
+    def test_refuses_unknown_item_and_lists_valid_ones(self):
+        code, _, err = run("log", str(self.dir), "plugs", "--odometer", "162300")
+        self.assertEqual(code, 2)
+        self.assertIn("unknown item 'plugs'", err)
+        self.assertIn("spark_plugs", err)
+        self.assertIn("coolant", err)
+
+    def test_requires_odometer(self):
+        code, _, err = run("log", str(self.dir), "oil")
+        self.assertEqual(code, 2)
+        self.assertIn("--odometer is required", err)
+
+    def test_creates_the_log_with_a_header(self):
+        (self.dir / "repair-log.csv").unlink()
+        code, _, _ = run("log", str(self.dir), "oil", "--odometer", "1000", "--date", "2026-12-01")
+        self.assertEqual(code, 0)
+        text = (self.dir / "repair-log.csv").read_text()
+        self.assertTrue(text.startswith("date,odometer,work_done"))
+        self.assertIn("[maint:oil] Engine oil and filter", text)
+
+    def test_output_recommends_log_and_explain_marks_free_text(self):
+        code, out, _ = run("due", str(FUSION), "--odometer", "162205", "--date", "2026-12-02", "--log", str(LOG),
+                           "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn("maintenance log <item> --odometer N", out)
+        self.assertIn('"New spark plugs (Motorcraft SP-515)" (from free text)', out)
 
 
 class Explain(unittest.TestCase):
