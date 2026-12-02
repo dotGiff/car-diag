@@ -1,0 +1,29 @@
+{
+ "part": "upper intake manifold gasket",
+ "date": "2026-12-02",
+ "oem": [
+  {"number": "9L8Z-9H486-B", "description": "Ford gasket, intake manifold upper (fuel injection plenum gasket)",
+   "fits": "2010-2012 Fusion SE/SEL 3.0L FLEX; 2009-2012 Escape 3.0L; 2010-2011 Milan 3.0L FLEX",
+   "price_usd": 20.56, "note": "dealer-site sale price, MSRP $29.17; the seller asks for the VIN to verify",
+   "source_url": "https://www.fordpartsdeal.com/oem/ford~gasket~9l8z-9h486-b", "checked": "2026-12-02"}
+ ],
+ "aftermarket": [
+  {"brand": "Fel-Pro", "number": "MS 97194", "description": "Fuel injection plenum gasket set, upper",
+   "fits": "2010-2012 Fusion 3.0L V6, 2009-2012 Escape 3.0L V6", "price_usd": 15.36,
+   "source_url": "https://www.steeda.com/fel-pro-ms97194-fusion-escape-3l-plenum-gasket-kit", "checked": "2026-12-02"}
+ ],
+ "dealer_only": false,
+ "dealer_only_note": "the OEM gasket is sold online by Ford dealers; the Fel-Pro equivalent is a parts-store item",
+ "availability": [
+  {"seller": "Steeda (online)", "in_stock": true, "price_usd": 15.36, "note": "page shows InStock",
+   "source_url": "https://www.steeda.com/fel-pro-ms97194-fusion-escape-3l-plenum-gasket-kit", "checked": "2026-12-02"},
+  {"seller": "fordpartsdeal.com (Ford dealer, online)", "in_stock": null, "price_usd": 20.56, "note": "ships in 1 business day",
+   "source_url": "https://www.fordpartsdeal.com/oem/ford~gasket~9l8z-9h486-b", "checked": "2026-12-02"}
+ ],
+ "fitment_notes": [
+  "This car is the 3.0L V6 flex-fuel (profile Identity), which matches the FLEX row for 9L8Z-9H486-B.",
+  "Upper only: the lower gasket (9L8Z-9439-A) stays unless the lower intake comes off.",
+  "The 2006-2009 Fusion 3.0L takes a different upper (3F1Z-9H486-AA): don't let a counter pick that one."
+ ],
+ "not_cited": ["group1autoparts.com 9L8Z-9H486-B (403)", "napaonline.com FPG MS97194 (403)", "finditparts.com MS97194 (403)"]
+}
