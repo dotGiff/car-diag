@@ -205,6 +205,91 @@ class WindowsSpawn(InTempDir):
         self.assertFalse(seen[1] & drive.CREATE_BREAKAWAY_FROM_JOB)
 
 
+class WindowsIdentity(InTempDir):
+    """Windows path of proc_cmdline / alive / ours, with recorded tasklist output (mocked subprocess.run)."""
+    ROW = '"python.exe","4242","Console","1","12,345 K"\r\n'
+    NONE = "INFO: No tasks are running which match the specified criteria.\r\n"
+    OTHER = '"python.exe","42420","Console","1","12,345 K"\r\n'
+
+    def tasklist(self, out):
+        return mock.patch("drive.subprocess.run", return_value=types.SimpleNamespace(stdout=out, returncode=0))
+
+    def patches(self, out, ctime, boot="win-boot:1764000000"):
+        st = contextlib.ExitStack()
+        st.enter_context(mock.patch("drive.IS_WIN", True))
+        st.enter_context(self.tasklist(out))
+        st.enter_context(mock.patch("drive.proc_ctime", return_value=ctime))
+        st.enter_context(mock.patch("drive.boot_id", return_value=boot))
+        return st
+
+    def test_proc_cmdline_and_alive(self):
+        with mock.patch("drive.IS_WIN", True):
+            with self.tasklist(self.ROW):
+                self.assertEqual(drive.proc_cmdline(4242), "python.exe")
+                self.assertTrue(drive.alive(4242))
+            with self.tasklist(self.NONE):
+                self.assertEqual(drive.proc_cmdline(4242), "")
+                self.assertFalse(drive.alive(4242))
+            with self.tasklist(self.OTHER):  # PID 42420 must not match 4242
+                self.assertFalse(drive.alive(4242))
+
+    def test_ours_needs_matching_creation_time(self):
+        st = {"log_pid": 4242, "log_ctime": 133000000000000000, "boot_id": "win-boot:1764000000"}
+        with self.patches(self.ROW, 133000000000000000):
+            self.assertTrue(drive.ours(st, "log"))
+        with self.patches(self.ROW, 133999999999999999):  # PID reused by another python.exe
+            self.assertFalse(drive.ours(st, "log"))
+        with self.patches(self.ROW, None):  # can't read it: not ours
+            self.assertFalse(drive.ours(st, "log"))
+        with self.patches(self.ROW, 133000000000000000, boot="win-boot:1764090000"):  # rebooted
+            self.assertFalse(drive.ours(st, "log"))
+        with self.patches(self.ROW, 133000000000000000, boot="win-boot:1764000030"):  # clock drift: same boot
+            self.assertTrue(drive.ours(st, "log"))
+        with self.patches(self.NONE, 133000000000000000):
+            self.assertFalse(drive.ours(st, "log"))
+
+    def test_old_state_without_ctime_is_not_ours(self):
+        with self.patches(self.ROW, 133000000000000000):
+            self.assertFalse(drive.ours({"log_pid": 4242}, "log"))
+
+    def test_stop_never_taskkills_unconfirmed_pid_and_clears_state(self):
+        drive.STATE.write_text(json.dumps({"started": "2026-12-02 10:00:00", "start_hms": "10:00:00",
+                                           "log": "logs/none.csv", "boot_id": "win-boot:1764000000",
+                                           "log_pid": 4242, "log_ctime": 1}), encoding="utf-8")
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(argv)
+            return types.SimpleNamespace(stdout=self.ROW, returncode=0)
+
+        with mock.patch("drive.IS_WIN", True), mock.patch("drive.subprocess.run", fake_run), \
+                mock.patch("drive.proc_ctime", return_value=None), \
+                mock.patch("drive.boot_id", return_value="win-boot:1764000000"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                drive.stop(types.SimpleNamespace(no_notes=True, apply=False, model=None))
+            st = drive.load()
+            self.assertFalse(any(drive.ours(st, k) for k in ("log", "watch", "mic")))  # start not blocked
+        self.assertFalse(any("taskkill" in a[0] for a in calls))
+        self.assertIn("left alone", out.getvalue())
+        self.assertNotIn("log_pid", st)
+        self.assertNotIn("log_ctime", st)
+
+    def test_start_records_creation_times(self):
+        def fake_spawn(argv, out_path, stdin=False):
+            if "--out" in argv:
+                Path(argv[argv.index("--out") + 1]).write_text("t_s,wall\n" + "1,10:59:00\n" * 40)
+            return 4242
+
+        a = types.SimpleNamespace(mic=None, hours=0.01, no_watch=False, evap=False)
+        with mock.patch("drive.spawn", fake_spawn), mock.patch("drive.alive", return_value=True), \
+                mock.patch("drive.proc_ctime", return_value=133000000000000000), \
+                mock.patch("drive.time.sleep"), mock.patch.dict(os.environ, {"OBD_PORT": "/dev/null-test"}):
+            quiet(drive.start, a)
+        st = drive.load()
+        self.assertEqual((st["log_ctime"], st["watch_ctime"]), (133000000000000000, 133000000000000000))
+
+
 # ------------------------------------------------------------------------------------------- #56
 class FakeClock:
     def __init__(self):
@@ -234,7 +319,7 @@ class WaitForAdapter(unittest.TestCase):
         clock, elm = FakeClock(), FakeElm()
         answers = iter([None, None, None, elm])  # USB up, OBD plug not in the car yet, then plugged in
 
-        def fake_open(verbose=True, give_up=True):
+        def fake_open(verbose=True, give_up=True, errors=None):
             self.assertFalse(give_up, "a give_up=True open_adapter exits on the first silent pass")
             clock.t += 10  # one pass over the baud rates
             return next(answers)
@@ -248,7 +333,7 @@ class WaitForAdapter(unittest.TestCase):
     def test_still_gives_up_at_the_deadline(self):
         clock = FakeClock()
 
-        def fake_open(verbose=True, give_up=True):
+        def fake_open(verbose=True, give_up=True, errors=None):
             clock.t += 10
             return None
 
@@ -258,6 +343,41 @@ class WaitForAdapter(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 obd_tool.wait_for_adapter(60)
         self.assertGreaterEqual(clock.t, 1060)
+
+    def run_wait(self, exc, limit=60):
+        clock = FakeClock()
+
+        def fake_open(verbose=True, give_up=True, errors=None):
+            clock.t += 1
+            errors.append(("/dev/ttyUSB0", exc))
+            return None
+
+        out = io.StringIO()
+        with mock.patch("obd_tool.find_ports", return_value=["/dev/ttyUSB0"]), \
+                mock.patch("obd_tool.open_adapter", fake_open), mock.patch("obd_tool.time", clock), \
+                contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                obd_tool.wait_for_adapter(limit)
+        return clock, out.getvalue(), str(cm.exception.code)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission wording")
+    def test_permission_denied_stops_now_with_dialout_hint(self):
+        import serial
+        ex = serial.SerialException(13, "could not open port /dev/ttyUSB0: [Errno 13] Permission denied")
+        with mock.patch("obd_tool.sys.platform", "linux"):
+            clock, out, msg = self.run_wait(ex)
+        self.assertLess(clock.t, 1010, "waited out the deadline on a permission error")
+        self.assertIn("dialout", msg)
+        self.assertNotIn("OBD port", out + msg)
+
+    def test_busy_port_is_reported_once_and_not_blamed_on_the_plug(self):
+        import serial
+        ex = serial.SerialException(16, "could not open port /dev/ttyUSB0: [Errno 16] Resource busy")
+        clock, out, msg = self.run_wait(ex)
+        self.assertEqual(out.count("can't open"), 1)
+        self.assertIn("Another program may hold the port", out)
+        self.assertNotIn("plug in the car", out)
+        self.assertIn("busy", msg)
 
 
 if __name__ == "__main__":

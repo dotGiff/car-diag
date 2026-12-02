@@ -50,8 +50,8 @@ IS_WIN = os.name == "nt"
 
 # ---------------------------------------------------------------------------- process helpers
 # What each background process's command line contains, so a PID left in .drive.json from before a reboot
-# (or a crash) that now belongs to some other program is never signalled. Windows only shows the image name.
-EXPECT = {"log": ("obd_log", "python"), "watch": ("drive_watch", "python"), "mic": ("ffmpeg", "ffmpeg")}
+# (or a crash) that now belongs to some other program is never signalled. Windows checks creation times instead.
+EXPECT = {"log": ("obd_log",), "watch": ("drive_watch",), "mic": ("ffmpeg",)}
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
@@ -77,16 +77,67 @@ def spawn(argv, out_path, stdin=False):
 
 def boot_id():
     """An id that changes every boot (Linux boot_id, macOS boot session UUID), or None if unknown.
-    Unlike a boot time it doesn't move when a Pi with no RTC syncs its clock mid-drive."""
+    Unlike a boot time it doesn't move when a Pi with no RTC syncs its clock mid-drive.
+    Windows: "win-boot:<epoch s>" from GetTickCount64 (compared with a tolerance, see same_boot)."""
     try:
         if pu.IS_LINUX:
             return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
         if pu.IS_MAC:
             r = subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"], capture_output=True, text=True, timeout=5)
             return r.stdout.strip() or None
+        if IS_WIN:
+            ms = _win_tick_ms()
+            return f"win-boot:{time.time() - ms / 1000:.0f}" if ms is not None else None
     except (OSError, subprocess.SubprocessError):
         pass
     return None
+
+
+def same_boot(then, now):
+    """False only when both ids are known and say the computer rebooted in between."""
+    if not then or not now:
+        return True
+    if then.startswith("win-boot:") and now.startswith("win-boot:"):  # derived from the clock: allow drift
+        try:
+            return abs(float(then[9:]) - float(now[9:])) < 120
+        except ValueError:
+            return False
+    return then == now
+
+
+def _win_tick_ms():
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetTickCount64.restype = ctypes.c_ulonglong
+        return int(k32.GetTickCount64())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def proc_ctime(pid):
+    """Windows: the process's creation time (FILETIME, 100 ns ticks) via OpenProcess + GetProcessTimes; a
+    reused PID has a different one. None if it can't be read (or not on Windows)."""
+    if not IS_WIN or not pid:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return None
+        try:
+            ft = [wintypes.FILETIME() for _ in range(4)]
+            if not k32.GetProcessTimes(h, *(ctypes.byref(f) for f in ft)):
+                return None
+            return (ft[0].dwHighDateTime << 32) | ft[0].dwLowDateTime
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def proc_cmdline(pid):
@@ -125,19 +176,21 @@ def alive(pid):
 
 def ours(st, key):
     """Is st[key_pid] still the process this drive started? Checks it's alive, that the computer hasn't
-    rebooted since (boot id), and that its command line is the expected program. Unsure → not ours: never
-    signal a stranger."""
+    rebooted since (boot id), and that it's the expected program: on Windows its creation time must match
+    the one saved at start (the image name alone, python.exe, says nothing); elsewhere its command line.
+    Unsure → not ours: never signal a stranger."""
     pid = st.get(key + "_pid")
     if not alive(pid):
         return False
-    then, now = st.get("boot_id"), boot_id()
-    if then and now and then != now:
+    if not same_boot(st.get("boot_id"), boot_id()):
         return False
+    if IS_WIN:
+        then, now = st.get(key + "_ctime"), proc_ctime(pid)
+        return bool(then and now and then == now)
     cmd = proc_cmdline(pid)
     if cmd is None:  # can't tell what it is: only trust it if the boot id proved this is the same boot
-        return bool(then and now)
-    token = EXPECT[key][1 if IS_WIN else 0]
-    return token in cmd.lower()
+        return bool(st.get("boot_id") and boot_id())
+    return EXPECT[key][0] in cmd.lower()
 
 
 def stop_pid(pid, wait=12):
@@ -169,6 +222,9 @@ def stop_one(st, key, wait=12):
         return None
     try:
         if not ours(st, key):
+            if alive(st[key + "_pid"]):  # the PID runs, but we can't confirm it's ours: say so, don't claim "stopped"
+                return (f"left alone (PID {st[key + '_pid']} can't be confirmed as this drive's; "
+                        "if it is, stop it by hand)")
             return "already stopped"
         return stop_pid(st[key + "_pid"], wait=wait)
     except OSError as ex:
@@ -295,6 +351,10 @@ def start(a):
         st["memo"] = str(stem) + "_memo.mka"
         st["mic_pid"] = spawn(mic_argv(dev, st["memo"]), str(stem) + "_mic.out")
         st["start_hms"] = datetime.now().strftime("%H:%M:%S")  # recording starts ≈ now
+    for k in ("log", "watch", "mic"):  # Windows: creation times, so stop never kills a reused PID
+        ct = proc_ctime(st.get(k + "_pid"))
+        if ct:
+            st[k + "_ctime"] = ct
     STATE.write_text(json.dumps(st, indent=2), encoding="utf-8")
 
     # confirm things actually came up (adapter init takes ~10-15 s: the first request searches protocols)
@@ -329,6 +389,7 @@ def start(a):
         for k in ("watch", "mic", "log"):
             stop_one(st, k, wait=3)
             st.pop(k + "_pid", None)
+            st.pop(k + "_ctime", None)
         st["stopped"] = "start failed"
         STATE.write_text(json.dumps(st, indent=2), encoding="utf-8")
         sys.exit("Nothing is running now. Fix the adapter/logger, then `drive start` again.")
@@ -386,7 +447,7 @@ def stop(a):
                 res[k] = r
     finally:  # always record the stop, so a stale state file can't block `drive start`
         st["stopped"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for k in ("log_pid", "watch_pid", "mic_pid"):
+        for k in ("log_pid", "watch_pid", "mic_pid", "log_ctime", "watch_ctime", "mic_ctime"):
             st.pop(k, None)
         STATE.write_text(json.dumps(st, indent=2), encoding="utf-8")
     pu.speak("Drive stopped.")
