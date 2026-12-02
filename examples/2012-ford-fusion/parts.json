@@ -1,0 +1,173 @@
+{
+ "schema": 1,
+ "lookups": [
+  {
+   "part": "upper intake manifold gasket",
+   "date": "2026-12-02",
+   "oem": [
+    {
+     "number": "9L8Z-9H486-B",
+     "description": "Ford gasket, intake manifold upper (fuel injection plenum gasket)",
+     "fits": "2010-2012 Fusion SE/SEL 3.0L FLEX; 2009-2012 Escape 3.0L; 2010-2011 Milan 3.0L FLEX",
+     "price_usd": 20.56,
+     "note": "dealer-site sale price, MSRP $29.17; the seller asks for the VIN to verify",
+     "source_url": "https://www.fordpartsdeal.com/oem/ford~gasket~9l8z-9h486-b",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    }
+   ],
+   "aftermarket": [
+    {
+     "brand": "Fel-Pro",
+     "number": "MS 97194",
+     "description": "Fuel injection plenum gasket set, upper",
+     "fits": "2010-2012 Fusion 3.0L V6, 2009-2012 Escape 3.0L V6",
+     "price_usd": 15.36,
+     "source_url": "https://www.steeda.com/fel-pro-ms97194-fusion-escape-3l-plenum-gasket-kit",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    }
+   ],
+   "dealer_only": false,
+   "dealer_only_note": "the OEM gasket is sold online by Ford dealers; the Fel-Pro equivalent is a parts-store item",
+   "availability": [
+    {
+     "seller": "Steeda (online)",
+     "in_stock": true,
+     "price_usd": 15.36,
+     "note": "page shows InStock",
+     "source_url": "https://www.steeda.com/fel-pro-ms97194-fusion-escape-3l-plenum-gasket-kit",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    },
+    {
+     "seller": "fordpartsdeal.com (Ford dealer, online)",
+     "in_stock": null,
+     "price_usd": 20.56,
+     "note": "ships in 1 business day",
+     "source_url": "https://www.fordpartsdeal.com/oem/ford~gasket~9l8z-9h486-b",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    }
+   ],
+   "fitment_notes": [
+    "This car is the 3.0L V6 flex-fuel (profile Identity), which matches the FLEX row for 9L8Z-9H486-B.",
+    "Upper only: the lower gasket (9L8Z-9439-A) stays unless the lower intake comes off.",
+    "The 2006-2009 Fusion 3.0L takes a different upper (3F1Z-9H486-AA): don't let a counter pick that one."
+   ],
+   "not_cited": [
+    "group1autoparts.com 9L8Z-9H486-B (403)",
+    "napaonline.com FPG MS97194 (403)",
+    "finditparts.com MS97194 (403)"
+   ],
+   "vehicle": {
+    "description": "2012 Ford Fusion SE, 3.0L V6 Duratec (flex fuel), automatic"
+   },
+   "category": "intake_leak",
+   "gate": {
+    "open": true,
+    "category": "intake_leak",
+    "part": "upper intake manifold gasket",
+    "reasons": [],
+    "evidence": [
+     "lean_check trims 2026-11-28_warm_idle_2500.csv: vacuum_leak (both_banks), confidence high",
+     "confirmed: booster port: repeat spray hit, still hit with the joint taped (2026-11-28 leak_hunt)",
+     "confirmed: corner captive bolt snapped (owner saw it)"
+    ],
+    "cautions": []
+   },
+   "status": "offered"
+  },
+  {
+   "part": "bank 2 manifold catalytic converter",
+   "date": "2026-12-02",
+   "oem": [
+    {
+     "number": "AE5Z-5G232-B",
+     "description": "Ford exhaust manifold and catalyst assembly (preconverter)",
+     "fits": "2010-2012 Fusion 3.0L OHC Duratec, 2010-2012 MKZ 3.0L, 2010-2011 Milan 3.0L",
+     "price_usd": 773.09,
+     "note": "dealer-site sale price, MSRP $990.00, plus a $250 core charge; the page labels it Driver Side",
+     "source_url": "https://www.fordpartsgiant.com/parts/ford-exhaust-manifold-and-catalyst-assy_ae5z-5g232-b.html",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    },
+    {
+     "number": "9E5Z-5G232-A",
+     "description": "Ford exhaust manifold and catalyst assembly (other listed number, same position)",
+     "fits": "2010-2012 Fusion 3.0L OHC Duratec, Driver Side",
+     "price_usd": 841.79,
+     "note": "MSRP $1,078.57",
+     "source_url": "https://www.fordpartsgiant.com/oem-2012-ford-fusion-catalytic_converter.html",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    }
+   ],
+   "aftermarket": [
+    {
+     "brand": "Dorman",
+     "number": "673-991",
+     "description": "Catalytic converter with integrated exhaust manifold, front",
+     "fits": "2012 Fusion 3.0L V6, position Front; interchanges AE5Z5G232B and 9E5Z5G232A",
+     "price_usd": 906.98,
+     "note": "CARB EO D-798-9, so also legal in CARB states",
+     "source_url": "https://www.koskowskiautoparts.com/products/dorman-673-991-catalytic-converter-with-integrated-exhaust-manifold",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    }
+   ],
+   "dealer_only": false,
+   "dealer_only_note": "Ford sells it through dealers; Dorman makes a direct-fit equivalent",
+   "availability": [
+    {
+     "seller": "fordpartsgiant.com (Ford dealer, online)",
+     "in_stock": null,
+     "price_usd": 773.09,
+     "note": "ships in 1-3 business days, $250 core",
+     "source_url": "https://www.fordpartsgiant.com/parts/ford-exhaust-manifold-and-catalyst-assy_ae5z-5g232-b.html",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    },
+    {
+     "seller": "Koskowski Auto Parts (online)",
+     "in_stock": true,
+     "price_usd": 906.98,
+     "note": "online order only",
+     "source_url": "https://www.koskowskiautoparts.com/products/dorman-673-991-catalytic-converter-with-integrated-exhaust-manifold",
+     "checked": "2026-12-02",
+     "price_label": "approximate"
+    }
+   ],
+   "fitment_notes": [
+    "This engine is a 3.0L V6, so bank 2 exists: the front bank (cylinders 4-6, radiator side) per the profile.",
+    "Its converter is built into the front exhaust manifold, so the part is a manifold with catalyst (base 5G232), not an underbody converter.",
+    "The Passenger Side AE5Z-5E212-A on the same Ford catalog page is a different converter, not the front manifold one: wrong part for P0430.",
+    "Ford's catalog says Driver Side and Dorman says Front for the same interchange; both point at the front manifold here. Confirm with the VIN at the dealer counter before ordering.",
+    "AE5Z-5G232-B vs 9E5Z-5G232-A: two Ford numbers for the same spot; the dealer's VIN lookup picks the current one."
+   ],
+   "not_cited": [
+    "buyautoparts.com MagnaFlow 45-43876-Z4 (403)"
+   ],
+   "vehicle": {
+    "description": "2012 Ford Fusion SE, 3.0L V6 Duratec (flex fuel), automatic"
+   },
+   "category": "catalyst",
+   "gate": {
+    "open": false,
+    "category": "catalyst",
+    "part": "bank 2 manifold catalytic converter",
+    "reasons": [
+     "lean running not ruled out (test B: vacuum_leak, lean true): fix that first, a lean engine kills converters",
+     "MID 0x22 (bank 2 catalyst) fails in 1 separate run(s) since the test B log (2026-11-28T11:46); need 2 after the root causes are fixed (a scan counts once per monitor run: another day, more warm-ups or a new value)"
+    ],
+    "evidence": [
+     "lean_check trims 2026-11-28_warm_idle_2500.csv: vacuum_leak (both_banks), confidence high",
+     "scan_2026-12-01_1714: misfire verdict none (no misfire codes and per-cylinder counts under the floor), confidence high",
+     "MID 0x22 (bank 2 catalyst) FAIL: scan_2026-12-01_1714 0.547 (max 0.449)"
+    ],
+    "cautions": []
+   },
+   "status": "research_only"
+  }
+ ]
+}

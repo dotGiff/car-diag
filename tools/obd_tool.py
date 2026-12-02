@@ -162,6 +162,31 @@ def _mag(x):
     return float(getattr(x, "magnitude", x))
 
 
+def evap_lines(rec, evap):
+    """EVAP summary, one line per real test (scan_data.mode06_tests): a split-limit pair (same value, limits
+    that meet at one boundary, e.g. the 2012 Fusion's 0.090" test) is one test that passes at or below the
+    boundary, not one PASS row and one FAIL row. evap: [(mid, row index or None, python-OBD test, status)]."""
+    tid_of = {(r["mid"], r["index"]): r.get("tid") for r in rec.get("mode06") or []}
+    split = {(t["mid"], t["indexes"][0]): t for t in sd.mode06_tests(rec) if t["split"]}
+    second = {(t["mid"], t["indexes"][1]) for t in split.values()}
+    out = []
+    for mid, idx, t, st in evap:
+        if idx is not None and (mid, idx) in second:
+            continue
+        u = str(getattr(t.value, "units", ""))
+        v, lo, hi = (_mag(x) for x in (t.value, t.min, t.max))
+        inh2o = f" ({v / PA_PER_INH2O:+.2f} inH2O)" if u == "pascal" else ""
+        pair = split.get((mid, idx)) if idx is not None else None
+        if pair:
+            tids = "+".join(f"{tid_of.get((mid, i)) or 0:02X}" for i in pair["indexes"])
+            lim = f"passes at or below {pair['boundary']:g} (TIDs {tids}: one test, split limits)"
+            st = pair["status"]
+        else:
+            lim = f"limits {lo:g} to {hi:g}"
+        out.append(f"  MID {mid:02X} {EVAP_MIDS[mid]:16s} TID {t.tid:02X}  {v:g} {u}{inh2o}  {lim}  {st}")
+    return out
+
+
 def m6_status(test):
     """PASS / FAIL / NOT RUN for one python-OBD MonitorTest. All-zero value and limits = not run
     (python-OBD's own `passed` calls that a pass). Compares magnitudes so a unit quirk can't hide a FAIL."""
@@ -270,24 +295,21 @@ def scan():
             if test.value is None:
                 continue
             try:
-                st = sd.add_mode06(rec, mid, cmd.desc, test.tid, test.desc, test.value, test.min, test.max,
-                                   uas=uas.get(test.tid))["status"]
+                row = sd.add_mode06(rec, mid, cmd.desc, test.tid, test.desc, test.value, test.min, test.max,
+                                    uas=uas.get(test.tid))
+                st, idx = row["status"], row["index"]
             except (TypeError, ValueError):  # value not a number: keep it in the .md only
-                st = m6_status(test)
+                st, idx = m6_status(test), None
             flag = {"FAIL": "   <-- FAIL", "NOT RUN": "   (not run)"}.get(st, "")
             say(f"  {cmd.desc[:38]:38s} {test.desc[:34]:34s} val={test.value} "
                 f"min={test.min} max={test.max} [MID {mid:02X} TID {test.tid:02X}]{flag}")
             if mid in EVAP_MIDS:
-                evap.append((mid, test, st))
+                evap.append((mid, idx, test, st))
     c.close()
     if evap:  # no "val=" here, so scorecard.py's Mode 06 parser skips these lines
         say("\n## EVAP tests (Mode 06) — leak tests want vacuum at or past the limit; 249 Pa ≈ 1 inH2O")
-        for mid, t, st in evap:
-            u = str(getattr(t.value, "units", ""))
-            v, lo, hi = (_mag(x) for x in (t.value, t.min, t.max))
-            inh2o = f" ({v / PA_PER_INH2O:+.2f} inH2O)" if u == "pascal" else ""
-            say(f"  MID {mid:02X} {EVAP_MIDS[mid]:16s} TID {t.tid:02X}  {v:g} {u}{inh2o}  "
-                f"limits {lo:g} to {hi:g}  {st}")
+        for line in evap_lines(rec, evap):
+            say(line)
 
     say("\n## Raw DTC replies")
     for m, l in raw.items():
