@@ -69,20 +69,20 @@ def codes_in(text):
 
 
 def check_codes(c):
-    """Every code a code check carries: the `codes` / `pending_codes` lists fill-obd writes from the scan, else
-    (older scorecards) code tokens in its value and detail (fill-obd puts permanent and pending codes there)."""
-    if isinstance(c.get("codes"), list) or isinstance(c.get("pending_codes"), list):
-        raw = list(c.get("codes") or []) + list(c.get("pending_codes") or [])
-        out = [x for t in raw for x in (codes_in(t) or [str(t).upper()])]
-    else:
-        out = codes_in(c.get("value")) + codes_in(c.get("detail"))
+    """Every code a code check carries: the union of the `codes` / `pending_codes` lists fill-obd writes from the
+    scan and the code tokens in its value and detail (older scorecards, and `scorecard set` edits after fill-obd,
+    keep codes only there; fill-obd puts permanent and pending codes in the text too)."""
+    raw = list(c.get("codes") or []) + list(c.get("pending_codes") or []) if (
+        isinstance(c.get("codes"), list) or isinstance(c.get("pending_codes"), list)) else []
+    out = [x for t in raw for x in (codes_in(t) or [str(t).upper()])]
+    out += codes_in(c.get("value")) + codes_in(c.get("detail"))
     return list(dict.fromkeys(out))
 
 
 def uncovered_codes(sc):
     """Codes and the check engine light (scorecard.SYMPTOMS), read strictly. Every stored, pending and permanent
-    code on a failed or warned code check must be named as a token in a priced repair's item or fixes, unless a
-    priced repair links that check in check_ids. A check that carries no code at all (MIL "ON") is covered by a
+    code on a failed or warned code check must be named as a token in a priced repair's item or fixes; a check_ids
+    link alone never prices a code. A check that carries no code at all (MIL "ON") is covered by a priced repair's
     check_ids link, or by codes found on the car's other code checks (each of those is checked itself); with no
     codes anywhere it needs the link. Returns (missing codes, unexplained check dicts)."""
     repairs = [r for r in sc.get("repairs") or [] if priced(r)]
@@ -93,11 +93,9 @@ def uncovered_codes(sc):
     any_codes = any(per.values())
     missing, unexplained = [], []
     for c in bad:
-        if c["id"] in linked:
-            continue
         if per[c["id"]]:
             missing += [x for x in per[c["id"]] if x not in named and x not in missing]
-        elif not any_codes:
+        elif c["id"] not in linked and not any_codes:
             unexplained.append(c)
     return missing, unexplained
 
@@ -128,31 +126,43 @@ def issue_source(mi):
     return "confirmed on the drive"
 
 
-def issue_keys(mi):
-    """Names a repair's `model_issue` field may use for this issue: its id (as previsit takes it) or its area."""
+def issue_keys(mi, iid):
+    """Names a repair's `model_issue` field may use for this issue: its unique id (scorecard.issue_ids, as previsit
+    takes it) or its area."""
     area = str(mi.get("area") or "").strip()
-    keys = {area.lower()} if area else set()
-    keys.add(str(mi.get("id") or re.sub(r"[^a-z0-9]+", "_", area.lower()).strip("_")).lower())
-    return {k for k in keys if k}
+    return {k for k in (area.lower(), str(iid or "").lower()) if k}
 
 
 def admitted_unpriced(sc):
-    """Model issues confirmed on this car (this_car == "yes") with no priced repair linked to them. Links are
-    explicit only: a priced repair with the same non-empty item as the issue's `repair.item`, or a priced repair
-    whose `model_issue` names the issue (its id or area). Shared check ids don't count: a valve-cover gasket on
-    `leaks` doesn't price a transmission leak."""
-    repairs = [r for r in sc.get("repairs") or [] if priced(r)]
-    items = {r["item"] for r in repairs if r.get("item")}
-    tagged = {str(r["model_issue"]).strip().lower() for r in repairs if r.get("model_issue")}
-    out = []
-    for mi in sc.get("model_issues") or []:
-        if mi.get("this_car") != "yes":
+    """Model issues confirmed on this car (this_car == "yes") with no priced repair linked to them, as
+    (issue, n): n > 1 when the only link was ambiguous (it matched n issues). Links are explicit only: a priced
+    repair with the same non-empty item as the issue's `repair.item`, or a priced repair whose `model_issue` names
+    the issue (its id or area). A tag or item that matches more than one issue covers none of them. Shared check
+    ids don't count: a valve-cover gasket on `leaks` doesn't price a transmission leak."""
+    issues = sc.get("model_issues") or []
+    keys = [issue_keys(mi, iid) for mi, iid in zip(issues, S.issue_ids(issues))]
+    fix_items = [(mi.get("repair") or {}).get("item") if isinstance(mi.get("repair"), dict) else None
+                 for mi in issues]
+    covered, ambiguous = set(), {}
+    for r in sc.get("repairs") or []:
+        if not priced(r):
             continue
-        rep = mi.get("repair") if isinstance(mi.get("repair"), dict) else {}
-        if (rep.get("item") and rep["item"] in items) or (issue_keys(mi) & tagged):
-            continue
-        out.append(mi)
-    return out
+        tag = str(r.get("model_issue") or "").strip().lower()
+        for hits in ([i for i, k in enumerate(keys) if tag and tag in k],
+                     [i for i, it in enumerate(fix_items) if it and it == r.get("item")]):
+            if len(hits) == 1:
+                covered.add(hits[0])
+            for i in hits if len(hits) > 1 else []:
+                ambiguous[i] = max(ambiguous.get(i, 0), len(hits))
+    return [(mi, ambiguous.get(i, 0)) for i, mi in enumerate(issues)
+            if mi.get("this_car") == "yes" and i not in covered]
+
+
+def admitted_reason(mi, n):
+    name = mi.get("area") or mi.get("id") or "model issue"
+    if n > 1:
+        return f"{name}: ambiguous model_issue tag: matches {n} issues; use the issue id"
+    return f"{name}: {issue_source(mi)}, not priced"
 
 
 def diy_only(sc):
@@ -185,8 +195,7 @@ def car(d, sc, offer=None, label=None):
     why = ([lab(i) + " not checked" for i in g["pending_high"]]
            + code_why
            + [c["label"] + ": no repair priced" for c in unpriced_flags(sc, g)]
-           + [f"{mi.get('area') or mi.get('id') or 'model issue'}: {issue_source(mi)}, not priced"
-              for mi in admitted_unpriced(sc)]
+           + list(dict.fromkeys(admitted_reason(mi, n) for mi, n in admitted_unpriced(sc)))
            + ["shop price unknown for " + str(r.get("item") or "a repair").lower() for r in dly]
            + ([f"no asking price (assumed {S.money(price)})"] if basis == "assumed" else []))
     if g["dealbreakers"]:

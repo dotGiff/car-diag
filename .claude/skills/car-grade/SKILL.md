@@ -22,8 +22,8 @@ For each `fail` or `warn` that costs money, add a `repairs[]` entry in `scorecar
 `{ "item", "fixes", "diy": [lo, hi], "shop": [lo, hi], "check_ids": [...] }`
 - Diagnose before pricing. Use the analysis rules in `CLAUDE.md` (idle-only lean trims → vacuum leak, not a MAF; don't price a converter until misfires and lean running are fixed). If the cause isn't pinned down, price the likely fix and say so in `fixes`.
 - Research part prices (RockAuto, local stores; open the pages) and labor (book hours × ~$120–180/h, or published repair-cost pages). DIY = parts + tools; shop = parts markup + labor. Ranges, labelled approximate. Say plainly when a part is likely dealer-only.
-- One repair can cover several checks (map all of them in `check_ids`). Don't double count.
-- When a repair fixes a model issue, set `model_issue` (the issue's `area` or id).
+- One repair can cover several checks (map all of them in `check_ids`). Don't double count. List the codes the repair fixes in `fixes` (e.g. "P0420"): `check_ids` alone doesn't price a code.
+- When a repair fixes a model issue, set `model_issue` (the issue's `area` or id; the id when two issues share an area).
 - Free items (open recalls) aren't repairs; list them in `before_you_pay`.
 - Dealbreaker fails (salvage title, VIN mismatch, codes just cleared, milky oil, slipping transmission, frame rust, overheating) → no repair math needed; the grade is F.
 

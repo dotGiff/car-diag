@@ -674,6 +674,21 @@ def cmd_set(a):
 
 
 # ----------------------------------------------------------------------------- grading
+def issue_ids(issues):
+    """One unique id per model_issues[] entry, in order: its `id`, else its area as a slug; a repeat gets _2, _3…
+    (two issues with the same area must stay separately addressable)."""
+    out, seen = [], set()
+    for mi in issues:
+        base = str(mi.get("id") or re.sub(r"[^a-z0-9]+", "_", str(mi.get("area") or "").lower()).strip("_"))
+        iid, n = base, 1
+        while iid and iid in seen:
+            n += 1
+            iid = f"{base}_{n}"
+        seen.add(iid)
+        out.append(iid)
+    return out
+
+
 def range_of(r, key):
     """A repair's [lo, hi] for `key`, or None when missing or not two numbers (e.g. [null, null] = not priced)."""
     v = r.get(key)

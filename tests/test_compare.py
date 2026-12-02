@@ -259,10 +259,13 @@ class TestRanking(unittest.TestCase):
         sc["repairs"].append({"item": "Vacuum leak", "fixes": "P0171 lean", "shop": [200, 300], "diy": [50, 80], "check_ids": []})
         c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Code")
         self.assertIn("codes with no repair priced: P0700", c["pending"])
-        # a priced repair linked by check_ids covers the whole check (and the light with it)
+        # a check_ids link alone doesn't price a code: the repair has to name it in item or fixes
         sc["repairs"].append({"item": "Trans diagnosis", "shop": [150, 300], "diy": [0, 50], "check_ids": ["stored_codes"]})
         c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Code")
-        self.assertFalse([p for p in c["pending"] if "no repair priced" in p])
+        self.assertIn("codes with no repair priced: P0700", c["pending"])
+        sc["repairs"][-1]["fixes"] = "P0700 (TCM code)"
+        c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Code")
+        self.assertFalse([p for p in c["pending"] if "no repair priced" in p])  # and the light goes with the codes
 
     def test_mil_only_is_provisional(self):
         c = next(c for c in self.cmp(variant(self.base, "Checked"), self.code_car(mil_off=("fail", "ON")))["cars"]
@@ -360,6 +363,94 @@ class TestRanking(unittest.TestCase):
             for key in ("codes", "pending_codes"):
                 scorecard.check_map(sc)[k].pop(key, None)
         self.assertEqual(self.code_reasons(sc), ["codes with no repair priced: P0455"])
+
+    def listed(self, stored=(), pending=(), perm=()):
+        """A $1,000 Corolla with the light on and fill-obd's code lists (empty lists included), no code text."""
+        sc = self.code_car(mil_off=("fail", "ON"))
+        C = scorecard.check_map(sc)
+        C["stored_codes"].update(codes=list(stored), pending_codes=list(pending), status="fail" if stored or pending else "pass")
+        C["permanent_codes"].update(codes=list(perm), status="fail" if perm else "pass")
+        sc["listing"]["asking_price"] = 1000
+        return sc
+
+    def test_codes_are_lists_plus_text(self):
+        # 1b: empty stored lists, but the stored value names P0300; the permanent list's P0420 is priced
+        sc = self.listed(perm=["P0420"])
+        scorecard.check_map(sc)["stored_codes"].update(status="fail", value="P0300")
+        sc["repairs"].append({"item": "Converter", "fixes": "P0420", "shop": [900, 1500], "diy": [400, 600], "check_ids": []})
+        self.assertEqual(self.code_reasons(sc), ["codes with no repair priced: P0300"])
+        # 1c: stored list P0420 (priced); permanent codes only in value/detail, not in a list
+        sc = self.listed(stored=["P0420"])
+        scorecard.check_map(sc)["permanent_codes"].update(status="fail", value="1 permanent", detail="P0455 stay stored")
+        sc["repairs"].append({"item": "Converter", "fixes": "P0420", "shop": [900, 1500], "diy": [400, 600], "check_ids": []})
+        self.assertEqual(self.code_reasons(sc), ["codes with no repair priced: P0455"])
+        # 1d: stored list P0420 only; the detail also names a pending P0300
+        sc = self.listed(stored=["P0420"])
+        scorecard.check_map(sc)["stored_codes"]["detail"] = "Stored: P0420; pending: P0300"
+        sc["repairs"].append({"item": "Converter", "fixes": "P0420", "shop": [900, 1500], "diy": [400, 600], "check_ids": []})
+        self.assertEqual(self.code_reasons(sc), ["codes with no repair priced: P0300"])
+
+    def test_set_after_fill_obd_adds_a_code(self):
+        # fill-obd wrote the lists; the owner then records a new code with `scorecard set` (value only)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        shutil.copy(FUSION / "scorecard.json", tmp / "scorecard.json")
+        self.assertEqual(self.code_reasons(load(tmp)), [])
+        run_cli(["set", str(tmp), "stored_codes", "fail", "--value", "P0430, P0457, P0302"])
+        sc = load(tmp)
+        self.assertEqual(scorecard.check_map(sc)["stored_codes"]["codes"], ["P0430", "P0457"])  # the list is stale
+        self.assertEqual(self.code_reasons(sc), ["codes with no repair priced: P0302"])
+
+    def test_check_ids_link_does_not_price_other_codes(self):
+        # 6a: a converter linked to every code check fixes P0420 only; pending/permanent P0300 is still unpriced
+        sc = self.listed(stored=["P0420"], pending=["P0300"], perm=["P0420", "P0300"])
+        sc["repairs"].append({"item": "Converter", "fixes": "P0420", "shop": [900, 1500], "diy": [400, 600],
+                              "check_ids": ["catalyst_b1", "stored_codes", "permanent_codes", "mil_off"]})
+        r = compare.compare([("a", sc, None, "a"), ("b", variant(self.base, "Checked"), None, "b")])
+        a = next(c for c in r["cars"] if c["dir"] == "a")
+        self.assertEqual(a["status"], "provisional")
+        self.assertEqual([p for p in a["pending"] if "no repair priced" in p], ["codes with no repair priced: P0300"])
+        # with no code anywhere, the same kind of link still covers the light
+        sc = self.listed()
+        sc["repairs"].append({"item": "Diagnose the light", "shop": [100, 150], "diy": [0, 0], "check_ids": ["mil_off"]})
+        self.assertEqual(self.code_reasons(sc), [])
+
+    def test_ambiguous_model_issue_tag_covers_none(self):
+        # 7e: two issues share an area; a repair tagged with the area can't say which one it prices
+        sc = variant(self.base, "Adm", price=1000)
+        sc["model_issues"] = [{"area": "Transmission", "problem": "Slip", "this_car": "yes", "this_car_note": "Seller: slips 2-3"},
+                              {"area": "Transmission", "problem": "Torque converter shudder", "this_car": "yes",
+                               "this_car_note": "Report: shudder"}]
+        sc["repairs"].append({"item": "Rebuild", "shop": [1500, 2500], "diy": [600, 900], "check_ids": [],
+                              "model_issue": "Transmission"})
+        a = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
+        self.assertEqual(a["status"], "provisional")
+        self.assertIn("Transmission: ambiguous model_issue tag: matches 2 issues; use the issue id", a["pending"])
+        # derived ids are unique (transmission, transmission_2), so each issue can be named
+        self.assertEqual(scorecard.issue_ids(sc["model_issues"]), ["transmission", "transmission_2"])
+        sc["repairs"][-1]["model_issue"] = "transmission_2"
+        a = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
+        self.assertEqual([p for p in a["pending"] if "Transmission" in p], ["Transmission: admitted by seller, not priced"])
+        # a shared repair item is ambiguous the same way
+        sc["repairs"][-1].pop("model_issue")
+        for mi in sc["model_issues"]:
+            mi["repair"] = {"item": "Rebuild"}
+        a = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
+        self.assertIn("Transmission: ambiguous model_issue tag: matches 2 issues; use the issue id", a["pending"])
+
+    def test_previsit_addresses_same_area_issues_separately(self):
+        import previsit as pv
+        sc = variant(self.base, "Adm")
+        sc["model_issues"] = [{"area": "Transmission", "problem": "Slip"},
+                              {"area": "Transmission", "problem": "Shudder",
+                               "repair": {"item": "Torque converter", "shop": [800, 1200], "diy": [300, 500], "check_ids": []}}]
+        self.assertEqual(list(pv.issue_map(sc)), ["transmission", "transmission_2"])
+        pv.fact_issue(sc, "transmission_2", "yes", "report", "shudder at 40", price_repair=True)
+        self.assertEqual(sc["model_issues"][1]["this_car"], "yes")
+        self.assertNotEqual(sc["model_issues"][0].get("this_car"), "yes")
+        self.assertEqual(sc["repairs"][-1]["model_issue"], "transmission_2")
+        a = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
+        self.assertFalse([p for p in a["pending"] if "Transmission" in p])
 
     def test_fusion_example_code_lists_match_its_scan(self):
         fus = load(FUSION)
