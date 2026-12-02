@@ -60,6 +60,8 @@ Send what to bring: `./diag run brief misfire-swap`.
 | `gone` | no misfires on the drive | reseating fixed a connection, or the drive didn't trigger it: drive the same route again and re-scan |
 | `mixed` / `other` | on the old cylinder and a destination, or only on a cylinder no part went to | recheck every connector and boot touched, drive again |
 | `spread` | 3+ cylinders now | `/lean-vacuum` |
+
+Any part verdict with `confirm: true` (a small count after the swap): drive the same route once more and re-scan before buying.
 A cylinder that misfired before the swap and wasn't part of it (the other one of a `few`) is listed as `still_misfiring`, unchanged: give it its own swap test (`--cyl N`).
 Each verdict is appended to `misfire_swap.json` (`results`) for the write-up.
 
