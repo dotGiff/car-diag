@@ -5,9 +5,9 @@ Supports `SKILL.md`. CLAUDE.md "Analysis rules" is the source of truth; if this 
 ## Thresholds (`tools/lean_check.py`)
 | What | Value | Why |
 |---|---|---|
-| Lean | total trim (STFT + LTFT) above +15% | CLAUDE.md: significant lean correction |
+| Lean | total trim (STFT + LTFT) above +15%, or wideband λ above 1.05 (even with small trims) | CLAUDE.md: significant lean correction; λ > 1.05 = really lean |
 | Normal | within ±10% | |
-| Borderline | +10 to +15% at idle or 2,500, nothing past +15% | not a verdict (low confidence, `lean` null): re-test warm |
+| Borderline | +10 to +15% or λ 1.03–1.05 at idle or 2,500, nothing past the lean line; or banks' λ 0.05+ apart with nothing else wrong | not a verdict (low confidence, `lean` null): re-test warm |
 | Warm enough | coolant ≥ 80 °C at idle | colder → inconclusive: cold enrichment hides lean running |
 | Rich | below −10%, or λ below 0.97, at idle or at 2,500 | |
 | One bank | banks 10+ points apart at idle (or λ 0.05 apart with close trims) | bank-specific cause |

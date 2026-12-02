@@ -212,12 +212,75 @@ class TrimsSynthetic(unittest.TestCase):
         self.assertIsNone(r["phases"]["hold_2500"]["B2"])
         self.assertEqual(r["verdict"]["pattern"], "normal")
 
+    def test_bank_dead_sensor_whole_hold_no_crash_not_cleared(self):
+        # #41: b2s1_lambda 0.0 for the whole hold blanks B2's STFT there; no crash, and B2 isn't judged
+        # at 2,500, so lean is not ruled out (confidence low: the converter gate stays shut)
+        r = self.dropout_copy(lambda t: 120 <= t < 180)
+        v = r["verdict"]
+        self.assertIsNone(v["load_total_pct"]["B2"])
+        self.assertEqual(v["pattern"], "normal")
+        self.assertIsNone(v["lean"])
+        self.assertEqual(v["confidence"], "low")
+        self.assertIn("B2 has no usable trim at 2,500", v["summary"])
+
     def test_bank_dropout_first_idle_only_no_crash(self):
         # review 4773174187: B2 dropout for the whole first idle, fine afterwards
         r = self.dropout_copy(lambda t: t < 120)
         self.assertIsNone(r["phases"]["idle_before"]["B2"])
         self.assertIsNotNone(r["phases"]["idle"]["B2"])
         self.assertEqual(r["verdict"]["pattern"], "normal")
+
+
+def lambda_copy(tmp, b2_lambda, b1_lambda=None):
+    """normal.csv (trims about +3%) with each bank's wideband λ replaced by a fixed value (None = keep)."""
+    out = Path(tmp) / "lambda_2500.csv"
+    with open(FIX / "normal.csv", newline="") as f, out.open("w", newline="") as g:
+        rd = csv.DictReader(f)
+        w = csv.DictWriter(g, rd.fieldnames)
+        w.writeheader()
+        for row in rd:
+            if b2_lambda is not None:
+                row["b2s1_lambda"] = b2_lambda
+            if b1_lambda is not None:
+                row["b1s1_lambda"] = b1_lambda
+            w.writerow(row)
+    return out
+
+
+class TrimsLambda(unittest.TestCase):
+    """#40: a bank clearly lean on wideband λ is never 'normal', whatever its trims say."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_one_bank_lean_on_lambda_is_lean_not_normal(self):
+        r = lc.analyse_trims(lambda_copy(self.tmp, 1.09))
+        v = r["verdict"]
+        self.assertNotEqual(v["pattern"], "normal")
+        self.assertIs(v["lean"], True)
+        self.assertEqual(v["scope"], "bank_2")
+        self.assertNotEqual(v["confidence"], "high")      # λ-only lean: trims don't back it up
+        self.assertTrue([n for n in r["notes"] if "B2 reads lean on wideband" in n], r["notes"])
+
+    def test_lambda_just_out_of_band_is_borderline(self):
+        v = lc.analyse_trims(lambda_copy(self.tmp, 1.04))["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("borderline", "low"))
+        self.assertIsNone(v["lean"])
+        self.assertEqual(v["scope"], "bank_2")
+
+    def test_lambda_gap_between_banks_is_never_normal(self):
+        # both inside 0.97–1.03 but 0.06 apart: the λ-gap note means one bank is off
+        r = lc.analyse_trims(lambda_copy(self.tmp, 1.03, b1_lambda=0.97))
+        v = r["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("borderline", "low"))
+        self.assertIsNone(v["lean"])
+        self.assertEqual(v["scope"], "bank_2")
+        self.assertTrue([n for n in r["notes"] if "Trims are close but λ isn't" in n], r["notes"])
+
+    def test_normal_lambda_stays_normal(self):
+        v = lc.analyse_trims(lambda_copy(self.tmp, 1.0, b1_lambda=1.0))["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("normal", "high"))
+        self.assertIs(v["lean"], False)
 
 
 class SprayFusion(unittest.TestCase):

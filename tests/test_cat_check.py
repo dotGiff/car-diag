@@ -165,6 +165,41 @@ class GateClear(unittest.TestCase):
         self.assertFalse(r["converter"]["recommend"])
 
 
+class GateLambdaLean(unittest.TestCase):
+    """#40 / #41: a bank lean on λ, or one with no trims under load, never opens the converter gate."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def edited(self, fn):
+        out = self.tmp / "edited.csv"
+        with open(LEAN_FIX / "normal.csv", newline="") as f, out.open("w", newline="") as g:
+            rd = csv.DictReader(f)
+            w = csv.DictWriter(g, rd.fieldnames)
+            w.writeheader()
+            for row in rd:
+                fn(row)
+                w.writerow(row)
+        return out
+
+    def test_bank2_lean_on_lambda_blocks_converter(self):
+        tb = self.edited(lambda row: row.update(b2s1_lambda=1.09))
+        d, _ = fusion_copy(self.tmp / "car", test_b=tb)   # dated: only lean can block
+        r = cc.analyse(d)
+        self.assertFalse(r["gate"]["clear"])
+        self.assertEqual(r["gate"]["fix_first"], "/lean-vacuum")
+        self.assertFalse(r["converter"]["recommend"])
+
+    def test_bank2_dead_wideband_whole_hold_blocks_converter(self):
+        tb = self.edited(lambda row: row.update(b2s1_lambda=0.0) if 120 <= float(row["t_s"]) < 180 else None)
+        d, _ = fusion_copy(self.tmp / "car", test_b=tb)   # dated: only lean can block
+        r = cc.analyse(d)       # used to crash in lean_check (#41)
+        self.assertFalse(r["gate"]["clear"])
+        self.assertFalse(r["converter"]["recommend"])
+
+
 class GateExtraBlocks(unittest.TestCase):
     """Round 1 review: things that made a false 'replace' on both tools."""
 

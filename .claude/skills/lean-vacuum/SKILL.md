@@ -44,10 +44,10 @@ Then send what to bring: `./diag run brief idle-2500 leak-hunt`.
    | `vacuum_leak` / `bank_1` or `bank_2` | One side leaner | §4 on that bank: runner/manifold gasket, injector O-rings; exhaust leak ahead of its O2 sensor (reference §Not a vacuum leak) |
    | `fuel_or_maf` | Still lean (> +15%) at 2,500, as bad or worse | No spray test yet. MAF check (`/check-engine` reference §MAF), then fuel pressure (gauge or shop) |
    | `rich` | Extra fuel, not air (at idle, or below −10% / λ < 0.97 at 2,500) | `/evap-leak` (purge stuck open), injector, coolant sensor; rich only at 2,500 → also fuel pressure |
-   | `borderline` | +10 to +15% somewhere, nothing past +15% | Not a verdict: re-test fully warm, and spray-test only if idle passes +15% |
+   | `borderline` | +10 to +15% or λ 1.03–1.05 somewhere (or banks' λ 0.05+ apart), nothing past the lean line | Not a verdict: re-test fully warm, and spray-test only if idle passes +15% |
    | `normal` | No lean running in this test | Lean code was intermittent: cruise log (test C) and a cold start (`/cold-start`) |
    | `inconclusive` | Engine not warm (< 80 °C), no warm idle, or no hold | Redo test B warm, with the 60 s hold |
-   A short-term trim near +50% is pinned: judge by λ (λ above 1.05 = really lean). A test C cruise or test drive log also works: `$L trims <log>` uses steady driving as the load phase.
+   A short-term trim near +50% is pinned: judge by λ (λ above 1.05 = really lean). λ above 1.05 counts as lean even with small trims (summary starts "LEAN on wideband λ"): check for an exhaust leak ahead of that upstream sensor, then the sensor. A `normal` with a bank that had no usable trim at idle or 2,500 is low confidence, `lean` null. A test C cruise or test drive log also works: `$L trims <log>` uses steady driving as the load phase.
 
 ## 4. Pinpoint: spray test, cheapest first
 Warm idle, Park, brake on, hood up, cleaner with the straw nozzle. Spray **one spot per burst**, about 1 s, then wait for the reading (≈10 s) before the next spot. Order: the spray map in reference §Where to spray, closest to the scope first.
