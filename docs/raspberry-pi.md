@@ -97,26 +97,19 @@ Use it from your phone in one of two ways:
 ## 7. A drive without a laptop
 Start everything **before** the car moves. Nobody touches a screen while driving.
 
-**Logger** (keeps running if your phone disconnects):
 ```sh
-tmux new -d -s log "cd ~/car-diag && ./diag <vehicle> obd_log test_drive 3600"
+./diag run drive mics                                  # once: find the USB mic, e.g. plughw:2,0
+./diag <vehicle> drive start --mic plughw:2,0          # logger + spoken alerts + voice recording
 ```
-**Voice notes from the Pi's mic.** The recording's start time is in its file name, so you don't have to read it off a phone:
-```sh
-arecord -l                                    # find the USB mic's card number, e.g. "card 2"
-START=$(date +%H:%M:%S); F=~/car-diag/vehicles/<vehicle>/logs/$(date +%F_%H%M)_memo.wav
-tmux new -d -s mic "arecord -D plughw:2,0 -f S16_LE -r 16000 -c 1 $F"
-echo "$START $F" > ~/last_memo.txt
-```
-**After parking:** stop both, then analyze:
-```sh
-tmux kill-session -t mic; tmux send-keys -t log C-c
-read START F < ~/last_memo.txt
-./diag run drive_notes run vehicles/<vehicle> "$F" --start $START --apply --model base.en
-```
-Use `base.en` on a Pi 4; it's several times faster than `small.en` and fine for short commands. Expect a few minutes for a 30–40 minute drive with sparse talking.
+It checks the adapter, starts everything in the background (it keeps running if your phone disconnects), and returns. When data starts flowing the speaker says **"Logging. Drive when ready."** Narrate as you drive ("idle", "hard accelerate", "clunk over that bump"). Alerts are spoken: "Engine overheating, 110 degrees. Pull over safely." `./diag <vehicle> drive status` shows progress at any time.
 
-Live alerts work the same as on a laptop: Claude runs `drive_watch` against the log. With the speaker attached, `espeak-ng "Coolant hot. Pull over."` can speak them.
+**After parking:**
+```sh
+./diag <vehicle> drive stop --apply        # stops everything, says "Drive stopped", transcribes the recording
+```
+The log and the recording share the Pi's clock, so the voice notes line up with no `--start` time. On a Pi the default speech model is `base.en` (several times faster than `small.en`); expect a few minutes for a 30–40 minute drive. `--apply` writes what you said into the car's `scorecard.json` (leave it off for an owned car without one). Set `CAR_DIAG_MIC=plughw:2,0` in `~/.bashrc` to skip typing the device.
+
+Claude can still watch live: the spoken-alert watcher also writes `logs/<date>_test_drive_<HHMM>_watch.txt`.
 
 ## 8. Power: don't corrupt the card
 - **Without a UPS HAT:** run `sudo shutdown -h now` and wait for the green light to stop blinking (~15 s) **before** turning the key off. Cranking the engine also dips power. Start the car first, then plug in the Pi.
@@ -131,10 +124,12 @@ Live alerts work the same as on a laptop: Claude runs `drive_watch` against the 
 | `Permission denied: /dev/ttyUSB0` | You're not in `dialout` yet: `groups` to check. Log out and back in after `usermod`. |
 | USB drops out, random resets | Under-voltage (`vcgencmd get_throttled` ≠ 0x0). Get a stronger charger and a shorter, thicker cable. |
 | Can't find the Pi on the hotspot | iPhone: Maximize Compatibility on, hotspot screen open. Try the IP instead of `car-diag.local`. |
-| Voice notes are off by minutes | The clock wasn't synced at boot. Boot with the hotspot on and check `timedatectl`. |
-| Transcription is very slow | Use `--model base.en` or `tiny.en`, or copy the recording to a faster computer and run `drive_notes` there. |
+| Report times are wrong | The clock wasn't synced at boot (`drive start` warns). Voice notes still line up. Boot with the hotspot on and check `timedatectl`. |
+| No speech | `sudo apt install espeak-ng`; check the speaker with `espeak-ng hello`. Without a voice, alerts print with a bell. |
+| `drive start --mic` says mic failed | `./diag run drive mics`, then use the `plughw:<card>,0` it lists. |
+| Transcription is very slow | `drive stop --model tiny.en`, or `--no-notes` and copy the `.mka` recording to a faster computer and run `drive_notes` there. |
 
 ## Later (ideas, not built)
-- A physical **start/stop button** with a status LED on the Pi's pins, so a drive starts with one press.
+- A physical **start/stop button** with a status LED on the Pi's pins that runs `drive start`/`drive stop`.
 - A small **web dashboard** served by the Pi (live gauges, scorecard, report) that opens in any phone browser.
 - Auto-start the logger when the engine starts, and auto-shutdown on low voltage. The tools already read battery voltage.

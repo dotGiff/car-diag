@@ -33,6 +33,7 @@ car-diag/
 | `obd_tool scan` | Key ON: VIN, stored/pending/permanent DTCs per ECU, readiness, freeze frame, Mode 06 → `scans/scan_*.md` |
 | `obd_tool raw <cmds…>` | Raw ELM/OBD commands (read-only modes only) |
 | `obd_log <test> [secs]` | Fast multi-PID Mode 01 logger (~2 Hz): trims, MAF, λ, O2, etc. → `logs/YYYY-MM-DD_<test>.csv` (adds `_HHMM` if that exists); also logs evap 0x53/0x54 when supported. `--watch` for a quick look (holds the port until killed) |
+| `drive start [--mic [DEV]] / status / stop [--apply] / mics` | One-command drive: logger + spoken alerts (`drive_watch --speak`) + cabin-mic recording in the background; `stop` stops all three and transcribes the recording against the log (no `--start` needed). For no-screen drives (Pi, passenger seat) |
 | `leak_hunt [min]` | Spoken vacuum-leak detector: says "Hit, bank N" when STFT or wideband λ drops while MAF is steady. Ignores idle-up/fan cycles. **Needs two banks with wideband λ (PIDs 06/08/34/38)**; on other cars run `obd_log` and read STFT around each spray |
 | `obd_tool clear --yes` | Clears codes (Mode 04). Refuses unless key on, engine off (RPM 0, < 13.0 V); re-reads codes after. **Only with the owner's explicit approval this session, never on a car they don't own.** `raw` refuses write modes |
 
@@ -42,7 +43,7 @@ Tools that take paths instead of a vehicle: run from the repo root with `./diag 
 |---|---|
 | `scorecard init/fill-obd/set/status/grade/render <dir>` | Purchase-check scorecard (`<dir>/scorecard.json`): create, fill OBD checks from a scan + log, set manual checks, show status, grade by price, render the HTML report |
 | `nhtsa decode <VIN>` / `recalls <make> <model> <year>` / `complaints …` | NHTSA VIN decode, recalls, and complaint counts by component (JSON) |
-| `drive_watch <csv> [--every 300]` | Live drive watcher for the Monitor tool: `ALERT` lines (overheat, charging, lean at speed, data stopped) and a `SUMMARY` every 5 min. `--evap`: one WATCH line if fuel leaves 25–75% (evap monitor won't run) |
+| `drive_watch <csv> [--every 300]` | Live drive watcher for the Monitor tool: `ALERT` lines (overheat, charging, lean at speed, data stopped) and a `SUMMARY` every 5 min. `--evap`: one WATCH line if fuel leaves 25–75% (evap monitor won't run). `--speak`: says alerts out loud |
 | `evap_check scan/log/monitor <dir> [file] [--json]` | EVAP verdicts from saved data (no adapter): evap codes + Mode 06 evap tests in plain words; purge windows vs tank pressure with a pattern verdict; why the evap monitor is incomplete (clears, fuel ¼–¾, soak estimate) |
 | `drive_notes run <dir> <recording> --start HH:MM:SS [--apply]` | Driver narration: transcribes a phone voice recording locally (faster-whisper), aligns remarks to the drive log, checks idle/accel/brake/cruise/reverse against the data → `reports/<date>_drive-notes.md`, `<log>_annotated.csv`; `--apply` writes what the driver felt into scorecard.json |
 | `photo <in> <out.jpg> [--max 1400]` | Convert a phone photo/screenshot (HEIC, PNG…) to a JPEG you can read: `sips` on macOS, else Pillow + pillow-heif (`requirements-optional.txt`) |
@@ -123,3 +124,4 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 - **Grade a purchase by price**, not pass/fail: as-is value = good-condition value − shop repair cost. Market numbers from search snippets are approximate; label them, and open every page you cite.
 - **Drive narration:** `obd_log` test names containing "drive" read speed and throttle every row (otherwise ~1 in 4). faster-whisper's own audio decoder breaks on PyAV ≥ 15, so `drive_notes` decodes with ffmpeg. Transcribe each VAD speech chunk separately (whole-file VAD glues remarks minutes apart and smears their times), and prime whisper with drive words (else "Hard brake" → "Heartbreak").
 - **A one-sample throttle spike isn't a WOT test.** Judge full-throttle fueling only when commanded λ (PID 44) drops below 1.0, and compare measured to commanded.
+- **`drive` runs its pieces detached** (state in `logs/.drive.json`), so it survives SSH/phone drops; stop them with `drive stop`, not TaskStop. The mic records Matroska (`.mka`) so a power cut mid-drive still leaves a readable file. Testing `--speak` on a Mac really talks: `say` is in `/usr/bin`.

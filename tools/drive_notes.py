@@ -488,7 +488,8 @@ def main():
     else:
         vdir = resolve_dir(x.vehicle_dir)
         stem = Path(x.audio).stem.replace(" ", "_")
-        notes = vdir / "logs" / f"{dt.date.today()}_{stem}_notes.csv"
+        prefix = "" if re.match(r"\d{4}-\d{2}-\d{2}", stem) else f"{dt.date.today()}_"
+        notes = vdir / "logs" / f"{prefix}{stem}_notes.csv"
         transcribe(x.audio, notes, x.start, x.model)
         analyze(vdir, notes, x.log, x.align, x.apply)
 

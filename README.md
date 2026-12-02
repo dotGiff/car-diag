@@ -47,7 +47,8 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report. Raw read-only commands. Guarded code clear. |
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
-| `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, and logger stopped |
+| `drive start / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` transcribes and lines the notes up with the log |
+| `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, and logger stopped. `--speak` says them out loud |
 | `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
 | `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |

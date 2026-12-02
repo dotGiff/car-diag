@@ -39,6 +39,7 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 4. Let the logger finish (or TaskStop it) before starting the drive logger.
 
 ## 4. The drive
+**No-screen option** (Pi in the footwell, or nobody to watch the chat): `./diag $V drive start --mic [DEVICE]` instead of steps 1–3. It starts the logger, spoken alerts and the cabin-mic recording in one go, and `./diag $V drive stop --apply` after parking replaces the TaskStop and the `drive_notes` step in §5. You can still Monitor the alerts: `tail -n 0 -F <the _watch.txt path it printed>`. Otherwise:
 1. Start the drive logger BEFORE the owner drives: `./diag $V obd_log test_drive 3600` (`run_in_background: true`). Note the task ID.
 2. Once the CSV exists (`LOG=$(./diag $V wait "logs/*test_drive*.csv" --active --timeout 60)`), arm the watcher with the **Monitor** tool:
    `./diag run drive_watch $LOG --every 300 2>&1`, `timeout_ms: 1800000`, description "test drive watch".

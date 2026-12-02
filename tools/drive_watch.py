@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Watch a growing obd_log CSV during a test drive and print one line per event (for Claude Code's Monitor).
 
-  ./diag run drive_watch <log.csv> [--every 300] [--watch key=value ...] [--evap]
+  ./diag run drive_watch <log.csv> [--every 300] [--watch key=value ...] [--evap] [--speak]
+
+--speak also says ALERT/WATCH lines out loud in a few words (macOS say, Linux spd-say/espeak-ng,
+Windows System.Speech; printed with a bell if there's no voice), plus "Logging" once data first flows
+and "Data stopped" on a stall. For drives with no screen: a Pi in the footwell, or the passenger seat.
+`./diag <vehicle> drive start` runs it this way.
 
 Each stdout line is one notification, so output is sparse and flushed per line:
   WATCHING ...  once at start
@@ -29,6 +34,10 @@ import os
 import statistics
 import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import platform_util as pu  # noqa: E402
 
 KPH_MPH = 0.621371
 DEFAULTS = {"coolant_max": 108.0, "volts_min": 12.8, "volts_max": 15.0, "lambda_max": 1.10,
@@ -119,8 +128,8 @@ def fmt_trim(vals):
 
 
 class Watch:
-    def __init__(self, th, evap=False):
-        self.th, self.evap, self.evap_warned = th, evap, False
+    def __init__(self, th, evap=False, speak=False):
+        self.th, self.evap, self.evap_warned, self.speak = th, evap, False, speak
         self.last = {}            # forward-fill state
         self.win = []             # rows since last summary (numeric, filled)
         self.n_all, self.first_wall, self.last_wall = 0, None, None
@@ -130,9 +139,14 @@ class Watch:
         self.ep = {"hot": Episode(2), "vlow": Episode(3), "vhigh": Episode(3),
                    "leanB1": Episode(th["lambda_secs"]), "leanB2": Episode(th["lambda_secs"])}
 
-    def alert(self, msg):
+    def say(self, words):
+        if self.speak:
+            pu.speak(words)
+
+    def alert(self, msg, words=None):
         self.alerts += 1
         emit(f"ALERT {msg}")
+        self.say(words or "Alert.")
 
     def add(self, raw):
         for k, v in raw.items():
@@ -175,19 +189,21 @@ class Watch:
         c = r.get("coolant_C")
         if self.ep["hot"].update(c is not None and c > th["coolant_max"], t):
             self.alert(f"{r['wall']} coolant {c:.0f} °C (> {th['coolant_max']:.0f}). Overheating: "
-                       f"pull over safely, idle 1 min with heater on full, then shut off")
+                       f"pull over safely, idle 1 min with heater on full, then shut off",
+                       f"Engine overheating, {c:.0f} degrees. Pull over safely.")
         v = r.get("module_V")
         if self.ep["vlow"].update(running and v is not None and v < th["volts_min"], t):
             self.alert(f"{r['wall']} charging voltage {v:.2f} V while running (< {th['volts_min']}): "
-                       f"alternator not charging")
+                       f"alternator not charging", "Battery not charging. Alternator problem.")
         if self.ep["vhigh"].update(running and v is not None and v > th["volts_max"], t):
             self.alert(f"{r['wall']} charging voltage {v:.2f} V while running (> {th['volts_max']}): "
-                       f"overcharging (regulator)")
+                       f"overcharging (regulator)", "Charging voltage too high.")
         fuel = r.get("fuel_level_pct")
         if self.evap and not self.evap_warned and fuel is not None and not 25 <= fuel <= 75:
             self.evap_warned = True
             emit(f"WATCH {r['wall']} fuel level {fuel:.0f}% is outside 25–75%: the evap monitor won't run "
                  f"this drive, so it can't pass or confirm a fix")
+            self.say("Fuel level out of range for the evap test.")
         cmd = r.get("cmd_lambda")
         stoich = cmd is None or 0.97 <= cmd <= 1.03
         fast = r["mph"] is not None and r["mph"] > th["lambda_mph"]
@@ -196,7 +212,8 @@ class Watch:
             lean = fast and stoich and lam is not None and th["lambda_max"] < lam < 1.9
             if self.ep["lean" + bank].update(lean, t):
                 self.alert(f"{r['wall']} {bank} lean: wideband λ {lam:.2f} for {th['lambda_secs']:.0f}s at "
-                           f"{r['mph']:.0f} mph (closed loop wants 0.97–1.03)")
+                           f"{r['mph']:.0f} mph (closed loop wants 0.97–1.03)",
+                           f"Bank {bank[1]} running lean at speed.")
 
     def summary(self, period):
         w, self.win = self.win, []
@@ -263,15 +280,16 @@ def main():
     ap.add_argument("--every", type=float, default=300, help="seconds between SUMMARY lines (default 300)")
     ap.add_argument("--watch", nargs="*", metavar="KEY=VALUE", help="threshold overrides (see above)")
     ap.add_argument("--evap", action="store_true", help="WATCH line once if fuel level leaves 25–75%%")
+    ap.add_argument("--speak", action="store_true", help="say alerts out loud")
     a = ap.parse_args()
     th = parse_overrides(a.watch)
-    tail, w = Tail(a.csv), Watch(th, evap=a.evap)
+    tail, w = Tail(a.csv), Watch(th, evap=a.evap, speak=a.speak)
     tail.ready()
     emit(f"WATCHING {a.csv} ({'from current end' if tail.header else 'waiting for file'}); "
          f"SUMMARY every {a.every:.0f}s, ENDED after {th['end']:.0f}s without rows")
     now = time.time()
     last_row = last_sum = now
-    stalled = False
+    stalled, flowing = False, False
     while True:
         time.sleep(th["poll"])
         now = time.time()
@@ -279,8 +297,12 @@ def main():
         if new:
             if stalled:
                 emit(f"RESUMED rows arriving again after {now - last_row:.0f}s")
-                stalled = False
+                w.say("Data back.")
+                stalled, flowing = False, False
             last_row = now
+            if not flowing:
+                flowing = True
+                w.say("Logging. Drive when ready.")
             for r in new:
                 w.add(r)
         quiet = now - last_row
@@ -291,7 +313,7 @@ def main():
         if quiet >= th["stall"] and not stalled:
             stalled = True
             w.alert(f"{time.strftime('%H:%M:%S')} no new log rows for {quiet:.0f}s (logger stopped, engine off, or adapter unplugged); "
-                    f"will end after {th['end']:.0f}s")
+                    f"will end after {th['end']:.0f}s", "Data stopped. Check the adapter.")
         if now - last_sum >= a.every:
             w.summary(now - last_sum)
             last_sum = now
