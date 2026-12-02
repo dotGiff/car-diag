@@ -28,13 +28,14 @@ def load(p):
 
 
 def scan(file, taken, cat_b2="FAIL", misfire=0.0, codes=(), cat_b1="PASS", b2_value=0.55, warmups=None,
-         km=2000.0, permanent=(), monitor="complete", tagged=True):
+         km=2000.0, permanent=(), monitor="complete", tagged=True, cyl_rows=True):
     """Synthetic scan record (scan_data schema: the fields the gate and misfire.analyse read). Defaults: a car long
     past its last clear, misfire monitor complete, 0 misfires. tagged=False drops the `cylinder` key so the rows are
-    found by MID 0xA2+ alone, as misfire.cylinder_counts does."""
+    found by MID 0xA2+ alone, as misfire.cylinder_counts does. cyl_rows=False leaves only the catalyst rows (a car
+    with no per-cylinder misfire counts: misfire verdict no_data)."""
     rows = [{"mid": 0x21, "status": cat_b1, "value": 0.6 if cat_b1 == "FAIL" else 0.12, "max": 0.449},
             {"mid": 0x22, "status": cat_b2, "value": b2_value if cat_b2 == "FAIL" else 0.2, "max": 0.449}]
-    for c in range(1, 7):
+    for c in range(1, 7) if cyl_rows else ():
         for tid in (0x0B, 0x0C):
             r = {"mid": 0xA1 + c, "tid": tid, "value": misfire, "status": "PASS", "units": "count"}
             if tagged:
@@ -161,6 +162,10 @@ GATE_TABLE = [
      [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False, misfire=2.0)], False),
     ("clean car, rows by MID alone", "bank 2 catalytic converter", {}, STUB_NORMAL,
      [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False)], True),
+    # round 4 repro: only 0x21/0x22 rows, monitor complete, no codes, 0x22 FAIL on two days. /misfire says
+    # no_data (ruled out, low confidence); a converter needs the counts to exist.
+    ("no per-cylinder counts (misfire: no_data)", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("a", "2026-12-20T08:00", cyl_rows=False), scan("b", "2026-12-22T08:00", cyl_rows=False)], False),
 ]
 
 
@@ -327,6 +332,26 @@ class GateCatalystRules(unittest.TestCase):
     def test_same_day_scan_counts_only_after_test_b_time(self):
         self.assertFalse(self.g([scan("s0", "2026-11-28T11:27"), scan("s1", "2026-12-05T08:00")])["open"])
         self.assertTrue(self.g([scan("s0", "2026-11-28T12:30"), scan("s1", "2026-12-05T08:00")])["open"])
+
+    def test_no_data_reason(self):
+        r = self.g([scan("s1", "2026-12-05T08:00", cyl_rows=False), scan("s2", "2026-12-09T08:00", cyl_rows=False)])
+        self.assertFalse(r["open"])
+        self.assertTrue(any("no per-cylinder misfire counts" in x and "shop misfire check" in x
+                            for x in r["reasons"]), r["reasons"])
+
+    def test_any_tid_failing_counts(self):
+        """Two TIDs for MID 0x22: the first passes, the second fails -> a FAIL for that scan."""
+        def two_tids(file, taken):
+            s = scan(file, taken, cat_b2="PASS")
+            s["mode06"].insert(2, {"mid": 0x22, "tid": 0x81, "status": "FAIL", "value": 0.6 if file == "s1" else 0.62,
+                                   "max": 0.449})
+            return s
+        scans = [two_tids("s1", "2026-12-05T08:00"), two_tids("s2", "2026-12-09T08:00")]
+        self.assertEqual([f["value"] for f in parts.catalyst_fails(scans, 0x22)], [0.6, 0.62])
+        self.assertTrue(self.g(scans)["open"], self.g(scans)["reasons"])
+        # and both TIDs passing is not a fail
+        ok = [scan("s1", "2026-12-05T08:00", cat_b2="PASS"), scan("s2", "2026-12-09T08:00", cat_b2="PASS")]
+        self.assertEqual(parts.catalyst_fails(ok, 0x22), [])
 
     def test_bank_1_failing_doesnt_open_bank_2(self):
         r = self.g([scan("s1", "2026-12-05T08:00", cat_b2="PASS", cat_b1="FAIL"),

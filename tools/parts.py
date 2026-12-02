@@ -24,9 +24,10 @@ always gates the lookup's own part (a different --part is refused).
   catalyst     (catalytic converter, pre-cat, exhaust manifold other than its gasket/studs): lean_check says no lean running (lean false, pattern
                normal or rich, confidence not low); misfire.analyse() on the newest scan says
                misfires_ruled_out (so no recent clear, no permanent misfire code, misfire monitor complete),
-               and every Mode 06 misfire count reads 0 (a clear_check "warn" clear is a caution, not a block); and the catalyst Mode 06 test for that bank (0x21 bank 1,
+               and per-cylinder Mode 06 misfire counts exist and all read 0 (misfire verdict "no_data", no
+               per-cylinder counts, blocks a converter; a clear_check "warn" clear is a caution, not a block); and the catalyst Mode 06 test for that bank (0x21 bank 1,
                0x22 bank 2; the text must name the bank, or a side the profile's "Bank N = ..." line maps) FAILS
-               in at least CAT_FAILS separate monitor runs at or after the test B log's start (date + time): a
+               (any of that MID's tests failing counts) in at least CAT_FAILS separate monitor runs at or after the test B log's start (date + time): a
                scan counts only on another day, after more warm-ups, or with a new value (Mode 06 keeps the last
                result, so a key-on and a hot scan of one session are one run).
   other        any other part: at least one --supported-by (the diagnosis skill's verdict in words, e.g.
@@ -58,7 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clear_check  # noqa: E402
 import lean_check  # noqa: E402
 import misfire  # noqa: E402
-from scan_data import load_scans  # noqa: E402
+from scan_data import load_scans, mode06_tests  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PARTS_SCHEMA = 1
@@ -212,8 +213,12 @@ def log_start(path):
     return m.group(1)
 
 
-def _mid_row(s, mid):
-    return next((r for r in s.get("mode06") or [] if r.get("mid") == mid), None)
+def _mid_result(s, mid):
+    """MID `mid`'s result in one scan, judged over every test of that MID (scan_data.mode06_tests, one test per
+    row for non-split MIDs): any FAIL makes it a FAIL (that test is returned), else the first test; None when
+    the MID is missing."""
+    tests = [x for x in mode06_tests(s) if x.get("mid") == mid]
+    return next((x for x in tests if x.get("status") == "FAIL"), tests[0] if tests else None)
 
 
 def catalyst_fails(scans, mid, since=""):
@@ -224,7 +229,7 @@ def catalyst_fails(scans, mid, since=""):
     for s in scans:
         if (s.get("taken_at") or "") < since:
             continue
-        r = _mid_row(s, mid)
+        r = _mid_result(s, mid)
         if not r or r.get("status") != "FAIL":
             continue
         wu = (s.get("since_clear") or {}).get("warmups")
@@ -269,6 +274,13 @@ def _check_catalyst(d, part, tv, tlog, scans, reasons, ev, cautions):
         ev.append(f"{last['file']}: misfire verdict {m['verdict']} ({m.get('ruled_out_basis') or ''}), "
                   f"confidence {m.get('confidence')}")
     cyls = misfire.cylinder_counts(last)
+    # Converters only: misfire's "no_data" (monitor complete, no codes, but no per-cylinder counts) rules
+    # misfires out for /misfire with low confidence. That isn't enough for the most expensive part: the counts
+    # must exist.
+    if m["verdict"] == "no_data" or not any(x.get("current") is not None or x.get("avg10") is not None
+                                            for x in cyls.values()):
+        reasons.append("no per-cylinder misfire counts on this car: can't rule out misfires from Mode 06. "
+                       "Clear misfire codes and a smooth idle aren't proof; get a shop misfire check")
     busy = sorted(c for c, x in cyls.items() if (x["current"] or 0) > 0 or (x["avg10"] or 0) > 0)
     if busy:
         reasons.append(f"Mode 06 misfire counts above 0 on cylinder {', '.join(map(str, busy))}")
