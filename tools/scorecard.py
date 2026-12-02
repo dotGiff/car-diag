@@ -756,9 +756,16 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         sys.exit(f"{check_id}: the photo walkthrough has a {worst} ({names}). Setting it {status} overrules "
                  f"a photo: add --supersede \"why\" (e.g. the mechanic found it dry on the lift), or re-answer the "
                  f"step with `inspection record ... --supersede`.")
+    eff, plain = None, None  # the walkthrough's effective base now, and the check's text that isn't an override's
     if (sc.get("inspection") or {}).get("steps"):
         import inspection  # noqa: E402  (lazy: it imports this module)
-        inspection.refresh_base(sc, check_id)  # what the check was before this write stays the walkthrough's base
+        eff = inspection.refresh_base(sc, check_id) or {}  # what the check was before this write stays the base
+        pre = (sc["inspection"].get("base") or {}).get(check_id) or {}
+        # Invariant: an override's own value/detail lives only on the override (`wrote`) and shows only while it
+        # is in effect. Text that came from it (the hand base, or the last write restating it) is never carried
+        # into a write that leaves the override's status; the pre-override base's text is used instead.
+        from_ov = eff.get("override") is not None or bool(ch.get("override_write"))
+        plain = {k: (None if is_assumed(pre) else pre.get(k)) for k in ("value", "detail")} if from_ov else None
     ov = None
     if steps:
         mine = [st for st in (sc.get("inspection") or {}).get("steps") or [] if st.get("check") == check_id]
@@ -770,21 +777,22 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         was = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
         ov["line"] = f"Override: photo walkthrough {was} ({names}) → {status} by hand: {supersede}"
         ch.setdefault("overrides", []).append(ov)
+    hand = ov or next((o for o in reversed(standing_overrides(ch)) if o.get("to") == status), None)
     ch["status"] = status
+    if not hand and plain is not None:  # leaving the override's status: none of its text comes along
+        ch["value"], ch["detail"] = plain["value"], plain["detail"]
     if value is not None:
         ch["value"] = value
     if detail is not None:
         ch["detail"] = detail
     # A write at a standing override's status restates that override (its hand decision, not a base); any other
     # write is a plain hand result. Override lines are never put in `detail` (display_detail renders them).
-    hand = ov or next((o for o in reversed(standing_overrides(ch)) if o.get("to") == status), None)
     if hand:
         ch["override_write"] = hand.get("id")
-        if not ov:
-            hand.setdefault("wrote", {"value": None, "detail": None})
-            for k, v in (("value", value), ("detail", detail)):
-                if v is not None:
-                    hand["wrote"][k] = v
+        if not ov:  # restating: the hand write is what the args give, else the base's text as it stands now
+            # (another writer's text, minus the walkthrough's own segment; the override's own if it is the base)
+            now = eff if eff is not None else {k: ch.get(k) for k in ("value", "detail")}
+            hand["wrote"] = {k: v if v is not None else now.get(k) for k, v in (("value", value), ("detail", detail))}
     else:
         ch.pop("override_write", None)
     stamp(ch, "manual")

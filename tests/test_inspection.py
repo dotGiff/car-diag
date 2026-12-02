@@ -1008,6 +1008,51 @@ class TestSetOverrulesPhoto(Base):
         self.assertIn("fresh oil · fresh oil", shown)  # the owner's own repeated text is left alone
         self.assertEqual(self.shown_in_report(ch), shown)
 
+    def test_restated_override_keeps_another_writers_text(self):
+        # round 5 (t4): previsit writes, then a plain `set` restates the standing override; a re-plan keeps the text
+        import previsit
+        run(["record", str(self.d), "body_sides", "--result", "concern", "--reason", "door shade off",
+             "--photo", str(PHOTOS / "tread.jpg")])
+        scorecard_cli(["set", str(self.d), "body_accident", "pass", "--supersede", "R1 paint meter even"])
+        sc = scorecard.load(self.d)
+        previsit.apply_facts(sc, [("accidents", "minor")], "seller", "small fender bender")
+        scorecard.save(self.d, sc)
+        seller = self.check("body_accident")["detail"]
+        self.assertIn("small fender bender", seller)
+        scorecard_cli(["set", str(self.d), "body_accident", "pass"])
+        run(["plan", str(self.d)])
+        ch = self.check("body_accident")
+        self.assertEqual(ch["status"], "pass")
+        self.assertIn(seller, ch["detail"])
+        self.assertTrue(scorecard.display_detail(ch).startswith("Override: "))
+
+    def test_leaving_the_override_status_carries_none_of_its_text(self):
+        # round 5 (a.sh): override text never reaches the check or the base through a plain set off its status
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "damp",
+             "--photo", str(PHOTOS / "towel.jpg")])
+        scorecard_cli(["set", str(self.d), "leaks", "pass", "--value", "dry", "--detail", "mechanic dry on lift",
+                       "--supersede", "lift check"])
+        run(["plan", str(self.d)])
+        run(["plan", str(self.d)])
+        self.assertIn("mechanic dry on lift", scorecard.display_detail(self.check("leaks")))  # in effect: shown
+        scorecard_cli(["set", str(self.d), "leaks", "warn"])
+        ch = self.check("leaks")
+        self.assertNotIn("mechanic dry on lift", ch["detail"] or "")
+        self.assertNotEqual(ch["value"], "dry")
+        scorecard_cli(["set", str(self.d), "leaks", "pass"])
+        out = run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "damp again",
+                   "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertIn("override undone", out)
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "warn")
+        self.assertNotIn("mechanic dry on lift", scorecard.display_detail(ch))
+        self.assertNotIn("lift check", scorecard.display_detail(ch))
+        self.assertNotEqual(ch["value"], "dry")
+        base = scorecard.load(self.d)["inspection"]["base"]["leaks"]
+        self.assertNotIn("mechanic dry on lift", json.dumps(base))
+        self.assertNotEqual(base.get("value"), "dry")
+        self.assertEqual(self.shown_in_report(ch), scorecard.display_detail(ch))
+
     def test_drive_notes_write_shows_no_override_off_its_status(self):
         # minor: drive_notes writes leaks directly; at warn, the pass override is not shown as in effect
         scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mech ok"])
