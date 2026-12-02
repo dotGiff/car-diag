@@ -11,6 +11,7 @@ import io
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +28,7 @@ SKILL_TESTS = {
     "charging": ["charging", "charging-drain"],
     "evap-leak": ["evap"],
     "cooling": ["cooling"],
+    "lean-vacuum": ["idle-2500", "leak-hunt"],
     "test-drive": ["test-drive"],
 }
 
@@ -161,6 +163,48 @@ class Failures(unittest.TestCase):
         self.data["briefs"]["leak-hunt"]["tools"] = ["a very long tool name " * 10] * 3
         errs = brief.check_data(self.data)
         self.assertTrue(any("too long for a phone" in e for e in errs), errs)
+
+    def test_wrong_type_field_reported_not_crashed(self):
+        # review 4773168411: a field that fails type validation must not reach render()
+        self.data["briefs"]["leak-hunt"]["tools"] = 3
+        errs = brief.check_data(self.data)
+        self.assertTrue(any("'tools' must be a list" in e for e in errs), errs)
+        self.data["briefs"]["leak-hunt"]["tools"] = "multimeter"
+        errs = brief.check_data(self.data)
+        self.assertEqual([e for e in errs if "leak-hunt" in e], ["leak-hunt: 'tools' must be a list"])
+
+
+class Cli(unittest.TestCase):
+    """CLI edge cases (review on PR #24)."""
+
+    def run_main(self, argv, data=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if data is None:
+                rc = brief.main(argv)
+            else:
+                with mock.patch.object(brief, "load", return_value=data):
+                    rc = brief.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_check_without_briefs_key(self):
+        # review 4773168397: no KeyError, check reports it
+        rc, out, _ = self.run_main(["check"], {"always": "laptop"})
+        self.assertEqual(rc, 1)
+        self.assertIn("briefs.json: no briefs", out)
+
+    def test_subcommand_with_extra_args(self):
+        # review 4773168428: a usage error, not "no brief for: check"
+        for argv in (["check", "foo"], ["list", "check"]):
+            rc, _, err = self.run_main(argv)
+            self.assertEqual(rc, 2, argv)
+            self.assertIn(f"'{argv[0]}' takes no test ids", err)
+            self.assertNotIn("no brief for", err)
+
+    def test_subcommand_mixed_after_ids(self):
+        rc, _, err = self.run_main(["charging", "list"])
+        self.assertEqual(rc, 2)
+        self.assertNotIn("no brief for: list", err)
 
 
 if __name__ == "__main__":
