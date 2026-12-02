@@ -118,7 +118,7 @@ sudo reboot
 ```
 After boot it waits for internet (up to 3 min), then starts `claude --remote-control car-diag` in the tmux session `car`. `pi/autostart.sh status` checks it; `uninstall` removes it. If you booted with no signal, Remote Control may not connect: open a Connect shell, `tmux attach -t car`, exit Claude and run `claude --remote-control car-diag` again.
 
-**Shutting down:** always `sudo shutdown -h now` (from SSH or a Connect shell), wait for the green light to stop blinking, then unplug.
+**Shutting down:** never just unplug. Run `pi/power.sh setup` once (asks your password); after that `pi/power.sh off` (or tell Claude in the app "shut down the Pi") powers off with no password. Wait for the green light to stop blinking, then unplug. Without setup: `sudo shutdown -h now`.
 
 ## 6. First test in the car (engine off, parked)
 1. Plug the car charger into the 12 V socket and the Pi into it. Plug the OBDLink EX into the Pi and the OBD port. Turn the hotspot on.
