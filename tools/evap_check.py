@@ -119,6 +119,54 @@ def clears_from_repair_log(d):
     return out
 
 
+def scan_engine(path):
+    """(rpm, coolant_C) from a scan .md's live snapshot; None for what it didn't record."""
+    rpm = cool = None
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"\s*Engine RPM\s+(-?[\d.]+)", line)
+        if m:
+            rpm = float(m.group(1))
+        m = re.match(r"\s*Engine Coolant Temperature\s+(-?[\d.]+)", line)
+        if m:
+            cool = float(m.group(1))
+    return rpm, cool
+
+
+COLD_SOAK_DELTA_C = 10  # coolant within this of intake air = still soaked (engine hasn't run)
+KEY_ON_LEAD = dt.timedelta(minutes=60)  # a key-on scan this long before a log start can borrow its intake air
+
+
+def keeps_soak(scan, logs):
+    """True when a scan is a key-on, engine-off look at a still-cold engine (RPM 0 and coolant within
+    COLD_SOAK_DELTA_C of the intake air at the start of the log that follows within KEY_ON_LEAD), so it
+    doesn't end the soak. Anything missing (no RPM, no coolant, no log right after) → False: it counts."""
+    t, rpm, cool = scan["time"], scan.get("rpm"), scan.get("coolant_C")
+    if t is None or rpm is None or rpm > 0 or cool is None:
+        return False
+    nxt = next((x for x in logs if t <= x["start"] <= t + KEY_ON_LEAD and x["iat_start_C"] is not None), None)
+    return bool(nxt and cool - nxt["iat_start_C"] <= COLD_SOAK_DELTA_C)
+
+
+def clear_before_scan(prev, cur):
+    """A since-clear counter (warm-ups or distance) dropped between two scans: a clear happened between them."""
+    if not prev or not cur:
+        return False
+    return bool((prev["km"] is not None and cur["km"] is not None and cur["km"] < prev["km"] - 1)
+                or (prev["warmups"] is not None and cur["warmups"] is not None and cur["warmups"] < prev["warmups"]))
+
+
+def clears_after(clears, scan, prev):
+    """Repair-log clears that may come after `scan`: a later date, or the same date unless the scan's own
+    counters show the clear already happened (they dropped since `prev`) and the log has only one clear that
+    day. The repair log has dates, not times, so a same-day clear with no such evidence still counts."""
+    if not scan or not scan["time"]:
+        return list(clears)
+    day = scan["time"].date().isoformat()
+    same = [c for c in clears if c[0] == day]
+    shown = len(same) == 1 and clear_before_scan(prev, scan)
+    return [c for c in clears if c[0] > day or (c[0] == day and not shown)]
+
+
 # ----------------------------------------------------------------------------- scan
 def evap_rows(path):
     """Mode 06 evap rows from a scan .md, in order, one per row as the car reported it. MID/TID come from
@@ -216,7 +264,13 @@ def scan_report(d, path):
     codes = {k: [c for c in v if c in EVAP_CODES] for k, v in s["dtcs"].items()}
     evap_mon = next((st for k, st in s["monitors"].items() if k.startswith("EVAPORATIVE")), None)
     t = scan_time(path)
-    later_clears = [c for c in clears_from_repair_log(d) if t and c[0] >= t.date().isoformat()]
+    prev_p = next((q for q in reversed(all_scans(d)) if q.name < Path(path).name), None)
+    prev = None
+    if prev_p is not None:
+        ps = parse_scan(prev_p)
+        prev = {"km": ps["distance_km"], "warmups": ps["warmups"]}
+    later_clears = clears_after(clears_from_repair_log(d), {"time": t, "km": s["distance_km"],
+                                                            "warmups": s["warmups"]}, prev) if t else []
     return {"scan": str(path), "scan_time": t.isoformat() if t else None, "vin": s["vin"], "mil": s["mil"],
             "codes": codes, "all_codes": s["dtcs"],
             "code_meanings": {c: EVAP_CODES[c] for v in codes.values() for c in v},
@@ -447,15 +501,19 @@ def monitor_report(d, now=None):
         scans.append({"scan": p.name, "time": t, "evap": next((st for k, st in s["monitors"].items()
                                                                  if k.startswith("EVAPORATIVE")), None),
                       "warmups": s["warmups"], "km": s["distance_km"], "mil": s["mil"],
+                      **dict(zip(("rpm", "coolant_C"), scan_engine(p))),
                       "evap_codes": sorted({c for v in s["dtcs"].values() for c in v if c in EVAP_CODES}),
                       "gross_090": mid_verdict(rows).get(0x3A),
                       "gross_090_values": [x["value"] for x in rows if x["mid"] == 0x3A and x["status"] != "NOT RUN"]})
     logs = [x for x in (log_span(p) for p in (d / "logs").glob("*.csv") if "annotated" not in p.name) if x]
     logs.sort(key=lambda x: x["start"])
-    events = [(s["time"], "scan", s["scan"]) for s in scans if s["time"]] + \
+    for s in scans:  # a key-on look at a still-cold engine (standard procedure: scan, then logger) isn't a run
+        s["key_on_cold"] = keeps_soak(s, logs)
+    events = [(s["time"], "scan", s["scan"]) for s in scans if s["time"] and not s["key_on_cold"]] + \
              [(x["end"], "log", x["log"]) for x in logs]
     events.sort()
-    # soak before each logged drive = gap since the previous log end / scan (estimate: unlogged drives don't show)
+    # soak before each logged drive = gap since the previous log end / scan that may have run the engine
+    # (estimate: unlogged drives don't show)
     for x in logs:
         prev = [t for t, _, name in events if t <= x["start"] and name != x["log"]]
         x["soak_before_h_est"] = round((x["start"] - max(prev)).total_seconds() / 3600, 1) if prev else None
@@ -473,8 +531,7 @@ def monitor_report(d, now=None):
         if a["warmups"] is not None and b["warmups"] is not None and b["warmups"] < a["warmups"]:
             clears.append(f"between {a['scan']} and {b['scan']} (warm-ups {a['warmups']:.0f} → {b['warmups']:.0f})")
     last = scans[-1] if scans else None
-    last_scan_date = last["time"].date().isoformat() if last and last["time"] else ""
-    log_clears = [c for c in clears_from_repair_log(d) if c[0] >= last_scan_date]
+    log_clears = clears_after(clears_from_repair_log(d), last, scans[-2] if len(scans) > 1 else None)
     fuel_log = next((x for x in reversed(logs) if x["fuel_last_pct"] is not None), None)
     last_activity = events[-1][0] if events else None
     soak_now = round((now - last_activity).total_seconds() / 3600, 1) if last_activity else None

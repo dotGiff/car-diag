@@ -127,3 +127,79 @@ class ObdToolEvapLines(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def fusion_copy(t, extra_scans=(), extra_repair_rows=()):
+    """Copy the Fusion example to t; extra_scans = [(stamp, rpm, coolant, warmups, km)] made from the 12-01 scan."""
+    import re
+    import shutil
+    d = Path(t) / "car"
+    shutil.copytree(FUSION, d)
+    text = SCAN.read_text(encoding="utf-8")
+    for stamp, rpm, cool, wu, km in extra_scans:
+        x = text.replace("# Scan 2026-12-01_1714", f"# Scan {stamp}")
+        x = re.sub(r"(Engine RPM\s+)[\d.]+", lambda m: m.group(1) + str(rpm), x) if rpm is not None else \
+            re.sub(r".*Engine RPM.*\n", "", x)
+        x = re.sub(r"(Engine Coolant Temperature\s+)[\d.]+", lambda m: m.group(1) + str(cool), x)
+        x = re.sub(r"(warm-ups since codes cleared )[\d.]+", lambda m: m.group(1) + str(wu), x)
+        x = re.sub(r"(Distance traveled since codes cleared )[\d.]+", lambda m: m.group(1) + str(km), x)
+        (d / "scans" / f"scan_{stamp}.md").write_text(x, encoding="utf-8")
+    if extra_repair_rows:
+        with (d / "repair-log.csv").open("a", encoding="utf-8") as fh:
+            for row in extra_repair_rows:
+                fh.write(row + "\n")
+    return d
+
+
+class KeyOnScanKeepsSoak(unittest.TestCase):
+    """Issue #62: the standard key-on scan right before the logger isn't a run; it must not reset the soak."""
+
+    def soak(self, rpm, cool):
+        with tempfile.TemporaryDirectory() as t:
+            d = fusion_copy(t, [("2026-12-01_1630", rpm, cool, 68.0, 1951.0)])  # 4 min before the 16:34 drive
+            r = ec.monitor_report(d)
+        drive = next(x for x in r["logs"] if x["log"] == "2026-12-01_test_drive.csv")
+        return drive["soak_before_h_est"], any("soak before the last logged drive" in b for b in r["blockers"])
+
+    def test_cold_key_on_scan_does_not_end_soak(self):
+        h, blocked = self.soak(0, 24)   # intake air at the drive's start: 23 °C
+        self.assertGreater(h, 6)
+        self.assertFalse(blocked)
+
+    def test_engine_off_but_hot_scan_still_counts(self):
+        self.assertEqual(self.soak(0, 85), (0.1, True))
+
+    def test_running_or_unknown_rpm_still_counts(self):
+        self.assertEqual(self.soak(700, 24), (0.1, True))
+        self.assertEqual(self.soak(None, 24), (0.1, True))
+
+
+class SameDayClear(unittest.TestCase):
+    """Issue #63: the repair log has dates only. A same-day scan whose since-clear counters dropped shows the
+    clear came before it; without that evidence a same-day clear still counts as after the scan."""
+    CLEAR = '2026-12-01,162205,"Codes cleared (Mode 04)","","",0,""'
+
+    def run_monitor(self, wu, km, rows=()):
+        with tempfile.TemporaryDirectory() as t:
+            d = fusion_copy(t, [("2026-12-01_2000", 0, 40, wu, km)], rows)
+            return ec.monitor_report(d), ec.scan_report(d, d / "scans" / "scan_2026-12-01_2000.md")
+
+    def test_counters_dropped_clear_is_before_the_scan(self):
+        r, sr = self.run_monitor(0.0, 0.0)
+        self.assertEqual(r["clears_in_repair_log_since_latest_scan"], [])
+        self.assertNotIn("cleared since", r["headline"])
+        self.assertFalse(any("after the latest scan" in b for b in r["blockers"]))
+        self.assertEqual(sr["clears_on_or_after_scan"], [])
+
+    def test_no_drop_keeps_the_clear_after(self):
+        r, sr = self.run_monitor(68.0, 1951.0)
+        self.assertIn("cleared since", r["headline"])
+        self.assertEqual(len(sr["clears_on_or_after_scan"]), 1)
+
+    def test_two_clears_that_day_stay_ambiguous(self):
+        r, _ = self.run_monitor(0.0, 0.0, [self.CLEAR])
+        self.assertIn("cleared since", r["headline"])
+
+    def test_fusion_clear_after_hot_scan_still_reported(self):
+        r = ec.monitor_report(FUSION)
+        self.assertIn("cleared since", r["headline"])
