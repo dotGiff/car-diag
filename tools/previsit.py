@@ -17,7 +17,7 @@ flag, shows the owner what will be recorded, then runs it. Each flag changes one
   --cleared-days N  |  --cleared never|unknown     (days since codes were cleared or the battery disconnected)
   --mil on|off                                     (check engine light now)
   --price N                                        (the seller's asking or will-accept price only)
-  --issue <model_issue_id> yes|no|unknown [--symptom TEXT]
+  --issue <model_issue_id> yes|no|unknown [--symptom TEXT] [--price-repair]
   --records yes|no|partial
   --odometer-ok yes|no|tmu
 Rules:
@@ -27,13 +27,15 @@ Rules:
   - total_loss_flood changes only from a flood, total-loss or theft fact (--loss-record, --title flood).
   - --cleared-days goes through clear_check's FAIL_*/WARN_* thresholds (the only copy): recent → codes_not_cleared
     fail (dealbreaker), fairly recent → warn, older → value only (the key-on scan decides).
-  - --issue yes adds that issue's `repair` only when --symptom matches the repair's symptom words
-    (`repair.symptoms`, else the words of `repair.fixes`, minus the issue's own area words). Otherwise it records
-    "admitted, not priced yet". A slipping transmission isn't a halfshaft seal.
+  - A report moves a history check pending → ok only, never problem → ok. No answer moves a check fail → warn.
+  - --issue yes records "admitted, not priced yet". --price-repair adds that issue's `repair` (its `item` and
+    `fixes` are printed by `draft`): use it only when the seller's words name the fault that repair fixes.
+    --symptom is the seller's description, recorded only. A slipping transmission isn't a halfshaft seal.
+  - --price only with --from seller, above 0.
 Every call appends one `seller_answers[]` entry per fact and re-grades (ladder before → after).
 
 Schema additions (additive, docs/purchase-check-spec.md "Pre-visit"): seller_message, history_checks[],
-seller_answers[], and optional model_issues[].id / seller_question / repair(.symptoms). Stdlib only.
+seller_answers[], and optional model_issues[].id / seller_question / repair. Stdlib only.
 """
 import argparse
 import datetime as dt
@@ -145,18 +147,6 @@ def words(text):
     return [w for w in re.findall(r"[a-z0-9]{4,}", (text or "").lower()) if w not in STOP]
 
 
-def symptom_words(mi):
-    rep = mi.get("repair") or {}
-    own = set(words(mi.get("area"))) | set(w.lower() for w in mi.get("keywords") or [])
-    base = rep.get("symptoms") or words(rep.get("fixes"))
-    return [w.lower() for w in base if w.lower() not in own]
-
-
-def symptom_matches(mi, symptom):
-    sym = (symptom or "").lower()
-    return any(re.search(r"\b" + re.escape(w[:5]), sym) for w in symptom_words(mi)) if sym else False
-
-
 # ----------------------------------------------------------------------------- draft
 def seller_questions(sc):
     v, lst = sc.get("vehicle", {}), sc.get("listing", {})
@@ -242,14 +232,40 @@ def print_draft(sc):
     print(f"  - Title and lien rules: {DMV_NOTE}")
     for u, label in srcs.items():
         print(f"  - {label}: {u}")
-    ids = list(issue_map(sc))
-    if ids:
-        print("Model issue ids (for `previsit answer --issue <id> yes|no|unknown`): " + ", ".join(ids))
+    if issue_map(sc):
+        print("Model issues (`previsit answer --issue <id> yes|no|unknown`; --price-repair only when the seller names"
+              " the fault the repair fixes):")
+        for iid, mi in issue_map(sc).items():
+            rep = mi.get("repair")
+            print(f"  - {iid}: " + (f"repair \"{rep.get('item')}\" fixes \"{rep.get('fixes')}\" "
+                                   f"(shop {S.mrange(rep.get('shop'))})" if rep else "no repair estimate"))
 
 
 # ----------------------------------------------------------------------------- facts → scorecard
 def _who(origin):
     return "per history report" if origin == "report" else "per seller"
+
+
+def bad(sc, cid, status, value, detail, msg):
+    """Worsen a check; the effect line says what changed, or that the check already was at least that bad."""
+    if worsen(sc, cid, status, value, detail):
+        return msg
+    return f"{cid} already {S.check_map(sc)[cid]['status']}, unchanged"
+
+
+def report_ok(sc, hid, answer):
+    """A report moves a history check pending → ok only; never problem → ok (an admitted problem stays)."""
+    h = hc_map(sc).get(hid)
+    if h is None:
+        return f"{hid}: no such history check"
+    if h["status"] == "pending":
+        h["status"], h["answer"] = "ok", answer
+        return f"{hid} → ok (report)"
+    return f"{hid} already {h['status']}, unchanged"
+
+
+def problem_hc(sc, hid, answer):
+    set_hc(sc, hid, "problem", answer)
 
 
 def fact_title(sc, val, origin, quote):
@@ -260,32 +276,32 @@ def fact_title(sc, val, origin, quote):
             S.setc(C["title_clean"], "pass", "clean", ("No brand in the history report" if origin == "report"
                                                         else "Seller says clean") + ". Confirm on the paper title")
         if origin == "report":
-            set_hc(sc, "title_brand", "ok", quote or "report: no title brand")
-            return "title_brand → ok (report)"
+            return report_ok(sc, "title_brand", quote or "report: no title brand")
         return "seller says clean title (title_clean pass only if it was pending; confirm on paper)"
     if val in ("salvage", "rebuilt", "flood", "lemon"):
         if val in ("salvage", "rebuilt"):
             sc["listing"]["title_status"] = val
-        worsen(sc, "title_clean", "fail", val, f"{val.capitalize()} title, {who}. Walk away")
-        set_hc(sc, "title_brand", "problem", quote or val)
+        problem_hc(sc, "title_brand", quote or val)
         if val == "flood":
-            set_hc(sc, "total_loss_flood", "problem", quote or val)
-        return f"title_clean → fail ({val}): DEALBREAKER"
+            problem_hc(sc, "total_loss_flood", quote or val)
+        return bad(sc, "title_clean", "fail", val, f"{val.capitalize()} title, {who}. Walk away",
+                   f"title_clean → fail ({val}): DEALBREAKER")
     if val == "missing":
-        worsen(sc, "title_clean", "fail", "no title", f"No title, {who}. Walk away unless the seller gets a duplicate first")
-        set_hc(sc, "title_in_name", "problem", quote or val)
-        return "title_clean → fail (no title): DEALBREAKER"
+        problem_hc(sc, "title_in_name", quote or val)
+        return bad(sc, "title_clean", "fail", "no title",
+                   f"No title, {who}. Walk away unless the seller gets a duplicate first",
+                   "title_clean → fail (no title): DEALBREAKER")
     if val == "lien":
         if S.check_map(sc)["title_clean"]["status"] != "fail":
             sc["listing"]["title_status"] = "lien"
-        worsen(sc, "title_clean", "warn", "lien", f"Lien on the title, {who}: pay through the lender, get the release")
-        set_hc(sc, "lien", "problem", quote or val)
-        return "title_clean → warn (lien)"
+        problem_hc(sc, "lien", quote or val)
+        return bad(sc, "title_clean", "warn", "lien", f"Lien on the title, {who}: pay through the lender, get the release",
+                   "title_clean → warn (lien)")
     if val == "not-in-name":
-        worsen(sc, "title_clean", "warn", "not in seller's name",
-               f"Title not in the seller's name, {who}. Get a bill of sale from the named owner, or walk")
-        set_hc(sc, "title_in_name", "problem", quote or val)
-        return "title_clean → warn (not in seller's name)"
+        problem_hc(sc, "title_in_name", quote or val)
+        return bad(sc, "title_clean", "warn", "not in seller's name",
+                   f"Title not in the seller's name, {who}. Get a bill of sale from the named owner, or walk",
+                   "title_clean → warn (not in seller's name)")
     raise ValueError(val)
 
 
@@ -293,29 +309,28 @@ def fact_accidents(sc, val, origin, quote):
     who = _who(origin)
     if val == "none":
         if origin == "report":
-            set_hc(sc, "accidents", "ok", quote or "report: no accidents")
-            return "accidents → ok (report)"
+            return report_ok(sc, "accidents", quote or "report: no accidents")
         return "recorded: seller says no accidents (a report and the inspection confirm)"
     if val == "unknown":
         return "recorded: accidents unknown"
     status = "fail" if val == "major" else "warn"
-    worsen(sc, "body_accident", status, f"{val} accident",
-           (quote or f"{val.capitalize()} accident") + f" ({who})" +
-           (". Frame or airbag damage" if val == "major" else ". Look for repair signs"))
-    set_hc(sc, "accidents", "problem", quote or val)
-    return f"body_accident → {status} ({val} accident)"
+    problem_hc(sc, "accidents", quote or val)
+    return bad(sc, "body_accident", status, f"{val} accident",
+               (quote or f"{val.capitalize()} accident") + f" ({who})" +
+               (". Frame or airbag damage" if val == "major" else ". Look for repair signs"),
+               f"body_accident → {status} ({val} accident)")
 
 
 def fact_loss(sc, val, origin, quote):
     if val == "none":
         if origin == "report":
-            set_hc(sc, "total_loss_flood", "ok", quote or "report: no total-loss, flood or theft record")
-            return "total_loss_flood → ok (report)"
+            return report_ok(sc, "total_loss_flood", quote or "report: no total-loss, flood or theft record")
         return "recorded: seller says no total-loss, flood or theft record (needs a report)"
-    set_hc(sc, "total_loss_flood", "problem", quote or val)
+    problem_hc(sc, "total_loss_flood", quote or val)
     if val in ("total-loss", "flood"):
-        worsen(sc, "title_clean", "fail", val, f"{val.replace('-', ' ').capitalize()} record, {_who(origin)}. Walk away")
-        return f"total_loss_flood → problem; title_clean → fail ({val}): DEALBREAKER"
+        return "total_loss_flood → problem; " + bad(
+            sc, "title_clean", "fail", val, f"{val.replace('-', ' ').capitalize()} record, {_who(origin)}. Walk away",
+            f"title_clean → fail ({val}): DEALBREAKER")
     return f"total_loss_flood → problem ({val} record)"
 
 
@@ -346,8 +361,8 @@ def fact_cleared_days(sc, days, origin, quote, today=None):
               + f"For a meaningful scan the car needs {cc.WARN_MI}+ mi and {cc.WARN_WARMUPS}+ warm-ups since the "
               f"clear: about {need} more day{'s' if need != 1 else ''} of normal driving. Or ask what the code was. "
               "The key-on scan replaces this")
-    worsen(sc, "codes_not_cleared", level, f"seller: {when} ({est})", detail)
-    return f"codes_not_cleared → {level} ({when}, {est})" + (": DEALBREAKER" if level == "fail" else "")
+    return bad(sc, "codes_not_cleared", level, f"seller: {when} ({est})", detail,
+               f"codes_not_cleared → {level} ({when}, {est})" + (": DEALBREAKER" if level == "fail" else ""))
 
 
 def fact_cleared(sc, val, origin, quote):
@@ -359,38 +374,47 @@ def fact_cleared(sc, val, origin, quote):
 
 def fact_mil(sc, val, origin, quote):
     if val == "on":
-        worsen(sc, "mil_off", "fail", "on", f"Check engine light on, {_who(origin)}")
-        return "mil_off → fail (light on)"
+        return bad(sc, "mil_off", "fail", "on", f"Check engine light on, {_who(origin)}", "mil_off → fail (light on)")
     return "recorded: light off (the key-on scan confirms)"
 
 
 def fact_price(sc, n, origin, quote):
+    if origin != "seller":
+        raise SystemExit("--price is the seller's asking or will-accept price: use it only with --from seller")
+    if not isinstance(n, int) or n <= 0:
+        raise SystemExit("--price must be a whole number above 0")
     old = sc["listing"].get("asking_price")
     sc["listing"]["asking_price"] = n
     sc["listing"]["price_note"] = f"Seller: {quote}" if quote else f"Seller price {S.money(n)}"
     return f"asking price → {S.money(n)}" + (f" (was {S.money(old)})" if old and old != n else "")
 
 
-def fact_issue(sc, iid, val, origin, quote, symptom):
+def fact_issue(sc, iid, val, origin, quote, symptom=None, price_repair=False):
     issues = issue_map(sc)
     if iid not in issues:
         raise SystemExit(f"unknown model issue '{iid}'. Known: {', '.join(issues) or 'none'}")
+    if price_repair and val != "yes":
+        raise SystemExit("--price-repair goes with --issue <id> yes")
     mi = issues[iid]
+    who = "Report" if origin == "report" else "Seller"
     if val == "yes":
         mi["this_car"] = "yes"
-        mi["this_car_note"] = f"{'Report' if origin == 'report' else 'Seller'}: {symptom or quote or 'admitted'}"
+        mi["this_car_note"] = f"{who}: {symptom or quote or 'admitted'}"
         rep = mi.get("repair")
-        if rep and symptom_matches(mi, symptom):
-            repairs = sc.setdefault("repairs", [])
-            if any(r.get("item") == rep.get("item") for r in repairs):
-                return f"{iid} → yes (repair already priced)"
-            repairs.append({k: v for k, v in rep.items() if k != "symptoms"} | {"source": "seller answer"})
-            return f"{iid} → yes; repair added ({rep.get('item')}, shop {S.mrange(rep.get('shop'))})"
-        why = "no --symptom" if not symptom else (f"symptom doesn't match this repair ({rep.get('item')})" if rep
-                                                  else "no repair estimate on this issue")
-        return f"{iid} → yes: admitted, not priced yet ({why}). Price it: add a repair, then `scorecard grade`"
+        if not price_repair:
+            hint = (f" If their words name the fault this repair fixes ({rep.get('fixes')}), re-run with --price-repair;"
+                    " else add a repair estimate, then `scorecard grade`") if rep else \
+                " No repair estimate on this issue: add one, then `scorecard grade`"
+            return f"{iid} → yes: admitted, not priced yet.{hint}"
+        if not rep:
+            raise SystemExit(f"--price-repair: model issue '{iid}' has no repair estimate. Add one to repairs[] instead")
+        repairs = sc.setdefault("repairs", [])
+        if any(r.get("item") == rep.get("item") for r in repairs):
+            return f"{iid} → yes (repair already priced)"
+        repairs.append({**rep, "source": "seller answer"})
+        return f"{iid} → yes; repair added ({rep.get('item')}, shop {S.mrange(rep.get('shop'))})"
     if mi.get("this_car") in (None, "not_checked"):
-        mi["this_car_note"] = f"{'Report' if origin == 'report' else 'Seller'} says {val}" + (f": {quote}" if quote else "")
+        mi["this_car_note"] = f"{who} says {val}" + (f": {quote}" if quote else "")
     return f"recorded: {iid} {val} ({_who(origin)}); the drive and inspection check it"
 
 
@@ -407,21 +431,22 @@ def fact_records(sc, val, origin, quote):
 
 def fact_odometer(sc, val, origin, quote):
     if val in ("no", "tmu"):
-        worsen(sc, "mileage_consistent", "fail", "TMU" if val == "tmu" else "inconsistent",
-               (quote or "Mileage not actual") + f" ({_who(origin)}). Real mileage unknown")
-        set_hc(sc, "odometer", "problem", quote or val)
-        return "mileage_consistent → fail: DEALBREAKER"
+        problem_hc(sc, "odometer", quote or val)
+        return bad(sc, "mileage_consistent", "fail", "TMU" if val == "tmu" else "inconsistent",
+                   (quote or "Mileage not actual") + f" ({_who(origin)}). Real mileage unknown",
+                   "mileage_consistent → fail: DEALBREAKER")
     if origin == "report":
-        set_hc(sc, "odometer", "ok", quote or "report: readings consistent")
+        eff = report_ok(sc, "odometer", quote or "report: readings consistent")
         c = S.check_map(sc)["mileage_consistent"]
-        if c["status"] == "pending":
+        if c["status"] == "pending" and eff.endswith("→ ok (report)"):
             S.setc(c, "pass", "consistent", "History report readings consistent")
-        return "odometer → ok (report)"
+        return eff
     return "recorded: seller says the mileage is right (needs a history report)"
 
 
 def apply_facts(sc, facts, origin="seller", quote=None, today=None):
-    """facts: list of (name, value[, extra]). Returns seller_answers entries appended."""
+    """facts: list of (name, value) or ("issue", (id, yes|no|unknown), symptom, price_repair).
+    Returns the seller_answers entries appended."""
     if not sc.get("history_checks"):
         draft(sc)
     out = []
@@ -440,9 +465,10 @@ def apply_facts(sc, facts, origin="seller", quote=None, today=None):
         elif name == "mil":
             eff = fact_mil(sc, val, origin, quote)
         elif name == "price":
-            eff = fact_price(sc, int(val), origin, quote)
+            eff = fact_price(sc, val, origin, quote)
         elif name == "issue":
-            eff = fact_issue(sc, val[0], val[1], origin, quote, f[2] if len(f) > 2 else None)
+            eff = fact_issue(sc, val[0], val[1], origin, quote, f[2] if len(f) > 2 else None,
+                             bool(f[3]) if len(f) > 3 else False)
         elif name == "records":
             eff = fact_records(sc, val, origin, quote)
         elif name == "odometer_ok":
@@ -451,8 +477,11 @@ def apply_facts(sc, facts, origin="seller", quote=None, today=None):
             raise ValueError(name)
         e = {"at": dt.datetime.now().isoformat(timespec="seconds"), "from": origin, "fact": name,
              "value": val if not isinstance(val, (list, tuple)) else list(val), "quote": quote, "effect": eff}
-        if name == "issue" and len(f) > 2 and f[2]:
-            e["symptom"] = f[2]
+        if name == "issue":
+            if len(f) > 2 and f[2]:
+                e["symptom"] = f[2]
+            if len(f) > 3 and f[3]:
+                e["price_repair"] = True
         sc.setdefault("seller_answers", []).append(e)
         out.append(e)
     return out
@@ -554,8 +583,10 @@ def cmd_draft(a):
     sc = draft(S.load(d))
     S.save(d, sc)
     if a.json:
+        issues = {iid: {k: (mi.get("repair") or {}).get(k) for k in ("item", "fixes", "shop")} if mi.get("repair")
+                  else None for iid, mi in issue_map(sc).items()}
         print(json.dumps({"seller_message": sc["seller_message"], "history_checks": sc["history_checks"],
-                          "model_issue_ids": list(issue_map(sc))}, indent=1, ensure_ascii=False))
+                          "model_issues": issues}, indent=1, ensure_ascii=False))
     else:
         print_draft(sc)
 
@@ -568,9 +599,9 @@ def facts_from_args(a):
         if v is not None:
             facts.append((name, v))
     if a.issue:
-        facts.append(("issue", tuple(a.issue), a.symptom))
-    elif a.symptom:
-        sys.exit("--symptom goes with --issue")
+        facts.append(("issue", tuple(a.issue), a.symptom, a.price_repair))
+    elif a.symptom or a.price_repair:
+        sys.exit("--symptom and --price-repair go with --issue")
     return facts
 
 
@@ -603,6 +634,13 @@ def cmd_suggest(a):
     print_suggest(sc, a.dir, text)
 
 
+def pos_int(s):
+    n = int(s)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("must be above 0")
+    return n
+
+
 def nonneg_int(s):
     n = int(s)
     if n < 0:
@@ -628,9 +666,11 @@ def main(argv=None):
     g.add_argument("--cleared-days", dest="cleared_days", type=nonneg_int)
     g.add_argument("--cleared", choices=["never", "unknown"])
     p.add_argument("--mil", choices=["on", "off"])
-    p.add_argument("--price", type=nonneg_int, help="the seller's asking or will-accept price only")
+    p.add_argument("--price", type=pos_int, help="the seller's asking or will-accept price only (--from seller)")
     p.add_argument("--issue", nargs=2, metavar=("MODEL_ISSUE_ID", "yes|no|unknown"))
-    p.add_argument("--symptom", help="what the seller described, for --issue yes")
+    p.add_argument("--symptom", help="the seller's description (recorded only, never matched)")
+    p.add_argument("--price-repair", dest="price_repair", action="store_true",
+                   help="with --issue <id> yes: add that issue's repair (only when the seller names the fault it fixes)")
     p.add_argument("--records", choices=["yes", "no", "partial"])
     p.add_argument("--odometer-ok", dest="odometer_ok", choices=["yes", "no", "tmu"])
     p.set_defaults(fn=cmd_answer)

@@ -6,7 +6,9 @@ Fixture: tests/fixtures/previsit/scorecard.json is what /car-intake produces for
 examples/listings/2012-ford-fusion-se.md (model issues and market from the Fusion reference case; the repair
 estimates on model_issues are synthetic). Claude reads the seller's text; the tool only takes typed facts.
 """
+import contextlib
 import copy
+import io
 import json
 import os
 import shutil
@@ -227,23 +229,43 @@ class Facts(unittest.TestCase):
         apply(sc, ("title", "not-in-name"))
         self.assertEqual(C(sc, "title_clean")["value"], "not in seller's name")
 
-    def test_issue_yes_with_matching_symptom_adds_repair(self):
-        e = apply(self.sc, ("issue", (TRANS, "yes"), "red drip under the driver-side axle"))[0]
+    def test_probe_repros_price_nothing_without_flag(self):
+        # Round-2 probes: none of these may add a repair unless Claude passes --price-repair.
+        probes = [((TRANS, "yes"), "fluid was changed"), ((TRANS, "yes"), "no leaks"),
+                  (("water_pump", "yes"), "water pump was replaced"), ((TRANS, "yes"), "slips going into 3rd")]
+        for iid_val, symptom in probes:
+            sc = fresh()
+            e = apply(sc, ("issue", iid_val, symptom))[0]
+            self.assertEqual(sc["repairs"], [], symptom)
+            self.assertIn("not priced yet", e["effect"])
+            self.assertEqual(e["symptom"], symptom)  # recorded, never matched
+            self.assertEqual(S.compute_grade(sc)["ladder"], self.before["ladder"])
+
+    def test_price_repair_adds_repair(self):
+        e = apply(self.sc, ("issue", (TRANS, "yes"), "red drip under the driver-side axle", True))[0]
         self.assertIn("repair added", e["effect"])
+        self.assertTrue(e["price_repair"])
         self.assertEqual(self.sc["repairs"][-1]["source"], "seller answer")
-        self.assertNotIn("symptoms", self.sc["repairs"][-1])
         g = S.compute_grade(self.sc)
         lad0 = {r["grade"]: r["max"] for r in self.before["ladder"]}
         lad1 = {r["grade"]: r["max"] for r in g["ladder"]}
         self.assertLess(lad1["B-"], lad0["B-"])
         self.assertEqual(g["letter"], "C-")
-        apply(self.sc, ("issue", (TRANS, "yes"), "leaks a bit"))
+        apply(self.sc, ("issue", (TRANS, "yes"), "leaks a bit", True))
         self.assertEqual(len(self.sc["repairs"]), 1)
 
-    def test_issue_yes_without_symptom_not_priced(self):
-        e = apply(self.sc, ("issue", ("water_pump", "yes")))[0]
-        self.assertIn("not priced yet", e["effect"])
-        self.assertEqual(self.sc["repairs"], [])
+    def test_price_repair_needs_yes_and_an_estimate(self):
+        with self.assertRaises(SystemExit):
+            apply(self.sc, ("issue", (TRANS, "no"), None, True))
+        with self.assertRaises(SystemExit):
+            apply(self.sc, ("issue", ("timing_chain_and_phasers", "yes"), "rattle", True))  # no repair estimate
+
+    def test_draft_shows_repair_item_and_fixes(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            pv.print_draft(self.sc)
+        self.assertIn('6f35_transmission: repair "6F35 left halfshaft seal + fluid" fixes "Transmission fluid leak"',
+                      out.getvalue())
 
     def test_unknown_issue_id(self):
         with self.assertRaises(SystemExit):
@@ -253,6 +275,23 @@ class Facts(unittest.TestCase):
         apply(self.sc, ("price", 2700), quote="I'd take $2,700 cash")
         self.assertEqual(self.sc["listing"]["asking_price"], 2700)
         self.assertEqual(S.compute_grade(self.sc)["letter"], "A")
+
+    def test_price_only_from_seller_and_above_zero(self):
+        with self.assertRaises(SystemExit):
+            apply(self.sc, ("price", 2700), origin="report")
+        with self.assertRaises(SystemExit):
+            apply(self.sc, ("price", 0))
+        self.assertEqual(self.sc["listing"]["asking_price"], 3200)
+
+    def test_unchanged_effect_line(self):
+        apply(self.sc, ("title", "salvage"))
+        e = apply(self.sc, ("title", "missing"))[0]
+        self.assertEqual(e["effect"], "title_clean already fail, unchanged")
+        e = apply(self.sc, ("title", "lien"))[0]
+        self.assertEqual(e["effect"], "title_clean already fail, unchanged")
+        apply(self.sc, ("accidents", "major"))
+        e = apply(self.sc, ("accidents", "minor"))[0]
+        self.assertEqual(e["effect"], "body_accident already fail, unchanged")
 
     def test_accidents(self):
         apply(self.sc, ("accidents", "minor"))
@@ -313,6 +352,32 @@ class ReportOnlyOk(unittest.TestCase):
         self.assertEqual(C(sc, "mileage_consistent")["status"], "pass")
 
 
+class ReportCantClearProblem(unittest.TestCase):
+    """A report moves a history check pending → ok only; never problem → ok."""
+
+    def check(self, bad_fact, report_fact, hid, cid, cstatus):
+        sc = fresh()
+        apply(sc, bad_fact)
+        e = apply(sc, report_fact, origin="report", quote="clean report")[0]
+        self.assertEqual(HC(sc, hid), "problem")
+        self.assertEqual(C(sc, cid)["status"], cstatus)
+        self.assertIn("unchanged", e["effect"])
+        if C(sc, cid).get("dealbreaker"):
+            self.assertEqual(S.compute_grade(sc)["letter"], "F")
+
+    def test_salvage_then_clean(self):
+        self.check(("title", "salvage"), ("title", "clean"), "title_brand", "title_clean", "fail")
+
+    def test_major_then_none(self):
+        self.check(("accidents", "major"), ("accidents", "none"), "accidents", "body_accident", "fail")
+
+    def test_flood_then_loss_none(self):
+        self.check(("title", "flood"), ("loss_record", "none"), "total_loss_flood", "title_clean", "fail")
+
+    def test_tmu_then_yes(self):
+        self.check(("odometer_ok", "tmu"), ("odometer_ok", "yes"), "odometer", "mileage_consistent", "fail")
+
+
 class Suggest(unittest.TestCase):
     def test_suggest_never_writes(self):
         with tempfile.TemporaryDirectory() as td:
@@ -342,7 +407,7 @@ class Cli(unittest.TestCase):
                                             env=env, check=True).stdout
             out = run("draft", td)
             self.assertIn("SELLER MESSAGE", out)
-            self.assertIn("Model issue ids", out)
+            self.assertIn("--price-repair only when", out)
             out = run("answer", td, "--from", "seller", "--quote", "cleared it yesterday, title's clean",
                       "--cleared-days", "1", "--title", "clean")
             self.assertIn("Grade before: B−", out)
@@ -353,6 +418,12 @@ class Cli(unittest.TestCase):
             r = subprocess.run([sys.executable, str(TOOL), "answer", td, "--from", "seller"],
                                capture_output=True, text=True, env=env)
             self.assertNotEqual(r.returncode, 0)  # no fact flag → refuses
+            before = (Path(td) / "scorecard.json").read_bytes()
+            for args in (["--from", "report", "--price", "2500"], ["--from", "seller", "--price", "0"],
+                         ["--from", "seller", "--price-repair"]):
+                r = subprocess.run([sys.executable, str(TOOL), "answer", td, *args], capture_output=True, text=True, env=env)
+                self.assertNotEqual(r.returncode, 0, args)
+            self.assertEqual((Path(td) / "scorecard.json").read_bytes(), before)
 
 
 if __name__ == "__main__":

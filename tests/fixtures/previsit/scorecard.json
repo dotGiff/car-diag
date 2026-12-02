@@ -106,13 +106,6 @@
         "check_ids": [
           "leaks",
           "trans_shifts"
-        ],
-        "symptoms": [
-          "leak",
-          "drip",
-          "fluid",
-          "seal",
-          "puddle"
         ]
       }
     },
