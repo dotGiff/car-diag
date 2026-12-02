@@ -55,7 +55,8 @@ EVENTS = [  # (label, regex) — first match wins
 OBS = [  # (check_id, regex for the topic)
     ("trans_shifts", r"shift|slip|flare|transmission|\btrans\b|downshift|upshift|hesitat|shudder|lurch|delay"),
     ("brakes", r"\bbrak|pedal|rotor"),
-    ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pull(s|ing|ed)? (to the )?(left|right)|vibrat|wobble|shimmy|\bshak|steering|alignment|play in"),
+    ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pull(s|ing|ed)? (to the )?(left|right)|vibrat|wobble|shimmy|\bshak|steering|alignment|play in"
+                            r"|click\w* (when|while|on) turn"),
     ("leaks", r"smell|smoke|burning|steam|drip"),
     ("electrics_ac", r"\ba/?c\b|air condition|heater|\bheat\b|window|radio|light(s)? (out|on)|warning light|dash light"),
 ]
@@ -213,13 +214,12 @@ def clauses(text):
 
 
 def check_polarity(text, cid):
-    """Polarity of one remark for one inspection check. Safe direction: a complaint anywhere that isn't clearly
-    about another check counts; a part-bound one counts only for the part it's tied to; 'ok' only when every
+    """Polarity of one remark for one inspection check. An issue needs a complaint in a clause that names this
+    check's part (or a part-bound word tied to it): a complaint clause that names no part ("dead stop", "phone
+    died", "loose gravel") never warns a check, it only keeps the remark from passing one. 'ok' only when every
     clause is plain praise in the template (see _ok_clause)."""
     cl = clauses(text)
-    mine = [p == "issue" or cid in tied for c, ids, p, tied in cl if cid in ids]
-    loose = [p == "issue" for c, ids, p, _ in cl if not ids]   # clauses naming no check ("a bit rough")
-    if any(mine) or any(loose) or (not mine and any(p == "issue" for _, _, p, _ in cl)):
+    if any(p == "issue" or cid in tied for c, ids, p, tied in cl if cid in ids):
         return "issue"
     if "?" in (text or "") or re.search(CONTRAST, _norm(text)):
         return "neutral"
@@ -228,12 +228,16 @@ def check_polarity(text, cid):
 
 
 def polarity(text):
-    """'issue', 'ok' or 'neutral' for one remark as a whole (the notes file, the report)."""
+    """'issue', 'ok' or 'neutral' for one remark as a whole (the notes file, the report). A remark that names a
+    check is an issue only when one of its checks is ("Brakes fine, phone died" is neutral); one that names no
+    check is an issue when any clause complains ("idle feels rough", "engine died at the light")."""
     cl = clauses(text)
-    if any(p == "issue" or tied for _, _, p, tied in cl):
-        return "issue"
-    ids = [cid for _, i, _, _ in cl for cid in i] or [None]
-    return "ok" if all(check_polarity(text, cid) == "ok" for cid in ids) else "neutral"
+    ids = list(dict.fromkeys(cid for _, i, _, _ in cl for cid in i))
+    if not ids:
+        return "issue" if any(p == "issue" for _, _, p, _ in cl) else (
+            "ok" if check_polarity(text, None) == "ok" else "neutral")
+    pols = [check_polarity(text, cid) for cid in ids]
+    return "issue" if "issue" in pols else ("ok" if all(p == "ok" for p in pols) else "neutral")
 
 
 def classify(text):

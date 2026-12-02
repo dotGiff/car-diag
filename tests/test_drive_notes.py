@@ -208,6 +208,20 @@ NOT_ISSUES = [
     ("shifts smooth, late for work", "trans_shifts"), ("brakes fine, heavy rain", "brakes"),
     ("the steering was fine and then we got stuck", "steering_suspension"),
 ]
+# Re-review of PR #72: complaint words that are also narration ("dead stop", "phone died", "loose gravel") in a
+# clause that names no part. Such a clause may stop an ok, but it never warns a check named elsewhere.
+LOOSE_NARRATION = [t for t, _ in NOT_ISSUES[:5]] + [
+    "Hard brake, dead stop", "Brakes good, came to a dead stop", "Brakes fine, phone died",
+    "shifts smooth, signal is weak", "Steering fine, loose gravel", "Steering fine, the kid is loud",
+    "brakes good, the light went out", "shifts smooth, sticking to the speed limit", "brakes good, clicking the blinker",
+]
+# True complaints with the part in the same clause: each warns its check.
+TIED_COMPLAINTS = [
+    ("brakes are weak", "brakes"), ("the AC quit", "electrics_ac"), ("steering is loose", "steering_suspension"),
+    ("clicking when turning", "steering_suspension"), ("brakes grinding", "brakes"),
+    ("transmission slipping", "trans_shifts"), ("it pulls to the right when braking", "brakes"),
+    ("the radio is dead", "electrics_ac"), ("the AC went out", "electrics_ac"),
+]
 PART_BOUND_ISSUES = [
     ("brakes are pulling", "brakes"), ("pulls to the left", "steering_suspension"),
     ("it pulls to the right when braking", "brakes"), ("it pulls to the right when braking", "steering_suspension"),
@@ -300,6 +314,27 @@ class ApplyAndMidnight(unittest.TestCase):
             _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={c: "pending" for c in ids})
             for c in ids:
                 self.assertNotEqual(C[c]["status"], "warn", (t, c, C[c]))
+
+    def test_apply_loose_narration_never_warns(self):
+        """Re-review of PR #72: a complaint clause naming no part never warns; checks it shares a remark with
+        stay pending (it only blocks their ok)."""
+        ids = ("brakes", "trans_shifts", "steering_suspension", "electrics_ac", "leaks")
+        for t in LOOSE_NARRATION:
+            _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={c: "pending" for c in ids})
+            for c in ids:
+                self.assertEqual(C[c]["status"], "pending", (t, c, C[c]))
+
+    def test_apply_tied_complaints_warn(self):
+        for t, cid in TIED_COMPLAINTS:
+            _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={cid: "pending"})
+            self.assertEqual(C[cid]["status"], "warn", (t, C[cid]))
+
+    def test_apply_engine_died_warns_nothing_it_has_no_check(self):
+        """"engine died at the light" is a complaint (the notes say issue), but drive_notes has no engine check."""
+        self.assertEqual(dn.polarity("engine died at the light"), "issue")
+        ids = ("brakes", "trans_shifts", "steering_suspension", "electrics_ac", "leaks")
+        _, C, _, _ = self.run_apply([("10:01:00", "engine died at the light")], statuses={c: "pending" for c in ids})
+        self.assertEqual({C[c]["status"] for c in ids}, {"pending"})
 
     def test_apply_part_bound_complaint_warns(self):
         for t, cid in (("brakes are pulling", "brakes"), ("transmission is stuck", "trans_shifts"),
