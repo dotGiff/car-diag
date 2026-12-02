@@ -1,11 +1,15 @@
 #!/bin/sh
-# Run a diagnostic tool against one vehicle; outputs land in vehicles/<vehicle>/{scans,logs}.
+# Thin wrapper: all the logic is in diag.py (same commands on macOS, Linux, Windows).
 #   ./diag <vehicle> <tool> [args]     e.g.  ./diag 2012-ford-fusion obd_tool scan
-#   ./diag list                        show vehicles and tools
+#   ./diag run <tool> [args]           tools that take paths, e.g. ./diag run scorecard grade <dir>
+#   ./diag list                        show vehicles and tools      (./diag help for the rest)
+# Windows cmd/PowerShell: .\diag.cmd ...   Git Bash (Claude Code on Windows): ./diag ... works too.
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-if [ "$1" = "list" ] || [ $# -lt 2 ]; then
-  echo "vehicles:"; ls "$ROOT/vehicles"; echo "tools:"; ls "$ROOT/tools" | sed -n 's/\.py$//p'; exit 0
-fi
-V="$1"; T="$2"; shift 2
-[ -d "$ROOT/vehicles/$V" ] || { echo "no vehicle dir: vehicles/$V"; exit 1; }
-cd "$ROOT/vehicles/$V" && exec "$ROOT/.venv/bin/python" "$ROOT/tools/$T.py" "$@"
+for PY in "$ROOT/.venv/bin/python" "$ROOT/.venv/Scripts/python.exe"; do
+  [ -x "$PY" ] && exec "$PY" "$ROOT/diag.py" "$@"
+done
+for PY in python3 python; do
+  command -v "$PY" >/dev/null 2>&1 && exec "$PY" "$ROOT/diag.py" "$@"
+done
+echo "diag: no Python found. Run ./setup.sh first." >&2
+exit 1
