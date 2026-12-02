@@ -58,7 +58,7 @@ Tests (exact commands in reference §Tests): **B** = warm idle → 2,500 → idl
 - **M6 misfire: one cylinder** → swap its coil (and plug) to another cylinder, drive, re-scan. If the misfire moves, it's that part. If it stays, suspect the injector, then compression (gauge or shop). **Spread across cylinders** → lean path. **Only when cold** → test A.
 - **C: catalyst.** Downstream O2 crossing 0.45 V about as often as upstream, with Mode 06 over the limit, λ ≈ 1.00 and 0 misfires → the converter is failing on its own. Confirm over several drives after the root causes are fixed.
 - **A: coolant** should reach about 85–95 °C (185–203 °F) and hold there. If it stalls in the 70s °C or drops at cruise, the thermostat is stuck open. If it's still rising past 105 °C (221 °F), stop.
-- **Charging:** 13.5–14.5 V running is good. Below 13.2 V at idle with loads on → alternator, belt or cables. Above 15 V → regulator. Below 12.4 V after sitting overnight → battery or a parasitic drain. Charging codes, battery light, slow crank or a battery that keeps dying → **`/charging`**.
+- **Charging:** 13.5–14.5 V running is good. Below 13.0 V at idle with loads on (12.6 V or less: battery draining) → alternator, belt or cables. Above 15 V → regulator. Below 12.4 V after sitting overnight → battery or a parasitic drain. Charging codes, battery light, slow crank or a battery that keeps dying → **`/charging`**.
 After every test, post `Found / Next / After that`, then run the next test this result points to. Never run two tests "just to see".
 
 ## 5. Stop and escalate

@@ -121,7 +121,7 @@ def log_cmd(secs=600, wait=0.0):
                     if not online:
                         # protocol search; key off = "UNABLE TO CONNECT", try again in 5 s
                         answered = mode01_answered(e.cmd("0100", wait=8))
-                    got = ecu()
+                    got = ecu() if online or answered else {}  # key off: no extra requests (each can search)
                     if answered and not got and not warned:
                         print("\nThe engine computer answers but not with RPM or volts on this car's protocol: "
                               "only battery volts (ATRV) will be logged. The guide can't see key-on or the start; "
@@ -360,14 +360,22 @@ def infer_windows(rows, volts):
         w["rest"] = (t[0], t[-1] + 1)
     elif i_on > 0:
         w["rest"] = (t[0], t[i_on])
-    elif i_crank:
+    elif i_crank is not None:
         w["rest"] = (t[0], max(t[0], t[i_crank] - 3))
+    else:
+        # key on from the first row and the engine never turned over by RPM (the "won't crank" case): rest is the
+        # key-on rows before any sag of 1 V+ below the log's median (the sag search below then finds the crank)
+        vs = [v for v in (volts(r) for r in rows) if v is not None]
+        if vs:
+            base = statistics.median(vs)
+            first_sag = next((i for i, r in enumerate(rows) if (volts(r) or 99) < base - 1.0), None)
+            w["rest"] = (t[0], t[first_sag] if first_sag else t[-1] + 1)
     if i_run is not None and i_run > 0:
         a = min(t[i_run] - 3, t[i_crank] - 1)
         w["crank"] = (a, t[i_run] + 0.5)
     elif cranking:
         w["crank"] = (t[cranking[0]] - 1, t[cranking[-1]] + 0.5)
-    elif i_on is not None and "rest" in w and i_run is None:
+    elif i_on is not None and "rest" in w and i_run is None and w["rest"][1] > w["rest"][0]:
         rest = [v for v in (volts(r) for r in rows if w["rest"][0] <= r["t_s"] < w["rest"][1]) if v is not None]
         if rest:
             base = statistics.median(rest)
@@ -384,6 +392,9 @@ def analyse(path, marks=None):
     cols, rows = load(path)
     r = {"log": str(path), "marks": str(marks) if marks else None, "rows": len(rows), "steps": {},
          "verdicts": {}, "verdict": [], "notes": [], "thresholds": T}
+    if cols and "t_s" not in cols:
+        r["verdict"].append("Not a logger CSV: no t_s column (use a `charging log` or `obd_log` file).")
+        return r
     if len(rows) < 3:
         r["verdict"].append("Too few rows to judge (the logger may still be starting).")
         return r
@@ -406,7 +417,8 @@ def analyse(path, marks=None):
         win, key_off_rest = infer_windows(rows, V)
         source = "inferred"
         if marks:
-            r["notes"].append(f"Marks file {Path(marks).name} has no step labels; steps inferred from the data.")
+            r["notes"].append(f"Marks file {Path(marks).name} has no step labels; steps inferred from RPM "
+                              "(no loaded-idle step).")
     r["step_source"] = source
     i_run = next((i for i, x in enumerate(rows) if (x["rpm"] or 0) >= RUNNING), None)
     t_run = rows[i_run]["t_s"] if i_run is not None else None
@@ -510,7 +522,15 @@ def analyse(path, marks=None):
     if idle:
         v = idle["median"]
         what = "idle" if S.get("idle") else "running"
-        if rest and v <= rest["median"] + T["no_charge_gap"]:
+        flat = rest["median"] + T["no_charge_gap"] if rest else None
+        if flat is not None and source == "inferred" and v <= flat:
+            # an inferred idle window can include loaded-idle rows: call it NOT CHARGING only when the running volts
+            # never get clear of resting (90th percentile, so the alternator's best moments count, at any RPM);
+            # otherwise it's just low (judged below)
+            run_v = sorted(V(x) for x in running_rows if V(x) is not None)
+            if run_v and run_v[int(0.9 * (len(run_v) - 1))] > flat:
+                flat = None
+        if flat is not None and v <= flat:
             i_idle = len(a_status)
             a_status.append("bad")
             a_txt.append(f"{what} {v:.2f} V, no higher than resting {rest['median']:.2f} V: NOT CHARGING. "
@@ -567,13 +587,16 @@ def analyse(path, marks=None):
         # A low idle with healthy loaded / 2,000 RPM volts is smart charging (the computer lowers the target when
         # the battery is full), not a weak alternator: the alternator delivered as soon as it was asked to.
         a_status[i_idle] = "warn"
-        a_txt[i_idle] = (f"{what} {idle['median']:.1f} V with no loads, but {' and '.join(good)} were healthy: "
+        a_txt[i_idle] = (f"{what} {idle['median']:.1f} V with no loads, but {' and '.join(good)} "
+                         f"{'were' if len(good) > 1 else 'was'} healthy: "
                          "likely smart charging (the computer lowers idle volts when the battery is full; "
                          "normal on many newer cars), not a weak alternator")
     if "bad" in a_status:
         a_txt.append("Next: check the belt (tension, glazing, squeal) and the battery and alternator cables; "
                      "then a free alternator test at a parts store")
-    verdicts["alternator"] = worst(a_status, a_txt, "the engine never ran in this log")
+    never = ("under 10 s of running data in this log (too short to judge)" if t_run is not None
+             else "the engine never ran in this log")
+    verdicts["alternator"] = worst(a_status, a_txt, never)
 
     # ------------------------------------------------ overcharging
     o_status, o_txt = [], []
@@ -596,7 +619,7 @@ def analyse(path, marks=None):
             rng = stats(V(x) for x in running_rows)
             o_status.append("ok")
             o_txt.append(f"running {rng['min']:.1f}–{rng['max']:.1f} V" if rng else "running volts normal")
-    verdicts["overcharging"] = worst(o_status, o_txt, "the engine never ran in this log")
+    verdicts["overcharging"] = worst(o_status, o_txt, never)
 
     # ------------------------------------------------ wiring
     pairs = [(x["batt_V"], x["module_V"]) for x in running_rows
@@ -624,7 +647,7 @@ def analyse(path, marks=None):
             continue
         word = "none" if (k == "overcharging" and v["status"] == "ok") else words[v["status"]]
         r["verdict"].append(f"{names[k]}: {word}. {v['text'][:1].upper() + v['text'][1:]}.")
-    if source == "inferred":
+    if source == "inferred" and not marks:
         r["notes"].append("No marks file: steps inferred from RPM (no loaded-idle step). For the full test run "
                           "`charging log` with `charging guide`.")
     return r

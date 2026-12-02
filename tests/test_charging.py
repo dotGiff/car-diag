@@ -223,6 +223,109 @@ class ReviewRound2(unittest.TestCase):
         self.assertFalse(charging.mode01_answered(["UNABLE TO CONNECT"]))
 
 
+class FakeAdapter:
+    """Scripted ELM replies for charging.log_cmd (no serial port). Records every command sent."""
+
+    def __init__(self, replies):
+        self.replies, self.sent = replies, []
+
+    def cmd(self, c, wait=5.0):
+        self.sent.append(c)
+        return list(self.replies.get(c, ["NO DATA"]))
+
+    def close(self):
+        pass
+
+
+class ReviewRound3(unittest.TestCase):
+    """Fixes from review round 3 (SYNTHETIC data; FakeAdapter instead of a port)."""
+
+    def test_key_on_from_row_0_no_start_sag(self):
+        # won't-crank case: computer answers from the first row, rpm stays 0, volts sag to 9 V while cranking
+        rows = [(i / 2, 12.4, 12.4, 0) for i in range(49)] + [(24.5 + i / 2, 9.0, 9.0, 0) for i in range(11)] \
+            + [(30 + i / 2, 12.4, 12.4, 0) for i in range(40)]
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, rows))
+        bat = r["verdicts"]["battery"]
+        self.assertEqual(bat["status"], "bad")
+        self.assertIn("key on, engine off", bat["text"])
+        self.assertIn("didn't start", bat["text"])
+        self.assertAlmostEqual(r["steps"]["rest"]["median"], 12.4)
+
+    def test_key_on_from_row_0_no_sag_is_key_on_rest(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, [(i, 12.5, 12.4, 0) for i in range(40)]))
+        self.assertEqual(r["verdicts"]["battery"]["status"], "ok")
+        self.assertIn("key on, engine off", r["verdicts"]["battery"]["text"])
+        self.assertNotIn("crank", r["steps"])
+
+    def test_no_marks_weak_alternator_is_low_not_not_charging(self):
+        r = check("weak_alternator", marks=False)
+        alt = r["verdicts"]["alternator"]
+        self.assertEqual(alt["status"], "bad")
+        self.assertNotIn("NOT CHARGING", alt["text"])
+        self.assertIn("not charging enough", alt["text"])
+
+    def test_no_marks_dead_alternator_still_not_charging(self):
+        rows = key_off(v=12.5) + [(20 + i / 10, 10.5, 10.4, 200) for i in range(8)] \
+            + [(21 + i / 2, 12.3, 12.2, 750 if i < 60 else 2000) for i in range(100)]
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, rows))
+        self.assertIn("NOT CHARGING", r["verdicts"]["alternator"]["text"])
+
+    @unittest.skipUnless((ROOT / "examples/2012-ford-fusion/logs/2026-11-28_smoketest.csv").exists(), "example")
+    def test_short_running_log_says_under_10_s(self):
+        r = charging.analyse(ROOT / "examples/2012-ford-fusion/logs/2026-11-28_smoketest.csv")
+        self.assertIn("under 10 s of running data", r["verdicts"]["alternator"]["text"])
+        self.assertNotIn("never ran", " ".join(r["verdict"]))
+
+    def test_unlabelled_marks_file_gives_one_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = Path(d) / "m.txt"
+            m.write_text("12:04:29\n12:12:19 parked\n")
+            r = charging.analyse(FIX / "synthetic_healthy.csv", m)
+        notes = [n for n in r["notes"] if "inferred" in n]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("no step labels", notes[0])
+
+    def test_not_a_logger_csv(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.csv"
+            p.write_text("rpm,module_V\n700,14.1\n700,14.2\n700,14.0\n")
+            r = charging.analyse(p)
+        self.assertIn("no t_s column", r["verdict"][0])
+
+    def _log_with(self, replies):
+        import obd_tool
+        fake, old = FakeAdapter(replies), obd_tool.open_adapter
+        obd_tool.open_adapter = lambda verbose=True: fake
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.getcwd()
+            try:
+                os.chdir(d)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    charging.log_cmd(secs=0.3)
+                log = next(Path("logs").glob("*_charging.csv")).read_text().splitlines()
+            finally:
+                os.chdir(cwd)
+                obd_tool.open_adapter = old
+        return fake.sent, log
+
+    def test_log_key_off_sends_no_ecu_requests(self):
+        sent, log = self._log_with({"ATRV": ["12.6V"], "0100": ["SEARCHING...", "UNABLE TO CONNECT"]})
+        self.assertEqual(sent.count("0100"), 1)          # retried only every 5 s
+        self.assertFalse({"010C42", "010C", "0142"} & set(sent))
+        self.assertGreater(len(log), 10)
+        self.assertTrue(all(l.endswith(",12.6,,") for l in log[1:]))
+
+    def test_log_key_on_reads_rpm_and_volts(self):
+        sent, log = self._log_with({"ATRV": ["12.4V"], "0100": ["7E8 06 41 00 BE 3F A8 13"],
+                                    "010C42": ["7E8 06 41 0C 00 00 42 30 D4"]})
+        self.assertEqual(sent.count("0100"), 1)
+        self.assertIn("010C42", sent)
+        self.assertTrue(log[1].endswith(",12.4,12.5,0.0"), log[1])
+
+
 class Marks(unittest.TestCase):
     def test_marks_and_cue_lines(self):
         with tempfile.TemporaryDirectory() as d:
