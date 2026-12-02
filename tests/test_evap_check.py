@@ -194,6 +194,11 @@ class KeyOnScanKeepsSoak(unittest.TestCase):
     def test_engine_off_but_hot_scan_still_counts(self):
         self.assertEqual(self.soak("2026-12-02_0800", 0, 85, {"cool": 85, "iat": 15}), (0.1, True))
 
+    def test_heat_soaked_engine_counts(self):
+        # coolant near intake air but warm (hot day / heat-soaked): not a cold engine (cold_check.COLD_MAX)
+        for cool, iat in ((75, 68), (60, 54)):
+            self.assertEqual(self.soak("2026-12-02_0800", 0, cool, {"cool": cool, "iat": iat}), (0.1, True), cool)
+
     def test_running_or_unknown_rpm_still_counts(self):
         for rpm in (700, None):
             self.assertEqual(self.soak("2026-12-02_0800", rpm, 18, {"cool": 18, "iat": 15}), (0.1, True), rpm)
@@ -236,13 +241,50 @@ class SameDayClear(unittest.TestCase):
         self.assertEqual([c[0] for c in r["clears_in_repair_log_since_latest_scan"]], ["2026-12-03"])
         self.assertEqual([c[0] for c in sr["clears_on_or_after_scan"]], ["2026-12-03"])
 
+    def test_unlogged_clear_drop_does_not_hide_a_later_logged_clear(self):
+        # 12-02 68 warm-ups → 12-03 3 warm-ups: an unlogged clear; the logged 12-03 clear came after the scan
+        with tempfile.TemporaryDirectory() as t:
+            d = fusion_copy(t, [("2026-12-02_0900", 700, 90, 68.0, 1951.0), ("2026-12-03_0900", 0, 40, 3.0, 50.0)],
+                            ['2026-12-03,162400,"Codes cleared (Mode 04)","","",0,""'])
+            r = ec.monitor_report(d)
+        self.assertIn("codes were cleared since", r["headline"])
+
     def test_fusion_clear_after_hot_scan_still_reported(self):
         r = ec.monitor_report(FUSION)
         self.assertIn("cleared since", r["headline"])
 
 
 class RepairLogClearWording(unittest.TestCase):
-    """Review: "not cleared" / "no change (not cleared)" rows are not clears."""
+    """Review: a repair-log row is "cleared" (marker, or done wording with no intent/negation in its clause),
+    "maybe" (mentions a clear some other way: quoted, never read as "not cleared"), or nothing."""
+
+    def test_three_way(self):
+        for txt in ("No leak codes cleared", "No CEL codes cleared", "Codes cleared (Mode 04) at owner request",
+                    "Cleared codes after repair; not driven yet", "cleared P0455 (not P0456)",
+                    "Replaced purge valve - no leak found, cleared", "ran obd_tool clear --yes",
+                    "Codes erased (Mode 04)", "[clear] after cap swap", "[maint:clear]"):
+            self.assertEqual(ec.clear_kind(txt), "cleared", txt)
+        for txt in ("recommended clearing codes", "will clear tomorrow", "to be cleared after drive",
+                    "should clear codes next visit", "plan: clear codes", "clear pending owner OK",
+                    "haven't cleared codes", "not cleared", "no change (not cleared)", "no clear",
+                    "no codes cleared", "owner declined to clear", "unclear if cleared", "left codes uncleared",
+                    "Mode 04 clear", "reset codes", "No codes returned after clear", "scheduled clear later"):
+            self.assertEqual(ec.clear_kind(txt), "maybe", txt)
+        for txt in ("", "Oil change", "Cleaned MAF; codes still present", "Replaced gas cap"):
+            self.assertIsNone(ec.clear_kind(txt), txt)
+
+    def test_maybe_row_is_ambiguous_in_monitor_and_scan(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = fusion_copy(t, [("2026-12-03_0900", 0, 40, 70.0, 2000.0)],
+                            ['2026-12-03,162400,"Recommended clearing codes after the drive","P0455","",0,""'])
+            r = ec.monitor_report(d)
+            sr = ec.scan_report(d, d / "scans" / "scan_2026-12-03_0900.md")
+        self.assertIn("may have been reset since (possible clear, check: "
+                      "'Recommended clearing codes after the drive')", r["headline"])
+        self.assertEqual(r["clears_in_repair_log_since_latest_scan"], [])
+        self.assertEqual(len(r["possible_clears_in_repair_log_since_latest_scan"]), 1)
+        self.assertTrue(any(b.startswith("Possible clear, check:") for b in r["blockers"]))
+        self.assertEqual(len(sr["possible_clears_on_or_after_scan"]), 1)
 
     def test_negated_wording(self):
         for txt in ("not cleared", "no change (not cleared)", "Codes not yet cleared", "declined clear",
@@ -255,10 +297,11 @@ class RepairLogClearWording(unittest.TestCase):
     def test_fusion_rows(self):
         self.assertEqual([c[0] for c in ec.clears_from_repair_log(FUSION)], ["2026-12-01"])
 
-    def test_not_cleared_row_is_no_clear_since(self):
+    def test_not_cleared_row_is_no_confident_clear(self):
         with tempfile.TemporaryDirectory() as t:
             d = fusion_copy(t, [("2026-12-03_0900", 0, 40, 70.0, 2000.0)],
                             ['2026-12-03,162400,"Diagnostic only","P0455","not cleared",0,""'])
             r = ec.monitor_report(d)
-        self.assertNotIn("cleared since", r["headline"])
+        self.assertNotIn("codes were cleared since", r["headline"])
+        self.assertIn("may have been reset since", r["headline"])   # quoted for the reader, never dropped
         self.assertEqual(r["clears_in_repair_log_since_latest_scan"], [])
