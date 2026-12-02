@@ -585,7 +585,23 @@ class Privacy(unittest.TestCase):
              ("avnote", "AutoZone at 1200 Main"), ("avnote", "Napa at 55 Broadway"), ("avnote", "St. Louis, MO store has 2"),
              ("avnote", "stock at the Oak Park, IL location"), ("avnote", "Lake Oswego, OR store"),
              ("avnote", "3 in stock at store 62704"), ("avnote", "Springfield store (62704)"), ("avnote", "ZIP 62704"),
-             ("avnote", "store on Main Street"), ("avnote", "store on Elm St.")]
+             ("avnote", "store on Main Street"), ("avnote", "store on Elm St."),
+             # round 2: seller is a chain or site name only; named stores, full state names, phones
+             ("seller", "AutoZone Springfield"), ("seller", "Advance Auto Parts, Springfield"),
+             ("seller", "AutoZone (Springfield)"), ("seller", "NAPA Auto Parts Chatham"),
+             ("seller", "O'Reilly Auto Parts - Springfield (Main St)"),
+             ("avnote", "pickup today at the Glenwood store"), ("avnote", "Store 1234, 500 Elm Street"),
+             ("avnote", "call (217) 555-0123 to reserve"), ("avnote", "217-555-0123"), ("avnote", "in stock, zip 62704"),
+             ("avnote", "in stock at springfield, il"), ("avnote", "in stock at the Springfield store"),
+             ("avnote", "2 in stock at AutoZone on Wabash Ave"), ("avnote", "available at Chatham location"),
+             ("avnote", "in stock 3.2 mi away"), ("avnote", "Pickup at O'Reilly in Springfield, Illinois"),
+             ("avnote", "in stock at Springfield, Illinois"), ("avnote", "stock checked for 62704"),
+             ("avnote", "Springfield IL 62704"), ("avnote", "closest: AutoZone, 2 miles"),
+             ("avnote", "in stock: Glenwood Ave store"), ("avnote", "ready for pickup at store 4521"),
+             ("avnote", "AutoZone store #4521")]
+    SELLERS_FINE = ["AutoZone", "RockAuto", "O'Reilly Auto Parts", "Advance Auto Parts", "eBay", "Steeda (online)",
+                    "Ford Parts (parts.ford.com)", "fordpartsdeal.com (Ford dealer, online)",
+                    "Koskowski Auto Parts (online)"]
     # wrong-fit traps, part/SKU/casting numbers and units are what fitment_notes are for: never refused
     FINE = ["Fel-Pro MS 96012 is for the 3.5L, not this engine", "Upper gasket MS 92101 also listed but wrong year",
             "trap: Fel-Pro 35805 fits the 2.5L only", "Felpro 17345 lower set sold separately", "use Loctite 24200",
@@ -594,11 +610,27 @@ class Privacy(unittest.TestCase):
             "recheck after 100000 miles", "2 Dr sedan only; 3 way valve stays", "Fusion SE, 4 door",
             "Dorman 615-187 superseded by 615-188", "torque to 10 Nm in 3 passes", "replace at 60,000 miles",
             "check Ford Way intake routing", "1 Way Valve stays", "Fits Fusion, Milan, MKZ", "Ford TSB 12345",
-            "I-4 engines use a different gasket", "Bank 1 = Front, Bank 2 = Rear", "$12345 at dealer"]
+            "I-4 engines use a different gasket", "Bank 1 = Front, Bank 2 = Rear", "$12345 at dealer",
+            # round 2: model years aren't house numbers, emissions states aren't places, 7-digit part numbers
+            "Fits 2012 All Wheel Drive models", "Fits 2010-2012 Front Wheel Drive only",
+            "Fits 2012 models. Place order before 3pm", "Order by 2 PM CT for same day; 2012 Fusion. Drive belt sold separately",
+            "Fits 2012 Fusion SE. Pair with gasket kit", "Includes 12 Point Socket Head Bolts",
+            "Fits 3.0L V6, 2010 Fusion Sport Rd test", "Engine built at Lima Engine Plant",
+            "For CA, NY, MA emissions (PZEV) models", "California emissions (CA) models use a different converter",
+            "Interchange Part Number 12345; Item 54321", "Victor Reinz 15-10777-01 alt; Beck Arnley 039-6538",
+            "Mfr part 26258 (Fel-Pro). Weight 0.45 lbs", "Fits 2010 2011 2012 Ford Fusion SE SEL Sport 3.0L",
+            "Front Wheel Drive and All Wheel Drive (AWD)", "Replaces OE 7T4Z-9E936-A; Interchange 12345-67890",
+            "Fits models built after 10/2010; 2 required; 4.2 oz", "Store pickup available",
+            "Limited stock at nearby stores", "Ships in 2-3 business days from warehouse",
+            "Ford Parts Center: ships from Michigan warehouse", "Fits Ford Fusion SE, Mercury Milan Premier, Lincoln MKZ"]
 
     def test_location_in_any_string_refused(self):
         for field, text in self.LEAKS:
             self.assertTrue(self.put(field, text), (field, text))
+
+    def test_seller_chain_or_site_names_fine(self):
+        for name in self.SELLERS_FINE:
+            self.assertEqual(self.put("seller", name), [], name)
 
     def test_part_numbers_and_units_are_not_location(self):
         for text in self.FINE:

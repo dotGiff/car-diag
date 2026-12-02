@@ -52,7 +52,8 @@ Lookup record (one entry in <vehicle>/parts.json "lookups", schema PARTS_SCHEMA)
                  seller = chain or site name only. Never a store address, city or ZIP: the owner's location
                  is used in the search at run time and never saved. validate() checks every string (notes and
                  fitment_notes too) with location_problems(): a ZIP code in location context, a street address
-                 or name, a highway/route, "City, ST", "near <Place>", a store number.
+                 or name, a highway/route, "City, ST", "<Place> store", "near <Place>", a store or phone number;
+                 seller_problem() allows only a chain or site name (plus "(online)", "(Ford dealer)", a domain).
   fitment_notes[], not_cited[] (pages that wouldn't open: named, never quoted)
 Every OEM/aftermarket/availability entry needs an http(s) source_url and a checked date (YYYY-MM-DD). Every
 price gets price_label "approximate" (added on save; any other label is refused).
@@ -106,14 +107,31 @@ LOCATION_KEYS = {"zip", "zipcode", "zip_code", "postal", "postal_code", "postcod
                  "street", "location", "lat", "latitude", "lon", "lng", "longitude", "coords", "store_address"}
 US_STATES = ("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY "
              "NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY").split()
+STATE_NAMES = ("Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|Georgia|Hawaii|Idaho"
+               "|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan|Minnesota"
+               "|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|New York"
+               "|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|South Carolina"
+               "|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|West Virginia|Wisconsin|Wyoming")
 _ST = "|".join(US_STATES)
+# state codes that are also English words: in lowercase they are words, not states
+_ST_LOWER = "|".join(c for c in US_STATES if c not in ("IN", "OR", "ME", "OH", "HI", "OK", "DE", "LA", "MA", "PA",
+                                                      "CO", "AL", "ID", "MO", "MS", "MI", "GA", "NE", "DC"))
 _SUFFIX = (r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Hwy|Highway|Pkwy|Parkway"
            r"|Ct|Court|Pl|Place|Pike|Tpke|Turnpike|Cir|Circle|Ter|Terrace|Sq|Square|Plaza)")
 _NAMED_SUFFIX = r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Ln|Lane|Hwy|Highway|Pkwy|Parkway)"
 _STORE = r"(?:stores?|locations?|branch|branches|shop|area|has|had|carries)"
 _CLAUSE_END = rf"(?=\s*(?:$|[.;,:)!?]|\d{{5}}\b|{_STORE}\b))"
 _UNIT = r"(?:ml|l|liters?|qt|mi|miles?|km|kms|rpm|ohms?|psi|kpa|nm|ft[- ]?lbs?|lb[- ]?(?:ft|in)|lbs?|mph|usd|v|w)"
-_CITY = r"(?<![\w-])(?!(?:Fel-?pro|Felpro|Pro)\b)[A-Z][a-z]+\.?(?:\s+[A-Z][a-z]+\.?){0,2}"
+# Words that start a clause, never a city: "For CA, NY" is an emissions note.
+_NOT_CITY = (r"(?:For|In|Not|Only|Fits|Fit|With|And|Or|Use|Used|All|See|Also|But|If|To|From|Per|Than|The|A|An|Some"
+             r"|Most|Any|No|Yes|Both|Each|Every|Except|Includes?|Replaces?|Pro|Fel-?pro|Felpro)")
+_CITY = rf"(?<![\w-])(?!{_NOT_CITY}\b)[A-Z][a-z]+\.?(?:\s+[A-Z][a-z]+\.?){{0,2}}"
+# a state code followed by another state code or an emissions word is an emissions spec, not a place
+_NOT_PLACE_AFTER = rf"(?!\s*(?:,|/|and|or)?\s*(?:(?:{_ST})\b|emissions?\b|pzev\b|carb\b))"
+_CHAINS = ("autozone", "o'reilly auto parts", "o'reilly", "oreilly", "advance auto parts", "advance auto", "advance",
+           "napa auto parts", "napa", "pep boys", "walmart", "rockauto", "amazon", "ebay", "car-part.com", "car-part",
+           "lkq", "carparts.com", "partsgeek", "carquest", "summit racing", "jegs", "ford dealer", "dealer",
+           "motorcraft", "ford parts", "parts.ford.com")
 # Brand/part tokens: a number right after one is a part, SKU or casting number, never a ZIP code.
 _PART_TOKEN = re.compile(r"(?:\b(?:ms|fel-?pro|felpro|loctite|part|parts|sku|casting|p/?n|no|number|tsb|asin|"
                          r"dorman|motorcraft|mahle|victor|reinz|ajusa|beck|arnley|item|model|oem|upc|mpn)\.?|#)\s*$",
@@ -121,22 +139,63 @@ _PART_TOKEN = re.compile(r"(?:\b(?:ms|fel-?pro|felpro|loctite|part|parts|sku|cas
 # Words near a five-digit number that make it a ZIP code.
 _ZIP_CONTEXT = re.compile(rf"\b(?:zip|postal|near|nearest|nearby|store|located|location|address|branch|city|town)\b",
                           re.I)
+_YEAR = r"(?:19|20)\d\d"
+_PLACE_WORD_EXCLUDE = (r"(?:The|Local|Any|Nearest|Nearby|Closest|Online|Retail|Physical|Dealer|Each|Every|This|That"
+                       r"|Your|One|Another|Same|Other|Main|Parts|Auto|Ford|Store|Web|In|At|No)")
+_CHAIN_RX = "|".join(re.escape(c).replace("'", "'?") for c in sorted(_CHAINS, key=len, reverse=True))
 LOCATION_PATTERNS = [
+    # house number (never a model year) + optional direction + 1-3 words or an ordinal + suffix, in one sentence
     ("street address", re.compile(
-        rf"\b\d{{2,6}}\s+(?:[NSEW]\.?\s+)?(?:(?:[A-Za-z][A-Za-z'-]*|\d+(?:st|nd|rd|th))\.?\s+){{1,3}}{_SUFFIX}\b\.?",
-        re.I)),
-    ("street address", re.compile(r"\bat\s+\d{2,6}\s+(?!(?i:" + _UNIT + r")\b)[A-Z][a-z]+")),
-    ("street name", re.compile(rf"\b(?:[A-Z][a-z]+|\d+(?:st|nd|rd|th))\s+{_NAMED_SUFFIX}\b")),
+        rf"\b(?!{_YEAR}\b)\d{{2,6}}\s+(?:[NSEW]\.?\s+)?(?:(?!Wheel\b)(?:[A-Za-z][A-Za-z'-]*|\d+(?:st|nd|rd|th))\s+){{1,3}}"
+        rf"{_SUFFIX}\b\.?", re.I)),
+    ("street address", re.compile(rf"\bat\s+(?!{_YEAR}\b)\d{{2,6}}\s+(?!(?i:" + _UNIT + r")\b)[A-Z][a-z]+")),
+    # a named street only where a place goes: after on/at/off/near/the/":"/","/start, or before a store word
+    ("street name", re.compile(
+        rf"(?:^|[,:;(]|\b(?:on|at|off|near|the|by)\b)\s*(?:[A-Z][a-z]+|\d+(?:st|nd|rd|th))\s+{_NAMED_SUFFIX}\b"
+        rf"|\b(?:[A-Z][a-z]+|\d+(?:st|nd|rd|th))\s+{_NAMED_SUFFIX}\.?(?=\s*(?:$|[.;,:)]|{_STORE}\b))")),
     ("highway or route", re.compile(r"\b(?:I|US|SR|SH)-\d{2,3}\b|\b(?:Hwy|Highway|Route|Rte|Interstate)\.?\s*-?\d{1,3}\b")),
-    ("city and state", re.compile(rf"{_CITY},\s*(?:{_ST})\b{_CLAUSE_END}")),
-    ("city and state", re.compile(rf"{_CITY}\s+(?:{_ST})\b{_CLAUSE_END}")),
+    ("city and state", re.compile(rf"{_CITY},\s*(?:{_ST})\b{_NOT_PLACE_AFTER}{_CLAUSE_END}")),
+    ("city and state", re.compile(rf"{_CITY}\s+(?:{_ST})\b{_NOT_PLACE_AFTER}{_CLAUSE_END}")),
+    ("city and state", re.compile(rf"\b[a-z]+(?:\s+[a-z]+)?,\s*(?:{_ST_LOWER.lower()})\b{_CLAUSE_END}")),
+    ("city and state", re.compile(rf"{_CITY},\s*(?:{STATE_NAMES})\b")),
     ("near a place", re.compile(r"\bnear(?:by)?\s+(?:the\s+)?(?!Bank\b|Cylinder\b)[A-Z][a-z]+")),
+    ("named store", re.compile(rf"\b(?!{_PLACE_WORD_EXCLUDE}\b)(?!(?i:{_CHAIN_RX})\b)[A-Z][a-z]+\s+"
+                               r"(?i:stores?|locations?|branch)\b")),
     ("store number", re.compile(r"\b(?:store|shop|branch|location)\s*(?:no\.?|number|#)?\s*\d+", re.I)),
     ("store number", re.compile(r"\b(?:auto ?zone|o'?reilly|advance|napa|carquest|pep boys|walmart)\b[^,;]*?#\s*\d+",
                                 re.I)),
+    ("ZIP code", re.compile(r"\b(?:checked|searched|stock|available)\s+(?:for|near|at|in|around)\s+\d{5}\b", re.I)),
+    ("phone number", re.compile(r"(?<![\w-])\(?\d{3}\)?[ .-]?\d{3}[ .-]\d{4}(?![\w-])")),
+    ("distance from the owner", re.compile(r"\b\d+(?:\.\d+)?\s*(?:mi|miles?|km)\s+away\b"
+                                           r"|\b(?:closest|nearest)\b[^.;]*?\b\d+(?:\.\d+)?\s*(?:mi|miles?|km)\b", re.I)),
 ]
 _ZIP = re.compile(r"(?<![$\w.#/-])(\d{5})(?:-\d{4})?\b")
 _BRAND_BEFORE_STATE = re.compile(r"\b(?:fel-?pro|felpro|gasket|part|kit|set)\s*$", re.I)
+# seller: a chain or site name, optionally with a parenthesis that only says how it sells
+_SELLER_QUAL = re.compile(r"^(?:online|online only|mail order|ships only|warehouse|marketplace|[\w-]+ dealer|dealer"
+                          r"|[\w.-]+\.(?:com|net|org|us|ca))$", re.I)
+
+
+def seller_problem(seller):
+    """Why a seller isn't just a chain or site name, or None. Known chains must stand alone; an unknown name is
+    allowed only as a bare name of up to 4 words with no digits; a parenthesis may only say how it sells
+    ("online", "Ford dealer, online", a site domain)."""
+    s = (seller or "").strip()
+    m = re.match(r"^(.*?)\s*\(([^()]*)\)$", s)
+    name, qual = (m.group(1).strip(), m.group(2)) if m else (s, None)
+    if qual is not None and not all(_SELLER_QUAL.match(q.strip()) for q in qual.split(",")):
+        return f"({qual}) says more than how it sells"
+    if re.search(r"[,;()#\d]|\s[-–—]\s", name):
+        return "has more than a name"
+    low = name.lower().replace("’", "'")
+    if low in _CHAINS or re.fullmatch(r"[\w.-]+\.(?:com|net|org|us|ca)", low):
+        return None
+    for c in sorted(_CHAINS, key=len, reverse=True):   # longest first: "napa auto parts" before "napa"
+        if low.startswith(c + " "):
+            return f"{name[len(c):].strip()!r} after the chain name"
+    if len(name.split()) > 4:
+        return "more than a chain or site name"
+    return None
 
 
 def location_problems(text, numbers=(), strict_zip=False):
@@ -430,8 +489,10 @@ def validate(lookup):
             if name == "availability":
                 if not (e.get("seller") or "").strip():
                     errs.append(f"{at}: seller missing")
-                if re.search(r"#\s*\d", str(e.get("seller") or "")):   # a store number names a store
-                    errs.append(f"{at}.seller: looks like a store number; name the chain or site only")
+                why = seller_problem(e.get("seller"))
+                if why:
+                    errs.append(f"{at}.seller: {why}: put only the chain or site name (\"AutoZone\", "
+                                "\"RockAuto (online)\"); a store's town, street or number is never saved")
             if "price_usd" in e and e["price_usd"] is not None:
                 if not isinstance(e["price_usd"], (int, float)) or e["price_usd"] < 0:
                     errs.append(f"{at}.price_usd: must be a number")
