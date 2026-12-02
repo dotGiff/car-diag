@@ -54,7 +54,7 @@ Reading it: coolant below 70 °C means a cold-only fault (test A). Speed above 4
 **B. Warm idle → 2,500 → idle** (about 5½ min, engine warm, coolant ≥ 85 °C, accessories off):
 `./diag $V obd_log warm_idle_2500 330` (`run_in_background: true`). If the first rows show coolant below 85 °C, keep idling and start over.
 Cues: handshake "foot ready on the pedal?" Then a background `./diag $V wait <csv> --until 't_s>=120'` (it returns once the CSV's last `t_s` ≥ 120) → **PRESS** "hold about 2,500 RPM". Then `--until 't_s>=180'` → **LET GO**. Check RPM in the log during the hold.
-Read: idle vs 2,500 trims and λ per bank, MAF at idle, MAP at idle vs baro (0x33), and the idle-up/fan cycles (MAF doubling for about 5 s: not a leak).
+Read: idle vs 2,500 trims and λ per bank, MAF at idle, MAP at idle vs baro (0x33), and the idle-up/fan cycles (MAF doubling for about 5 s: not a leak). `./diag run lean_check trims <log>` does this and names the pattern.
 
 **C. Cruise** (10+ min, 5+ min steady at 45–65 mph; a passenger notes the start and end of the steady part, or use the speed column):
 `./diag $V obd_log cruise_drive 1500` (a name containing "drive" reads speed and throttle every row), plus the Monitor tool running `./diag run drive_watch <csv>`. Alerts only in chat. Re-arm Monitor at 30 min.
@@ -64,7 +64,7 @@ Read: cruise trims and λ, downstream O2 0.45 V crossings vs upstream activity p
 
 **LH. leak_hunt** (warm idle, one spot per spray): `./diag $V leak_hunt 20`.
 Cue SPRAY only when the latest row has no `fan-cycle` event (`./diag $V wait <csv> --until 'event!=fan-cycle'`), about 3 s after the cycle ends. A real hit = λ or STFT drops while MAF stays steady. Confirm with a second spray, then rule out drift (tape the joint, press/wiggle, aim away, proximity photo).
-**Limitation:** it needs STFT and wideband λ on **both banks** (PIDs 06/08/34/38) and skips every row otherwise. On an inline-4 or a narrowband car it logs nothing. Fallback: `obd_log spray_hunt 1200` in the background and read STFT1 from the CSV tail before and after each spray (a drop of 8 points or more within 2–5 s, MAF steady).
+**Limitation:** it needs STFT and wideband λ on **both banks** (PIDs 06/08/34/38) and skips every row otherwise. On an inline-4 or a narrowband car it logs nothing. Fallback: `obd_log spray_hunt 1200` in the background and read STFT1 from the CSV tail before and after each spray (a drop of 8 points or more within 2–5 s, MAF steady). Mark each spray with `./diag $V lean_check mark "<spot>"` and read them with `./diag run lean_check spray $D` (`/lean-vacuum` §4).
 
 **M6. Mode 06 after a drive:** `./diag $V obd_tool scan` once the drive is done. Misfire MIDs 0xA2+ give per-cylinder "last/current drive" counts and the 10-cycle average. Catalyst 0x21/0x22 (lower is better). The VVT and EGR rows show value vs limit. Zeros on a test since a clear = not run yet, not a pass.
 
@@ -89,7 +89,7 @@ At idle, the same ratio coming out low supports "air entering after the MAF" (a 
 Check Mode 07 pending codes and near-limit Mode 06 rows first. They often show the fault before the light comes on.
 | Symptom | Path |
 |---|---|
-| Rough idle, idle hunting | B + M6 misfire counts; then LH if trims are lean at idle |
+| Rough idle, idle hunting | B + M6 misfire counts; then `/lean-vacuum` if trims are lean at idle |
 | Stalls at low RPM or coming to a stop | B with purge columns (purge stuck open = rich at idle); idle control; a vacuum leak |
 | Hesitation or stumble under load | C with a firm acceleration; lean at load = fuel or MAF; M6 misfire after the drive |
 | Hard start, cold only | A; leaking injector or coolant sensor |
@@ -105,10 +105,10 @@ Check Mode 07 pending codes and near-limit Mode 06 rows first. They often show t
 - **Shop:** smoke test (about $100–150; intake and evap in one visit), leak-down test, scope work, internal transmission, timing chain, anything with airbags.
 
 ## Tool gaps (as of 2026-12-01)
-1. `leak_hunt` needs wideband λ and STFT on both banks; on single-bank or narrowband cars it logs nothing.
+1. `leak_hunt` needs wideband λ and STFT on both banks; on single-bank or narrowband cars it logs nothing. Fallback since 2026-12-01: `obd_log spray_hunt` + `lean_check mark` + `lean_check spray` (`/lean-vacuum`).
 2. `obd_log` doesn't log narrowband upstream O2 (0x14/0x18), fuel pressure (0x0A/0x22/0x23), EGR (0x2C/0x2D) or ambient (0x46). Loop status (0x03 `fuel_sys`) and run time (0x1F `run_s`) are logged every 4th row since 2026-12-01. Volts come every 4th row, so there's no cranking-voltage test in `obd_log`; `charging log` (the `/charging` skill) reads volts fast enough for one.
 3. `obd_tool scan`'s freeze-frame section uses python-OBD and prints `None`. Mode 02 has to be read and decoded by hand.
-4. No analyzer for test B phases (idle / 2,500 / idle medians). Test A has `cold_check`; `drive_watch` covers drives.
+4. Test B has `lean_check trims` (since 2026-12-01); test A has `cold_check`; `drive_watch` covers drives.
 5. No tool diffs codes against the last scan.
 6. No live per-cylinder misfire or relative compression: those need Mode 22 or a scope. Mode 06 updates once per drive.
 7. `obd_log --watch` loops until it's killed and holds the port.
