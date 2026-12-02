@@ -239,6 +239,22 @@ class WeakSpots(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class Mileage(unittest.TestCase):
+    def sub(self, mileage):
+        sc = fusion()
+        sc["vehicle"]["mileage"] = mileage
+        return handoff.handoff_data(sc, FUSION)["sub"]
+
+    def test_float_mileage_prints_rounded(self):
+        self.assertIn("162,205 mi", self.sub(162205.0))
+        self.assertIn("162,206 mi", self.sub(162205.6))
+        self.assertIn("162,205 mi", self.sub(162205))
+
+    def test_bad_mileage_is_skipped(self):
+        for bad in (float("nan"), float("inf"), -5, True, "162205", None):
+            self.assertNotIn(" mi", self.sub(bad), bad)
+
+
 class Privacy(unittest.TestCase):
     def test_vin_last_six_only(self):
         sc = fusion()
