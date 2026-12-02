@@ -1,17 +1,14 @@
-"""Pre-visit seller message, history checklist and pasted answers (tools/previsit.py). Issue #13.
+"""Pre-visit seller message, history checklist and structured answers (tools/previsit.py). Issue #13.
 
 Run: python -m unittest discover -s tests
 
 Fixture: tests/fixtures/previsit/scorecard.json is what /car-intake produces for the synthetic example listing
 examples/listings/2012-ford-fusion-se.md (model issues and market from the Fusion reference case; the repair
-estimates on model_issues are synthetic).
+estimates on model_issues are synthetic). Claude reads the seller's text; the tool only takes typed facts.
 """
-import contextlib
 import copy
-import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -28,18 +25,28 @@ import scorecard as S  # noqa: E402
 
 FIXTURE = ROOT / "tests" / "fixtures" / "previsit" / "scorecard.json"
 LISTING = ROOT / "examples" / "listings" / "2012-ford-fusion-se.md"
+TOOL = ROOT / "tools" / "previsit.py"
+TRANS = "6f35_transmission"
+
+
+def raw():
+    return json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 
 def fresh():
-    return pv.draft(json.loads(FIXTURE.read_text(encoding="utf-8")))
-
-
-def answer(sc, text, **kw):
-    return pv.apply_answer(sc, text, **kw)
+    return pv.draft(raw())
 
 
 def C(sc, cid):
     return S.check_map(sc)[cid]
+
+
+def HC(sc, hid):
+    return pv.hc_map(sc)[hid]["status"]
+
+
+def apply(sc, *facts, origin="seller", quote=None):
+    return pv.apply_facts(sc, list(facts), origin, quote)
 
 
 class Draft(unittest.TestCase):
@@ -52,231 +59,300 @@ class Draft(unittest.TestCase):
 
     def test_message_asks_the_four_required_things(self):
         m = self.msg.lower()
-        self.assertIn("codes cleared", m)
-        self.assertIn("when?", m)
-        self.assertIn("service records", m)
-        self.assertIn("known problems", m)
-        self.assertIn("title clean", m)
+        for s in ("codes cleared", "when?", "service records", "known problems", "title clean"):
+            self.assertIn(s, m)
 
     def test_message_uses_model_problems_and_listing(self):
-        self.assertIn("6F35 transmission", self.msg)            # top model issue named in the records question
+        self.assertIn("6F35 transmission", self.msg)
         self.assertIn("transmission fluid been changed", self.msg)  # model_issues[].seller_question
         self.assertIn("2012 Ford Fusion", self.msg)
-        sc = json.loads(FIXTURE.read_text())
-        sc["vehicle"]["vin"] = "3FAHP0HG5CR000000"  # VIN known: room for a listing claim about work done
-        self.assertIn('"new tires 2025"', pv.draft(sc)["seller_message"]["text"])
         self.assertIn("don't start it before I get there", self.msg)
+        sc = raw()
+        sc["vehicle"]["vin"] = "3FAHP0HG5CR000000"
+        self.assertIn('"new tires 2025"', pv.draft(sc)["seller_message"]["text"])
 
     def test_message_short_and_no_buyer_details(self):
         self.assertLessEqual(len(self.msg), pv.MAX_MESSAGE_CHARS)
         self.assertNotRegex(self.msg, r"@|\(\d{3}\)|\d{3}[-. ]\d{3}[-. ]\d{4}")
-        self.assertNotIn("My name", self.msg)
 
     def test_asks_for_vin_when_missing(self):
-        self.assertIn("VIN", self.msg)  # the fixture listing has no VIN
-        sc = json.loads(FIXTURE.read_text())
+        self.assertIn("VIN", self.msg)
+        sc = raw()
         sc["vehicle"]["vin"] = "3FAHP0HG5CR000000"
         self.assertNotIn("VIN", pv.draft(sc)["seller_message"]["text"])
 
     def test_long_message_drops_optional_questions_only(self):
-        sc = json.loads(FIXTURE.read_text())
+        sc = raw()
         sc["model_issues"][0]["seller_question"] = "x" * 400
         msg = pv.draft(sc)["seller_message"]
         self.assertLessEqual(len(msg["text"]), pv.MAX_MESSAGE_CHARS)
-        self.assertEqual(msg["questions"][:4], self.sc["seller_message"]["questions"][:4])  # required ones kept
-        self.assertNotIn("x" * 400, msg["text"])
+        self.assertEqual(msg["questions"][:4], self.sc["seller_message"]["questions"][:4])
 
-    def test_checklist_generic_and_model_specific(self):
-        hc = {h["id"]: h for h in self.sc["history_checks"]}
-        for hid in ("title_brand", "title_in_name", "lien", "odometer", "total_loss_flood", "accidents", "recalls"):
+    def test_checklist(self):
+        hc = pv.hc_map(self.sc)
+        generic = ("title_brand", "title_in_name", "lien", "odometer", "total_loss_flood", "accidents", "recalls")
+        for hid in generic:
             self.assertIn(hid, hc)
-        self.assertIn("model_6f35_transmission", hc)
-        self.assertIn("model_water_pump", hc)
-        self.assertNotIn("model_electric_power_steering", hc)  # check_by_vin: covered by the recall check
+            self.assertTrue(hc[hid]["dealbreaker"])
+            self.assertEqual(hc[hid]["status"], "pending")
+        self.assertIn("model_" + TRANS, hc)
+        self.assertNotIn("model_electric_power_steering", hc)  # check_by_vin: the recall check covers it
         self.assertIn("162,000 mi", hc["odometer"]["look_for"])
-        for h in hc.values():
-            self.assertTrue(h["dealbreaker"])
-            self.assertEqual(h["status"], "pending")
-        for hid in ("title_brand", "title_in_name", "lien", "odometer", "total_loss_flood", "accidents", "recalls"):
+        for hid in ("title_brand", "odometer", "total_loss_flood", "accidents", "recalls"):
+            self.assertTrue(hc[hid]["source"])
             self.assertTrue(all(s["url"].startswith("https://") for s in hc[hid]["source"]))
-        self.assertTrue(hc["title_brand"]["dealbreaker"].startswith("Any brand"))
+        self.assertIn("state's DMV", hc["lien"]["where"])
+        urls = json.dumps(self.sc["history_checks"])
+        self.assertNotIn("oregon", urls.lower())
 
     def test_redraft_keeps_recorded_status(self):
-        answer(self.sc, "Title is salvage")
+        apply(self.sc, ("title", "salvage"))
         pv.draft(self.sc)
-        self.assertEqual(pv.hc_map(self.sc)["title_brand"]["status"], "problem")
+        self.assertEqual(HC(self.sc, "title_brand"), "problem")
 
 
-class Answers(unittest.TestCase):
+class ReviewRepros(unittest.TestCase):
+    """Round-1 review repros, now mapped to flags by Claude (not parsed by the tool)."""
+
+    def setUp(self):
+        self.sc = fresh()
+
+    def test_cost_for_the_trans_is_not_a_price(self):
+        # "cost me $1800 for the trans": a repair cost, not a price. Claude maps it to records, never --price.
+        apply(self.sc, ("records", "partial"), quote="cost me $1800 for the trans")
+        self.assertEqual(self.sc["listing"]["asking_price"], 3200)
+        self.assertEqual(S.compute_grade(self.sc)["letter"], "B-")
+        sugg = [f for _, fl in pv.suggest(self.sc, "cost me $1800 for the trans") for f in fl]
+        self.assertFalse(any(f.startswith("--price") for f in sugg))
+        self.assertFalse(any(f.startswith("--issue") for f in sugg))  # work done, not a problem
+
+    def test_mixed_reply_keeps_the_clear(self):
+        # "title is clean, no accidents, codes cleared last week" → three facts.
+        apply(self.sc, ("title", "clean"), ("accidents", "none"), ("cleared_days", 7),
+              quote="title is clean, no accidents, codes cleared last week")
+        c = C(self.sc, "codes_not_cleared")
+        self.assertEqual(c["status"], "fail")
+        self.assertIn("7 days ago", c["value"])
+        self.assertEqual(S.compute_grade(self.sc)["letter"], "F")
+        sugg = [f for _, fl in pv.suggest(self.sc, "title is clean, no accidents, codes cleared last week") for f in fl]
+        self.assertIn("--cleared-days 7", sugg)
+
+    def test_no_accidents_reported_does_not_touch_total_loss(self):
+        apply(self.sc, ("accidents", "none"), origin="report", quote="no accidents reported")
+        self.assertEqual(HC(self.sc, "accidents"), "ok")
+        self.assertEqual(HC(self.sc, "total_loss_flood"), "pending")
+        apply(self.sc, ("loss_record", "none"), origin="report", quote="no total loss, flood or theft records")
+        self.assertEqual(HC(self.sc, "total_loss_flood"), "ok")
+
+    def test_light_came_on_is_not_a_clear(self):
+        apply(self.sc, ("mil", "on"), quote="check engine light came on yesterday")
+        self.assertEqual(C(self.sc, "codes_not_cleared")["status"], "pending")
+        self.assertEqual(C(self.sc, "mil_off")["status"], "fail")
+        sugg = [f for _, fl in pv.suggest(self.sc, "check engine light came on yesterday") for f in fl]
+        self.assertTrue(any(f.startswith("--mil on") for f in sugg))
+        self.assertFalse(any(f.startswith("--cleared") for f in sugg))
+
+    def test_hedged_accident_never_suggested_none(self):
+        sugg = [f for _, fl in pv.suggest(self.sc, "no accidents but bumper replaced") for f in fl]
+        self.assertFalse(any(f.startswith("--accidents none") for f in sugg))
+        self.assertTrue(any(f.startswith("--accidents minor") for f in sugg))
+
+    def test_slipping_transmission_is_not_a_halfshaft_seal(self):
+        before = S.compute_grade(self.sc)
+        e = apply(self.sc, ("issue", (TRANS, "yes"), "slips going into 3rd"))[0]
+        self.assertIn("not priced yet", e["effect"])
+        self.assertEqual(self.sc["repairs"], [])
+        self.assertEqual(self.sc["model_issues"][0]["this_car"], "yes")
+        self.assertEqual(S.compute_grade(self.sc)["ladder"], before["ladder"])
+
+
+class Facts(unittest.TestCase):
     def setUp(self):
         self.sc = fresh()
         self.before = S.compute_grade(self.sc)
 
     def test_fixture_grade_before(self):
-        self.assertEqual(self.before["letter"], "B-")
-        self.assertEqual(self.before["price"], 3200)
+        self.assertEqual((self.before["letter"], self.before["price"]), ("B-", 3200))
 
-    def test_codes_cleared_yesterday_is_a_dealbreaker(self):
-        e = answer(self.sc, "Codes were cleared yesterday, it was just an O2 sensor")
-        self.assertEqual(e["topic"], "codes_cleared")
+    def test_cleared_yesterday_is_a_dealbreaker(self):
+        apply(self.sc, ("cleared_days", 1), quote="cleared them yesterday")
         c = C(self.sc, "codes_not_cleared")
         self.assertEqual(c["status"], "fail")
-        self.assertIn("1 day ago", c["value"])
-        self.assertIn("cleared recently", c["detail"])            # clear_check's buyer wording
-        self.assertIn(f"{clear_check.FAIL_MI}+ mi", c["detail"])
-        g = S.compute_grade(self.sc)
-        self.assertEqual(g["letter"], "F")
-        self.assertIn("codes_not_cleared", g["dealbreakers"])
+        self.assertIn("cleared recently", c["detail"])  # clear_check's buyer wording
+        self.assertIn(f"{clear_check.WARN_MI}+ mi", c["detail"])
+        self.assertEqual(S.compute_grade(self.sc)["letter"], "F")
 
-    def test_codes_cleared_uses_clear_check_thresholds(self):
-        with mock.patch.object(clear_check, "FAIL_MI", 10), mock.patch.object(clear_check, "FAIL_WARMUPS", 0), \
-                mock.patch.object(clear_check, "WARN_MI", 20), mock.patch.object(clear_check, "WARN_WARMUPS", 0):
-            answer(self.sc, "cleared the codes yesterday")
-        self.assertEqual(C(self.sc, "codes_not_cleared")["status"], "pending")  # ~31 mi is past both patched limits
+    def test_cleared_uses_clear_check_thresholds(self):
+        with mock.patch.multiple(clear_check, FAIL_MI=10, FAIL_WARMUPS=0, WARN_MI=1000, WARN_WARMUPS=0):
+            apply(self.sc, ("cleared_days", 1))
+        self.assertEqual(C(self.sc, "codes_not_cleared")["status"], "warn")
         sc = fresh()
-        with mock.patch.object(clear_check, "FAIL_MI", 10), mock.patch.object(clear_check, "FAIL_WARMUPS", 0), \
-                mock.patch.object(clear_check, "WARN_MI", 1000), mock.patch.object(clear_check, "WARN_WARMUPS", 0):
-            answer(sc, "cleared the codes yesterday")
-        self.assertEqual(C(sc, "codes_not_cleared")["status"], "warn")
+        with mock.patch.multiple(clear_check, FAIL_MI=10, FAIL_WARMUPS=0, WARN_MI=20, WARN_WARMUPS=0):
+            apply(sc, ("cleared_days", 1))
+        self.assertEqual(C(sc, "codes_not_cleared")["status"], "pending")
 
-    def test_codes_cleared_weeks_ago_by_warmups(self):
-        answer(self.sc, "I cleared the check engine light 3 weeks ago")  # 21 warm-ups, ~650 mi → past FAIL, past WARN mi
+    def test_warn_level_days_advice_counts_to_warn_thresholds(self):
+        apply(self.sc, ("cleared_days", 21))  # ~650 mi, 21 warm-ups: past FAIL, under WARN_WARMUPS (40)
         c = C(self.sc, "codes_not_cleared")
-        self.assertEqual(c["status"], "warn")                     # 21 < WARN_WARMUPS (40)
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("about 19 more days", c["detail"])
+        self.assertNotIn(" 0 more day", c["detail"])
+        for days in range(0, 45):
+            sc = fresh()
+            apply(sc, ("cleared_days", days))
+            self.assertNotIn(" 0 more day", C(sc, "codes_not_cleared")["detail"] or "")
 
-    def test_codes_cleared_long_ago_stays_pending(self):
-        answer(self.sc, "Codes cleared about 3 months ago")
+    def test_cleared_long_ago_stays_pending(self):
+        apply(self.sc, ("cleared_days", 90))
         c = C(self.sc, "codes_not_cleared")
         self.assertEqual(c["status"], "pending")
         self.assertIn("90 days ago", c["value"])
-        self.assertEqual(S.compute_grade(self.sc)["letter"], "B-")
-
-    def test_codes_never_cleared_records_only(self):
-        e = answer(self.sc, "Never cleared any codes")
-        self.assertEqual(C(self.sc, "codes_not_cleared")["status"], "pending")
-        self.assertIn("key-on scan", e["effect"])
-
-    def test_codes_miles_ago(self):
-        answer(self.sc, "battery was disconnected 50 miles ago")
-        self.assertEqual(C(self.sc, "codes_not_cleared")["status"], "fail")
 
     def test_salvage_title(self):
-        e = answer(self.sc, "Title is salvage, it was in a flood")
-        self.assertEqual(e["topic"], "title")
+        apply(self.sc, ("title", "salvage"))
         self.assertEqual(C(self.sc, "title_clean")["status"], "fail")
         self.assertEqual(self.sc["listing"]["title_status"], "salvage")
-        self.assertEqual(pv.hc_map(self.sc)["title_brand"]["status"], "problem")
+        self.assertEqual(HC(self.sc, "title_brand"), "problem")
+        self.assertEqual(HC(self.sc, "total_loss_flood"), "pending")
         self.assertEqual(S.compute_grade(self.sc)["letter"], "F")
 
-    def test_rebuilt_title_but_not_rebuilt_transmission(self):
-        answer(self.sc, "It has a rebuilt title")
-        self.assertEqual(self.sc["listing"]["title_status"], "rebuilt")
-        sc = fresh()
-        e = answer(sc, "Transmission was rebuilt at 150k")
-        self.assertNotEqual(e["topic"], "title")
-        self.assertEqual(C(sc, "title_clean")["status"], "pass")
-        self.assertEqual(sc["model_issues"][0]["this_car"], "fixed")
+    def test_flood_title_marks_flood_record(self):
+        apply(self.sc, ("title", "flood"))
+        self.assertEqual(HC(self.sc, "total_loss_flood"), "problem")
 
     def test_lien_and_name(self):
-        answer(self.sc, "I still owe about $1,000 on it, the bank has the title")
+        apply(self.sc, ("title", "lien"))
         self.assertEqual(C(self.sc, "title_clean")["status"], "warn")
-        self.assertEqual(self.sc["listing"]["title_status"], "lien")
         sc = fresh()
-        answer(sc, "The title is in my uncle's name")
+        apply(sc, ("title", "not-in-name"))
         self.assertEqual(C(sc, "title_clean")["value"], "not in seller's name")
 
-    def test_no_title(self):
-        answer(self.sc, "I lost the title but have a bill of sale")
-        self.assertEqual(C(self.sc, "title_clean")["status"], "fail")
-
-    def test_seller_clean_does_not_tick_history(self):
-        answer(self.sc, "Title is clean and in my name")
-        self.assertEqual(pv.hc_map(self.sc)["title_brand"]["status"], "pending")
-        answer(self.sc, "NMVTIS: no brands, title clean", origin="report")
-        self.assertEqual(pv.hc_map(self.sc)["title_brand"]["status"], "ok")
-
-    def test_admitted_problem_adds_repair_and_moves_ladder(self):
-        e = answer(self.sc, "Transmission shifts a little hard from 1 to 2")
+    def test_issue_yes_with_matching_symptom_adds_repair(self):
+        e = apply(self.sc, ("issue", (TRANS, "yes"), "red drip under the driver-side axle"))[0]
         self.assertIn("repair added", e["effect"])
-        self.assertEqual(self.sc["model_issues"][0]["this_car"], "yes")
         self.assertEqual(self.sc["repairs"][-1]["source"], "seller answer")
+        self.assertNotIn("symptoms", self.sc["repairs"][-1])
         g = S.compute_grade(self.sc)
         lad0 = {r["grade"]: r["max"] for r in self.before["ladder"]}
         lad1 = {r["grade"]: r["max"] for r in g["ladder"]}
         self.assertLess(lad1["B-"], lad0["B-"])
         self.assertEqual(g["letter"], "C-")
-        answer(self.sc, "the transmission leaks a bit too")
-        self.assertEqual(len(self.sc["repairs"]), 1)  # same repair isn't added twice
+        apply(self.sc, ("issue", (TRANS, "yes"), "leaks a bit"))
+        self.assertEqual(len(self.sc["repairs"]), 1)
 
-    def test_negated_problem_adds_nothing(self):
-        answer(self.sc, "The water pump is not leaking")
+    def test_issue_yes_without_symptom_not_priced(self):
+        e = apply(self.sc, ("issue", ("water_pump", "yes")))[0]
+        self.assertIn("not priced yet", e["effect"])
         self.assertEqual(self.sc["repairs"], [])
 
-    def test_work_done_marks_fixed(self):
-        answer(self.sc, "Water pump was replaced at 140k, I have the receipt")
-        wp = next(m for m in self.sc["model_issues"] if m["area"] == "Water pump")
-        self.assertEqual(wp["this_car"], "fixed")
-        self.assertEqual(pv.hc_map(self.sc)["model_water_pump"]["status"], "ok")
-
-    def test_unmatched_problem_is_noted(self):
-        e = answer(self.sc, "Known issues: the power windows are broken")
-        self.assertIn("Not priced yet", e["effect"])
-        self.assertTrue(any("power windows" in n for n in self.sc["notes"]))
-
-    def test_no_records(self):
-        answer(self.sc, "No records, sorry")
-        self.assertEqual(pv.hc_map(self.sc)["model_6f35_transmission"]["status"], "problem")
+    def test_unknown_issue_id(self):
+        with self.assertRaises(SystemExit):
+            apply(self.sc, ("issue", ("nope", "yes")))
 
     def test_price(self):
-        answer(self.sc, "I'd take $2,700 cash")
+        apply(self.sc, ("price", 2700), quote="I'd take $2,700 cash")
         self.assertEqual(self.sc["listing"]["asking_price"], 2700)
         self.assertEqual(S.compute_grade(self.sc)["letter"], "A")
 
     def test_accidents(self):
-        answer(self.sc, "No accidents")
-        self.assertEqual(C(self.sc, "body_accident")["status"], "pending")
-        answer(self.sc, "It was rear-ended in 2019, airbags went off")
+        apply(self.sc, ("accidents", "minor"))
+        self.assertEqual(C(self.sc, "body_accident")["status"], "warn")
+        apply(self.sc, ("accidents", "major"))
         self.assertEqual(C(self.sc, "body_accident")["status"], "fail")
 
     def test_tmu(self):
-        answer(self.sc, "Odometer was replaced, so it's TMU")
+        apply(self.sc, ("odometer_ok", "tmu"))
         self.assertEqual(C(self.sc, "mileage_consistent")["status"], "fail")
         self.assertEqual(S.compute_grade(self.sc)["letter"], "F")
 
-    def test_answers_logged(self):
-        answer(self.sc, "No accidents")
-        a = self.sc["seller_answers"][-1]
-        self.assertEqual((a["topic"], a["from"], a["text"]), ("accident", "seller", "No accidents"))
+    def test_no_records(self):
+        apply(self.sc, ("records", "no"))
+        self.assertEqual(HC(self.sc, "model_" + TRANS), "problem")
 
-    def test_parse_since(self):
-        cases = {"yesterday": (1, None), "today": (0, None), "a couple weeks ago": (14, None),
-                 "2 months ago": (60, None), "last week": (7, None), "about 120 miles ago": (None, 120),
-                 "no idea": (None, None)}
-        for text, want in cases.items():
-            self.assertEqual(pv.parse_since(text), want, text)
+    def test_answers_logged(self):
+        apply(self.sc, ("accidents", "none"), quote="No accidents")
+        a = self.sc["seller_answers"][-1]
+        self.assertEqual((a["fact"], a["value"], a["from"], a["quote"]), ("accidents", "none", "seller", "No accidents"))
+
+
+class SellerCantImprove(unittest.TestCase):
+    def test_good_seller_facts_never_lift_a_check(self):
+        sc = fresh()
+        apply(sc, ("title", "lien"), ("accidents", "major"), ("odometer_ok", "tmu"), ("mil", "on"), ("cleared_days", 1))
+        snap = {c["id"]: c["status"] for c in sc["checks"]}
+        apply(sc, ("title", "clean"), ("accidents", "none"), ("odometer_ok", "yes"), ("mil", "off"),
+              ("cleared", "never"), ("cleared_days", 400), ("records", "yes"), ("loss_record", "none"))
+        self.assertEqual({c["id"]: c["status"] for c in sc["checks"]}, snap)
+        self.assertTrue(all(h["status"] != "ok" for h in sc["history_checks"]))
+
+    def test_seller_clean_title_only_fills_a_pending_title(self):
+        sc = raw()
+        S.check_map(sc)["title_clean"].update(status="pending", value=None, detail=None)
+        sc = pv.draft(sc)
+        apply(sc, ("title", "clean"))
+        self.assertEqual(C(sc, "title_clean")["status"], "pass")
+        self.assertEqual(HC(sc, "title_brand"), "pending")
+
+    def test_seller_cant_turn_fail_into_warn(self):
+        sc = fresh()
+        apply(sc, ("title", "salvage"))
+        apply(sc, ("title", "lien"))
+        self.assertEqual(C(sc, "title_clean")["status"], "fail")
+
+
+class ReportOnlyOk(unittest.TestCase):
+    def test_only_report_ticks_history_checks(self):
+        facts = [("title", "clean"), ("accidents", "none"), ("odometer_ok", "yes"), ("loss_record", "none")]
+        sc = fresh()
+        apply(sc, *facts, origin="seller")
+        for hid in ("title_brand", "accidents", "odometer", "total_loss_flood"):
+            self.assertEqual(HC(sc, hid), "pending", hid)
+        apply(sc, *facts, origin="report", quote="NMVTIS report")
+        for hid in ("title_brand", "accidents", "odometer", "total_loss_flood"):
+            self.assertEqual(HC(sc, hid), "ok", hid)
+        self.assertEqual(C(sc, "mileage_consistent")["status"], "pass")
+
+
+class Suggest(unittest.TestCase):
+    def test_suggest_never_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "scorecard.json"
+            shutil.copy(FIXTURE, f)
+            before = f.read_bytes()
+            out = subprocess.run([sys.executable, str(TOOL), "suggest", td,
+                                  "Title is salvage, codes cleared yesterday, I'd take $2,500, trans slips"],
+                                 capture_output=True, text=True, env=dict(os.environ, CAR_DIAG_VOICE="0"), check=True).stdout
+            self.assertEqual(f.read_bytes(), before)
+            self.assertIn("SUGGESTIONS ONLY", out)
+            self.assertIn("--cleared-days 1", out)
+            self.assertIn("--price 2500", out)
+            self.assertIn("--issue 6f35_transmission yes", out)
+        sc = fresh()
+        snap = copy.deepcopy(sc)
+        pv.suggest(sc, "salvage title, airbags went off, no records")
+        self.assertEqual(sc, snap)
 
 
 class Cli(unittest.TestCase):
-    """End to end: draft, then pasted answers from a file, on a copy of the fixture."""
-
     def test_draft_then_answer(self):
         with tempfile.TemporaryDirectory() as td:
             shutil.copy(FIXTURE, Path(td) / "scorecard.json")
             env = dict(os.environ, CAR_DIAG_VOICE="0")
-            out = subprocess.run([sys.executable, str(ROOT / "tools" / "previsit.py"), "draft", td],
-                                 capture_output=True, text=True, env=env, check=True).stdout
+            run = lambda *a: subprocess.run([sys.executable, str(TOOL), *a], capture_output=True, text=True,
+                                            env=env, check=True).stdout
+            out = run("draft", td)
             self.assertIn("SELLER MESSAGE", out)
-            self.assertIn("HISTORY CHECKLIST", out)
-            (Path(td) / "a.txt").write_text("Codes were cleared yesterday\nTitle is clean\n", encoding="utf-8")
-            out = subprocess.run([sys.executable, str(ROOT / "tools" / "previsit.py"), "answer", td,
-                                  "--file", str(Path(td) / "a.txt")],
-                                 capture_output=True, text=True, env=env, check=True).stdout
+            self.assertIn("Model issue ids", out)
+            out = run("answer", td, "--from", "seller", "--quote", "cleared it yesterday, title's clean",
+                      "--cleared-days", "1", "--title", "clean")
             self.assertIn("Grade before: B−", out)
             self.assertIn("Grade now:    F", out)
             sc = json.loads((Path(td) / "scorecard.json").read_text())
-            self.assertEqual(len(sc["seller_answers"]), 2)
+            self.assertEqual([a["fact"] for a in sc["seller_answers"]], ["title", "cleared_days"])
             self.assertEqual(sc["grade"]["letter"], "F")
-            self.assertIn("history_checks", sc)
+            r = subprocess.run([sys.executable, str(TOOL), "answer", td, "--from", "seller"],
+                               capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)  # no fact flag → refuses
 
 
 if __name__ == "__main__":

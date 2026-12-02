@@ -70,7 +70,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `clear_check` | Were the codes cleared recently? Clean / recently cleared / can't tell from a key-on scan, with the evidence (miles and warm-ups since the clear, monitors not ready). `--for owner` wording, `--speak`, `--json` |
 | `parts gate / template / check / add / show` | Parts and fitment: gates a part on the diagnosis (no parts before the data supports them), then saves the cited lookup (OEM and aftermarket numbers, dealer-only, approximate prices, stock) to `parts.json`. The `/parts` skill does the web lookup |
 | `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
-| `previsit` | Before the trip: seller message, title / history-report checklist, pasted answers → scorecard |
+| `previsit` | Before the trip: seller message, title / history-report checklist, and the seller's answers recorded as typed facts → scorecard |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
 | `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`) |
 | `brief` | What to bring before a hands-on test (tools, consumables, helper, time, one safety line), one shared definition per test in `tools/briefs.json`: `./diag run brief leak-hunt`. `check` validates the skills against it |

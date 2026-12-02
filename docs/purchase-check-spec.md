@@ -50,10 +50,10 @@ An owned car (e.g. `examples/2012-ford-fusion/`) can also have a `scorecard.json
                       "catalyst": [ { "date": "2026-10-24", "b1": null, "b2": 0.379 }, { "date": "2026-12-01", "b1": 0.121, "b2": 0.547 } ] },
   "seller_questions": ["..."],
   "seller_message": { "text": "...", "questions": ["..."], "drafted": "2026-12-02" },   // previsit draft (see Pre-visit)
-  "history_checks": [ { "id": "title_brand", "topic": "title", "item": "...", "look_for": "...", "dealbreaker": "...",
+  "history_checks": [ { "id": "title_brand", "item": "...", "look_for": "...", "dealbreaker": "...", "where": "your state's DMV ...",
                         "status": "pending | ok | problem", "answer": null, "source": [ { "label": "...", "url": "..." } ] } ],
-  "seller_answers": [ { "at": "2026-12-02T10:15:00", "from": "seller | report", "topic": "codes_cleared",
-                        "text": "Codes were cleared yesterday", "effect": "codes_not_cleared → fail (...)" } ],
+  "seller_answers": [ { "at": "2026-12-02T10:15:00", "from": "seller | report", "fact": "cleared_days", "value": 1,
+                        "quote": "cleared them yesterday", "effect": "codes_not_cleared → fail (...)" } ],
   "watchlist": ["model-specific things to watch during the drive"],
   "before_you_pay": ["..."],
   "grade": { /* written by `scorecard.py grade`; see Grading */ },
@@ -138,27 +138,34 @@ Writes `grade = { letter, label, price, price_is_assumed, ladder: [{grade,max,la
 
 ## Pre-visit: seller message, history checklist, answers (`tools/previsit.py`)
 Schema additions are optional and additive (older scorecards stay valid): `seller_message`, `history_checks[]`, `seller_answers[]`, and on each `model_issues[]` item:
+- `id`: the issue id `--issue` takes (default: `area` in lowercase with underscores, e.g. `6f35_transmission`). `draft` prints them.
 - `seller_question`: one model-specific question for the seller message (the first one found is used).
-- `keywords`: words in a seller answer that mean this issue (default: the words of `area`).
-- `repair`: `{ item, fixes, diy:[lo,hi], shop:[lo,hi], check_ids }`, the cost if the seller confirms the problem. Copied into `repairs[]` (with `"source": "seller answer"`) when an answer admits it, so the ladder moves.
+- `keywords`: words that name this issue (used only by `suggest`, and removed from the symptom words below).
+- `repair`: `{ item, fixes, diy:[lo,hi], shop:[lo,hi], check_ids, symptoms? }`, the cost if the seller admits the problem. `symptoms` are the words a matching `--symptom` must contain (default: the words of `fixes` minus the issue's own area words). Copied into `repairs[]` (without `symptoms`, with `"source": "seller answer"`), so the ladder moves.
 - `history_dealbreaker`: overrides the default "No: if not done, price the repair in" in the checklist.
 
-`draft` rules: the message always asks when codes were last cleared (or the battery disconnected), service records (naming the top two `model_issues` areas), known problems, and title (clean, in the seller's name, no lien, accidents). Then, while there's room (6 questions max, 700 characters max): the VIN if `vehicle.vin` is empty, the first `seller_question`, and a receipt for the first listing claim about work done. It ends with "please don't start it before I get there". It never includes the buyer's name, phone, email or address. `history_checks`: 7 generic checks (title brands, title in the seller's name, lien, odometer, total loss / flood / theft, accidents, recalls) with sources, plus one "Records: <area>" per model issue (not `check_by_vin` ones). Re-drafting keeps recorded statuses.
+`draft` rules: the message always asks when codes were last cleared (or the battery disconnected), service records (naming the top two `model_issues` areas), known problems, and title (clean, in the seller's name, no lien, accidents). Then, while there's room (6 questions max, 700 characters max): the VIN if `vehicle.vin` is empty, the first `seller_question`, and a receipt for the first listing claim about work done. It ends with "please don't start it before I get there". It never includes the buyer's name, phone, email or address. `history_checks`: 7 generic checks (title brands, title in the seller's name, lien, odometer, total loss / flood / theft, accidents, recalls) with sources (NMVTIS, FTC). Title and lien checks also say where to check: "your state's DMV (title brands and lien checks vary by state)". Plus one "Records: <area>" per model issue (not `check_by_vin` ones). Re-drafting keeps recorded statuses.
 
-`answer` rules (each pasted line is sorted into a topic unless `--topic` is given):
-| topic | answer | effect |
-|---|---|---|
-| title | salvage / flood / junk / total loss / rebuilt title | `title_clean` fail (dealbreaker → F), `listing.title_status`, `title_brand` problem |
-| title | no title / lost title | `title_clean` fail |
-| title | lien / still owe / financed | `title_clean` warn, `title_status: lien` |
-| title | not in the seller's name | `title_clean` warn |
-| codes_cleared | a time ("yesterday", "3 weeks ago") or miles ("50 miles ago") | miles = days × the car's own average (mileage ÷ age; 30 mi/day if unknown), warm-ups = days. Through `clear_check` FAIL_*/WARN_* (the only thresholds): under FAIL → `codes_not_cleared` fail (dealbreaker), under WARN → warn, else value only (stays pending). "never" / "don't know" → recorded only |
-| accident | airbags / frame / structural | `body_accident` fail; other accidents → warn |
-| mileage | TMU / not actual / exempt / cluster replaced / rolled back | `mileage_consistent` fail (dealbreaker) |
-| price | "I'd take $2,700" | `listing.asking_price` |
-| service_records, known_issues, other | matches a model issue's keywords | problem → `this_car: yes` and its `repair` added; work done → `this_car: fixed`; unmatched problem → a `notes` line "not priced yet"; "no records" → model history checks `problem` |
-`--from report` (a history report, not the seller): clean findings set the matching history checks to `ok`. A seller's "clean" never does. The OBD scan and the inspection later replace any seller-based check status (`fill-obd`, `set`).
+`answer` takes structured facts, never free text: Claude reads the seller's reply or the history report and maps each fact to a flag. Every call needs `--from seller|report` and should carry `--quote "their words"`. One `seller_answers[]` entry per fact; then it re-grades.
+| flag | effect |
+|---|---|
+| `--title clean` | seller: `title_clean` pass only if still pending (as `init` does for a listing). report: also `title_brand` ok |
+| `--title salvage\|rebuilt\|flood\|lemon` | `title_clean` fail (dealbreaker → F), `title_brand` problem; flood also `total_loss_flood` problem |
+| `--title missing` | `title_clean` fail, `title_in_name` problem |
+| `--title lien` / `not-in-name` | `title_clean` warn; `lien` / `title_in_name` problem |
+| `--accidents none\|minor\|major\|unknown` | minor → `body_accident` warn, major → fail; none from a report → `accidents` ok. Never touches `total_loss_flood` |
+| `--loss-record none\|total-loss\|flood\|theft` | the only way (besides `--title flood`) to change `total_loss_flood`; total-loss / flood also fail `title_clean` |
+| `--cleared-days N` | miles = N × the car's own average (mileage ÷ age; 30 mi/day if unknown), warm-ups = N. Through `clear_check` FAIL_*/WARN_* (the only thresholds): under FAIL → `codes_not_cleared` fail (dealbreaker), under WARN → warn, else value only. The detail gives the days until both WARN thresholds are reached (always ≥ 1) |
+| `--cleared never\|unknown` | recorded only (the key-on scan decides) |
+| `--mil on\|off` | on → `mil_off` fail. A light that "came on" is not a clear |
+| `--price N` | `listing.asking_price`: only the seller's asking or will-accept price, never a repair cost |
+| `--issue <id> yes\|no\|unknown [--symptom TEXT]` | yes → `this_car: yes`; its `repair` is added only when the symptom matches the repair's symptom words, else "admitted, not priced yet". no / unknown → recorded |
+| `--records yes\|no\|partial` | no → pending model-issue history checks become problem |
+| `--odometer-ok yes\|no\|tmu` | no / tmu → `mileage_consistent` fail (dealbreaker). yes from a report → `odometer` ok and `mileage_consistent` pass if pending |
+Rules: `--from seller` only makes a check worse or records "seller says" (the one exception is `--title clean` above). Only `--from report` turns a history check `ok`. A check never moves from fail to warn through `answer`. The OBD scan and the inspection later replace seller-based statuses (`fill-obd`, `set`).
+`suggest <dir> "reply"` prints suggested `answer` command lines per clause (split on `, ; .` and "but") and writes nothing.
 
+## Acceptance (Fusion reference)
 `examples/2012-ford-fusion/scorecard.json` with today's data must grade: price 2,860 (assumed) → **C−**; ladder top ≤ 1,200 (B+, since high-severity fails exist), B− ≤ 2,200, C− ≤ 2,900, D above; as_is 810–2,210; shop 1,050–2,050; diy 400–900; repair share 32–72%.
 Rounding: top and B− thresholds to the nearest $50; the C− threshold UP to the next $50 (2,860 → 2,900), so a car priced exactly at good_lo still lands in C−.
 

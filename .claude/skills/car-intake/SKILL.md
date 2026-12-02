@@ -39,7 +39,7 @@ Red-flag phrasing to note in `notes`: "needs a sensor", "just needs a recharge",
 - `$NH complaints <make> <model> <year> --top 8` → evidence for the top problem areas.
 - Web search for this model/year/engine's known problems (owner forums, TSBs, consumer sites). **Open every page you cite**; never cite a search snippet. Check the problem applies to *this* engine and transmission (e.g. a 3.5L problem isn't a 3.0L problem).
 - Write 3–8 `model_issues[]`, most expensive first, each with `area`, `problem`, `signs`, `this_car: not_checked` (or `check_by_vin`), `watch_on_drive` (what to look for in the data or by feel: e.g. "λ bank 1 > 1.05 at cruise", "flare between 2–3 shift", "coolant above 105 °C at idle"), and `source {label, url}`.
-- Optional per issue (used by `previsit`): `seller_question` (one model-specific question), `keywords` (words a seller would use for it), and `repair {item, fixes, diy, shop, check_ids}` (rough cost if the seller admits it). Spec: "Pre-visit".
+- Optional per issue (used by `previsit`): `seller_question` (one model-specific question), `keywords` (words that name it), and `repair {item, fixes, diy, shop, check_ids, symptoms}` (rough cost if the seller admits it; `symptoms` = words that mean *this* repair, e.g. leak, drip for a seal). Spec: "Pre-visit".
 - Engine facts the drive needs: number of banks (inline engines: no bank 2, those checks become `na`), whether the car reports wideband λ, timing belt or chain and its interval.
 
 ## 5. Market value (`market`)
@@ -76,11 +76,19 @@ Optional: `$SC render $D` and publish the HTML with the Artifact tool (icon `car
 Don't recommend buying parts or paying for anything yet.
 
 ## Seller answers (when the owner pastes them back)
-`./diag run previsit answer $D "answer one" "answer two"` (or `--file answers.txt`, one per line). Each line is sorted into a topic and written to `seller_answers`; it prints the grade before → after.
-- Check what it understood. If a line landed in the wrong topic, re-run that line with `--topic`.
-- Salvage / rebuilt / flood title, no title, TMU mileage, or codes cleared recently → F. Say so plainly. For a recent clear, the output says how many more days of driving would make the scan meaningful: offer that, or walk away.
-- An admitted model problem with a `repair` estimate moves the ladder. "Not priced yet" lines need a repair estimate in `repairs[]` (research it, label it approximate), then `$SC grade $D`.
-- History report results: `--from report` (only a report, never the seller's word, ticks a history check `ok`).
+**You read the reply; the tool only takes facts.** Never paste the reply into a tool to be applied.
+1. Read it and map each fact to one flag (spec "Pre-visit" has the table): `--title`, `--accidents`, `--cleared-days N` / `--cleared never|unknown`, `--mil on|off`, `--price N`, `--issue <id> yes|no|unknown --symptom "…"`, `--records`, `--odometer-ok`, `--loss-record`. Issue ids are printed by `previsit draft`.
+   - A light that "came on" is `--mil on`, not a clear. Ask when codes were cleared if they don't say.
+   - `--price` is only what the seller asks or will accept, never what a repair cost.
+   - Hedged or mixed ("no accidents but bumper replaced") → `--accidents minor`, or `unknown` with a note. Never `none`.
+   - Unsure what a phrase means? Ask the owner or the seller; don't pick the kinder reading.
+   - Optional help: `./diag run previsit suggest $D "reply"` prints suggested lines per clause and writes nothing. Check every one.
+2. Show the owner what you'll record (one line per fact, with their words), then run it:
+   `./diag run previsit answer $D --from seller --quote "their words" --cleared-days 1 --title clean`
+3. Read the grade before → after.
+   - Salvage / rebuilt / flood / lemon / missing title, TMU mileage, or codes cleared recently → F. Say so plainly. For a recent clear, the detail says how many more days of driving make the scan meaningful: offer that, or walk away.
+   - `--issue yes` adds a repair only when the symptom matches that repair. "Not priced yet" → research a repair estimate, add it to `repairs[]` (label it approximate), then `$SC grade $D`.
+4. History report (NMVTIS, Carfax, AutoCheck): same flags with `--from report`. Only a report turns a history check ok; a seller's word never does.
 
 ## 10. Decision log
 Append entries to `devlog/YYYY-MM-DD.md` (format in `devlog/README.md`): the listing source and what could or couldn't be fetched, values that were approximate, which model problems were dropped as not applicable, and anything the tools got wrong. Log your own mistakes.

@@ -106,6 +106,13 @@
         "check_ids": [
           "leaks",
           "trans_shifts"
+        ],
+        "symptoms": [
+          "leak",
+          "drip",
+          "fluid",
+          "seal",
+          "puddle"
         ]
       }
     },
@@ -119,11 +126,6 @@
         "label": "CarComplaints",
         "url": "https://www.carcomplaints.com/Ford/Fusion/2012/cooling_system/leaking_coolant.shtml"
       },
-      "keywords": [
-        "water pump",
-        "coolant",
-        "pump"
-      ],
       "repair": {
         "item": "Water pump (3.0L)",
         "fixes": "Coolant leak",
@@ -139,7 +141,11 @@
           "coolant_condition",
           "cooling"
         ]
-      }
+      },
+      "keywords": [
+        "water pump",
+        "coolant"
+      ]
     },
     {
       "area": "Electronic throttle body",
