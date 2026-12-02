@@ -71,7 +71,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
 | `clear_check` | Were the codes cleared recently? Clean / recently cleared / can't tell from a key-on scan, with the evidence (miles and warm-ups since the clear, monitors not ready). `--for owner` wording, `--speak`, `--json` |
 | `parts gate / template / check / add / show` | Parts and fitment: gates a part on the diagnosis (no parts before the data supports them), then saves the cited lookup (OEM and aftermarket numbers, dealer-only, approximate prices, stock) to `parts.json`. The `/parts` skill does the web lookup |
-| `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML, `sheet` (phone offer sheet: opening, target, walk-away, top red flags, same numbers as the report) |
+| `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML, `sheet` (phone offer sheet: opening, target, walk-away, top red flags, same numbers as the report), `compare` (two or more prospects side by side, ranked by price + shop repairs) |
 | `previsit` | Before the trip: seller message, title / history-report checklist, and the seller's answers recorded as typed facts → scorecard |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
 | `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`) |
