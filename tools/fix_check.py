@@ -43,7 +43,9 @@ status --json (schema 1): {"schema", "vehicle", "fix": {the record}, "baseline":
              "missing": [str], "recipe": str, "mode06": "pass" | "fail" | "partial" | "not_run" | "stale" | null,
              "permanent": bool}],
   "permanent": [{"code", "targeted": bool, "reason", "text"}],
-  "permanent_cleared": [{"code", "scan"}]}
+  "permanent_cleared": [{"code", "scan"}],
+  "permanent_unreadable": bool}  true: the latest scan couldn't decode its permanent-code reply, so "permanent"
+                                 and "permanent_cleared" are unknown (empty), never "erased"
 Reason ids (stable): back_stored, back_pending, mode06_fail, monitor_complete, mode06_pass, went_away,
   drives_ok, no_scan, monitor_incomplete, not_cleared, few_drives, no_counter, codes_unreadable.
 Permanent reason ids: fault_back, monitor_not_run, needs_another_pass, not_cleared_never_erases, other_fault.
@@ -57,7 +59,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clear_check import counters_dropped  # noqa: E402  (#2: one rule for 'cleared in between')
-from scan_data import load_scan, mode06_tests, scan_files  # noqa: E402
+from scan_data import load_scan, mode06_tests, scan_files, unreadable  # noqa: E402
 
 SCHEMA = 1
 DRIVES_HELD = 3  # warm-up drives with no code before a continuous-monitor fix counts as held
@@ -339,7 +341,7 @@ def judge_code(code, fix, base, post, clear_idx, drives):
         out["permanent"] = code in codes_of(base, "permanent")
         return out
     latest = post[-1][1]
-    out["permanent"] = code in codes_of(latest, "permanent")
+    out["permanent"] = None if "permanent" in unreadable(latest) else code in codes_of(latest, "permanent")
     base_set = set(codes_of(base, "stored")) | set(codes_of(base, "pending"))
 
     # 1. The code came back: stored or pending in a scan after the repair.
@@ -369,10 +371,10 @@ def judge_code(code, fix, base, post, clear_idx, drives):
                         f"({fail_rows_text(latest, mids)}). The code usually follows within a drive or two.")
         return out
 
-    unread = [m for m in latest.get("dtc_undecoded") or [] if m in ("03", "07")]
+    unread = [k for k in ("stored", "pending") if k in unreadable(latest)]
     if unread:  # the latest scan's stored/pending replies couldn't be decoded: no code list, so no "held"
         out.update(reason="codes_unreadable",
-                   text=f"can't tell: the latest scan couldn't decode the car's {' and '.join(unread)} reply, "
+                   text=f"can't tell: the latest scan couldn't decode the car's {' and '.join(unread)}-code reply, "
                         "so a returned code would not show.")
         out["missing"].append("A scan whose code replies decode (see Raw DTC replies in the scan).")
         return out
@@ -508,14 +510,17 @@ def evaluate(d, fix, scan_ref=None, drives=None):
     # permanent codes seen at the baseline or a later scan that are gone now, with the first scan of the run
     # of scans (up to the latest) that no longer has them
     gone = []
-    if latest is not None:
+    perm_unknown = latest is not None and "permanent" in unreadable(latest)
+    if perm_unknown:  # no permanent list in the latest scan: nothing can be called erased (#39)
+        perm = []
+    if latest is not None and not perm_unknown:
         seen = set(codes_of(base, "permanent"))
         for _, r in post:
             seen |= set(codes_of(r, "permanent"))
         for c in sorted(seen - set(codes_of(latest, "permanent"))):
             first = post[-1][0]
             for s, r in reversed(post):
-                if c in codes_of(r, "permanent"):
+                if c in codes_of(r, "permanent") or "permanent" in unreadable(r):
                     break
                 first = s
             gone.append(dict(code=c, scan=first))
@@ -523,7 +528,8 @@ def evaluate(d, fix, scan_ref=None, drives=None):
                 latest=post[-1][0] if post else None, latest_taken_at=latest.get("taken_at") if latest else None,
                 post_scans=[s for s, _ in post],
                 cleared=dict(cleared=fresh, how=how, scan=post[clear_idx][0] if fresh and post else None),
-                drives_since_repair=nd, verdict=verdict, codes=results, permanent=perm, permanent_cleared=gone)
+                drives_since_repair=nd, verdict=verdict, codes=results, permanent=perm, permanent_cleared=gone,
+                permanent_unreadable=perm_unknown)
 
 
 # ----------------------------------------------------------------------------- output
@@ -559,7 +565,10 @@ def render(res):
         if r["verdict"] == "waiting":
             L.append(f"   Drive recipe: {r['recipe']}")
             said[k] = r["code"]
-    if res["permanent"] or res["permanent_cleared"]:
+    if res.get("permanent_unreadable"):
+        L.append("")
+        L.append("Permanent codes: can't tell (the latest scan couldn't decode the permanent-code reply).")
+    elif res["permanent"] or res["permanent_cleared"]:
         L.append("")
         L.append("Permanent codes:")
         for p in res["permanent"]:
@@ -582,6 +591,8 @@ def one_line(res):
         s += f" Permanent still: {perm}."
     if gone:
         s += f" Permanent erased: {gone}."
+    if res.get("permanent_unreadable"):
+        s += " Permanent codes: can't tell (unreadable in the latest scan)."
     s += " Details: `./diag <v> fix_check status`."
     return s
 
@@ -685,7 +696,8 @@ def cmd_status(a):
         if not (fix["checks"] and fix["checks"][-1].get("scan") == latest and fix["checks"][-1].get("verdict") == res["verdict"]):
             fix["checks"].append(dict(at=now_iso(), scan=latest, odometer=a.odometer, verdict=res["verdict"],
                                       codes={r["code"]: r["verdict"] for r in res["codes"]},
-                                      permanent=[p["code"] for p in res["permanent"]]))
+                                      permanent=(None if res.get("permanent_unreadable")
+                                                 else [p["code"] for p in res["permanent"]])))
         # One repair-log row each time a code is newly decided (held / didn't hold), never twice for the same
         # decision. The fix closes once every code is decided.
         decided = fix.setdefault("decided", {})
@@ -706,7 +718,8 @@ def cmd_status(a):
                 parts_cost="0",
                 notes=f"fix_check {fix['id']} on {latest}: "
                       + "; ".join(f"{r['code']} {SHORT[r['verdict']]}: {r['text'].rstrip('.')}" for r in new)
-                      + (f"; permanent still {' '.join(p['code'] for p in res['permanent'])}" if res["permanent"] else "")))
+                      + (f"; permanent still {' '.join(p['code'] for p in res['permanent'])}" if res["permanent"] else "")
+                      + ("; permanent codes unreadable" if res.get("permanent_unreadable") else "")))
         save_fixes(d, data)
         update_profile(d, one_line(res))
         res["applied"] = dict(fixes=True, profile=True, repair_log=logged)

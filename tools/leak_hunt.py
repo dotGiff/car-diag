@@ -17,7 +17,7 @@ from collections import deque
 from pathlib import Path
 
 from obd_tool import open_adapter
-from obd_log import flatten, query
+from obd_log import chunks, flatten, pids_per_request, query, supported
 from platform_util import speak, take_port_arg
 
 DROP = 8.0       # % below rolling baseline that counts as a hit
@@ -35,6 +35,13 @@ def main():
     e = open_adapter(verbose=False)
     e.cmd("ATH1")
     e.cmd("0100", wait=10)
+    need = [0x0C, 0x10, 0x06, 0x08, 0x34, 0x38]  # rpm, MAF, STFT B1/B2, wideband λ B1/B2
+    missing = [f"{p:02X}" for p in need if p not in supported(e)]
+    if missing:  # without these it could never call a hit: say so instead of logging nothing (#39)
+        e.close()
+        sys.exit(f"leak_hunt needs PIDs {' '.join(f'{p:02X}' for p in need)}; this car doesn't report "
+                 f"{' '.join(missing)}. Run `obd_log` instead and read STFT around each spray (lean_check spray).")
+    per = pids_per_request(e.cmd("0100", wait=2))  # 1 on J1850 / ISO 9141 / KWP, 6 on CAN
     Path("logs").mkdir(exist_ok=True)
     path = Path("logs") / f"{dt.datetime.now():%Y-%m-%d_%H%M}_leak_hunt.csv"  # timestamped: never overwrite
     hist1, hist2, histm, hl1, hl2 = (deque(maxlen=40) for _ in range(5))  # ~10 s of baseline
@@ -46,7 +53,7 @@ def main():
         w = csv.writer(f)
         w.writerow(["t_s", "wall", "rpm", "maf_gps", "stft1", "lam1", "stft2", "lam2", "base1", "base2", "event"])
         while time.time() - t0 < minutes * 60:
-            r = flatten(query(e, [0x0C, 0x10, 0x06, 0x08, 0x34, 0x38]))
+            r = flatten({k: v for c in chunks(need, per) for k, v in query(e, c).items()})
             s1, s2 = r.get("stft1_pct"), r.get("stft2_pct")
             l1, l2 = r.get("b1s1_lambda"), r.get("b2s1_lambda")
             if None in (s1, s2, l1, l2):

@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, scan_files  # noqa: E402
+from scan_data import load_scan, scan_files, unreadable, unreadable_text  # noqa: E402
 
 MI_PER_KM = 0.621371
 
@@ -81,6 +81,7 @@ def verdict(rec, prev=None):
     codes = rec.get("codes") or {}
     active = set(codes.get("stored") or []) | set(codes.get("pending") or [])
     perm_only = [c for c in codes.get("permanent") or [] if c not in active]
+    unread = unreadable(rec)  # code lists the scan couldn't decode: unknown, never "none" (#39)
     dropped = counters_dropped(prev, rec)
 
     have_counters = mi is not None or wu is not None
@@ -101,6 +102,10 @@ def verdict(rec, prev=None):
         reason = "the car doesn't report miles since the clear or monitor status"
     elif len(inc) >= MANY_INCOMPLETE or (perm_only and inc):
         v, level = "recent", "warn"
+    elif unread and inc:  # a permanent code with no stored one would make this "recent"; can't see the codes
+        v, level = "unknown", None
+        reason = ("the car doesn't report miles since the clear, some monitors aren't done, and its "
+                  + unreadable_text(unread))
     else:
         v, level = "unknown", None
         reason = ("the car doesn't report miles since the clear. Monitors are "
@@ -124,6 +129,9 @@ def verdict(rec, prev=None):
         evidence.append(f"Permanent with no stored code: {', '.join(perm_only)}. Permanent codes survive a clear"
                         + (" (with this many miles, they are just waiting for their monitor to pass)"
                            if v == "clean" else ""))
+    if unread:
+        evidence.append(unreadable_text(unread)[0].upper() + unreadable_text(unread)[1:]
+                        + ": permanent codes with no stored code can't be checked")
     if dropped:
         evidence.append(f"Cleared since the {prev.get('taken_at') or 'earlier'} scan: "
                         f"the since-clear counters went down")
@@ -171,7 +179,7 @@ def verdict(rec, prev=None):
             "engine_hours": round(minutes / 60, 1) if minutes is not None else None,
             "monitors": {"supported": len(supported), "complete": len(supported) - len(incomplete),
                          "incomplete": incomplete, "incomplete_non_evap": inc},
-            "permanent_only": perm_only, "cleared_since_prev": dropped,
+            "permanent_only": perm_only, "codes_unreadable": sorted(unread), "cleared_since_prev": dropped,
             "prev_scan": prev.get("file") if dropped and prev else None,
             "scan": rec.get("file"), "taken_at": rec.get("taken_at"),
             "value": since or None, "reason": reason, "evidence": evidence,

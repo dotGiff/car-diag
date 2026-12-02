@@ -256,15 +256,46 @@ def _data_line(line):
         all(re.fullmatch(r"[0-9A-Fa-f]{1,3}", t) for t in toks)
 
 
+def _quiet_line(line):
+    """Status text that means "no data here", not "data lost": NO DATA, SEARCHING..., BUS INIT: ...OK, OK."""
+    u = (line or "").strip().upper()
+    return (not u or u.startswith(("NO DATA", "SEARCHING")) or u == "OK"
+            or (u.startswith("BUS INIT") and "ERROR" not in u))
+
+
 def dtc_undecoded(lines, per_ecu=None):
-    """True when a mode 03/07/0A reply carried data but no ECU's codes could be read from it. Then the scan
-    must say "couldn't decode", never "none": an unread reply must not look like a code-free car. A reply of
-    only negative responses (7F: mode not supported) or NO DATA is not undecoded."""
+    """True when a mode 03/07/0A reply can't be trusted as a complete code list. Then the scan must say
+    "couldn't decode", never "none": an unread reply must not look like a code-free car. That is:
+      - any line that is neither hex data nor a quiet status (NO DATA, SEARCHING..., BUS INIT: ...OK): CAN ERROR,
+        BUS ERROR, UNABLE TO CONNECT, STOPPED, BUFFER FULL, ?, or a frame flagged <DATA ERROR / <RX ERROR;
+      - a CAN reply whose count byte promises more codes than arrived (truncated ISO-TP: lost consecutive frames);
+      - data lines that decode to no ECU at all, unless every message was a negative reply (7F: not supported).
+    NO DATA alone, or only 7F replies, is not undecoded."""
     per_ecu = decode_dtcs(lines) if per_ecu is None else per_ecu
+    if any(not _data_line(l) and not _quiet_line(l) for l in lines):
+        return True
+    for hdr, msgs in ecu_messages(lines).items():
+        if header_kind(hdr) == "noncan":
+            continue
+        for d in msgs:
+            if d and d[0] in DTC_RESPONSES and (len(d) < 2 or (len(d) - 2) // 2 < d[1]):
+                return True
     if per_ecu or not any(_data_line(l) for l in lines):
         return False
     msgs = [m for ms in ecu_messages(lines).values() for m in ms]
     return not (msgs and all(m[:1] == [0x7F] for m in msgs))
+
+
+def unreadable(rec):
+    """{"stored", "pending", "permanent"} kinds whose code list is unknown in this scan record (dtc_undecoded).
+    Readers must treat those lists as unknown, never as "no codes"."""
+    return {DTC_MODES[m] for m in (rec or {}).get("dtc_undecoded") or [] if m in DTC_MODES}
+
+
+def unreadable_text(kinds):
+    """'stored and pending codes unreadable' style phrase, or '' when kinds is empty."""
+    ks = [k for k in ("stored", "pending", "permanent") if k in kinds]
+    return f"{' and '.join(ks)} codes unreadable (the scan couldn't decode the reply)" if ks else ""
 
 
 def m6_status(v, lo, hi):
@@ -572,7 +603,7 @@ def from_markdown(text, name=None):
                 dm = DTC_LINE.match(s)
                 if dm:
                     set_dtcs(rec, DTC_LABEL_MODE[dm.group(1)], _per_ecu(dm.group(2)),
-                             undecoded=dm.group(2).startswith(UNDECODED))
+                             undecoded=UNDECODED in dm.group(2))
         elif section == "status":
             mm = re.match(r"MIL \(check engine light\):\s*(ON|off)\s+DTC count:\s*(\d+)", s, re.I)
             if mm:

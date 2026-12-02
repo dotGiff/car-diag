@@ -434,7 +434,9 @@ def apply_scan(sc, scan, banks):
     rec = scan.get("record") or {
         "since_clear": {"distance_km": scan["distance_km"], "minutes": scan["minutes_since_clear"],
                         "warmups": int(scan["warmups"]) if scan["warmups"] is not None else None},
-        "readiness": scan["monitors"], "codes": scan["dtcs"]}
+        "readiness": scan["monitors"], "codes": scan["dtcs"],
+        "dtc_undecoded": [m for m, k in (("03", "stored"), ("07", "pending"), ("0A", "permanent"))
+                          if k in (scan.get("dtcs_undecoded") or [])]}
     cc = clear_check.verdict(rec, scan.get("prev_record"))
     ch = C["codes_not_cleared"]
     weak = cc["miles"] is None and cc["warmups"] is None and not cc["cleared_since_prev"]
@@ -465,11 +467,12 @@ def apply_scan(sc, scan, banks):
     C["permanent_codes"]["codes"] = perm
     if stored:
         setc(C["stored_codes"], "fail", ", ".join(stored), "Stored: " + ", ".join(stored) + (("; pending: " + ", ".join(pending)) if pending else ""))
+    elif {"stored", "pending"} & set(scan.get("dtcs_undecoded") or []):  # unknown codes: never pass or warn
+        setc(C["stored_codes"], "pending", ", ".join(pending) or None,
+             "The car answered, but its code reply couldn't be decoded: codes unknown"
+             + (f" (pending seen: {', '.join(pending)})" if pending else "") + ". Read them with another scan tool")
     elif pending:
         setc(C["stored_codes"], "warn", ", ".join(pending), "Pending only (not yet confirmed): " + ", ".join(pending))
-    elif {"stored", "pending"} & set(scan.get("dtcs_undecoded") or []):
-        setc(C["stored_codes"], "pending", None, "The car answered, but its code reply couldn't be decoded: "
-             "codes unknown. Read them with another scan tool")
     else:
         setc(C["stored_codes"], "pass", "none", "No stored or pending codes")
     if perm:

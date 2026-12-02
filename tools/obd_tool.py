@@ -179,9 +179,11 @@ def read_mode09(e):
 
 def dtc_text(lines, per_ecu):
     """One scan line's worth for a mode 03/07/0A reply: 'PCM: P0420; TCM: none', 'none', or couldn't decode."""
-    if dtc_undecoded(lines, per_ecu):
-        return f"{sd.UNDECODED} (reply under Raw DTC replies; codes unknown, NOT none)"
     txt = "; ".join(f"{ecu_name(h)}: {', '.join(c) or 'none'}" for h, c in sorted(per_ecu.items()))
+    if dtc_undecoded(lines, per_ecu):  # error / truncated / unknown reply: never "none", never a full list
+        if txt:
+            return f"{txt}; {sd.UNDECODED} the rest (reply incomplete, more codes may be missing; see Raw DTC replies)"
+        return f"{sd.UNDECODED} (reply under Raw DTC replies; codes unknown, NOT none)"
     return txt or "none"
 
 
@@ -396,11 +398,11 @@ READ_MODES = {"01", "02", "03", "05", "06", "07", "09", "0A"}
 # Adapter commands that only report, or set how replies are shown / which read is sent. Not here, on purpose:
 # ATCAF0 (formatting off: the next "data" goes out as a raw CAN frame, e.g. 01 04 = clear codes), STPX/STPXR
 # (send any message), ATWM/ATSD/ATPP/ATFC/ATCEA (keep-alive message, EEPROM, flow control, raw addressing),
-# ATMA/STM (bus monitors), ATBRD/STSBR (baud: can lose the port), and every command not named.
+# ATMA/STM (bus monitors), ATBRD/STSBR (baud: can lose the port), ATSH (a header turns a "read" into a frame
+# to any CAN ID: ATSH 3B3 then 01 11 22 ...; nothing needs it), and every command not named.
 ADAPTER_CMDS = [r"ATZ", r"ATWS", r"ATD", r"ATI", r"AT@1", r"ATDPN?", r"ATRV", r"ATCS", r"ATIGN", r"ATKW",
                 r"ATPPS", r"ATBD", r"ATE[01]", r"ATL[01]", r"ATS[01]", r"ATH[01]", r"ATCAF1", r"ATAT[0-2]",
                 r"ATST[0-9A-F]{2}", r"ATSPA?[0-9A-C]", r"ATTPA?[1-9A-C]",
-                r"ATSH(?:[0-9A-F]{3}|[0-9A-F]{6}|[0-9A-F]{8})",
                 r"STI", r"STDI", r"STSN", r"STMFR", r"STDICPO"]
 ADAPTER_RE = re.compile("|".join(ADAPTER_CMDS))
 KNOWN_WRITES = {"04": "clear DTCs (use `obd_tool clear --yes`)", "08": "on-board actuator test",

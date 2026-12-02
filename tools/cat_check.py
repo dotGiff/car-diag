@@ -88,7 +88,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, scan_files  # noqa: E402
+from scan_data import load_scan, scan_files, unreadable  # noqa: E402
 from scorecard import is_cruise, load_log  # noqa: E402
 import converter_gate  # noqa: E402  (the one converter gate, shared with parts / /parts)
 from converter_gate import CAT_FAILS  # noqa: E402
@@ -342,7 +342,7 @@ def scan_part(d):
                     "value": t.get("value"), "limit": lim,
                     "status": t.get("status"),
                     "used_pct": round(100 * t["value"] / lim) if lim and t.get("value") is not None else None})
-    return {"rec": rec, "codes": codes, "m06": m06,
+    return {"rec": rec, "codes": codes, "codes_unreadable": sorted(unreadable(rec)), "m06": m06,
             "readiness": {"catalyst": ready.get("CATALYST_MONITORING"), "o2": ready.get("OXYGEN_SENSOR_MONITORING")}}
 
 
@@ -408,6 +408,9 @@ def bank_verdicts(scan, trend, o2, positions):
             ev.append("Mode 06 passes, so this needs another drive and scan")
         elif near or (o and o["verdict"] == "weak") or codes:
             verdict = "weak"
+        elif {"stored", "pending"} & set((scan or {}).get("codes_unreadable") or []):
+            verdict = "unknown"  # a catalyst code would make it weak: unknown codes never read as ok (#39)
+            ev.append("codes unreadable in the newest scan")
         elif (m and m["status"] == "PASS") or (o and o["verdict"] == "ok"):
             verdict = "ok"
         out.append({"bank": b, "position": positions.get(b), "verdict": verdict, "evidence": ev})
@@ -520,6 +523,7 @@ def analyse(d, log=None, test_b=None):
     rec = (scan or {}).get("rec") or {}
     return {"schema": SCHEMA, "tool": "cat_check", "vehicle": d.name, "scan": rec.get("file"),
             "taken_at": rec.get("taken_at"), "codes": (scan or {}).get("codes"),
+            "codes_unreadable": (scan or {}).get("codes_unreadable") or [],
             "readiness": (scan or {}).get("readiness"), "mode06": (scan or {}).get("m06", []), "trend": trend,
             "o2": o2, "banks": banks, "gate": g, "converter": conv, "summary": summary, "next": nxt, "after": after}
 
@@ -539,7 +543,10 @@ def render(r):
         out.append("Codes: " + "; ".join(f"{x} (bank {cat_bank(x)}): "
                                           + ", ".join(k for k in ("stored", "pending", "permanent") if x in c.get(k, []))
                                           for x in codes))
-    else:
+    if r.get("codes_unreadable"):
+        out.append("Codes: " + ", ".join(r["codes_unreadable"]) + " codes unreadable (the scan couldn't decode "
+                   "the reply), so catalyst codes can't be ruled out.")
+    elif not codes:
         out.append("Codes: no catalyst codes.")
     rd = r.get("readiness") or {}
     if rd.get("catalyst") and rd["catalyst"] != "complete":

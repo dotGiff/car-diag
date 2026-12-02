@@ -139,7 +139,8 @@ class DecodeDtcsAllProtocols(unittest.TestCase):
 
     def test_no_data_and_refusal_are_not_undecoded(self):
         self.assertFalse(sd.dtc_undecoded(["NO DATA"]))
-        self.assertFalse(sd.dtc_undecoded(["SEARCHING...", "UNABLE TO CONNECT"]))
+        self.assertFalse(sd.dtc_undecoded(["SEARCHING...", "NO DATA"]))
+        self.assertFalse(sd.dtc_undecoded(["BUS INIT: ...OK", j1850(0x10, [0x43, 0, 0, 0, 0, 0, 0])]))
         self.assertFalse(sd.dtc_undecoded(["7E8 03 7F 0A 11"]))  # mode 0A not supported (older CAN car)
 
     def test_set_dtcs_keeps_real_header_and_flag(self):
@@ -299,14 +300,15 @@ class RawGuardAllowList(unittest.TestCase):
     def test_writes_and_unknowns_refused(self):
         for c in ["04", "0 4", "14FFFFFF", "2E F1 90 00", "2F", "31 01", "10 03", "11 01", "27 01", "22 F1 90",
                   "08 01", "3B", "3D", "ATWM 81 13 F1 3E", "ATSD 00", "ATPP 0C SV 23", "ATFC SD 30", "ATMA",
-                  "ATBRD 23", "STSBR 2000000", "STM", "ATCEA 10", "ZZ", "01XY", "0", ""]:
+                  "ATBRD 23", "STSBR 2000000", "STM", "ATCEA 10", "ZZ", "01XY", "0", "", "ATSH 3B3",
+                  "ATSH 7E0", "ATSH 18DA10F1", "AT SH 7DF"]:
             with self.subTest(c):
                 self.assertIsNotNone(obd_tool.blocked(c))
 
     def test_read_modes_and_info_commands_pass(self):
         for c in ["0100", "01 0C 0D", "010C1", "0201 00", "03", "0501", "0600", "07", "0902", "0A", "ATI",
                   "ATRV", "ATDP", "ATDPN", "ATH1", "ATH0", "ATS1", "ATE0", "ATZ", "ATSP0", "ATSP6", "ATCAF1",
-                  "ATSH 7E0", "ATSH 18DA10F1", "STI", "STDI", "STSN", "ati"]:
+                  "STI", "STDI", "STSN", "ati"]:
             with self.subTest(c):
                 self.assertIsNone(obd_tool.blocked(c))
 
@@ -320,6 +322,215 @@ class RawGuardAllowList(unittest.TestCase):
                 mock.patch("sys.stdout"):
             with self.assertRaises(SystemExit):
                 obd_tool.raw(["0100", "ATCAF0", "0104"])
+
+
+class ReviewErrorReplies(unittest.TestCase):
+    """Review of #39: error replies and truncated multi-frame replies are undecoded, never "none" or complete."""
+
+    def test_error_status_lines_are_undecoded(self):
+        for lines in (["CAN ERROR"], ["BUS ERROR"], ["UNABLE TO CONNECT"], ["STOPPED"], ["BUFFER FULL"], ["?"],
+                      ["BUS INIT: ...ERROR"], ["7E8 06 43 02 04 30 04 57 <DATA ERROR"],
+                      ["7E8 06 43 02 04 30 04 57", "7E9 06 43 01 07 31 00 <RX ERROR"],
+                      ["SEARCHING...", "CAN ERROR"]):
+            with self.subTest(lines=lines):
+                self.assertTrue(sd.dtc_undecoded(lines))
+
+    def test_truncated_isotp_is_undecoded_and_shown_partial(self):
+        lines = ["7E8 10 0A 43 04 01 71 01 74"]  # count 4, first frame only: 2 of 4 codes arrived
+        self.assertEqual(sd.decode_dtcs(lines), {"7E8": ["P0171", "P0174"]})
+        self.assertTrue(sd.dtc_undecoded(lines))
+        self.assertTrue(sd.dtc_undecoded(["7E8 10 0A 43 04 01 71 01 74", "BUFFER FULL"]))
+        if HAVE_SERIAL:
+            t = obd_tool.dtc_text(lines, sd.decode_dtcs(lines))
+            self.assertTrue(t.startswith("PCM: P0171, P0174; couldn't decode the rest"), t)
+            rec = sd.from_markdown(f"# Scan 2026-12-02_1200\nStored (confirmed)   {t}\n")
+            self.assertEqual((rec["dtc_undecoded"], rec["codes"]["stored"]), (["03"], ["P0171", "P0174"]))
+
+    def test_complete_replies_are_not_undecoded(self):
+        self.assertFalse(sd.dtc_undecoded(["7E8 06 43 02 04 30 04 57", "7E9 10 08 43 03 07 00 07 31",
+                                           "7E9 21 07 41 00 00 00 00 00"]))
+
+
+def scan_rec(**kw):
+    rec = sd.new_scan("2026-12-02_1200")
+    rec.update(kw)
+    return rec
+
+
+class ReviewConsumers(unittest.TestCase):
+    """Review of #39: every reader of the code lists treats an undecoded mode as unknown, never as no codes."""
+
+    def test_misfire_not_ruled_out(self):
+        import misfire
+        rows = [{"mid": 0x21, "tid": 0x80, "index": 0, "value": 0.1, "min": 0, "max": 1, "units": "ratio",
+                 "status": "PASS"}]
+        base = dict(readiness={"MISFIRE_MONITORING": "complete"}, mode06=rows,
+                    since_clear={"distance_km": 5000.0, "warmups": 100, "minutes": None})
+        self.assertEqual(misfire.analyse(scan_rec(**base))["verdict"], "no_data")  # control: ruled out
+        for modes in (["03"], ["07"], ["0A"]):
+            with self.subTest(modes=modes):
+                r = misfire.analyse(scan_rec(dtc_undecoded=modes, **base))
+                self.assertEqual(r["verdict"], "codes_unreadable")
+                self.assertFalse(r["misfires_ruled_out"])
+
+    def test_clear_check_says_unreadable_not_no_clear(self):
+        import clear_check
+        ready = {"MISFIRE_MONITORING": "complete", "FUEL_SYSTEM_MONITORING": "complete",
+                 "COMPONENT_MONITORING": "complete", "CATALYST_MONITORING": "incomplete"}
+        seen = clear_check.verdict(scan_rec(readiness=ready, codes={"stored": [], "pending": [],
+                                                                    "permanent": ["P0420"]}))
+        self.assertEqual(seen["verdict"], "recent")  # control: permanent with no stored code, monitor not done
+        r = clear_check.verdict(scan_rec(readiness=ready, dtc_undecoded=["0A"]))
+        self.assertEqual(r["verdict"], "unknown")
+        self.assertIn("unreadable", r["reason"])
+        self.assertNotIn("no clear in the last few drives", r["text"]["buyer"])
+        self.assertEqual(r["codes_unreadable"], ["permanent"])
+        self.assertTrue(any("unreadable" in e for e in r["evidence"]))
+
+    def test_cat_check_bank_never_ok_on_unreadable_codes(self):
+        import cat_check
+        scan = {"m06": [{"bank": 1, "mid": 0x21, "tid": 0x80, "index": 0, "value": 0.1, "limit": 1.0,
+                         "status": "PASS", "used_pct": 10}], "codes": {"stored": [], "pending": [], "permanent": []}}
+        self.assertEqual(cat_check.bank_verdicts(scan, [], None, {})[0]["verdict"], "ok")
+        scan["codes_unreadable"] = ["stored"]
+        b = cat_check.bank_verdicts(scan, [], None, {})[0]
+        self.assertEqual(b["verdict"], "unknown")
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "scans").mkdir()
+            rec = scan_rec(file="scan_2026-12-02_1200", dtc_undecoded=["03", "07"])
+            (Path(t) / "scans" / "scan_2026-12-02_1200.json").write_text(json.dumps(rec), encoding="utf-8")
+            self.assertEqual(cat_check.scan_part(Path(t))["codes_unreadable"], ["pending", "stored"])
+
+    def test_converter_gate_blocks_on_unreadable_codes(self):
+        import tempfile
+        import converter_gate
+        with tempfile.TemporaryDirectory() as t:
+            g = converter_gate.gate(t, scans=[scan_rec(file="scan_2026-12-02_1200", dtc_undecoded=["03"])])
+        self.assertFalse(g["clear"])
+        self.assertTrue(any("unreadable" in r for r in g["reasons"]))
+
+    def test_evap_check_prints_unreadable(self):
+        import contextlib
+        import io
+        import tempfile
+        import evap_check
+        md = ("# Scan 2026-12-02_1200\nStored (confirmed)   couldn't decode (reply under Raw DTC replies; codes "
+              "unknown, NOT none)\nPending              none\nPermanent            none\n")
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "scans").mkdir()
+            f = Path(t) / "scans" / "scan_2026-12-02_1200.md"
+            f.write_text(md, encoding="utf-8")
+            r = evap_check.scan_report(Path(t), f)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                evap_check.print_scan(r)
+        self.assertEqual(r["codes_unreadable"], ["stored"])
+        self.assertIn("codes unreadable", out.getvalue())
+        self.assertNotIn("no evap codes", out.getvalue())
+
+    def test_scorecard_pending_code_plus_unreadable_stored_is_not_warn(self):
+        import scorecard
+        sc = {"vehicle": {}, "listing": {}, "checks": [scorecard.new_check(r) for r in scorecard.STANDARD_CHECKS]}
+        scan = {"vin": None, "dtcs": {"stored": [], "pending": ["P0442"], "permanent": []},
+                "dtcs_undecoded": ["stored"], "mil": None, "monitors": {}, "distance_km": None, "warmups": None,
+                "minutes_since_clear": None, "calid": None, "cvn": None, "mode06": [], "date": None}
+        scorecard.apply_scan(sc, scan, 1)
+        c = scorecard.check_map(sc)["stored_codes"]
+        self.assertEqual(c["status"], "pending")
+        self.assertIn("P0442", c["detail"])
+
+
+class ReviewFixCheckPermanent(unittest.TestCase):
+    """Review of #39: an undecoded permanent reply never reads as 'erased'."""
+
+    def test_permanent_unreadable(self):
+        import contextlib
+        import io
+        import json
+        import shutil
+        import tempfile
+        import fix_check
+        src = Path(__file__).resolve().parent / "fixtures" / "fix_check" / "held"
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / "held"
+            shutil.copytree(src, d)
+            data = fix_check.load_fixes(d)
+            res = fix_check.evaluate(d, fix_check.pick_fix(data))
+            self.assertTrue(res["permanent_cleared"])  # control: P0457 erased
+            stem = sorted(p.stem for p in (d / "scans").glob("scan_*.json"))[-1]
+            f = d / "scans" / f"{stem}.json"
+            rec = json.loads(f.read_text())
+            rec["dtc_undecoded"] = ["0A"]
+            rec["codes"]["permanent"] = []
+            f.write_text(json.dumps(rec))
+            res = fix_check.evaluate(d, fix_check.pick_fix(data))
+            self.assertEqual((res["permanent_cleared"], res["permanent"]), ([], []))
+            self.assertTrue(res["permanent_unreadable"])
+            txt = fix_check.render(res) + fix_check.one_line(res)
+            self.assertNotIn("erased", txt)
+            self.assertIn("can't tell", txt)
+
+
+@unittest.skipUnless(HAVE_SERIAL, "needs the repo venv (pyserial)")
+class ReviewLeakHunt(unittest.TestCase):
+    """Review of #39: leak_hunt refuses a car without its PIDs and asks one PID per request on non-CAN."""
+
+    class Fake:
+        def __init__(self, sup_bits, per_pid):
+            self.sup, self.per_pid, self.sent = sup_bits, per_pid, []
+
+        def cmd(self, c, wait=5.0):
+            self.sent.append(c)
+            if c in ("0100", "0120", "0140"):
+                return [j1850(0x10, [0x41, int(c[2:], 16)] + self.sup.get(c, [0, 0, 0, 0]))]
+            if c.startswith("01") and len(c) == 4 and c[2:] in self.per_pid:
+                return [j1850(0x10, [0x41, int(c[2:], 16)] + self.per_pid[c[2:]])]
+            return ["NO DATA"] if c.startswith("01") else ["OK"]
+
+        def close(self):
+            pass
+
+    def run_main(self, fake):
+        import contextlib
+        import io
+        import os
+        import tempfile
+        from unittest import mock
+        import leak_hunt
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as t:
+            os.chdir(t)
+            try:
+                with mock.patch.object(leak_hunt, "open_adapter", lambda *a, **k: fake), \
+                        mock.patch.object(leak_hunt, "say", lambda m: None), \
+                        mock.patch.object(sys, "argv", ["leak_hunt", "0.002"]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    leak_hunt.main()
+            finally:
+                os.chdir(cwd)
+
+    def test_refuses_without_wideband(self):
+        sup = {"0100": [0x1F, 0xB8, 0x80, 0x01]}  # 03-08, 0B-0D, 0F-10, 11, 20: no 34/38
+        with self.assertRaises(SystemExit) as cm:
+            self.run_main(self.Fake(sup, {}))
+        self.assertIn("34 38", str(cm.exception))
+
+    def test_noncan_one_pid_per_request(self):
+        bits = {"0100": 0, "0120": 0}
+        want = [0x0C, 0x10, 0x06, 0x08, 0x34, 0x38]
+        sup = {}
+        for base in (0x00, 0x20):
+            v = sum(1 << (31 - (p - base - 1)) for p in want if base < p <= base + 32) | 1  # +next block
+            sup[f"01{base:02X}"] = list(v.to_bytes(4, "big"))
+        per = {"0C": [0x0B, 0xB8], "10": [0x01, 0xF4], "06": [0x80], "08": [0x80],
+               "34": [0x80, 0x00, 0x80, 0x00], "38": [0x80, 0x00, 0x80, 0x00]}
+        fake = self.Fake(sup, per)
+        self.run_main(fake)
+        reqs = [c for c in fake.sent if c.startswith("01") and c not in ("0100", "0120", "0140")]
+        self.assertTrue(reqs)
+        self.assertTrue(all(len(c) == 4 for c in reqs), reqs)
 
 
 if __name__ == "__main__":
