@@ -24,6 +24,7 @@ Why this skill exists: on 2026-12-01 a fresh agent on the Pi hand-wrote an adapt
 - **What changed since last session?** Parts, codes cleared, fueling. **Odometer** from the owner (never guess).
 - **Symptom when cold?** Hard or long crank, rattle, smoke, rough or stalling idle, a smell, a light.
 - **Outdoors or door open? Speaker on?** (`./diag voice`; respect the owner's setting.)
+- **Bring this:** once it's a go, send `./diag run brief cold-start` (what to have ready, one safety line).
 
 ## 2. Connect and key-on scan (key ON, engine OFF), BEFORE the logger
 1. Adapter into the OBD port (key off), USB into the laptop/Pi. `./diag $V obd_tool ports`. Not listed? Have them reseat it, wait a few seconds, run `ports` again. Don't loop in the shell.

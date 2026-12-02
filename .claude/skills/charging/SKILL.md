@@ -22,6 +22,7 @@ The whole test takes about 5 minutes. No tools needed. **The optional drain chec
 - **When was it last driven or charged?** Under ~1 hour = surface charge: resting volts read high. Best: parked 1+ hour. Otherwise switch the headlights on for 1 minute, then off, before the test.
 - **Battery age** (date sticker on the case) and **any jump-starts or new battery** lately.
 - Doors and hood: hood open is fine; doors shut, everything off.
+- **Bring this:** send `./diag run brief charging` before §2 (and `./diag run brief charging-drain` if the battery dies overnight).
 
 ## 2. Connect (key off)
 1. Adapter in, USB in. `./diag $V obd_tool probe`: the `Battery voltage` line is a first resting reading.
@@ -67,6 +68,7 @@ Charging codes with a clean test → intermittent: recheck after a long drive (`
 Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, approximate prices and stock, each with its source.
 
 ## 6. Optional: parasitic drain (needs a multimeter with a 10 A range)
+Send `./diag run brief charging-drain` first if you haven't.
 For "battery dies after a day or two" with a healthy test. Follow reference §Drain step by step: modules must fall asleep first (20–60 min), and opening a door or turning the key with the meter on 10 A can blow the meter's fuse. Under 50 mA is normal; over 100 mA is a drain: pull fuses one at a time to find the circuit.
 
 ## 7. After a repair

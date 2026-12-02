@@ -32,6 +32,7 @@ Bank 1 is the side with cylinder 1. Look up this engine's layout yourself and wr
 - Odometer (never guess it). Light steady or flashing? Flashing → misfire path in `/check-engine` first.
 - Symptoms: rough or hunting idle, stall at stops, hiss, whistle, hesitation under load?
 - Is there a can of carb or throttle-body cleaner, a fire extinguisher, and someone to spray while you watch the data?
+Then send what to bring: `./diag run brief idle-2500 leak-hunt`.
 
 ## 3. Data: test B, then read it
 1. `./diag $V obd_tool probe`, then key on: `./diag $V obd_tool scan`. Check the VIN against the profile. Note lean codes (stored, pending, permanent), the freeze frame (idle at 0 mph = leak-like; load at speed = fuel-like) and Mode 06 misfire rows.
