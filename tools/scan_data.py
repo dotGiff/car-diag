@@ -14,6 +14,8 @@ Other tools import it instead of parsing markdown:
     from scan_data import load_scan, load_scans
     rec = load_scan("scans/scan_2026-12-01_1714.md")   # the .json if it exists, else converted from the .md
     for rec in load_scans(vehicle_dir): ...            # every scan, oldest first
+    mode06_tests(rec)                                  # one result per real test: split-limit row pairs merged
+                                                       # (judge pass/fail on these, not on raw mode06 rows)
 
 Schema (SCHEMA = 1). Bump it on any change a reader must know about; add fields freely without a bump.
   schema        1
@@ -172,6 +174,51 @@ def m6_status(v, lo, hi):
     if v == lo == hi == 0:
         return "NOT RUN"
     return "PASS" if lo <= v <= hi else "FAIL"
+
+
+def _split_pair(a, b):
+    """True when two rows of one MID are one test reported twice: same value and units, limit ranges that only
+    touch at one boundary (one row's max is the other's min)."""
+    if a.get("mid") != b.get("mid") or a.get("value") != b.get("value") or a.get("units") != b.get("units"):
+        return False
+    lo, hi = sorted((a, b), key=lambda r: (r.get("min"), r.get("max")))
+    return lo.get("max") == hi.get("min") and lo.get("min") < lo.get("max") and hi.get("min") < hi.get("max")
+
+
+def mode06_tests(rec):
+    """One result per real Mode 06 test (pure; the rows in rec["mode06"] are left as they are).
+
+    Some PCMs report one test as two rows of the same MID with the same value and complementary limits, e.g.
+    the 2012 Fusion's evap 0.090" test (MID 0x3A): [-1992.5, 8191.75] and [-8192, -1992.5]. Any value passes one
+    row and fails the other, so reading the rows one by one always finds a FAIL. Such a pair is merged into one
+    test. Mode 06 doesn't say which side passes; the rule here: **at or below the shared boundary passes** (the
+    row whose max is the boundary). That matches the evap-leak reference (the 0.090" test must pull the tank
+    down to -1,992.5 Pa or deeper: -2,400 passes, the Fusion's -519 fails) and the usual lower-is-better Mode 06
+    limit. An all-zero row is NOT RUN and is never paired.
+
+    Each test: {"mid", "mid_name", "tid", "indexes": [row index...], "value", "min", "max" (the passing range),
+                "units", "status": "PASS" | "FAIL" | "NOT RUN", "split": bool, "boundary": float | None}
+    """
+    rows = list(rec.get("mode06") or [])
+    used, out = set(), []
+    for i, r in enumerate(rows):
+        if i in used:
+            continue
+        used.add(i)
+        t = {"mid": r.get("mid"), "mid_name": r.get("mid_name"), "tid": r.get("tid"), "indexes": [r.get("index")],
+             "value": r.get("value"), "min": r.get("min"), "max": r.get("max"), "units": r.get("units"),
+             "status": r.get("status"), "split": False, "boundary": None}
+        if r.get("status") != "NOT RUN":
+            j = next((j for j in range(i + 1, len(rows)) if j not in used and rows[j].get("status") != "NOT RUN"
+                      and _split_pair(r, rows[j])), None)
+            if j is not None:
+                used.add(j)
+                lo = min((r, rows[j]), key=lambda x: x.get("min"))
+                b = lo.get("max")
+                t.update(indexes=[r.get("index"), rows[j].get("index")], min=lo.get("min"), max=b, split=True,
+                         boundary=b, status="PASS" if r.get("value") <= b else "FAIL")
+        out.append(t)
+    return out
 
 
 # ----------------------------------------------------------------------------- builder (live and converted)
