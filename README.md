@@ -11,14 +11,14 @@ It grew out of fixing a 2012 Ford Fusion: two intake vacuum leaks found by spray
 ## What you need
 - **An OBD-II adapter.** Built and tested with an **OBDLink EX** (USB, STN2232, ELM327-compatible). Other ELM327/STN USB adapters should work. Bluetooth adapters are untested.
 - **A car from 1996 or later** (US OBD-II). Built on a CAN car (2008+). Older protocols should work through the adapter's auto-detect but are untested.
-- **macOS** (tested). Linux should work (`/dev/ttyUSB*`/`ttyACM*` are auto-detected; you may need to be in the `dialout` group), but it's untested. `caffeinate` in the docs is macOS-only; skip it on Linux.
+- **macOS** (tested with a car), **Linux** or **Windows** (should work, untested with hardware). See [Platforms](#platforms).
 - **Python 3.10+**, and **Claude Code** for the skills. The tools also work on their own from the command line.
-- Optional: **ffmpeg** for voice-memo drive narration.
+- Optional: **ffmpeg** for voice-recording drive narration.
 
 ## Setup
 ```sh
 git clone <this repo> car-diag && cd car-diag
-./setup.sh                 # venv + dependencies
+./setup.sh                 # macOS/Linux: venv + dependencies   (Windows: .\setup.ps1, see Platforms)
 claude                     # start Claude Code here; CLAUDE.md and the skills load automatically
 ```
 Then just talk to it: *"New car: 2015 Honda Civic, check engine light is on, adapter's plugged in."* For a new vehicle, Claude creates `vehicles/<year-make-model>/` with a profile and does a baseline scan.
@@ -35,18 +35,24 @@ Then just talk to it: *"New car: 2015 Honda Civic, check engine light is on, ada
 More specialized diagnostic skills are planned: lean/vacuum leak, misfire, catalyst, cooling, charging and sensor circuit. `check-engine/reference.md` has the template.
 
 ## Tools (`tools/`)
-Run car-facing tools through `./diag <vehicle> <tool> [args]`, which writes output into `vehicles/<vehicle>/`. Run the rest with `.venv/bin/python tools/<tool>.py`.
+One runner, `diag`, for everything (`diag.py`; `./diag` on macOS/Linux/Git Bash, `.\diag.cmd` in Windows cmd/PowerShell, or `python diag.py` anywhere):
+- `./diag <vehicle> <tool> [args]`: car-facing tools, run inside `vehicles/<vehicle>/` so output lands there. `<vehicle>` can also be a path, e.g. `examples/2012-ford-fusion`.
+- `./diag run <tool> [args]`: tools that take paths (scorecard, evap_check, nhtsa, drive_watch, drive_notes, photo), run from the repo root.
+- `./diag list`; and file helpers `./diag <vehicle> latest|wait|tail "<glob>"` (see `./diag help`).
+
+It uses the venv's Python, and keeps the computer awake while `obd_log` and `leak_hunt` run.
 
 | Tool | What it does |
 |---|---|
-| `obd_tool probe / scan / raw / clear --yes` | Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report. Raw read-only commands. Guarded code clear. |
+| `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report. Raw read-only commands. Guarded code clear. |
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
-| `drive_watch.py` | Live drive watcher: alert lines for overheating, charging, lean at speed, and logger stopped |
-| `drive_notes.py` | Voice-memo narration: local transcription, lined up with the drive log; checks what you said against the data |
-| `evap_check.py scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
-| `scorecard.py` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
-| `nhtsa.py` | NHTSA VIN decode, recalls, complaints (free public API) |
+| `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, and logger stopped |
+| `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
+| `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
+| `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
+| `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
+| `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG |
 
 `CLAUDE.md` is the playbook Claude follows: ground rules, analysis rules (fuel trims, λ, catalyst, misfire, evap) and hard-won tooling lessons. It's worth reading even if you don't use Claude. `docs/purchase-check-spec.md` is the scorecard and grading contract.
 
@@ -56,8 +62,9 @@ Run car-facing tools through `./diag <vehicle> <tool> [args]`, which writes outp
 ## Layout
 ```
 CLAUDE.md            playbook: process, ground rules, analysis rules, tooling lessons
-diag                 runner: ./diag <vehicle> <tool> [args]
-setup.sh             venv + dependencies
+diag.py              runner: ./diag <vehicle> <tool> [args], ./diag run <tool> [args]
+diag, diag.cmd       thin wrappers that find Python and call diag.py (sh / Windows cmd)
+setup.sh, setup.ps1  venv + dependencies (macOS/Linux, Windows)
 tools/               Python tools
 templates/           HTML purchase report template
 docs/                purchase-check spec
@@ -66,6 +73,18 @@ examples/            a real (sanitized) Fusion: profile, scans, logs, reports, s
 vehicles/<slug>/     one folder per car (git-ignored): profile.md, repair-log.csv, scans/, logs/, reports/
 devlog/              optional decision log (format in devlog/README.md; entries git-ignored)
 ```
+
+## Platforms
+| OS | Status | Setup |
+|---|---|---|
+| **macOS** | Tested with the adapter and a real car | `./setup.sh`. The FTDI driver is built in; the adapter shows up as `/dev/cu.usbserial-*`. `brew install ffmpeg` for narration. |
+| **Linux** | Should work, untested with hardware | `sudo apt install python3-venv ffmpeg espeak-ng`, then `./setup.sh`. The adapter is `/dev/ttyUSB0` (or `ttyACM0`); add yourself to the `dialout` group (`sudo usermod -aG dialout $USER`, then log out and in) to open it without sudo. Speech uses `spd-say` or `espeak-ng`/`espeak`; keep-awake uses `systemd-inhibit` when present. |
+| **Windows** | Should work, untested with hardware | Install Python 3.10+ (`winget install Python.Python.3.12`) and optionally `winget install Gyan.FFmpeg`. In PowerShell in the repo folder: `powershell -ExecutionPolicy Bypass -File .\setup.ps1` (or allow local scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then `.\setup.ps1`). Then `.\diag.cmd list`. The adapter is `COMn` in Device Manager → Ports (COM & LPT); if it's under "Other devices", install the FTDI VCP driver. Where Claude Code runs commands in Git Bash (its usual shell on Windows), `./diag` works as on macOS. |
+
+On every OS: `./diag <vehicle> obd_tool ports` lists the serial ports it found and marks the adapter candidates (it never opens a port); `--port <port>` or the `OBD_PORT` environment variable overrides detection.
+Optional HEIC photo conversion off macOS: `pip install -r requirements-optional.txt` into the venv (Pillow + pillow-heif).
+
+**WSL:** not recommended. USB serial devices need `usbipd-win` to be passed through to WSL, and speech and keep-awake don't reach Windows from there. Use native Windows instead.
 
 ## Try it without a car
 `examples/2012-ford-fusion/` is a real, sanitized case. See [examples/README.md](examples/README.md) to grade it, render its report, or replay its drive log through the tools.

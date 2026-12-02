@@ -1,4 +1,4 @@
-# Optional extras. Install with: .venv/bin/pip install -r requirements-optional.txt
+# Optional extras. Install with (macOS/Linux): .venv/bin/pip install -r requirements-optional.txt
 #   (Windows: .venv\Scripts\python -m pip install -r requirements-optional.txt)
 # Photo conversion (tools/photo.py) on Linux/Windows; macOS uses the built-in `sips` instead.
 pillow>=10.0

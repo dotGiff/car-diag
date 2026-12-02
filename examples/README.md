@@ -13,7 +13,8 @@ A real car, diagnosed and test-driven with these tools in Nov–Dec 2026. The VI
 
 Try the tools on it without a car:
 ```sh
-.venv/bin/python tools/scorecard.py grade examples/2012-ford-fusion
-.venv/bin/python tools/scorecard.py render examples/2012-ford-fusion    # HTML report
-.venv/bin/python tools/evap_check.py scan examples/2012-ford-fusion
+./diag run scorecard grade examples/2012-ford-fusion
+./diag run scorecard render examples/2012-ford-fusion    # HTML report
+./diag run evap_check scan examples/2012-ford-fusion
 ```
+Windows cmd/PowerShell: `.\diag.cmd` instead of `./diag`.

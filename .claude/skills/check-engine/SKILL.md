@@ -10,15 +10,15 @@ Worked example: `examples/2012-ford-fusion/reports/2026-11-28_report.md`. Trims 
 
 ## Rules for this whole skill
 - **Read-only.** Modes 01/02/03/06/07/09/0A and informational AT/ST commands only. No clears, actuator tests, Mode 22/UDS or programming unless the owner asks for one this session. `raw` already refuses write modes.
-- **One process owns the serial port.** While `obd_log` or `leak_hunt` runs, no probe, scan or raw: answer from the CSV tail. Run loggers in the background inside `caffeinate -i`, with the lid open.
+- **One process owns the serial port.** While `obd_log` or `leak_hunt` runs, no probe, scan or raw: answer from the CSV tail. Run loggers in the background through `./diag` (it keeps the computer awake), with the lid open.
 - **Safety.** Nobody touches the laptop while driving: start the logs while parked, and a passenger or nobody handles the laptop. Run the engine outdoors or with ventilation. Carb cleaner goes in short bursts, away from exhaust manifolds and belts.
-- **Handshake every physical step** ("say ready") and confirm it from the data (RPM, volts). For timed steps, use one background wait command per cue (PRESS / LET GO / SPRAY), as in `.claude/handoffs/2026-12-01_connect-to-car.md`.
+- **Handshake every physical step** ("say ready") and confirm it from the data (RPM, volts). For timed steps, use one background wait command per cue (PRESS / LET GO / SPRAY), e.g. `./diag $V wait <csv> --until t_s>=120` (reference §Tests), as in `.claude/handoffs/2026-12-01_connect-to-car.md`.
 - **No parts until the data points to one part.** Then check fitment and local stock, and say plainly when a part is likely dealer-only.
 - **Messages are phone-readable:** `Found:` (2 lines or less, real units, plain words), `Next:` (one action), `After that:` (one line). Give trims as "% extra fuel the computer adds", temperatures in °C and °F, speeds in mph.
 - **Log as you go:** add a `devlog/YYYY-MM-DD.md` entry for each test you chose, and say whether the data proved the choice right. Log wrong turns too.
 
 ## 1. Intake (one message, up to 5 questions)
-- **Which car?** `ls vehicles/`. For an existing slug, read `$D/profile.md` (Current status, Open items, Baselines). For a new car, follow "Adding a new vehicle" in CLAUDE.md first.
+- **Which car?** `./diag list`. For an existing slug, read `$D/profile.md` (Current status, Open items, Baselines). For a new car, follow "Adding a new vehicle" in CLAUDE.md first.
 - **What changed since last session?** Parts, repairs, codes cleared (by whom, how many miles ago), recent fueling. Get the current odometer from the owner; never guess it.
 - **Is the light steady or flashing?** Flashing means an active misfire that is damaging the catalytic converter. **Don't drive it, except gently to a safe spot.** Go straight to the misfire family.
 - **Symptoms:** rough idle, stalling, hesitation, hard start, a smell (raw fuel, sweet coolant, rotten egg, burning oil), noise, temperature gauge high, battery light, poor mpg. When did it start? Was it right after fueling or a repair?
@@ -28,7 +28,7 @@ Worked example: `examples/2012-ford-fusion/reports/2026-11-28_report.md`. Trims 
 1. `./diag $V obd_tool probe`. A healthy battery reads 12.4–12.7 V at rest. Below 12.2 V, charge it before trusting anything, because low voltage sets random codes.
 2. `./diag $V obd_tool scan` writes `$D/scans/scan_*.md`. **The VIN must match the profile.** If it doesn't, stop and ask.
 3. **Freeze frame:** the scan's own section usually says `None`. Read it raw (reference §Freeze frame) for RPM, speed, load, coolant temperature, trims and loop status when the code set. That tells you *when* the fault happens (cold idle, hot cruise), and so which test to run.
-4. **Diff** against the last scan or report (`ls -t $D/scans/scan_*.md | head -2`): which codes are new, which are gone, which changed type (pending → confirmed, or only permanent left). Note readiness and distance/warm-ups since the last clear: small numbers with incomplete monitors mean a recent clear. Note MIL on or off, and every Mode 06 row that fails or sits near its limit.
+4. **Diff** against the last scan or report (`./diag $V latest "scans/scan_*.md" -n 2`): which codes are new, which are gone, which changed type (pending → confirmed, or only permanent left). Note readiness and distance/warm-ups since the last clear: small numbers with incomplete monitors mean a recent clear. Note MIL on or off, and every Mode 06 row that fails or sits near its limit.
 5. Tell the owner in 5 lines or fewer: the codes in plain words, the light's state, anything urgent, and the first test.
 
 ## 3. Triage: which family to work first

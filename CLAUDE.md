@@ -1,12 +1,12 @@
 # car-diag — vehicle diagnostics workspace
 
-Generic tools and process for reading cars over OBD-II with an **OBDLink EX** (USB, STN2232, ELM327-compatible) on macOS.
+Generic tools and process for reading cars over OBD-II with an **OBDLink EX** (USB, STN2232, ELM327-compatible) on macOS (tested with the car), Linux or Windows (should work, untested with hardware).
 Everything vehicle-specific lives in `vehicles/<slug>/`. **Start every session by reading that vehicle's `profile.md`.**
 
 ```
 car-diag/
   CLAUDE.md            ← this file: process, tools, analysis rules (vehicle-agnostic)
-  diag                 ← runner: ./diag <vehicle> <tool> [args]
+  diag, diag.py        ← runner: ./diag <vehicle> <tool> [args] (Windows cmd/PowerShell: .\diag.cmd …)
   tools/               ← generic Python tools (shared by all vehicles)
   .venv/               ← Python env (pyserial, obd)
   devlog/              ← decision log for the OBD AI product (see devlog/README.md)
@@ -24,8 +24,11 @@ car-diag/
 4. Look up engine facts yourself (bank layout, cylinder numbering, sensor types, protocol) and write them in the profile.
 
 ## Tools (`./diag <vehicle> <tool> ...`)
+`./diag` works on macOS, Linux and in Git Bash on Windows; from Windows cmd/PowerShell use `.\diag.cmd` with the same arguments. `<vehicle>` is a name under `vehicles/` (or a path such as `examples/2012-ford-fusion`). `./diag list` shows vehicles and tools.
+
 | Tool | Use |
 |---|---|
+| `obd_tool ports` | List serial ports and mark the adapter candidates (never opens a port). Any `obd_tool`/`obd_log`/`leak_hunt` command takes `--port <port>` to override detection |
 | `obd_tool probe` | Adapter only (key off OK): port, firmware, battery voltage |
 | `obd_tool scan` | Key ON: VIN, stored/pending/permanent DTCs per ECU, readiness, freeze frame, Mode 06 → `scans/scan_*.md` |
 | `obd_tool raw <cmds…>` | Raw ELM/OBD commands (read-only modes only) |
@@ -33,17 +36,21 @@ car-diag/
 | `leak_hunt [min]` | Spoken vacuum-leak detector: says "Hit, bank N" when STFT or wideband λ drops while MAF is steady. Ignores idle-up/fan cycles. **Needs two banks with wideband λ (PIDs 06/08/34/38)**; on other cars run `obd_log` and read STFT around each spray |
 | `obd_tool clear --yes` | Clears codes (Mode 04). Refuses unless key on, engine off (RPM 0, < 13.0 V); re-reads codes after. **Only with the owner's explicit approval this session, never on a car they don't own.** `raw` refuses write modes |
 
-Not run through `./diag` (run from the repo root with `.venv/bin/python tools/<tool>.py`):
+Tools that take paths instead of a vehicle: run from the repo root with `./diag run <tool> ...`:
 
 | Tool | Use |
 |---|---|
-| `scorecard.py init/fill-obd/set/status/grade/render <dir>` | Purchase-check scorecard (`<dir>/scorecard.json`): create, fill OBD checks from a scan + log, set manual checks, show status, grade by price, render the HTML report |
-| `nhtsa.py decode <VIN>` / `recalls <make> <model> <year>` / `complaints …` | NHTSA VIN decode, recalls, and complaint counts by component (JSON) |
-| `drive_watch.py <csv> [--every 300]` | Live drive watcher for the Monitor tool: `ALERT` lines (overheat, charging, lean at speed, data stopped) and a `SUMMARY` every 5 min. `--evap`: one WATCH line if fuel leaves 25–75% (evap monitor won't run) |
-| `evap_check.py scan/log/monitor <dir> [file] [--json]` | EVAP verdicts from saved data (no adapter): evap codes + Mode 06 evap tests in plain words; purge windows vs tank pressure with a pattern verdict; why the evap monitor is incomplete (clears, fuel ¼–¾, soak estimate) |
-| `drive_notes.py run <dir> <memo.m4a> --start HH:MM:SS [--apply]` | Driver narration: transcribes a voice memo locally (faster-whisper), aligns remarks to the drive log, checks idle/accel/brake/cruise/reverse against the data → `reports/<date>_drive-notes.md`, `<log>_annotated.csv`; `--apply` writes what the driver felt into scorecard.json |
+| `scorecard init/fill-obd/set/status/grade/render <dir>` | Purchase-check scorecard (`<dir>/scorecard.json`): create, fill OBD checks from a scan + log, set manual checks, show status, grade by price, render the HTML report |
+| `nhtsa decode <VIN>` / `recalls <make> <model> <year>` / `complaints …` | NHTSA VIN decode, recalls, and complaint counts by component (JSON) |
+| `drive_watch <csv> [--every 300]` | Live drive watcher for the Monitor tool: `ALERT` lines (overheat, charging, lean at speed, data stopped) and a `SUMMARY` every 5 min. `--evap`: one WATCH line if fuel leaves 25–75% (evap monitor won't run) |
+| `evap_check scan/log/monitor <dir> [file] [--json]` | EVAP verdicts from saved data (no adapter): evap codes + Mode 06 evap tests in plain words; purge windows vs tank pressure with a pattern verdict; why the evap monitor is incomplete (clears, fuel ¼–¾, soak estimate) |
+| `drive_notes run <dir> <recording> --start HH:MM:SS [--apply]` | Driver narration: transcribes a phone voice recording locally (faster-whisper), aligns remarks to the drive log, checks idle/accel/brake/cruise/reverse against the data → `reports/<date>_drive-notes.md`, `<log>_annotated.csv`; `--apply` writes what the driver felt into scorecard.json |
+| `photo <in> <out.jpg> [--max 1400]` | Convert a phone photo/screenshot (HEIC, PNG…) to a JPEG you can read: `sips` on macOS, else Pillow + pillow-heif (`requirements-optional.txt`) |
 
-Wrap long background runs in `caffeinate -i` so the Mac doesn't sleep. **The laptop lid must stay open.**
+File helpers (portable stand-ins for newest-file, wait-for-file/row and tail shell one-liners; `<glob>` is relative to the vehicle dir, never matches `*_annotated.csv`):
+`./diag <vehicle> latest "<glob>" [-n N]` (newest first) · `./diag <vehicle> wait "<glob>" [--active] [--until t_s>=120] [--until event!=fan-cycle] [--timeout S]` (blocks until a matching file exists, `--active` = written in the last 15 s, `--until` = its last row meets the condition; prints the path) · `./diag <vehicle> tail "<glob>" [-n 5]`.
+
+`./diag` keeps the computer awake while `obd_log`, `leak_hunt` and `obd_tool live` run (macOS `caffeinate`, Linux `systemd-inhibit`, Windows `SetThreadExecutionState`). **The laptop lid must stay open.**
 
 ## Diagnosing a problem (owned car)
 Check engine light, a symptom, or "what's wrong with my car" → **`/check-engine`**. It triages broad → narrow (safety first, root causes before symptoms) and hands off to specialized skills: **`/evap-leak`** exists; lean/vacuum-leak, misfire, catalyst, cooling, charging and sensor-circuit are planned (template in `.claude/skills/check-engine/reference.md`).
@@ -99,7 +106,7 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 **Manufacturer-enhanced data** (ABS/BCM codes, Mode 22): recommend the OEM tool's PC software (e.g. FORScan for Ford, Windows-only) and read its exported report.
 
 ## Lessons from past sessions (tooling quirks)
-- The FTDI device shows up as `/dev/cu.usbserial-<serial>`. macOS's built-in AppleUSBFTDI driver works, and the port may take a moment to appear after plugging in.
+- **macOS:** the FTDI device shows up as `/dev/cu.usbserial-<serial>`. macOS's built-in AppleUSBFTDI driver works, and the port may take a moment to appear after plugging in. (Untested: **Windows** shows it as `COMn` under Device Manager → Ports (COM & LPT); **Linux** as `/dev/ttyUSB0`, and the user needs the `dialout` group.) `./diag <v> obd_tool ports` shows what was found.
 - The **first OBD request each session returns `SEARCHING...`** while the protocol is detected. Send `0100` with a long wait before timed reads.
 - Use **`ATH1`** (headers) for DTC reads. Multi-frame (ISO-TP) replies must be reassembled per ECU, or the codes come out garbled.
 - **Idle-up cycles** (e.g. radiator fan load) show as MAF doubling and RPM rising for about 5 s every 30–45 s. They aren't leaks. Separate leak hits from these by checking that MAF stayed steady.
@@ -107,7 +114,7 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 - Log files are timestamped (`YYYY-MM-DD_HHMM_*.csv`) so restarting a tool never overwrites an earlier run. A same-day restart once wiped a 20-minute leak-hunt log.
 - **Spray drift:** carb cleaner reaches neighboring joints, so a hit at one spot can come from a nearby leak. Confirm the location with a repeat spray, a press/wiggle test, or by taping the joint and re-spraying.
 - Cue timers should look for the log file only after it exists. Better: cue by hand from the latest log row, which must show no `fan-cycle` event.
-- **One process owns the serial port.** While a logger runs, no `probe`/`scan`/`raw`: answer questions from the CSV tail. Run loggers in the background (`run_in_background`), wrapped in `caffeinate -i`. The harness blocks foreground `sleep`; wait with a background `until …; do sleep 1; done` or the Monitor tool.
+- **One process owns the serial port.** While a logger runs, no `probe`/`scan`/`raw`: answer questions from the CSV tail. Run loggers in the background (`run_in_background`) through `./diag`, which keeps the computer awake. The harness blocks foreground `sleep`; wait with a background `./diag <v> wait …` or the Monitor tool.
 - **Monitor expires after 30 min max.** Re-arm it on expiry; the watcher must start at the current end of the file, not replay old rows.
 - **Live drives: alert-only messages.** A per-minute summary in chat was noisy (2026-12-01). Message on alerts and watchlist hits; stay silent on quiet ticks.
 - **Slow PIDs (speed, coolant, volts) are read about 1 row in 4.** Forward-fill them before windowing by speed, or idle/cruise windows come out wrong (the first idle analysis on 2026-12-01 was skewed this way).

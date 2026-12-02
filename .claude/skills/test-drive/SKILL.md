@@ -6,7 +6,7 @@ description: Run a used-car test drive at the car over OBD-II: key-on scan for c
 # test-drive: at the car
 
 Contract: `docs/purchase-check-spec.md`. Usually follows `/car-intake`; then hand off to `/car-grade`.
-Run from the repo root. `V=prospects/<dir>` (for `./diag`), `D=vehicles/$V` (for `scorecard.py`), `SC=".venv/bin/python tools/scorecard.py"`.
+Run from the repo root. `V=prospects/<dir>` (for `./diag`), `D=vehicles/$V` (for `scorecard`), `SC="./diag run scorecard"`. Windows cmd/PowerShell: `.\diag.cmd` instead of `./diag`.
 No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC init $D ...` first; do the research later in `/car-grade`.
 
 ## Rules for this whole skill
@@ -18,7 +18,7 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 
 ## 1. Arrive and connect
 1. Ask: "Has the car been started today?" A cold engine (sat 6+ h) is the best test. If the seller warmed it, note it in `notes` and in the `cold_start` detail; that's a mild yellow flag on its own.
-2. Have the owner plug the OBDLink into the port under the dash (key off) and the USB into the laptop. `ls /dev/cu.usbserial*` (wait a few seconds and recheck before declaring failure).
+2. Have the owner plug the OBDLink into the port under the dash (key off) and the USB into the laptop. `./diag $V obd_tool ports` (lists ports without opening them; the adapter is a `*` line: macOS `/dev/cu.usbserial-*`, Windows `COMn`, Linux `/dev/ttyUSB0`). Wait a few seconds and recheck before declaring failure.
 3. `./diag $V obd_tool probe`. Infer state from voltage: ~12.4–12.7 V off; < 12.2 V weak battery (note it); 13.5–14.5 V means the engine is running (it was warmed up).
 
 ## 2. Key-on scan (the hidden-history check), BEFORE the engine starts
@@ -33,17 +33,17 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 5. Compare against the seller's claims (e.g. "no check engine light").
 
 ## 3. Cold start (only if the engine is cold)
-1. Start the logger first, in the background: `caffeinate -i ./diag $V obd_log cold_start 180` (`run_in_background: true`).
-2. Wait until the CSV exists (`ls -t $D/logs/*cold_start*.csv | head -1`), then: "Start the engine now. Listen for rattles in the first 2 seconds, watch the tailpipe for blue or white smoke."
+1. Start the logger first, in the background: `./diag $V obd_log cold_start 180` (`run_in_background: true`).
+2. Wait until the CSV exists (`./diag $V wait "logs/*cold_start*.csv" --active --timeout 60`), then: "Start the engine now. Listen for rattles in the first 2 seconds, watch the tailpipe for blue or white smoke."
 3. Ask what they heard and saw. `$SC set $D cold_start pass|warn|fail --detail "..."`. Brief chain rattle that stops in 1–2 s: warn. Blue smoke: fail. Thick white sweet-smelling smoke: fail (coolant), and check `oil_condition` carefully later.
 4. Let the logger finish (or TaskStop it) before starting the drive logger.
 
 ## 4. The drive
-1. Start the drive logger BEFORE the owner drives: `caffeinate -i ./diag $V obd_log test_drive 3600` (`run_in_background: true`). Note the task ID.
-2. Once the CSV exists (`LOG=$(ls -t $D/logs/*test_drive*.csv | head -1)`), arm the watcher with the **Monitor** tool:
-   `.venv/bin/python tools/drive_watch.py $LOG --every 300 2>&1`, `timeout_ms: 1800000`, description "test drive watch".
+1. Start the drive logger BEFORE the owner drives: `./diag $V obd_log test_drive 3600` (`run_in_background: true`). Note the task ID.
+2. Once the CSV exists (`LOG=$(./diag $V wait "logs/*test_drive*.csv" --active --timeout 60)`), arm the watcher with the **Monitor** tool:
+   `./diag run drive_watch $LOG --every 300 2>&1`, `timeout_ms: 1800000`, description "test drive watch".
    It starts at the current end of the file. On expiry, re-arm with the same command (the drive isn't over until the owner says so or `ENDED` appears).
-3. **Voice memo narration (recommended).** Before pulling out, the owner starts an iPhone Voice Memo (phone in a cupholder, not handheld) and talks normally during the drive: what they're doing ("idle", "hard accelerate", "hard brake", "backing up", "cruising at 60", "turning") and what they feel or hear ("clunk over that bump", "shift flared", "brakes pulse", "shifts smooth"). Short phrases, said as they happen. Stop the memo after parking.
+3. **Voice narration (recommended).** Before pulling out, the owner starts a voice recording on their phone (any recorder app: iPhone Voice Memos, Android Recorder...; phone in a cupholder, not handheld) and talks normally during the drive: what they're doing ("idle", "hard accelerate", "hard brake", "backing up", "cruising at 60", "turning") and what they feel or hear ("clunk over that bump", "shift flared", "brakes pulse", "shifts smooth"). Short phrases, said as they happen. Stop the recording after parking.
 4. Send the route once, before they leave:
    - Idle 30 s with the A/C on, then off.
    - One firm acceleration from a stop to ~45 mph (feel every shift; listen for clunks).
@@ -62,8 +62,8 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 1. TaskStop the watcher (Monitor) and the logger.
 2. Engine still running → "Turn it off, then key ON engine off, say ready." Hot scan: `./diag $V obd_tool scan`. (A scan with the engine running is fine too; it fills Mode 06 either way.)
 3. `$SC fill-obd $D --scan <hot scan> --log $LOG`.
-   **If they narrated:** have them AirDrop the memo (lands in `~/Downloads`, .m4a) and read the start time off the Voice Memos list (AirDrop can change file dates). Then:
-   `.venv/bin/python tools/drive_notes.py run $D ~/Downloads/<memo>.m4a --start HH:MM:SS --apply`
+   **If they narrated:** have them copy the recording to the laptop (AirDrop, USB cable or a cloud drive; it usually lands in the Downloads folder; .m4a or any audio ffmpeg reads) and read the start time off the recorder app's list (copying can change file dates). Then:
+   `./diag run drive_notes run $D <path to the recording> --start HH:MM:SS --apply`
    It transcribes on the laptop (no upload), lines remarks up with the log (auto-shifts ±2 min using idle/accel/brake events; check the "shifted" line, and if it's large or the events say "check timing", fix `--start`), checks each spoken event against the data, and sets inspection checks from what they said (issue → warn quoting them, an OK remark only fills a pending check). Read `reports/<date>_drive-notes.md` and lead with anything they felt that the data backs up (e.g. a flare they felt plus an RPM jump). Then skip those already-answered items in the inspection below. Tell the owner the 3 most important results in plain words: trims idle vs cruise, misfires, catalysts, cooling, charging, any new pending codes (new pending codes after a drive is a red flag).
 4. Manual inspection, one item at a time, handshake each. `$SC set $D <id> <status> --detail "..."` after each answer:
    - `trans_shifts` (from the drive: smooth? slips, flares, harsh 1–2 or 2–3?), `brakes`, `steering_suspension`.

@@ -10,7 +10,7 @@ vehicles/prospects/<YYYY-MM-DD>-<year>-<make>-<model>/     e.g. vehicles/prospec
   listing/            listing.md (pasted text + URL), screenshots
   scans/ logs/ reports/
 ```
-`./diag prospects/<dir> obd_tool scan` works because `diag` resolves `vehicles/<arg>`.
+`./diag prospects/<dir> obd_tool scan` works because `diag` resolves `vehicles/<arg>` (it also takes a path, e.g. `examples/2012-ford-fusion`).
 An owned car (e.g. `examples/2012-ford-fusion/`) can also have a `scorecard.json`.
 
 ## scorecard.json (schema 1)
@@ -136,7 +136,7 @@ Writes `grade = { letter, label, price, price_is_assumed, ladder: [{grade,max,la
 Rounding: top and B− thresholds to the nearest $50; the C− threshold UP to the next $50 (2,860 → 2,900), so a car priced exactly at good_lo still lands in C−.
 
 ## CLI contracts
-### tools/scorecard.py (run: `.venv/bin/python tools/scorecard.py <cmd> <vehicle_dir> ...`)
+### tools/scorecard.py (run: `./diag run scorecard <cmd> <vehicle_dir> ...`)
 - `init <dir> --year Y --make M --model M [--trim --engine --transmission --drivetrain --vin --mileage N --price N --url U --source S --title-status S --location L]` → creates dir + subdirs + scorecard.json with all standard checks pending. Refuses to overwrite an existing scorecard.
 - `fill-obd <dir> [--scan PATH] [--log PATH]` → defaults to newest `scans/scan_*.md` and newest `logs/*.csv` in dir. Fills `drive` and OBD checks per rules. Prints what changed.
 - `set <dir> <check_id> <status> [--value V] [--detail D]` → manual inspection results.
@@ -144,19 +144,19 @@ Rounding: top and B− thresholds to the nearest $50; the C− threshold UP to t
 - `grade <dir>` → computes and writes `grade`, prints a short summary (letter, price, ladder, as-is, red flags, provisional).
 - `render <dir> [--out PATH]` → grades, then writes `reports/<YYYY-MM-DD>_purchase-report.html` from `templates/purchase-report.html` (injects scorecard JSON). Prints the path.
 
-### tools/nhtsa.py (no vehicle dir; `.venv/bin/python tools/nhtsa.py <cmd>`; stdlib urllib only; prints JSON)
+### tools/nhtsa.py (no vehicle dir; `./diag run nhtsa <cmd>`; stdlib urllib only; prints JSON)
 - `decode <VIN>` → vPIC DecodeVinValues: year, make, model, trim, engine (displacement, cylinders), transmission, drive, plant.
 - `recalls <make> <model> <year>` → api.nhtsa.gov/recalls/recallsByVehicle: campaign, component, summary, date.
 - `complaints <make> <model> <year> [--top N]` → api.nhtsa.gov/complaints/complaintsByVehicle, counted by component, top N with 1–2 example summaries each (shortened). Use as evidence for model_issues.
 
-### tools/drive_watch.py (`.venv/bin/python tools/drive_watch.py <csv> [--every 300] [--watch k=v...]`)
+### tools/drive_watch.py (`./diag run drive_watch <csv> [--every 300] [--watch k=v...]`)
 Run under the Monitor tool. Starts at the current end of the file. Prints one line per event:
 - `ALERT ...` immediately: coolant > 108 °C, module_V < 12.8 or > 15.0 while running, wideband λ > 1.10 sustained 10 s at > 30 mph, no new rows for 60 s (then exits after 180 s with `ENDED ...`).
 - `SUMMARY ...` every `--every` seconds (default 300): time, speed min/avg/max, rpm avg/max, total trim B1/B2 by idle vs moving, λ medians, coolant, volts, downstream O2 crossings B1/B2.
 Forward-fills slow PIDs (speed, coolant, etc.) before analysis.
 
-### tools/drive_notes.py (`.venv/bin/python tools/drive_notes.py transcribe|analyze|run ...`)
-- `transcribe <audio> --out <csv> [--start HH:MM:SS] [--model small.en]`: wall-clock start from `--start`, else audio metadata, else file birth time (warns). Columns: wall, audio_s, end_s, text, label (idle/hard_accel/hard_brake/reverse/cruise/turn/start/mark), checks (trans_shifts/brakes/steering_suspension/leaks/electrics_ac), polarity (issue/ok/neutral), kind.
+### tools/drive_notes.py (`./diag run drive_notes transcribe|analyze|run ...`)
+- `transcribe <audio> --out <csv> [--start HH:MM:SS] [--model small.en]`: wall-clock start from `--start`, else audio metadata, else the file's creation time on disk (st_birthtime; st_ctime on Windows; st_mtime on Linux) (warns). Columns: wall, audio_s, end_s, text, label (idle/hard_accel/hard_brake/reverse/cruise/turn/start/mark), checks (trans_shifts/brakes/steering_suspension/leaks/electrics_ac), polarity (issue/ok/neutral), kind.
 - `analyze <dir> --notes <csv> [--log] [--align auto|none] [--apply]`: newest `*test_drive*.csv` (not `_annotated`), offset search ±120 s on idle/accel/brake events, per-event data checks, writes `reports/<date>_drive-notes.md` + `<log>_annotated.csv` (`note` column).
 - `--apply`: `drive.notes` (list) and `drive.notes_file`; an issue remark on a pass/pending/na check → `warn`, value "driver noticed", detail quotes time + words; an ok remark only fills a `pending` check → `pass`; a flare in the data → `trans_shifts` warn. Never overrides a `fail`.
 - Acceptance: synthetic memo on the Fusion log with `--start` 20 s early → shift +19/+20 s, 7/7 remarks, `steering_suspension` → warn from "clunk over that bump".

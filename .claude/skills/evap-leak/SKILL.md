@@ -31,12 +31,12 @@ Purge flow is MID 0x3D. Permanent codes survive a clear and are the best history
 - Smell where: at the filler, under the rear, or at the engine? A strong raw-fuel smell is a liquid leak: stop and go to §5.
 
 ## 3. Data
-`E=".venv/bin/python tools/evap_check.py"`: read-only (never opens the port, so it's safe while a logger runs); plain verdict first, details below, `--json` for raw values.
+`E="./diag run evap_check"`: read-only (never opens the port, so it's safe while a logger runs); plain verdict first, details below, `--json` for raw values.
 1. `./diag $V obd_tool probe`, then key ON engine off: `./diag $V obd_tool scan`. Verify the VIN against the profile. The scan now ends with an **EVAP tests** section (MID/TID, value in Pa/inH₂O, limits, PASS/FAIL/NOT RUN).
 2. `$E scan $D` → evap codes with meanings, evap readiness, every Mode 06 evap row, and a one-line reading. Relay it in ≤ 5 lines, plus freeze frame (fuel, coolant, load) from the scan. How to read the rows:
    - A value far short of its limit (`reached 26% of the vacuum it needs`, −519 vs −1,992.5 Pa) means the system **never sealed or pulled down**: a big leak, an open cap/filler, or a vent that isn't closing.
    - Just short of the limit points to a small leak (seal, cracked hose end). NOT RUN (all zeros) = not run since the clear. Not a pass.
-3. Drive log: `caffeinate -i ./diag $V obd_log evap_drive 1800` (`run_in_background: true`), 15+ min including warm cruise. Columns: `purge_cmd_pct` (0x2E), `fuel_level_pct` (0x2F), `evap_Pa` (0x32), and when supported `evap_wide_Pa` (0x54) and `evap_abs_kPa` (0x53). Watch it with `drive_watch.py <csv> --evap` (one WATCH line if fuel leaves 25–75%). Then `$E log $D`: purge windows (duration, purge %, tank Pa/inH₂O min/max/mean, fuel range) and a pattern verdict from the table below. It forward-fills the slow columns and says so when a car lacks 0x32.
+3. Drive log: `./diag $V obd_log evap_drive 1800` (`run_in_background: true`), 15+ min including warm cruise. Columns: `purge_cmd_pct` (0x2E), `fuel_level_pct` (0x2F), `evap_Pa` (0x32), and when supported `evap_wide_Pa` (0x54) and `evap_abs_kPa` (0x53). Watch it with `./diag run drive_watch <csv> --evap` (one WATCH line if fuel leaves 25–75%). Then `$E log $D`: purge windows (duration, purge %, tank Pa/inH₂O min/max/mean, fuel range) and a pattern verdict from the table below. It forward-fills the slow columns and says so when a car lacks 0x32.
 4. The pattern (`evap_check log` applies the rows marked *; read the rest yourself):
    | Data | Points to |
    |---|---|

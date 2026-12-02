@@ -10,13 +10,13 @@ Next steps after this skill: `/test-drive` at the car, then `/car-grade`.
 
 Paths used below (run everything from the repo root):
 - `D=vehicles/prospects/<YYYY-MM-DD>-<year>-<make>-<model>` (lowercase, hyphens; date = planned viewing day, or today if unknown).
-- `SC=".venv/bin/python tools/scorecard.py"`, `NH=".venv/bin/python tools/nhtsa.py"`.
+- `SC="./diag run scorecard"`, `NH="./diag run nhtsa"` (Windows cmd/PowerShell: `.\diag.cmd run ...`).
 - If a tool is missing or its CLI differs from the spec, say so in one line and fill `scorecard.json` by hand per the schema. Don't stall.
 
 ## 1. Get the listing
 - **URL:** open it (WebFetch). Facebook Marketplace usually blocks fetches: ask for a screenshot or pasted text instead of retrying.
-- **Screenshots:** iPhone HEIC files are usually in `~/Downloads`. Convert before reading:
-  `sips -s format jpeg -Z 1400 <in.HEIC> --out <scratchpad>/x.jpg`
+- **Screenshots:** the owner copies them from the phone (AirDrop, USB or a cloud drive; they usually land in the Downloads folder). Convert iPhone HEIC files before reading:
+  `./diag run photo <in.HEIC> <scratchpad>/x.jpg --max 1400`
 - **Pasted text:** use it as given.
 - Ask only for what's missing and matters: asking price, mileage, VIN (ask the seller for it if it isn't shown; it's normal to ask), title status.
 

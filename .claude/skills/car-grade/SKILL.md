@@ -6,7 +6,7 @@ description: Grade a used car as a purchase from its scorecard.json: resolve pen
 # car-grade: scorecard → grade → report
 
 Contract: `docs/purchase-check-spec.md` (Grading section). Usually follows `/test-drive`.
-Run from the repo root. `D=vehicles/prospects/<dir>` (or `vehicles/<slug>` for an owned car), `SC=".venv/bin/python tools/scorecard.py"`.
+Run from the repo root. `D=vehicles/prospects/<dir>` (or `vehicles/<slug>` for an owned car), `SC="./diag run scorecard"` (Windows cmd/PowerShell: `.\diag.cmd run scorecard`).
 Reference case: `examples/2012-ford-fusion/` grades C− at $2,860 (ladder: B+ ≤ $1,200, B− ≤ $2,200, C− ≤ $2,900, D above).
 
 ## 1. Status

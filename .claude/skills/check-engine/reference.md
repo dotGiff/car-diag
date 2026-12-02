@@ -52,20 +52,20 @@ Reading it: coolant below 70 °C means a cold-only fault (test A). Speed above 4
 **Analysis:** forward-fill the slow PIDs, split into phases by RPM/speed, and report the medians per phase. Total trim = STFT + LTFT, per bank.
 
 **B. Warm idle → 2,500 → idle** (about 5½ min, engine warm, coolant ≥ 85 °C, accessories off):
-`caffeinate -i ./diag $V obd_log warm_idle_2500 330` (`run_in_background: true`). If the first rows show coolant below 85 °C, keep idling and start over.
-Cues: handshake "foot ready on the pedal?" Then a background `until` loop on the CSV's last `t_s` ≥ 120 → **PRESS** "hold about 2,500 RPM". Then `t_s` ≥ 180 → **LET GO**. Check RPM in the log during the hold.
+`./diag $V obd_log warm_idle_2500 330` (`run_in_background: true`). If the first rows show coolant below 85 °C, keep idling and start over.
+Cues: handshake "foot ready on the pedal?" Then a background `./diag $V wait <csv> --until t_s>=120` (it returns once the CSV's last `t_s` ≥ 120) → **PRESS** "hold about 2,500 RPM". Then `--until t_s>=180` → **LET GO**. Check RPM in the log during the hold.
 Read: idle vs 2,500 trims and λ per bank, MAF at idle, MAP at idle vs baro (0x33), and the idle-up/fan cycles (MAF doubling for about 5 s: not a leak).
 
 **C. Cruise** (10+ min, 5+ min steady at 45–65 mph; a passenger notes the start and end of the steady part, or use the speed column):
-`caffeinate -i ./diag $V obd_log cruise_drive 1500` (a name containing "drive" reads speed and throttle every row), plus the Monitor tool running `.venv/bin/python tools/drive_watch.py <csv>`. Alerts only in chat. Re-arm Monitor at 30 min.
+`./diag $V obd_log cruise_drive 1500` (a name containing "drive" reads speed and throttle every row), plus the Monitor tool running `./diag run drive_watch <csv>`. Alerts only in chat. Re-arm Monitor at 30 min.
 Read: cruise trims and λ, downstream O2 0.45 V crossings vs upstream activity per bank, coolant holding steady, volts. Optional, driver's choice and only where it's safe and legal: one firm full-throttle pull from about 20 to 50 mph for the MAF check.
 
 **A. Cold start** (after a 6+ h soak; start the logger key-on before cranking):
-`caffeinate -i ./diag $V obd_log cold_start 600`. Handshake: "say ready, then start it".
+`./diag $V obd_log cold_start 600`. Handshake: "say ready, then start it".
 Read: coolant rise (it should climb steadily to about 85–95 °C and level off; stalling in the 70s °C = thermostat stuck open), cold-idle trims and λ, when the trims start moving (closed loop), and roughness or a P0316-type misfire (re-scan M6 after). Volts are read every 4th row, so the cranking dip is usually missed.
 
-**LH. leak_hunt** (warm idle, one spot per spray): `caffeinate -i ./diag $V leak_hunt 20`.
-Cue SPRAY only when the latest row has no `fan-cycle` event, about 3 s after the cycle ends. A real hit = λ or STFT drops while MAF stays steady. Confirm with a second spray, then rule out drift (tape the joint, press/wiggle, aim away, proximity photo).
+**LH. leak_hunt** (warm idle, one spot per spray): `./diag $V leak_hunt 20`.
+Cue SPRAY only when the latest row has no `fan-cycle` event (`./diag $V wait <csv> --until event!=fan-cycle`), about 3 s after the cycle ends. A real hit = λ or STFT drops while MAF stays steady. Confirm with a second spray, then rule out drift (tape the joint, press/wiggle, aim away, proximity photo).
 **Limitation:** it needs STFT and wideband λ on **both banks** (PIDs 06/08/34/38) and skips every row otherwise. On an inline-4 or a narrowband car it logs nothing. Fallback: `obd_log spray_hunt 1200` in the background and read STFT1 from the CSV tail before and after each spray (a drop of 8 points or more within 2–5 s, MAF steady).
 
 **M6. Mode 06 after a drive:** `./diag $V obd_tool scan` once the drive is done. Misfire MIDs 0xA2+ give per-cylinder "last/current drive" counts and the 10-cycle average. Catalyst 0x21/0x22 (lower is better). The VVT and EGR rows show value vs limit. Zeros on a test since a clear = not run yet, not a pass.
