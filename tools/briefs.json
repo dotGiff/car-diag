@@ -12,8 +12,8 @@
       "helper": "no: you sit in the driver's seat, foot on the pedal",
       "optional": [],
       "safety": "Outdoors or door wide open, parking brake on, in Park (manual: neutral).",
-      "skills": ["check-engine"],
-      "planned": ["lean-vacuum"],
+      "skills": ["check-engine", "lean-vacuum"],
+      "planned": [],
       "source": "check-engine reference §Tests B"
     },
     "cruise": {
@@ -38,8 +38,8 @@
       "helper": "no: the laptop speaks SPRAY and the hits",
       "optional": ["phone camera for a close-up of each hit spot"],
       "safety": "Short bursts, away from exhaust manifolds and belts; outdoors.",
-      "skills": ["check-engine"],
-      "planned": ["lean-vacuum"],
+      "skills": ["check-engine", "lean-vacuum"],
+      "planned": [],
       "source": "check-engine SKILL §4 + reference §Tests LH; examples/2012-ford-fusion/reports/2026-11-28_report.md"
     },
     "misfire-swap": {
