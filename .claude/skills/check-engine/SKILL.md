@@ -1,6 +1,6 @@
 ---
 name: check-engine
-description: Entry-point triage when the check engine light is on or a car runs badly. Covers intake (what changed, odometer, steady or flashing light, symptoms), connecting, a key-on scan, and sorting the codes into families by safety and root cause. Then it narrows with the easiest test that separates the suspects (warm idle → 2,500, cruise, cold start, leak_hunt, Mode 06, read-only raw PIDs) until the data names a likely cause, a specialized skill, or a shop. Use for "check engine light", "CEL", "MIL on", "engine light came on", "diagnose my car", "what's wrong with my car", "plugged in" when no purchase is involved, rough idle, stalling or hesitation with no codes, or any P-code that no more specific skill covers. Evap codes go to /evap-leak; charging codes, battery light or slow crank go to /charging; a car being bought goes to /test-drive.
+description: Entry-point triage when the check engine light is on or a car runs badly. Covers intake (what changed, odometer, steady or flashing light, symptoms), connecting, a key-on scan, and sorting the codes into families by safety and root cause. Then it narrows with the easiest test that separates the suspects (warm idle → 2,500, cruise, cold start, leak_hunt, Mode 06, read-only raw PIDs) until the data names a likely cause, a specialized skill, or a shop. Use for "check engine light", "CEL", "MIL on", "engine light came on", "diagnose my car", "what's wrong with my car", "plugged in" when no purchase is involved, rough idle, stalling or hesitation with no codes, or any P-code that no more specific skill covers. Evap codes go to /evap-leak; misfire codes (P0300–P0316) go to /misfire; charging codes, battery light or slow crank go to /charging; a car being bought goes to /test-drive.
 ---
 
 # check-engine: start broad, then one test at a time
@@ -40,7 +40,7 @@ Work from the top and take the **first row that applies**. Fix root causes befor
 | 2 | **Network** (U0xxx): lost communication with a module | Check battery and charging voltage first, then the OEM software (§5) |
 | 3 | **Sensor circuit** ("circuit low/high/open", heater circuit P0135/P0141, crank/cam sensor P0335/P0340) | It's electrical, not mechanical. Raw-read that sensor's PID for an impossible value, then check the connector and wiring. A bad sensor spoils every test after it |
 | 4 | **Fuel trim, lean/rich** (P0171/P0174, P0172/P0175, P2195–P2198, P0101) | Test B; lean codes or high idle trims → `/lean-vacuum` |
-| 5 | **Misfire** (P0300–P0312, P0316) | Mode 06 per-cylinder counts. One cylinder: swap test. Spread across cylinders: go to row 4 |
+| 5 | **Misfire** (P0300–P0312, P0316) | Hand off to **`/misfire`** (Mode 06 per-cylinder counts, guided swap). Spread across cylinders: go to row 4 |
 | 6 | **VVT/timing, EGR** (P0010–P0025, P0016–P0019, P0400–P0409) | Oil level and condition, then the Mode 06 VVT/EGR rows. Cam/crank correlation on a high-mileage chain engine goes to a shop |
 | 7 | **Cooling** (P0128, P0125, P0116) | Test A (warm-up curve), then `/cooling` |
 | 8 | **O2 sensor performance** (P0130–P0167, excluding circuit codes) | Test C, but only after rows 4–5 are clean |
@@ -85,7 +85,7 @@ Re-run **the same test** that found the fault and compare it with that baseline.
 | `/cold-start` | **exists** | test A: rows 1 and 7 (P0128/P0125, cold misfire P0316), cold-only symptoms (hard start, rough or stalling when cold, startup rattle or smoke) |
 | `/test-drive`, `/car-intake`, `/car-grade` | **exist** | the car is being bought, not owned |
 | `/lean-vacuum` (lean running, vacuum leak, spray test) | **exists** | row 4: P0171/P0174, lean P2195/P2197, high or positive idle trims, lean misfire spread across cylinders |
-| `/misfire` | planned | row 5 |
+| `/misfire` | **exists** | row 1 (flashing MIL) and row 5: P0300–P0316, rough idle with misfire counts |
 | `/catalyst` (catalyst and O2 performance) | planned | rows 8–9 |
 | `/cooling` (thermostat, fan, overheating, coolant sensor) | **exists** | rows 1 and 7: P0128/P0125/P0116/P0117/P0118/P0217, gauge high or dropping, no cabin heat |
 | `/charging` | **exists** | rows 1–2: P0560–P0563, P0620–P0626, P2503/P2504, battery light, slow crank, dead battery, volts under 13.2 or over 15 running |
