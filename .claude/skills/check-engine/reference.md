@@ -22,7 +22,7 @@ Manufacturer codes (P1xxx, P3xxx) and codes not listed here: look up their meani
 | P2195–P2198 | Upstream O2 stuck lean / rich | the same as lean/rich, so believe it only once trims make sense; then the sensor | B, then λ vs trims |
 | P0100–P0104 | MAF circuit / range | dirty element, air leak after the MAF, connector | RAW maf_gps + MAF check |
 | P0105–P0109 | MAP circuit / range | loose or cracked sensor, vacuum port, connector | RAW 0x0B vs 0x33 key on (they should match) |
-| P0110–P0119, P0125, P0128 | IAT / coolant sensor, slow warm-up | thermostat stuck open (P0128), sensor, connector | A |
+| P0110–P0119, P0125, P0128 | IAT / coolant sensor, slow warm-up | thermostat stuck open (P0128), sensor, connector | A, then `/cooling` |
 | P0120–P0124, P2135 | Throttle position | sensor, connector; often an electronic throttle body | RAW 0x11 key on, pedal slowly 0 → 100 |
 | P0130–P0167 | O2 sensor circuit, heater, slow response | heater circuit = fuse, wiring or sensor; slow response = an aged sensor or exhaust leak | A (heater), C (response) |
 | P0300 | Random or multiple misfire | lean, low fuel pressure, vacuum leak, worn plugs | M6, then B |
@@ -95,7 +95,8 @@ Check Mode 07 pending codes and near-limit Mode 06 rows first. They often show t
 | Hard start, cold only | A; leaking injector or coolant sensor |
 | Hard start, hot only | A after a hot soak (same logger); fuel pressure bleed-down = gauge or shop |
 | Poor mpg | C trims (rich?); A coolant (thermostat stuck open?) |
-| Temperature gauge climbing | Safety stops; C with drive_watch (coolant_max alert) |
+| Temperature gauge climbing | Safety stops; C with drive_watch (coolant_max alert); `/cooling` |
+| No or weak cabin heat, gauge drops on the highway | `/cooling` (thermostat stuck open vs heater core) |
 | No start / no crank | Not OBD-first: battery volts via probe, then a shop or a starter/battery test at a parts store |
 
 ## Escalation (what standard OBD can't reach)

@@ -1,0 +1,236 @@
+"""cooling_check: thermostat, fan, load and coolant-sensor verdicts from saved logs (no adapter).
+
+Fixtures are in tests/fixtures/cooling/ (make_fixtures.py rebuilds them). healthy_drive_fusion.csv is real
+(trimmed from the Fusion example); the *_synthetic.csv files are synthetic, labelled so.
+Run: python -m unittest discover -s tests
+"""
+import contextlib
+import csv
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import cold_check  # noqa: E402
+import cooling_check as cc  # noqa: E402
+
+FIX = ROOT / "tests" / "fixtures" / "cooling"
+FUSION_FULL = ROOT / "examples" / "2012-ford-fusion" / "logs" / "2026-12-01_test_drive.csv"
+COLS = ["t_s", "wall", "rpm", "maf_gps", "coolant_C", "iat_C", "speed_kph", "load_pct"]
+
+
+def write_log(path, rows):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(COLS)
+        for r in rows:
+            w.writerow([r.get(c, "") for c in COLS])
+    return path
+
+
+def series(coolants, rpm=700, kph=0, iat=15, dt=2.0, t0=1.0, key_on=None):
+    """Rows at `dt` s: optional key-on rows (rpm 0) with coolant `key_on`, then one running row per coolant."""
+    rows, t = [], t0
+    for _ in range(10 if key_on is not None else 0):
+        rows.append({"t_s": t, "rpm": 0, "maf_gps": 0, "coolant_C": key_on, "iat_C": iat, "speed_kph": 0})
+        t += dt
+    for c in coolants:
+        rows.append({"t_s": t, "rpm": rpm, "maf_gps": 2.2, "coolant_C": c, "iat_C": iat, "speed_kph": kph,
+                     "load_pct": 22})
+        t += dt
+    return rows
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def log(self, rows, name="log.csv"):
+        return write_log(self.d / name, rows)
+
+
+class FusionHealthy(unittest.TestCase):
+    """The real reference: warm 71 °C start, 85 °C after ~2 min, held high 90s, peak 103 °C."""
+
+    def check(self, path):
+        r = cc.analyse(path)
+        self.assertEqual(r["sensor"]["verdict"], "ok")
+        t = r["thermostat"]
+        self.assertEqual(t["verdict"], "ok")
+        self.assertAlmostEqual(t["curve"]["to_85C_s"] / 60, 2.0, delta=0.3)
+        lo, hi = t["held_C"]
+        self.assertGreaterEqual(lo, 95)
+        self.assertLessEqual(hi, 102)
+        self.assertEqual(r["load"]["verdict"], "ok")
+        self.assertEqual(r["load"]["peak_C"], 103)
+        self.assertEqual(r["load"]["over_105_s"], 0)
+        self.assertEqual(r["fan"]["verdict"], "no_idle")      # only ~80 s parked warm: can't judge the fan
+        self.assertIn("Not judged yet: fan", r["overall"])
+        return r
+
+    def test_trimmed_fixture(self):
+        self.check(FIX / "healthy_drive_fusion.csv")
+
+    @unittest.skipUnless(FUSION_FULL.exists(), "example log not present")
+    def test_full_example_log(self):
+        r = self.check(FUSION_FULL)
+        self.assertEqual(r["start"]["kind"], "warm")
+
+
+class Synthetic(unittest.TestCase):
+    def test_healthy_cold_start_fan_cycles(self):
+        r = cc.analyse(FIX / "healthy_cold_fan_synthetic.csv")
+        self.assertEqual(r["sensor"]["verdict"], "ok")
+        self.assertEqual(r["sensor"]["key_on"]["gap_C"], 1)
+        self.assertEqual(r["thermostat"]["verdict"], "ok")
+        self.assertGreater(r["thermostat"]["curve"]["rate_C_per_min"], 3)
+        self.assertEqual(r["fan"]["verdict"], "cycles")
+        self.assertEqual(len(r["fan"]["cycles"]), 3)
+        self.assertGreaterEqual(r["fan"]["idle_ups"], 1)
+        self.assertEqual(r["load"]["verdict"], "ok")
+        self.assertTrue(r["overall"].startswith("Cooling system looks healthy"))
+
+    def test_stuck_open_thermostat(self):
+        r = cc.analyse(FIX / "stuck_open_synthetic.csv")
+        t = r["thermostat"]
+        self.assertEqual(t["verdict"], "stuck_open")
+        self.assertTrue(t["confirmed"])
+        self.assertEqual(t["curve"]["thermostat"], "levelled_low")   # cold_check's curve agrees
+        self.assertLess(t["curve"]["max_C"], 80)
+        self.assertIn("fell from 71", t["text"])
+        self.assertTrue(r["overall"].startswith("Thermostat stuck open"))
+        self.assertEqual(r["sensor"]["verdict"], "ok")              # a real fault, not the sensor
+
+    def test_idle_plateau_only_is_likely_not_confirmed(self):
+        rows = [x for x in cold_check.load_rows(FIX / "stuck_open_synthetic.csv")[1] if x["speed_kph"] == 0]
+        with tempfile.TemporaryDirectory() as d:
+            r = cc.analyse(write_log(Path(d) / "idle.csv", rows))
+        self.assertEqual(r["thermostat"]["verdict"], "stuck_open")
+        self.assertFalse(r["thermostat"]["confirmed"])
+        self.assertIn("Confirm with 10 min at 40+ mph", r["overall"])
+
+    def test_dead_fan(self):
+        r = cc.analyse(FIX / "dead_fan_synthetic.csv")
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertEqual(r["fan"]["cycles"], [])
+        self.assertEqual(r["fan"]["idle_ups"], 0)
+        self.assertEqual(r["load"]["verdict"], "overheating")
+        self.assertEqual(r["load"]["where"], "idle")
+        self.assertGreater(r["load"]["over_110_s"], 0)
+        self.assertEqual(r["thermostat"]["verdict"], "ok")           # held 93 °C at speed: it opens
+        self.assertIn("fan", r["overall"])
+
+    def test_bad_sensor_reads_cold_after_soak(self):
+        r = cc.analyse(FIX / "bad_sensor_synthetic.csv")
+        self.assertEqual(r["sensor"]["verdict"], "implausible")
+        self.assertIn("colder than the intake air", r["sensor"]["text"])
+        self.assertTrue(r["overall"].startswith("Coolant sensor first"))
+
+
+class SensorChecks(Tmp):
+    def test_open_circuit_minus_40(self):
+        r = cc.analyse(self.log(series([-40] * 200)))
+        self.assertEqual(r["sensor"]["verdict"], "implausible")
+        self.assertIn("open circuit", r["sensor"]["text"])
+
+    def test_shorted_reads_very_hot(self):
+        r = cc.analyse(self.log(series([60 + i * 0.2 for i in range(100)] + [140] * 20)))
+        self.assertIn("shorted", r["sensor"]["text"])
+
+    def test_jump(self):
+        r = cc.analyse(self.log(series([70 + i * 0.1 for i in range(100)] + [90] + [80] * 50)))
+        self.assertEqual(r["sensor"]["verdict"], "implausible")
+        self.assertIn("jumped", r["sensor"]["text"])
+
+    def test_stuck_reading(self):
+        r = cc.analyse(self.log(series([20] * 200)))
+        self.assertIn("reading is stuck", r["sensor"]["text"])
+
+    def test_reads_hot_after_known_soak(self):
+        rows = series([40 + i * 0.1 for i in range(100)], key_on=40, iat=12)
+        r = cc.analyse(self.log(rows), soak_hours=10, ambient=11)
+        self.assertEqual(r["sensor"]["verdict"], "implausible")
+        self.assertIn("coolant sensor is the one", r["sensor"]["text"])
+        r2 = cc.analyse(self.log(rows, "b.csv"))                        # no soak hours: partly warm, not a fault
+        self.assertEqual(r2["sensor"]["verdict"], "ok")
+        self.assertIn("--soak-hours", r2["sensor"]["text"])
+
+    def test_normal_rise_is_plausible(self):
+        r = cc.analyse(self.log(series([15 + i * 0.15 for i in range(300)], key_on=15, iat=14)))
+        self.assertEqual(r["sensor"]["verdict"], "ok")
+
+
+class FanAndLoad(Tmp):
+    def test_fan_not_needed_below_100(self):
+        r = cc.analyse(self.log(series([94] * 200)))
+        self.assertEqual(r["fan"]["verdict"], "not_needed")
+
+    def test_fan_still_rising(self):
+        r = cc.analyse(self.log(series([95 + i * 0.05 for i in range(150)])))
+        self.assertEqual(r["fan"]["verdict"], "not_judged")
+
+    def test_hot_at_speed_only(self):
+        rows = series([95] * 100) + series([95 + i * 0.1 for i in range(120)], rpm=2200, kph=100, t0=201)
+        r = cc.analyse(self.log(rows))
+        self.assertEqual(r["load"]["verdict"], "hot")
+        self.assertEqual(r["load"]["where"], "speed")
+        self.assertIn("water pump", r["overall"])
+
+    def test_no_coolant_column(self):
+        p = self.d / "lh.csv"
+        p.write_text("t_s,wall,rpm,maf_gps\n1,07:00:00,700,2.1\n2,07:00:01,700,2.1\n", encoding="utf-8")
+        r = cc.analyse(p)
+        self.assertIn("No coolant column", r["verdict"][0])
+
+
+class Cli(Tmp):
+    def test_default_log_and_json(self):
+        (self.d / "logs").mkdir()
+        write_log(self.d / "logs" / "2026-12-01_leak_hunt.csv", series([90] * 5))
+        write_log(self.d / "logs" / "2026-12-01_cooling_drive_annotated.csv", series([90] * 5))
+        want = write_log(self.d / "logs" / "2026-12-01_cooling_drive.csv", series([94] * 200))
+        self.assertEqual(cc.default_log(self.d), want)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cc.main([str(self.d), "--json"])
+        self.assertEqual(json.loads(out.getvalue())["fan"]["verdict"], "not_needed")
+
+    def test_text_report(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cc.main([str(FIX / "dead_fan_synthetic.csv")])
+        txt = out.getvalue()
+        self.assertTrue(txt.startswith("Cooling check: dead_fan_synthetic.csv\nOverall: "))
+        self.assertIn("FAN NOT CYCLING", txt)
+
+
+class ColdCheckShared(unittest.TestCase):
+    """cold_check's warm-up curve is shared; its verdict codes must stay put."""
+
+    def test_curve_codes(self):
+        warm = [(t, min(20 + t / 10, 90)) for t in range(0, 900, 2)]
+        self.assertEqual(cold_check.coolant_curve(warm)["thermostat"], "holds")
+        low = [(t, min(20 + t / 10, 72)) for t in range(0, 900, 2)]
+        self.assertEqual(cold_check.coolant_curve(low)["thermostat"], "levelled_low")
+        rising = [(t, 20 + t / 20) for t in range(0, 600, 2)]
+        self.assertEqual(cold_check.coolant_curve(rising)["thermostat"], "warming")
+        hot = [(t, 90 + t / 20) for t in range(0, 600, 2)]
+        self.assertEqual(cold_check.coolant_curve(hot)["thermostat"], "too_hot")
+        self.assertIsNone(cold_check.coolant_curve([(0, 20), (10, 21)]))
+
+    def test_cold_check_message_unchanged(self):
+        r = cold_check.analyse(FIX / "stuck_open_synthetic.csv")
+        line = next(v for v in r["verdict"] if v.startswith("Coolant "))
+        self.assertIn("LEVELLED OFF at about 71 °C", line)
+
+
+if __name__ == "__main__":
+    unittest.main()
