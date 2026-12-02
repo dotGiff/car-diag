@@ -408,6 +408,8 @@ def apply_scan(sc, scan, banks):
              "Check engine light is on" if scan["mil"] else "Check engine light is off")
     d = scan["dtcs"]
     stored, pending, perm = (list(dict.fromkeys(d[k])) for k in ("stored", "pending", "permanent"))
+    C["stored_codes"]["codes"], C["stored_codes"]["pending_codes"] = stored, pending  # exact codes for compare
+    C["permanent_codes"]["codes"] = perm
     if stored:
         setc(C["stored_codes"], "fail", ", ".join(stored), "Stored: " + ", ".join(stored) + (("; pending: " + ", ".join(pending)) if pending else ""))
     elif pending:
@@ -680,6 +682,11 @@ def range_of(r, key):
     return None
 
 
+def repair_priced(r):
+    """A repair with a real shop or DIY range: present, two numbers, not all zero."""
+    return any(any(range_of(r, k) or [0, 0]) for k in ("shop", "diy"))
+
+
 def sum_ranges(repairs, key):
     """Sum of the repairs' [lo, hi] ranges; a missing or null range counts as unpriced ($0), never a crash."""
     rs = [range_of(r, key) or [0, 0] for r in repairs]
@@ -766,7 +773,7 @@ def explain(sc, g):
             lo, hi = g["repair_share_pct"]
             s += f" That's {lo}–{hi}% of what a good-condition example sells for."
         parts.append(s)
-    covered = {cid for r in sc.get("repairs") or [] for cid in r.get("check_ids") or []}
+    covered = {cid for r in sc.get("repairs") or [] if repair_priced(r) for cid in r.get("check_ids") or []}
     symptoms = {"mil_off", "stored_codes", "permanent_codes"}
     unpriced = [c for c in fails if c["id"] not in covered and c["id"] not in symptoms]
     if unpriced:

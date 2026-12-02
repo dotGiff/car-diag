@@ -121,10 +121,7 @@
       "signs": "High fuel trims at idle",
       "this_car": "yes",
       "watch_on_drive": "Idle fuel trims",
-      "source": null,
-      "check_ids": [
-        "idle_trims"
-      ]
+      "source": null
     },
     {
       "area": "Evap: purge valve and capless filler",
@@ -132,10 +129,7 @@
       "signs": "P0455 / P0456 / P0457",
       "this_car": "yes",
       "watch_on_drive": "Evap codes, Mode 06 evap",
-      "source": null,
-      "check_ids": [
-        "evap"
-      ]
+      "source": null
     },
     {
       "area": "Converters in the exhaust manifolds",
@@ -144,11 +138,7 @@
       "this_car": "yes",
       "this_car_note": "Bank 2",
       "watch_on_drive": "Mode 06 catalyst, downstream O2",
-      "source": null,
-      "check_ids": [
-        "catalyst_b1",
-        "catalyst_b2"
-      ]
+      "source": null
     },
     {
       "area": "Electric power steering",
@@ -250,7 +240,15 @@
       "dealbreaker": false,
       "status": "fail",
       "value": "P0430, P0457",
-      "detail": "Stored: P0430, P0457; pending: P0430, P0457"
+      "detail": "Stored: P0430, P0457; pending: P0430, P0457",
+      "codes": [
+        "P0430",
+        "P0457"
+      ],
+      "pending_codes": [
+        "P0430",
+        "P0457"
+      ]
     },
     {
       "id": "permanent_codes",
@@ -261,7 +259,12 @@
       "dealbreaker": false,
       "status": "fail",
       "value": "3 permanent",
-      "detail": "P0455, P0430, P0457 stay stored until the faults are fixed and the monitors pass. It fails an emissions inspection"
+      "detail": "P0455, P0430, P0457 stay stored until the faults are fixed and the monitors pass. It fails an emissions inspection",
+      "codes": [
+        "P0455",
+        "P0430",
+        "P0457"
+      ]
     },
     {
       "id": "calibration_stock",
@@ -531,7 +534,8 @@
       ],
       "check_ids": [
         "idle_trims"
-      ]
+      ],
+      "model_issue": "Upper intake and PCV"
     },
     {
       "item": "Evap smoke test, then repair (filler neck, seal or line)",
@@ -546,7 +550,8 @@
       ],
       "check_ids": [
         "evap"
-      ]
+      ],
+      "model_issue": "Evap: purge valve and capless filler"
     },
     {
       "item": "Front exhaust manifold with built-in converter (bank 2)",
@@ -561,7 +566,8 @@
       ],
       "check_ids": [
         "catalyst_b2"
-      ]
+      ],
+      "model_issue": "Converters in the exhaust manifolds"
     }
   ],
   "drive": {

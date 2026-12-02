@@ -291,17 +291,107 @@ class TestRanking(unittest.TestCase):
             self.assertEqual(c["status"], "provisional", rep)
             self.assertIn("Transmission: admitted by seller, not priced", c["pending"])
 
-    def test_admitted_issue_wording_and_check_link(self):
+    def test_admitted_issue_wording_and_explicit_link(self):
         sc = variant(self.base, "Adm")
-        sc["model_issues"] = [{"area": "Brake pulsation", "this_car": "yes", "this_car_note": "Report: rotor work",
-                               "check_ids": ["brakes"]},
+        sc["model_issues"] = [{"area": "Brake pulsation", "this_car": "yes", "this_car_note": "Report: rotor work"},
                               {"area": "Water pump", "this_car": "yes"}]
+        sc["repairs"][0]["model_issue"] = "Brake pulsation"  # car-grade: "when a repair fixes a model issue, set model_issue"
         c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
-        self.assertNotIn("Brake pulsation: per report, not priced", c["pending"])  # linked via brakes repair
+        self.assertNotIn("Brake pulsation: per report, not priced", c["pending"])
         self.assertIn("Water pump: confirmed on the drive, not priced", c["pending"])
-        sc["model_issues"][0]["check_ids"] = ["leaks"]
+        sc["repairs"][0]["model_issue"] = "brake_pulsation"  # the issue id works too
+        c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
+        self.assertNotIn("Brake pulsation: per report, not priced", c["pending"])
+        del sc["repairs"][0]["model_issue"]
         c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
         self.assertIn("Brake pulsation: per report, not priced", c["pending"])
+
+    def test_shared_check_id_does_not_link_an_issue(self):
+        # a transmission leak mapped to `leaks` isn't priced by a valve-cover gasket on `leaks`
+        for where in ("issue", "repair"):
+            sc = variant(self.base, "Trans", price=1000)
+            mi = {"area": "Transmission", "this_car": "yes", "this_car_note": "Seller: drips red fluid",
+                  "repair": {"item": "Axle seal", "fixes": "Transmission fluid leak", "shop": [300, 500], "diy": [50, 100],
+                             "check_ids": ["leaks"] if where == "repair" else []}}
+            if where == "issue":
+                mi["check_ids"] = ["leaks"]
+            sc["model_issues"] = [mi]
+            next(c for c in sc["checks"] if c["id"] == "leaks").update(status="warn", value="oil seep at valve cover")
+            sc["repairs"].append({"item": "Valve cover gasket", "fixes": "Oil seep", "shop": [200, 350], "diy": [30, 60],
+                                  "check_ids": ["leaks"]})
+            c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Trans")
+            self.assertEqual(c["status"], "provisional", where)
+            self.assertIn("Transmission: admitted by seller, not priced", c["pending"])
+
+    def filled(self, sc, stored, pending, perm):
+        """Run fill-obd's real scan rules (scorecard.apply_scan) with these codes on a parsed Fusion scan."""
+        scan = scorecard.parse_scan(FUSION / "scans" / "scan_2026-12-01_1714.md")
+        scan["vin"] = None
+        scan["dtcs"] = {"stored": stored, "pending": pending, "permanent": perm}
+        scorecard.apply_scan(sc, scan, 2)
+        return sc
+
+    def code_reasons(self, sc):
+        c = compare.compare([("a", sc, None, "a"), ("b", variant(self.base, "Checked"), None, "b")])["cars"]
+        return [p for x in c if x["dir"] == "a" for p in x["pending"] if "no repair priced" in p]
+
+    def test_fill_obd_writes_code_lists(self):
+        sc = self.filled(variant(self.base, "Code"), ["P0171"], ["P0300"], ["P0420"])
+        C = scorecard.check_map(sc)
+        self.assertEqual((C["stored_codes"]["codes"], C["stored_codes"]["pending_codes"]), (["P0171"], ["P0300"]))
+        self.assertEqual(C["permanent_codes"]["codes"], ["P0420"])
+        self.assertEqual(C["permanent_codes"]["value"], "1 permanent")  # the value still has no code in it
+        clean = self.filled(variant(self.base, "Clean"), [], [], [])
+        self.assertEqual(scorecard.check_map(clean)["stored_codes"]["codes"], [])
+
+    def test_pending_code_needs_a_repair(self):
+        sc = self.filled(variant(self.base, "Code", price=1000), ["P0171"], ["P0300"], [])
+        sc["repairs"].append({"item": "Vacuum leak", "fixes": "P0171", "shop": [100, 200], "diy": [50, 60], "check_ids": []})
+        self.assertIn("codes with no repair priced: P0300", self.code_reasons(sc))
+
+    def test_permanent_only_code_needs_a_repair(self):
+        fus = load(FUSION)
+        ev = next(r for r in fus["repairs"] if "evap" in r["check_ids"])
+        ev["item"], ev["fixes"] = "Evap filler neck", "P0457"  # P0455 is now in no repair (it's permanent only)
+        sc = self.filled(fus, ["P0430", "P0457"], ["P0430", "P0457"], ["P0455", "P0430", "P0457"])
+        self.assertEqual(self.code_reasons(sc), ["codes with no repair priced: P0455"])
+        # older scorecards without the lists: read from value + detail (fill-obd puts permanent codes in detail)
+        for k in ("stored_codes", "permanent_codes"):
+            for key in ("codes", "pending_codes"):
+                scorecard.check_map(sc)[k].pop(key, None)
+        self.assertEqual(self.code_reasons(sc), ["codes with no repair priced: P0455"])
+
+    def test_fusion_example_code_lists_match_its_scan(self):
+        fus = load(FUSION)
+        C = scorecard.check_map(fus)
+        d = scorecard.parse_scan(FUSION / "scans" / "scan_2026-12-01_1714.md")["dtcs"]
+        self.assertEqual(C["stored_codes"]["codes"], d["stored"])
+        self.assertEqual(C["stored_codes"]["pending_codes"], d["pending"])
+        self.assertEqual(C["permanent_codes"]["codes"], d["permanent"])
+
+    def test_code_token_formats(self):
+        cases = [("p0171, p0174", "P0171, P0174", []), ("P0171/P0174", "P0171", ["P0174"]),
+                 ("P0171P0420", "P0171", ["P0420"]), ("P0171,P0420", "P0171", ["P0420"])]
+        for val, fixes, want in cases:
+            sc = self.code_car(stored_codes=("fail", val), mil_off=("fail", "ON"))
+            sc["repairs"].append({"item": "Vac leak", "fixes": fixes, "shop": [100, 200], "diy": [50, 60], "check_ids": []})
+            self.assertEqual(compare.uncovered_codes(sc), (want, []), val)
+        for val in ("P01710", "2 stored", "codes present"):  # no readable code: the light and the check need a link
+            sc = self.code_car(stored_codes=("fail", val), mil_off=("fail", "ON"))
+            sc["repairs"].append({"item": "Vac leak", "fixes": "P0171", "shop": [100, 200], "diy": [50, 60], "check_ids": []})
+            self.assertEqual([c["id"] for c in compare.uncovered_codes(sc)[1]], ["mil_off", "stored_codes"], val)
+
+    def test_null_priced_repair_says_not_priced_in_grade(self):
+        sc = copy.deepcopy(self.base)
+        br = next(c for c in sc["checks"] if c["id"] == "brakes")
+        br["status"] = "fail"
+        for shape in ({"shop": [None, None], "diy": [None, None]}, {}):
+            sc["repairs"][0] = {"item": "Front pads and rotors", "fixes": "Worn front brakes", "check_ids": ["brakes"], **shape}
+            g = scorecard.compute_grade(sc)
+            self.assertEqual(g["repairs"]["shop"], [400, 600], shape)
+            self.assertIn("Not priced in yet: brakes.", g["explanation"], shape)
+            c = next(c for c in self.cmp(sc, variant(self.base, "Checked", price=9000))["cars"] if c["dir"] == "d0")
+            self.assertIn("Brakes: no repair priced", c["pending"])
 
     def test_tie(self):
         a = variant(self.base, "Alpha", price=3400)

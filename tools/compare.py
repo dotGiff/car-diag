@@ -56,37 +56,48 @@ def has_cost(r, key):
 
 def priced(r):
     """A repair (or a sheet_flags entry) with a real shop or DIY range: not missing, not null, not all zero."""
-    return has_cost(r, "shop") or has_cost(r, "diy")
+    return S.repair_priced(r)
 
 
-CODE_RE = re.compile(r"\b[PCBU][0-9A-F]{4}\b")
+# OBD-II trouble code: P/C/B/U, 0–3, three hex digits, not followed by another hex digit ("P0171P0420" → both,
+# "P01710" → none). Matched on upper-cased text.
+CODE_RE = re.compile(r"[PCBU][0-3][0-9A-F]{3}(?![0-9A-F])")
 
 
 def codes_in(text):
     return CODE_RE.findall(str(text or "").upper())
 
 
+def check_codes(c):
+    """Every code a code check carries: the `codes` / `pending_codes` lists fill-obd writes from the scan, else
+    (older scorecards) code tokens in its value and detail (fill-obd puts permanent and pending codes there)."""
+    if isinstance(c.get("codes"), list) or isinstance(c.get("pending_codes"), list):
+        raw = list(c.get("codes") or []) + list(c.get("pending_codes") or [])
+        out = [x for t in raw for x in (codes_in(t) or [str(t).upper()])]
+    else:
+        out = codes_in(c.get("value")) + codes_in(c.get("detail"))
+    return list(dict.fromkeys(out))
+
+
 def uncovered_codes(sc):
-    """Codes and the check engine light (scorecard.SYMPTOMS), read strictly. A code check (fail or warn) is covered
-    when a priced repair lists it in check_ids, or every code in its value (e.g. "P0430, P0457") appears as a token
-    in some priced repair's item or fixes. One with no code text (MIL "ON", "3 permanent") is covered by a
-    check_ids link, or when the car's stored codes all are (the light and the permanent codes are those codes).
-    Returns (missing code tokens, check dicts with no code text left unexplained)."""
+    """Codes and the check engine light (scorecard.SYMPTOMS), read strictly. Every stored, pending and permanent
+    code on a failed or warned code check must be named as a token in a priced repair's item or fixes, unless a
+    priced repair links that check in check_ids. A check that carries no code at all (MIL "ON") is covered by a
+    check_ids link, or by codes found on the car's other code checks (each of those is checked itself); with no
+    codes anywhere it needs the link. Returns (missing codes, unexplained check dicts)."""
     repairs = [r for r in sc.get("repairs") or [] if priced(r)]
     linked = {cid for r in repairs for cid in r.get("check_ids") or []}
     named = {c for r in repairs for c in codes_in(f"{r.get('item') or ''} {r.get('fixes') or ''}")}
     bad = [c for c in sc.get("checks", []) if c["id"] in S.SYMPTOMS and c["status"] in ("fail", "warn")]
+    per = {c["id"]: check_codes(c) for c in bad}
+    any_codes = any(per.values())
     missing, unexplained = [], []
-    stored = next((c for c in bad if c["id"] == "stored_codes"), None)
-    stored_ok = bool(stored and (stored["id"] in linked
-                                 or (codes_in(stored.get("value")) and set(codes_in(stored.get("value"))) <= named)))
     for c in bad:
         if c["id"] in linked:
             continue
-        codes = codes_in(c.get("value"))
-        if codes:
-            missing += [x for x in codes if x not in named and x not in missing]
-        elif not (c["id"] != "stored_codes" and stored_ok):
+        if per[c["id"]]:
+            missing += [x for x in per[c["id"]] if x not in named and x not in missing]
+        elif not any_codes:
             unexplained.append(c)
     return missing, unexplained
 
@@ -117,20 +128,28 @@ def issue_source(mi):
     return "confirmed on the drive"
 
 
+def issue_keys(mi):
+    """Names a repair's `model_issue` field may use for this issue: its id (as previsit takes it) or its area."""
+    area = str(mi.get("area") or "").strip()
+    keys = {area.lower()} if area else set()
+    keys.add(str(mi.get("id") or re.sub(r"[^a-z0-9]+", "_", area.lower()).strip("_")).lower())
+    return {k for k in keys if k}
+
+
 def admitted_unpriced(sc):
     """Model issues confirmed on this car (this_car == "yes") with no priced repair linked to them. Links are
-    structural only: a priced repair with the same non-empty item as the issue's `repair.item`, or one sharing a
-    check id with the issue's `repair.check_ids` or the issue's own `check_ids` (the checks it maps to)."""
+    explicit only: a priced repair with the same non-empty item as the issue's `repair.item`, or a priced repair
+    whose `model_issue` names the issue (its id or area). Shared check ids don't count: a valve-cover gasket on
+    `leaks` doesn't price a transmission leak."""
     repairs = [r for r in sc.get("repairs") or [] if priced(r)]
     items = {r["item"] for r in repairs if r.get("item")}
-    linked = {cid for r in repairs for cid in r.get("check_ids") or []}
+    tagged = {str(r["model_issue"]).strip().lower() for r in repairs if r.get("model_issue")}
     out = []
     for mi in sc.get("model_issues") or []:
         if mi.get("this_car") != "yes":
             continue
         rep = mi.get("repair") if isinstance(mi.get("repair"), dict) else {}
-        cids = set(rep.get("check_ids") or []) | set(mi.get("check_ids") or [])
-        if (rep.get("item") and rep["item"] in items) or (cids & linked):
+        if (rep.get("item") and rep["item"] in items) or (issue_keys(mi) & tagged):
             continue
         out.append(mi)
     return out
