@@ -263,6 +263,10 @@ def helper(vdir, name, rest):
 
 # ------------------------------------------------------------------------------------- main
 def main(argv):
+    try:  # paths go into $(...) in Git Bash: no CRLF from Windows text mode
+        sys.stdout.reconfigure(newline="\n")
+    except (AttributeError, ValueError):
+        pass
     if not argv or argv[0] in ("list", "-h", "--help", "help"):
         if argv and argv[0] != "list":
             print(__doc__)
