@@ -184,6 +184,12 @@ def location_kind(lines):
     return None
 
 
+def converter_location(d):
+    """'manifold' / 'underbody' / None: where profile.md says the converter sits. parts.category() uses this
+    to gate an exhaust manifold as a converter only when the converter is built into it."""
+    return location_kind(converter_lines(profile_text(Path(d))))
+
+
 def dealer_note(lines, text, kind):
     own = [s for s in lines if re.search(r"dealer|aftermarket", s, re.I)]
     if own:
