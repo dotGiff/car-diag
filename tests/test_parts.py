@@ -6,6 +6,7 @@ Run: python -m unittest discover -s tests
 import contextlib
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -83,7 +84,7 @@ CATEGORY_TABLE = [
     # catalyst
     ("bank 2 manifold catalytic converter", "catalyst"),
     ("catalytic converter", "catalyst"),
-    ("front exhaust manifold", "catalyst"),
+    ("front exhaust manifold", "other"),  # catalyst only when the profile says the converter is built in
     ("Exhaust Manifold And Catalyst Assy", "catalyst"),
     ("exhaust manifold with catalyst", "catalyst"),
     ("pre-cat", "catalyst"),
@@ -175,8 +176,27 @@ class Category(unittest.TestCase):
         for part, want in CATEGORY_TABLE:
             self.assertEqual(parts.category(part), want, part)
 
+    def test_exhaust_manifold_follows_the_profile(self):
+        # the Fusion profile: "front catalytic converters are built into the exhaust manifolds"
+        self.assertEqual(parts.category("front exhaust manifold", FUSION), "catalyst")
+        self.assertEqual(parts.category("exhaust manifold gasket", FUSION), "other")
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "profile.md").write_text("## Engine facts\n- Bank 1 = rear bank\n"
+                                          "- The catalytic converters are in the underbody Y-pipe.\n"
+                                          "- Bank 2 catalyst failing on Mode 06; exhaust manifold looks fine.\n")
+            self.assertEqual(parts.category("front exhaust manifold", d), "other")
+            self.assertEqual(parts.category("bank 2 catalytic converter", d), "catalyst")
+            # a cracked plain manifold opens on other's rules, not on catalyst Mode 06 fails
+            (d / "logs").mkdir()
+            (d / "logs" / "tick.csv").write_text("t_s\n0\n")
+            g = parts.gate(d, "front exhaust manifold", confirmed=["crack seen at runner 5"],
+                           supported_by=["visual: cracked manifold"], evidence=["logs/tick.csv"], scans=[])
+            self.assertEqual(g["category"], "other")
+            self.assertTrue(g["open"], g["reasons"])
+
     def test_stated_category(self):
-        cat, problem, _ = parts.pick_category("front exhaust manifold", "other")
+        cat, problem, _ = parts.pick_category("front exhaust manifold", "other", FUSION)
         self.assertEqual(cat, "catalyst")
         self.assertIsNotNone(problem)
         self.assertIsNotNone(parts.pick_category("upper intake gasket", "catalyst")[1])
@@ -223,7 +243,7 @@ class GateTable(unittest.TestCase):
         """For every catalyst row: when /misfire says not ruled out, the gate is blocked with its verdict."""
         import misfire
         for name, part, kw, stub, scans, want in GATE_TABLE:
-            if scans is None or parts.category(part) != "catalyst":
+            if scans is None or parts.category(part, FUSION) != "catalyst":
                 continue
             parts.lean_check.analyse_trims = lambda p, s=stub: {"verdict": dict(s)}
             m = misfire.analyse(scans[-1])
@@ -295,6 +315,18 @@ class GateFusion(unittest.TestCase):
         g = parts.gate(FUSION, "thermostat", confirmed=["x"], supported_by=["y"], evidence=["logs/nope.csv"])
         self.assertFalse(g["open"])
         self.assertTrue(any("not found" in r for r in g["reasons"]))
+
+    def test_evidence_must_be_inside_the_vehicle_dir(self):
+        with tempfile.TemporaryDirectory() as t:
+            outside = Path(t) / "hosts"
+            outside.write_text("x")
+            for e in (str(outside), "../2012-ford-fusion/../../README.md"):
+                g = parts.gate(FUSION, "thermostat", confirmed=["x"], supported_by=["y"], evidence=[e])
+                self.assertFalse(g["open"], e)
+                self.assertTrue(any("vehicle dir" in r for r in g["reasons"]), (e, g["reasons"]))
+        g = parts.gate(FUSION, "thermostat", confirmed=["x"], supported_by=["y"],
+                       evidence=[str(FUSION / "logs" / "2026-12-01_test_drive.csv")])
+        self.assertTrue(g["open"], g["reasons"])
 
 
 class GateCatalystRules(unittest.TestCase):
@@ -411,11 +443,21 @@ class Privacy(unittest.TestCase):
         lk["availability"][0]["seller"] = "AutoZone 80202"
         self.assertTrue(any("ZIP" in e for e in parts.validate(lk)))
         # Fel-Pro MS 97194 has five digits: part numbers must not trip the ZIP check
-        self.assertEqual(parts.validate(load(GASKET)), [])
+        lk = load(GASKET)
+        lk["availability"][0]["note"] = "Fel-Pro MS 97194 on shelf"
+        self.assertEqual(parts.validate(lk), [])
 
     def test_full_vin_refused(self):
         lk = load(GASKET)
         lk["vehicle"] = {"vin": "1FAHP3F20CL123456"}
+        self.assertTrue(any("VIN" in e for e in parts.validate(lk)))
+
+    def test_full_vin_refused_under_any_key(self):
+        lk = load(GASKET)
+        lk["fitment_notes"] = ["VIN 3FAHP0JG1CR123456 checked"]
+        self.assertTrue(any("VIN" in e for e in parts.validate(lk)), parts.validate(lk))
+        lk = load(GASKET)
+        lk["availability"][0]["note"] = "fits 3fahp0jg1cr123456"
         self.assertTrue(any("VIN" in e for e in parts.validate(lk)))
 
     def test_saved_files_have_no_location(self):
@@ -486,6 +528,33 @@ class Cli(unittest.TestCase):
         rc, out = self.run_cli("add", str(self.d), str(bad), "--confirmed", "x")
         self.assertEqual(rc, 1)
         self.assertFalse((self.d / "parts.json").exists())
+
+    def run_in(self, cwd, *args):
+        old = os.getcwd()
+        os.chdir(cwd)
+        try:
+            return self.run_cli(*args)
+        finally:
+            os.chdir(old)
+
+    def test_add_needs_a_vehicle_dir(self):
+        # one argument outside a vehicle dir (e.g. ./diag run parts add x.json from the repo root): refused
+        with self.assertRaises(SystemExit):
+            self.run_in(self.tmp, "add", str(GASKET), "--research")
+        self.assertFalse((self.tmp / "parts.json").exists())
+        # a dir that isn't a vehicle (no profile.md): refused
+        with self.assertRaises(SystemExit):
+            self.run_cli("add", str(self.tmp), str(GASKET), "--research")
+        self.assertFalse((self.tmp / "parts.json").exists())
+        # one argument inside the vehicle dir (./diag <vehicle> parts add x.json): fine
+        rc, _ = self.run_in(self.d, "add", str(GASKET), "--confirmed", CONFIRMED[0])
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.d / "parts.json").exists())
+
+    def test_check_add_reject_extra_args(self):
+        for cmd in ("check", "add"):
+            with self.assertRaises(SystemExit, msg=cmd):
+                self.run_cli(cmd, str(self.d), str(GASKET), str(CONVERTER))
 
     def test_gate_exit_codes(self):
         self.assertEqual(self.run_cli("gate", str(self.d), "--part", "bank 2 catalytic converter")[0], 2)
