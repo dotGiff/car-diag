@@ -105,12 +105,10 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "_", (s or "").lower()).strip("_")
 
 
-def issue_id(mi):
-    return mi.get("id") or slug(mi.get("area"))
-
 
 def issue_map(sc):
-    return {issue_id(mi): mi for mi in sc.get("model_issues") or [] if mi.get("area") or mi.get("id")}
+    issues = sc.get("model_issues") or []
+    return {iid: mi for iid, mi in zip(S.issue_ids(issues), issues) if mi.get("area") or mi.get("id")}
 
 
 def hc_map(sc):
@@ -193,12 +191,13 @@ def history_checklist(sc):
         if hid in DMV_CHECKS:
             h["where"] = DMV_NOTE
         out.append(h)
-    for mi in sc.get("model_issues") or []:
+    issues = sc.get("model_issues") or []
+    for iid, mi in zip(S.issue_ids(issues), issues):
         if mi.get("this_car") == "check_by_vin" or not mi.get("area"):
             continue  # recalls are covered by the VIN recall check
         src = mi.get("source")
         src = src if isinstance(src, list) else ([src] if src else [])
-        out.append({"id": f"model_{issue_id(mi)}", "item": f"Records: {lc_first(mi['area'])}",
+        out.append({"id": f"model_{iid}", "item": f"Records: {lc_first(mi['area'])}",
                     "look_for": f"Proof of work, or report entries about it. Known problem: {mi.get('problem', '')}".strip(),
                     "dealbreaker": mi.get("history_dealbreaker") or "No: if not done, price the repair in",
                     "source": src})
@@ -413,7 +412,7 @@ def fact_issue(sc, iid, val, origin, quote, symptom=None, price_repair=False):
         repairs = sc.setdefault("repairs", [])
         if any(r.get("item") == rep.get("item") for r in repairs):
             return f"{iid} → yes (repair already priced)"
-        repairs.append({**rep, "source": "seller answer"})
+        repairs.append({**rep, "source": "seller answer", "model_issue": iid})
         return f"{iid} → yes; repair added ({rep.get('item')}, shop {S.mrange(rep.get('shop'))})"
     if mi.get("this_car") in (None, "not_checked"):
         mi["this_car_note"] = f"{who} says {val}" + (f": {quote}" if quote else "")

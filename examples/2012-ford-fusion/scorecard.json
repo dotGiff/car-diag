@@ -258,7 +258,15 @@
       "dealbreaker": false,
       "status": "fail",
       "value": "P0430, P0457",
-      "detail": "Stored: P0430, P0457; pending: P0430, P0457"
+      "detail": "Stored: P0430, P0457; pending: P0430, P0457",
+      "codes": [
+        "P0430",
+        "P0457"
+      ],
+      "pending_codes": [
+        "P0430",
+        "P0457"
+      ]
     },
     {
       "id": "permanent_codes",
@@ -269,7 +277,12 @@
       "dealbreaker": false,
       "status": "fail",
       "value": "3 permanent",
-      "detail": "P0455, P0430, P0457 stay stored until the faults are fixed and the monitors pass. It fails an emissions inspection"
+      "detail": "P0455, P0430, P0457 stay stored until the faults are fixed and the monitors pass. It fails an emissions inspection",
+      "codes": [
+        "P0455",
+        "P0430",
+        "P0457"
+      ]
     },
     {
       "id": "calibration_stock",
@@ -539,7 +552,8 @@
       ],
       "check_ids": [
         "idle_trims"
-      ]
+      ],
+      "model_issue": "Upper intake and PCV"
     },
     {
       "item": "Evap smoke test, then repair (filler neck, seal or line)",
@@ -554,7 +568,8 @@
       ],
       "check_ids": [
         "evap"
-      ]
+      ],
+      "model_issue": "Evap: purge valve and capless filler"
     },
     {
       "item": "Front exhaust manifold with built-in converter (bank 2)",
@@ -569,7 +584,8 @@
       ],
       "check_ids": [
         "catalyst_b2"
-      ]
+      ],
+      "model_issue": "Converters in the exhaust manifolds"
     }
   ],
   "drive": {
