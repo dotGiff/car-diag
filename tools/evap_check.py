@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scan_data import mode06_tests  # noqa: E402
 from scorecard import parse_scan, resolve_dir  # noqa: E402  (stdlib-only module, same folder)
 
 PA_PER_INH2O = 249.089
@@ -120,9 +121,10 @@ def clears_from_repair_log(d):
 
 # ----------------------------------------------------------------------------- scan
 def evap_rows(path):
-    """Mode 06 evap rows from a scan .md, in order. MID/TID come from the [MID xx TID yy] tag when the
-    scan has one (scans from 2026-12-02 on), else from the test name (TID unknown)."""
-    rows = []
+    """Mode 06 evap rows from a scan .md, in order, one per row as the car reported it. MID/TID come from
+    the [MID xx TID yy] tag when the scan has one (scans from 2026-12-02 on), else from the test name (TID
+    unknown). "index" = the row's place within its MID (as scan_data numbers them). Judge with evap_tests."""
+    rows, seen = [], {}
     for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
         if "val=" not in line or not line.startswith("  "):
             continue
@@ -141,15 +143,33 @@ def evap_rows(path):
         if val is None or lo is None or hi is None:
             continue
         status = "NOT RUN" if val == lo == hi == 0 else ("PASS" if lo <= val <= hi else "FAIL")
+        idx = seen[mid] = seen.get(mid, -1) + 1
         rows.append({"mid": mid, "test": EVAP_MIDS[mid], "tid": int(tag.group(2), 16) if tag else None,
-                     "value": val, "min": lo, "max": hi, "unit": unit, "status": status})
+                     "index": idx, "value": val, "min": lo, "max": hi, "unit": unit, "status": status})
     return rows
 
 
-def mid_verdict(rows):
-    """{mid: PASS/FAIL/NOT RUN} — FAIL if any row fails, NOT RUN if every row is all zeros."""
+def evap_tests(rows):
+    """One result per real evap test (scan_data.mode06_tests). Some cars (the 2012 Fusion's 0.090" test)
+    report one test as two rows with the same value and limits that meet at one boundary: any value passes
+    one row and fails the other. Such a pair is one test that passes at or below the boundary (vacuum
+    reached): -2400 Pa passes, -519 fails. Each test is an evap row plus "split", "boundary" and "rows"
+    (the row indexes within its MID); min/max are the passing range."""
+    by_key = {(r["mid"], r["index"]): r for r in rows}
+    m6 = [{"mid": r["mid"], "mid_name": r["test"], "tid": r["tid"], "index": r["index"], "value": r["value"],
+           "min": r["min"], "max": r["max"], "units": r["unit"], "status": r["status"]} for r in rows]
+    out = []
+    for t in mode06_tests({"mode06": m6}):
+        r = by_key[(t["mid"], t["indexes"][0])]
+        out.append({**r, "min": t["min"], "max": t["max"], "status": t["status"], "split": t["split"],
+                    "boundary": t["boundary"], "rows": t["indexes"]})
+    return out
+
+
+def mid_verdict(tests):
+    """{mid: PASS/FAIL/NOT RUN} from evap_tests — FAIL if any test fails, NOT RUN if every row is all zeros."""
     out = {}
-    for r in rows:
+    for r in tests:
         cur = out.get(r["mid"])
         if r["status"] == "FAIL" or cur == "FAIL":
             out[r["mid"]] = "FAIL"
@@ -161,7 +181,7 @@ def mid_verdict(rows):
 
 
 def interpret(rows):
-    """One-line meaning of the Mode 06 evap results."""
+    """One-line meaning of the Mode 06 evap results (rows = evap_tests)."""
     v = mid_verdict(rows)
     if not rows:
         return "No Mode 06 evap results in this scan (car doesn't report them, or the scan predates Mode 06)."
@@ -191,7 +211,8 @@ def interpret(rows):
 
 def scan_report(d, path):
     s = parse_scan(path)
-    rows = evap_rows(path)
+    raw = evap_rows(path)
+    rows = evap_tests(raw)
     codes = {k: [c for c in v if c in EVAP_CODES] for k, v in s["dtcs"].items()}
     evap_mon = next((st for k, st in s["monitors"].items() if k.startswith("EVAPORATIVE")), None)
     t = scan_time(path)
@@ -200,7 +221,7 @@ def scan_report(d, path):
             "codes": codes, "all_codes": s["dtcs"],
             "code_meanings": {c: EVAP_CODES[c] for v in codes.values() for c in v},
             "evap_readiness": evap_mon, "warmups_since_clear": s["warmups"],
-            "distance_since_clear_km": s["distance_km"], "mode06_evap": rows,
+            "distance_since_clear_km": s["distance_km"], "mode06_evap": rows, "mode06_evap_rows": raw,
             "mode06_verdict": {EVAP_MIDS[m]: st for m, st in mid_verdict(rows).items()},
             "interpretation": interpret(rows), "clears_on_or_after_scan": later_clears}
 
@@ -231,8 +252,9 @@ def print_scan(r):
     for x in r["mode06_evap"]:
         tid = f"TID {x['tid']:02X}" if x["tid"] is not None else "TID ? "
         extra = f" ({inh2o(x['value']):+.2f} inH2O)" if x["unit"] == "pascal" else ""
-        print(f"    {x['mid']:02X} {x['test']:16s} {tid}  {x['value']:g} {x['unit']}{extra}  "
-              f"limits {x['min']:g} to {x['max']:g}  {x['status']}")
+        lim = (f"passes at or below {x['boundary']:g} (rows {'+'.join(str(i) for i in x['rows'])}: one test, "
+               f"split limits)" if x.get("split") else f"limits {x['min']:g} to {x['max']:g}")
+        print(f"    {x['mid']:02X} {x['test']:16s} {tid}  {x['value']:g} {x['unit']}{extra}  {lim}  {x['status']}")
     if not r["mode06_evap"]:
         print("    none")
 
@@ -346,7 +368,7 @@ def log_report(d, path):
         else:
             rep["pattern"] = "pulls_vacuum"
             sc = all_scans(d)
-            gross = mid_verdict(evap_rows(sc[-1])).get(0x3A) if sc else None
+            gross = mid_verdict(evap_tests(evap_rows(sc[-1]))).get(0x3A) if sc else None
             rep["latest_scan_090"] = gross
             pulled = f"pulls the tank to {pa_txt(mn)} (purge-off baseline {pa_txt(base)})"
             if gross == "FAIL":
@@ -421,7 +443,7 @@ def monitor_report(d, now=None):
     scans = []
     for p in all_scans(d):
         s, t = parse_scan(p), scan_time(p)
-        rows = evap_rows(p)
+        rows = evap_tests(evap_rows(p))
         scans.append({"scan": p.name, "time": t, "evap": next((st for k, st in s["monitors"].items()
                                                                  if k.startswith("EVAPORATIVE")), None),
                       "warmups": s["warmups"], "km": s["distance_km"], "mil": s["mil"],

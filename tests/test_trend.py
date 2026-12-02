@@ -55,10 +55,10 @@ class FusionAcceptance(unittest.TestCase):
 
     def test_flags_catalyst_overall_and_idle_trim_last_step(self):
         # bank 1 idle trim: hand-entered +44% (Oct) → +25.7 (Nov 28) → +40.7 (Dec 1): steady overall, worse lately
-        self.assertEqual(self.res["flags"], ["mode06:0x22:0", "mode06:0x3A:2", "idle_trim_b1"])
+        self.assertEqual(self.res["flags"], ["mode06:0x22:0", "mode06:0x3A:0", "idle_trim_b1"])
         self.assertEqual(self.m["mode06:0x22:0"]["flag_reason"], "overall")
-        # evap 0.090" test: steady at about -520 Pa, but the scan marks it FAIL both times
-        self.assertEqual(self.m["mode06:0x3A:2"]["flag_reason"], "scan_fail")
+        # evap 0.090" test: steady at about -520 Pa, a real FAIL (never reached -1992.5 Pa) both times
+        self.assertEqual(self.m["mode06:0x3A:0"]["flag_reason"], "scan_fail")
         idle = self.m["idle_trim_b1"]
         self.assertEqual((idle["change"]["verdict"], idle["change"]["last_step"], idle["flag_reason"]),
                          ("steady", "worse", "last_step"))
@@ -66,10 +66,24 @@ class FusionAcceptance(unittest.TestCase):
     def test_text_output(self):
         out = trend.render_text(self.res)
         self.assertIn(">> WORSE: 0.379 → 0.547 (limit 0.449)", out)
-        self.assertIn("Flagged (getting worse or failing): Catalyst Monitor Bank 2, EVAP Monitor (0.090\") [2], "
+        self.assertIn("Flagged (getting worse or failing): Catalyst Monitor Bank 2, EVAP Monitor (0.090\"), "
                       "Warm-idle fuel trim, bank 1", out)
+        self.assertIn("EVAP Monitor (0.090\") (Mode 06 MID 0x3A, results 0+2, one test, pascal)", out)
         self.assertIn(">> FAIL (scan), steady: -522 → -519", out)
         self.assertIn(">> WORSE since the last reading: +25.7% → +40.7%", out)
+
+    def test_evap_split_pair_is_one_real_test(self):
+        # The Fusion reports the 0.090" test as rows 0 and 2 (same value, limits [-1992.5, 8191.75] and
+        # [-8192, -1992.5]). One measure, judged on the passing range: -519 Pa never reached -1992.5, a real FAIL.
+        self.assertNotIn("mode06:0x3A:2", self.m)
+        m = self.m["mode06:0x3A:0"]
+        self.assertEqual((m["split"], m["indexes"]), (True, [0, 2]))
+        self.assertEqual((m["limit"]["min"], m["limit"]["max"]), (-8192.0, -1992.5))
+        self.assertEqual(m["limit"]["active"], {"min": None, "max": -1992.5})
+        self.assertEqual([p["status"] for p in m["points"]], ["fail", "fail"])
+        self.assertAlmostEqual(m["points"][-1]["headroom"], -1992.5 - -519.0)
+        self.assertEqual(m["better"], "lower")
+        self.assertFalse(self.m["mode06:0x22:0"]["split"])
 
     def test_log_measures_match_scorecard(self):
         # scorecard fill-obd graded the 12-01 drive: idle +40.7/+26.2, cruise +5.1/-0.5, λ 1.010/1.007
