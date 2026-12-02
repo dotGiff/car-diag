@@ -1,0 +1,56 @@
+{
+ "schema": 1,
+ "source": "obd_tool",
+ "file": "scan_2026-01-05_1700",
+ "taken_at": "2026-01-05T17:00",
+ "mode06": [
+  {
+   "mid": 33,
+   "mid_name": "Catalyst Monitor Bank 1",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.1,
+   "min": 0,
+   "max": 0.449,
+   "units": "ratio",
+   "status": "PASS"
+  },
+  {
+   "mid": 161,
+   "mid_name": "Misfire Monitor General Data",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.0,
+   "min": 0,
+   "max": 32,
+   "units": "percent",
+   "status": "PASS"
+  },
+  {
+   "mid": 161,
+   "mid_name": "Misfire Monitor General Data",
+   "tid": null,
+   "tid_name": null,
+   "index": 1,
+   "value": 350,
+   "min": -40,
+   "max": 888,
+   "units": "degree_Celsius",
+   "status": "PASS"
+  },
+  {
+   "mid": 60,
+   "mid_name": "EVAP Monitor (0.020\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0,
+   "min": 0,
+   "max": 0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  }
+ ]
+}
