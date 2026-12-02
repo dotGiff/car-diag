@@ -72,7 +72,8 @@
       "source": {
         "label": "CarComplaints",
         "url": "https://www.carcomplaints.com/Ford/Fusion/2012/engine/throttle_body_failure.shtml"
-      }
+      },
+      "inspect": false
     },
     {
       "area": "6F35 transmission",
@@ -125,7 +126,8 @@
       "source": {
         "label": "YouCanic",
         "url": "https://www.youcanic.com/ford-30-v6-duratec-engine-overview-problems/"
-      }
+      },
+      "inspect": false
     },
     {
       "area": "Upper intake and PCV",
@@ -133,7 +135,8 @@
       "signs": "High fuel trims at idle",
       "this_car": "yes",
       "watch_on_drive": "Idle fuel trims",
-      "source": null
+      "source": null,
+      "inspect": false
     },
     {
       "area": "Evap: purge valve and capless filler",
@@ -141,7 +144,8 @@
       "signs": "P0455 / P0456 / P0457",
       "this_car": "yes",
       "watch_on_drive": "Evap codes, Mode 06 evap",
-      "source": null
+      "source": null,
+      "inspect": false
     },
     {
       "area": "Converters in the exhaust manifolds",
@@ -150,7 +154,8 @@
       "this_car": "yes",
       "this_car_note": "Bank 2",
       "watch_on_drive": "Mode 06 catalyst, downstream O2",
-      "source": null
+      "source": null,
+      "inspect": false
     },
     {
       "area": "Electric power steering",
@@ -161,7 +166,8 @@
       "source": {
         "label": "Consumer Reports",
         "url": "https://www.consumerreports.org/cars/ford/fusion/2012/reliability/"
-      }
+      },
+      "inspect": false
     }
   ],
   "recalls": [],

@@ -5,7 +5,7 @@ rust, body, underside), one step at a time, each answered with a photo and writt
     ./diag run inspection plan   <dir>            build (or refresh) the ordered checklist for this car
     ./diag run inspection next   <dir> [--json]   the next unanswered step: what to photograph, what to look for
     ./diag run inspection record <dir> <step> --result pass|concern|fail|not-checked --reason "one line"
-                                              [--photo PATH.jpg | --by-eye]
+                                              [--photo PATH.jpg | --by-eye] [--supersede "why"]
     ./diag run inspection status <dir> [--json]   every step: ✓ pass, ! concern, ✕ fail, ? not checked
 
 Division of labour: Claude converts each photo (`./diag run photo`), looks at it and decides; this tool only
@@ -17,8 +17,10 @@ records the typed result. It never judges a photo and never turns a missing answ
 Photos are copied to <dir>/inspection/<step>[_N].jpg with EXIF/GPS, XMP and comments removed (public repo).
 
 The checklist: standard steps by zone (engine bay, outside, underneath, inside), plus AWD/4WD steps, plus one
-step per visual weak spot in `model_issues` (an `inspect` object on the issue wins; else leak/rust/seal/crack
-words in its problem or signs), placed first in its zone. Schema: docs/purchase-check-spec.md §inspection.
+step per model issue that has an explicit `inspect` block (Claude decides in /car-intake which weak spots a
+photo can show; no keyword guessing), placed first in its zone. Rules: the walkthrough can only make a check
+worse or move it from pending to pass, never lift a warn/fail set elsewhere; a step's answer is the worst in
+its history unless replaced with --supersede; partial steps (brake rotor, dash lights) never pass a check. Schema: docs/purchase-check-spec.md §inspection.
 Stdlib only; never touches the adapter.
 """
 import argparse
@@ -94,11 +96,10 @@ AWD_STEPS = [
      "Dry: pass. Damp seals: concern. Dripping gear oil: fail."),
 ]
 
-# A model issue is a visual weak spot if its problem or signs mention one of these (after dropping
-# "vacuum leak" and "evap leak", which a photo can't show).
-VISUAL_RE = re.compile(r"\b(leak\w*|drip\w*|seep\w*|seal\w*|rust\w*|corro\w*|crack\w*|crust\w*|sludge|puddle|"
-                       r"tires?|tread|boots?|bushings?|mounts?)\b", re.I)
-NOT_VISUAL_RE = re.compile(r"\b(vacuum|evap\w*|vapou?r)\s+leaks?\b|\bleaks? into the oil\b", re.I)
+# Standard steps that see only part of their check: a rotor photo says nothing about pedal feel or pulsing
+# (brakes), and the dash lights say nothing about A/C, heat or windows (electrics_ac). They can only make
+# their check worse or leave it pending; the rest of the check stays on the manual list.
+PARTIAL_STEPS = {"brake_rotor", "dash_lights"}
 
 
 def slug(s):
@@ -106,31 +107,25 @@ def slug(s):
 
 
 def issue_step(issue):
-    """A step for a visual model weak spot, or None. `issue.inspect` = {ask, look_for, check, zone} overrides."""
+    """A step for a model weak spot, only when the issue has an explicit `inspect` block (Claude decided in
+    /car-intake that a photo can show it). No keyword guessing. Returns None for `inspect: false` or no block.
+    inspect = {check, zone, ask, look_for, covers?}; covers defaults to partial (a weak spot alone never passes a check)."""
     ins = issue.get("inspect")
-    text = " ".join(str(issue.get(k) or "") for k in ("area", "problem", "signs"))
-    if ins is False:
-        return None
     if not isinstance(ins, dict):
-        if not VISUAL_RE.search(NOT_VISUAL_RE.sub(" ", text)):
-            return None
-        ins = {}
-    low = text.lower()
-    check = ins.get("check") or (
-        "rust" if re.search(r"\brust|corro", low) else
-        "tires" if re.search(r"\btires?\b|tread", low) else
-        "steering_suspension" if re.search(r"boot|bushing|strut mount|control arm|tie rod", low) else
-        "coolant_condition" if re.search(r"coolant", low) and not re.search(r"leak|drip|seep|crust", low) else
-        "leaks")
-    zone = ins.get("zone") or (
-        "engine bay" if re.search(r"water pump|valve cover|head gasket|coolant|radiator|intake|timing cover|oil cap", low)
-        and not re.search(r"axle|halfshaft|transmission|differential|subframe", low) else "underneath")
+        return None
+    zone = ins.get("zone") if ins.get("zone") in ZONES else "underneath"
     ask = ins.get("ask") or f"Photo: where this shows on this car. Look for: {issue.get('signs') or issue.get('problem')}."
     look = ins.get("look_for") or (f"Known problem on this model: {issue.get('problem')}. No sign of it: pass. "
-                                   "Early signs (damp, light residue): concern. Clear signs (dripping, crust, rot): fail.")
-    return {"id": "issue_" + slug(issue.get("area")), "zone": zone if zone in ZONES else "underneath", "check": check,
+                                   "Early signs: concern. Clear signs: fail.")
+    return {"id": "issue_" + slug(issue.get("area")), "zone": zone, "check": ins.get("check") or "leaks",
             "title": f"Weak spot: {issue.get('area')}", "ask": ask, "look_for": look,
+            "covers": "full" if ins.get("covers") == "full" else "partial",
             "source": "model_issue", "issue": issue.get("area")}
+
+
+def unplanned_issues(sc):
+    """Model issues with no `inspect` key at all: nobody has decided yet whether a photo can show them."""
+    return [m.get("area") for m in sc.get("model_issues") or [] if "inspect" not in m]
 
 
 def build_steps(sc):
@@ -140,7 +135,8 @@ def build_steps(sc):
     if re.search(r"\b(awd|4wd|4x4|all[- ]wheel|four[- ]wheel)\b", str(v.get("drivetrain") or ""), re.I):
         rows += AWD_STEPS
     checks = scorecard.check_map(sc)
-    std = [{"id": i, "zone": z, "check": c, "title": t, "ask": a, "look_for": lf, "source": "standard", "issue": None}
+    std = [{"id": i, "zone": z, "check": c, "title": t, "ask": a, "look_for": lf,
+            "covers": "partial" if i in PARTIAL_STEPS else "full", "source": "standard", "issue": None}
            for i, z, c, t, a, lf in rows if c in checks]
     weak = [s for s in (issue_step(m) for m in sc.get("model_issues") or []) if s and s["check"] in checks]
     seen, out = set(), []
@@ -154,7 +150,7 @@ def build_steps(sc):
 
 
 def blank(step):
-    return dict(step, status="not_checked", reason=None, photos=[], evidence=None, recorded_at=None)
+    return dict(step, status="not_checked", reason=None, photos=[], evidence=None, recorded_at=None, history=[])
 
 
 # ----------------------------------------------------------------------------- scorecard updates
@@ -164,40 +160,105 @@ def step_line(s):
     return f"{mark} {s['title']}{why}"
 
 
+SEVERITY = {"not_checked": 0, "pass": 1, "concern": 2, "fail": 3}
+MARK = {"pass": "✓", "concern": "!", "fail": "✕"}
+
+
+def _start(h):
+    return max((i for i, e in enumerate(h) if e.get("supersede")), default=0)
+
+
+def window(step):
+    """History entries that still count: from the last --supersede entry on (all of them if none)."""
+    h = step.get("history") or []
+    return h[_start(h):]
+
+
+def effective(step):
+    """The step's result is the worst entry in its window (latest wins a tie); not checked only if nothing else."""
+    w = window(step)
+    if not w:
+        return None
+    return max(reversed(w), key=lambda e: SEVERITY[e["result"]])
+
+
+def superseded(step):
+    """Concern/fail entries that a later --supersede replaced (shown in the check detail, never hidden)."""
+    h = step.get("history") or []
+    st = _start(h)
+    return [e for e in h[:st] if e["result"] in ("concern", "fail")], (h[st].get("supersede") if st else None)
+
+
+def outside_verdict(sc, check_id):
+    """What the check says when it differs from what the walkthrough last wrote (or, before the walkthrough
+    wrote anything, from the plan-time snapshot): a verdict from elsewhere, e.g. `scorecard set leaks warn`.
+    Remembered in inspection.outside so later recomputes still see it."""
+    ins = sc["inspection"]
+    ch = scorecard.check_map(sc)[check_id]
+    live = {k: ch.get(k) for k in ("status", "value", "detail")}
+    base = (ins.get("applied") or {}).get(check_id) or (ins.get("prior") or {}).get(check_id)
+    if live != base:
+        ins.setdefault("outside", {})[check_id] = live
+    return (ins.get("outside") or {}).get(check_id)
+
+
+def floor(sc, check_id):
+    """The status the walkthrough can't improve on: the worst warn/fail among the plan-time snapshot and any
+    outside verdict (live check changed by someone else after the walkthrough last wrote it)."""
+    out = outside_verdict(sc, check_id) or {}
+    cands = [(sc["inspection"].get("prior") or {}).get(check_id) or {}, out]
+    bad = [c for c in cands if c.get("status") in ("warn", "fail")]
+    return max(bad, key=lambda c: WORSE[c["status"]]) if bad else None
+
+
 def apply_to_check(sc, check_id):
     """Recompute one scorecard check from its walkthrough steps. Only checks with an answered step change.
 
-    fail if any step failed, warn if any concern, else pending while any step is not checked, else pass.
-    A warn/fail the check had before the walkthrough (from the drive, narration, or by hand) is kept if worse."""
+    fail if any step failed, warn if any concern; pass only when every step passed and the steps cover the
+    whole check (some step `covers: full`); otherwise pending. The walkthrough never lifts a warn/fail that
+    came from elsewhere (see floor): it can only make a check worse, or move it from pending to pass."""
     ins = sc["inspection"]
     steps = [s for s in ins["steps"] if s["check"] == check_id]
     if not any(s["recorded_at"] for s in steps):
         return None
-    C = scorecard.check_map(sc)
-    ch = C[check_id]
+    ch = scorecard.check_map(sc)[check_id]
+    keep = floor(sc, check_id)
     res = [s["status"] for s in steps]
+    full = any(s.get("covers", "full") == "full" for s in steps)
     status = ("fail" if "fail" in res else "warn" if "concern" in res else
-              "pending" if "not_checked" in res else "pass")
+              "pass" if full and all(r == "pass" for r in res) else "pending")
     done = sum(1 for r in res if r != "not_checked")
     flagged = [s for s in steps if s["status"] == "fail"] + [s for s in steps if s["status"] == "concern"]
     value = scorecard.soft_lower(flagged[0]["title"]) if flagged else f"{done}/{len(steps)} checked"
     shown = flagged or [s for s in steps if s["status"] == "pass"]
     bits = [step_line(s) for s in shown[:3]]
+    for s in steps:
+        old, why = superseded(s)
+        for e in old:
+            bits.append(f"Superseded {MARK[e['result']]} {s['title']}: {e['reason']} (replaced: {why})")
     missing = [s for s in steps if s["status"] == "not_checked"]
     if missing:
         bits.append("Not checked: " + ", ".join(scorecard.soft_lower(s["title"]) + (f" ({s['reason']})" if s["reason"] else "")
                                                for s in missing))
+    if not full and status == "pending" and all(r == "pass" for r in res):
+        bits.append("Photos cover only part of this check; finish it by hand")
     by_eye = [s for s in steps if s["evidence"] == "owner" and s["status"] != "not_checked"]
     if by_eye:
         bits.append("Buyer's word, no photo: " + ", ".join(scorecard.soft_lower(s["title"]) for s in by_eye))
     detail = "Walkthrough: " + ". ".join(bits)
-    prior = (ins.get("prior") or {}).get(check_id) or {}
-    if prior.get("status") in ("warn", "fail") and WORSE[prior["status"]] > WORSE[status]:
-        status = prior["status"]
-        detail = (prior.get("detail") or "") + (" · " if prior.get("detail") else "") + detail
-    elif prior.get("status") in ("warn", "fail") and prior.get("detail"):
-        detail += " · Earlier: " + prior["detail"]
+    out = (ins.get("outside") or {}).get(check_id) or {}
+    if status == "pending" and out.get("status") == "pass" and not keep:
+        # a pass set by hand after/around the walkthrough (e.g. brakes from the drive) isn't undone by photos
+        # that can't settle the check; record that the walkthrough left it alone
+        ins.setdefault("applied", {})[check_id] = {k: ch.get(k) for k in ("status", "value", "detail")}
+        return ch
+    if keep and WORSE[keep["status"]] >= WORSE[status]:
+        status, value = keep["status"], keep.get("value") or value
+        detail = (keep.get("detail") or "") + (" · " if keep.get("detail") else "") + detail
+    elif keep and keep.get("detail"):
+        detail += " · Earlier: " + keep["detail"]
     ch["status"], ch["value"], ch["detail"] = status, value, detail
+    ins.setdefault("applied", {})[check_id] = {"status": status, "value": value, "detail": detail}
     return ch
 
 
@@ -221,7 +282,7 @@ def cmd_plan(a):
     steps = []
     for s in build_steps(sc):
         prev = old.get(s["id"])
-        keep = {k: prev[k] for k in ("status", "reason", "photos", "evidence", "recorded_at")} if prev else {}
+        keep = {k: prev.get(k) for k in ("status", "reason", "photos", "evidence", "recorded_at", "history")} if prev else {}
         steps.append(dict(blank(s), **keep))
     C = scorecard.check_map(sc)
     ins = sc.get("inspection") or {}
@@ -229,7 +290,7 @@ def cmd_plan(a):
     for cid in dict.fromkeys(s["check"] for s in steps):
         if cid not in prior:  # snapshot what the check said before the walkthrough first touched it
             prior[cid] = {k: C[cid].get(k) for k in ("status", "value", "detail")}
-    sc["inspection"] = {"created": ins.get("created") or dt.date.today().isoformat(), "steps": steps, "prior": prior}
+    sc["inspection"] = dict(ins, created=ins.get("created") or dt.date.today().isoformat(), steps=steps, prior=prior)
     scorecard.save(d, sc)
     v = sc.get("vehicle", {})
     name = " ".join(str(x) for x in (v.get("year"), v.get("make"), v.get("model")) if x)
@@ -241,7 +302,10 @@ def cmd_plan(a):
             zone = s["zone"]
             print(f"{zone.capitalize()}:")
         mark = {"pass": "✓", "concern": "!", "fail": "✕"}.get(s["status"], " ")
-        print(f" {n:2d}. {mark} {s['title']}  [{s['id']} → {s['check']}]")
+        print(f" {n:2d}. {mark} {s['title']}  [{s['id']} → {s['check']}" + (", partial" if s["covers"] == "partial" else "") + "]")
+    todo = unplanned_issues(sc)
+    if todo:
+        print("Not planned (add inspect to the model issue, or inspect: false): " + "; ".join(str(t) for t in todo))
 
 
 def need_plan(d):
@@ -292,8 +356,12 @@ def store_photo(d, step_id, src):
     return dst.relative_to(d).as_posix()
 
 
-def record(d, step_id, result, reason, photo_path=None, by_eye=False):
-    """Record one step's typed result. Returns (step, check or None). Raises SystemExit on bad input."""
+def record(d, step_id, result, reason, photo_path=None, by_eye=False, supersede=None):
+    """Record one step's typed result. Returns (step, check or None). Raises SystemExit on bad input.
+
+    Every answer is appended to the step's history; the step shows the worst answer since the last
+    --supersede. A milder answer than the current one needs --supersede "why", and can't replace a
+    photo-backed answer without a photo of its own."""
     sc = need_plan(d)
     steps = {s["id"]: s for s in sc["inspection"]["steps"]}
     if step_id not in steps:
@@ -307,12 +375,26 @@ def record(d, step_id, result, reason, photo_path=None, by_eye=False):
         sys.exit("a pass needs --photo (a photo you looked at) or --by-eye (the buyer looked and said so). "
                  "Not sure? Record --result not-checked with the reason.")
     s = steps[step_id]
-    if photo_path:
-        s["photos"] = list(s.get("photos") or []) + [store_photo(d, step_id, photo_path)]
-    s["status"] = "not_checked" if result == "not-checked" else result
-    s["reason"] = reason[:200]
-    s["evidence"] = "photo" if photo_path else ("owner" if by_eye else None)
-    s["recorded_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    new = "not_checked" if result == "not-checked" else result
+    cur = effective(s)
+    supersede = " ".join(str(supersede or "").split()) or None
+    milder = bool(cur) and new != "not_checked" and SEVERITY[new] < SEVERITY[cur["result"]]
+    if milder:
+        if not supersede:
+            sys.exit(f"{step_id} is already {cur['result']} ({cur['reason']}). A milder answer doesn't replace it: "
+                     f"add --supersede \"why\" (e.g. a clearer retake) to replace it.")
+        if not photo_path and any(e.get("evidence") == "photo" and SEVERITY[e["result"]] > SEVERITY[new] for e in window(s)):
+            sys.exit(f"{step_id}: a {cur['result']} backed by a photo can only be superseded with a new photo (--photo), not by eye.")
+    else:
+        supersede = None  # nothing milder to replace: a normal answer
+    entry = {"result": new, "reason": reason[:200], "evidence": "photo" if photo_path else ("owner" if by_eye else None),
+             "photos": [store_photo(d, step_id, photo_path)] if photo_path else [],
+             "at": dt.datetime.now().isoformat(timespec="seconds"), "supersede": supersede}
+    s.setdefault("history", []).append(entry)
+    eff = effective(s)
+    s["status"], s["reason"], s["evidence"] = eff["result"], eff["reason"], eff["evidence"]
+    s["photos"] = [ph for e in s["history"] for ph in e.get("photos") or []]
+    s["recorded_at"] = entry["at"]
     ch = apply_to_check(sc, s["check"])
     apply_to_issue(sc, s)
     scorecard.save(d, sc)
@@ -321,7 +403,7 @@ def record(d, step_id, result, reason, photo_path=None, by_eye=False):
 
 def cmd_record(a):
     d = scorecard.resolve_dir(a.dir)
-    s, ch = record(d, a.step, a.result, a.reason, a.photo, a.by_eye)
+    s, ch = record(d, a.step, a.result, a.reason, a.photo, a.by_eye, a.supersede)
     print(step_line(s) + (f"  (photo {s['photos'][-1]})" if a.photo else ""))
     if ch:
         print(f"{ch['id']}: {ch['status']} ({ch['value']})")
@@ -368,6 +450,8 @@ def main(argv=None):
     g = p.add_mutually_exclusive_group()
     g.add_argument("--photo", help="the JPEG you looked at (convert HEIC/PNG first with `photo`)")
     g.add_argument("--by-eye", action="store_true", help="no photo: the buyer looked and told you")
+    p.add_argument("--supersede", metavar="WHY", help="replace a worse earlier answer for this step (e.g. a clearer "
+                   "retake); the old one stays in the history and in the check detail")
     p.set_defaults(fn=cmd_record)
     p = sp.add_parser("status", help="every step and the not-checked list")
     p.add_argument("dir")

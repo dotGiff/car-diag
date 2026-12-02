@@ -184,12 +184,17 @@ Claude reads each photo; the tool records typed results and never judges a photo
 - `plan <dir>` → writes `inspection` into scorecard.json (re-running keeps answers):
   `{ "created": "YYYY-MM-DD", "steps": [ { "id", "zone": "engine bay|outside|underneath|inside", "check": "<check id>", "title", "ask", "look_for",
      "source": "standard|model_issue", "issue": "<model_issues.area>|null", "status": "not_checked|pass|concern|fail", "reason": null,
-     "photos": ["inspection/<id>.jpg"], "evidence": "photo|owner|null", "recorded_at": null } ], "prior": { "<check id>": {status, value, detail} } }`.
+     "covers": "full|partial", "photos": ["inspection/<id>.jpg"], "evidence": "photo|owner|null", "recorded_at": null,
+     "history": [ { "result", "reason", "evidence", "photos": [..], "at", "supersede": null } ] } ],
+     "prior": { "<check id>": {status, value, detail} },     // plan-time snapshot
+     "applied": { "<check id>": {...} }, "outside": { "<check id>": {...} } }`  // what the walkthrough last wrote / verdicts set elsewhere since
   Order: by zone; in each zone the model weak spots first, then the standard steps (+ rear diff/transfer case for AWD/4WD).
-  A model issue becomes a step when it has `"inspect": { "ask", "look_for", "check", "zone" }` (all optional; `"inspect": false` opts out), else when its area/problem/signs mention a leak, drip, seal, rust, crack, crust, tire, boot, bushing or mount (vacuum/evap leaks excluded).
+  A model issue becomes a step only when it has `"inspect": { "check", "zone", "ask", "look_for", "covers"? }` (written by `/car-intake`; no keyword guessing). `"inspect": false` marks a non-visual issue; issues with no `inspect` key are printed by `plan` as "Not planned". Weak-spot steps default to `covers: partial`; the standard `brake_rotor` (brakes) and `dash_lights` (electrics_ac) steps are partial, the rest full.
 - `next <dir> [--json]` → the first unanswered step (ask, look for, record command).
 - `record <dir> <step> --result pass|concern|fail|not-checked --reason "one line" [--photo X.jpg | --by-eye]` → a pass needs a photo or `--by-eye` (buyer's word). The photo must be a JPEG (`photo` converts); it is copied to `<dir>/inspection/<step>[_N].jpg` with EXIF/GPS, XMP, comments and trailing data removed (orientation kept).
-  The step's check is recomputed: any fail → `fail`; any concern → `warn`; else any step not checked → `pending`; else `pass`. A warn/fail the check had before the walkthrough (`prior`) is kept when worse. A weak-spot step sets its model issue's `this_car` (concern/fail → `yes`, pass → `no_sign`, never over a `yes`).
+  Each answer is appended to the step's `history`; the step's result is the worst entry since the last `supersede`. A milder answer is refused unless `--supersede "why"` is given, and a photo-backed concern/fail can't be superseded without a new photo. Superseded concern/fail entries stay listed in the check detail.
+  The step's check is recomputed: any fail → `fail`; any concern → `warn`; all steps pass and some step `covers: full` → `pass`; else `pending`.
+  **Only worse:** the walkthrough never lifts a warn/fail from the plan-time snapshot or from an outside verdict (the live check differs from what the walkthrough last wrote, e.g. `scorecard set leaks warn` after `plan`); and it leaves an outside `pass` alone when its own result would only be `pending`. It can make a check worse, or move it from pending to pass. A weak-spot step sets its model issue's `this_car` (concern/fail → `yes`, pass → `no_sign`, never over a `yes`).
 - `status <dir> [--json]` → every step and the not-checked list. `scorecard status`, `sheet` and `render` show the not-checked steps too; not checked never reads as a pass.
 
 ### tools/nhtsa.py (no vehicle dir; `./diag run nhtsa <cmd>`; stdlib urllib only; prints JSON)
