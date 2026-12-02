@@ -32,6 +32,9 @@ import statistics as st
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from platform_util import MidnightUnwrap, nearest_day  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 MPH = 0.621371
 
@@ -52,23 +55,28 @@ EVENTS = [  # (label, regex) — first match wins
 OBS = [  # (check_id, regex for the topic)
     ("trans_shifts", r"shift|slip|flare|transmission|\btrans\b|downshift|upshift|hesitat|shudder|lurch|delay"),
     ("brakes", r"\bbrak|pedal|rotor"),
-    ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pulls? (to the )?(left|right)|vibrat|wobble|shimmy|\bshak|steering|alignment|play in"),
+    ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pull(s|ing|ed)? (to the )?(left|right)|vibrat|wobble|shimmy|\bshak|steering|alignment|play in"),
     ("leaks", r"smell|smoke|burning|steam|drip"),
     ("electrics_ac", r"\ba/?c\b|air condition|heater|\bheat\b|window|radio|light(s)? (out|on)|warning light|dash light"),
 ]
 # Word stems, matched from a word start (so "miss" never fires inside "transmission", "hum" inside "human").
 # Stems may take an ending ("slipping", "vibration"); the short ones that would hit other words are whole words.
+# These are complaints wherever they appear. Words that are also everyday narration ("stuck in traffic", "running
+# late") are PART_BOUND below: they count only when tied to a part.
 NEG_WORDS = (r"\b(clunk|knock|rattl|slip|flare|harsh|hard shift|delay|hesitat|shudder|lurch|squeal|squeak|grind|puls"
-             r"|soft|spongy|wander|pull(s|ing|ed)?\b|vibrat|wobbl|shimmy|shak|whin(e|ing)|hum(s|ming)?\b|nois|smell"
+             r"|soft|spongy|wander|vibrat|wobbl|shimmy|shak|whin(e|ing)|hum(s|ming)?\b|nois|smell"
              r"|smok|burn|steam|drip|weird|strange|bad\b|rough|stall|di(es|ed|ing)\b|miss(es|ing|ed)?\b|misfir|surg"
              r"|bog(s|ging|ged)?\b|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking"
-             r"|quit(s|ting)?\b|stopped working|(a/?c|radio|heater|fan|blower|windows?|wipers?|it) stopped\s*$"
-             r"|(is|are|went) out\b|weak|mushy|loose|heavy|late\b|stuck)")
-POS_WORDS = (r"\b(smooth|fine|good|great|clean|solid|quiet|normal|perfect|tight|crisp|works?\b|working|okay\b"
-             r"|responsive)")
+             r"|quit(s|ting)?\b|stopped working|(is|are|went) out\b|weak|mushy|loose)")
+# Praise words, shared by the plain list and the "negated praise is a complaint" list.
+PRAISE_WORDS = ["smooth", "fine", "good", "great", "clean", "solid", "quiet", "normal", "perfect", "tight", "crisp",
+                r"works?\b", "working", r"okay\b", "responsive"]
 # Complaints when negated: "not right", "won't shift", "isn't blowing cold" — but "turn right" is not praise.
-NEGATED_POS = POS_WORDS[:-1] + (r"|ok\b|right\b|straight|strong|firm|correct|happy|great|work(ed)?\b|shift"
-                                r"|blow|cool|cold|heat|start|engag|charg|turn|go(es|ing)?\b|come|stop)")
+NEGATABLE_WORDS = PRAISE_WORDS + [r"ok\b", r"right\b", "straight", "strong", "firm", "correct", "happy", r"work(ed)?\b",
+                                  "shift", "blow", "cool", "cold", "heat", "start", "engag", "charg", "turn",
+                                  r"go(es|ing)?\b", "come", "stop"]
+POS_WORDS = r"\b(" + "|".join(PRAISE_WORDS) + ")"
+NEGATED_POS = r"\b(" + "|".join(NEGATABLE_WORDS) + ")"
 NEGATORS = (r"no|not|ain't|never|without|zero|nothing|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|won't|can't|cannot"
             r"|hasn't|haven't|wouldn't|couldn't")
 # A negator, an optional verb ("doesn't feel", "didn't hear") and an optional filler ("any", "a", "too"),
@@ -148,42 +156,91 @@ def _norm(text):
                   re.sub(r"(\w)'s\b(?! \w+ing)", r"\1 is", t)))
 
 
+# ---- Part-bound complaints: words that are also everyday narration ("stuck in traffic", "heavy traffic", "running
+# late", "pulling out of the lot", "it stopped" after a hard brake). Positive signal, not a denylist: one counts
+# only when it is tied to a part in the same clause — the part right before it, joined by linking words only
+# ("steering feels heavy", "transmission is stuck", "shift was late", "brakes are pulling", "AC stopped"),
+# and followed by nothing but a direction, a stuck position, a degree or a condition ("stuck in second gear",
+# "pulls to the right when braking"). A pull with a direction is a steering pull on its own, and also a brake
+# pull when the clause or the one before names the brakes ("Brakes. Pulls to the left.").
+PART_BOUND = {  # word → the checks whose parts it can complain about
+    r"pull(s|ing|ed)?": ("steering_suspension", "brakes"),
+    r"stuck": ("trans_shifts", "electrics_ac", "brakes", "steering_suspension"),
+    r"heavy": ("steering_suspension", "brakes"),
+    r"late": ("trans_shifts",),
+    r"stopped": ("electrics_ac",),
+}
+PARTS = {cid: rx + (r"|fan|blower|wipers?" if cid == "electrics_ac" else "") for cid, rx in TOPICS.items()}
+LINK = (r"(\s+(is|are|was|were|feels?|felt|seems?|seemed|gets?|got|getting|keeps?|kept|still|always|sometimes|a bit"
+        r"|a little|kind of|really|very|too|so|pretty|quite|slightly|definitely|totally))*\s+")
+DIRECTION = r"(\s+(to|toward|towards)( the)?)?\s+(left|right)\b"
+TAIL = (rf"({DIRECTION})?(\s+(in (park|gear|neutral|drive|reverse|first|second|third|fourth|\w+ gear)|open|closed"
+        r"|shut|down|up))?(\s+(a bit|a little|slightly|hard|badly))?(\s+(when|while|under|during|on)\s+.+)?\s*")
+
+
+def _tied(clause, prev_ids=()):
+    """The checks a part-bound complaint word in this clause is tied to (empty when it names no part)."""
+    out = set()
+    for rx, allowed in PART_BOUND.items():
+        for m in re.finditer(rf"\b{rx}\b", clause):
+            tail = clause[m.end():]
+            if not re.fullmatch(TAIL, tail):
+                continue  # "stuck in traffic", "pulling out of the lot", "late for work"
+            before = re.search(rf"\b(?P<part>{'|'.join(PARTS.values())}){LINK}$", clause[:m.start()])
+            if before:
+                out |= {cid for cid in allowed if re.fullmatch(PARTS[cid], before["part"])}
+            if rx.startswith("pull"):
+                if re.match(DIRECTION, tail):
+                    out.add("steering_suspension")
+                    if "brakes" in prev_ids and not before:
+                        out.add("brakes")  # "Brakes. Pulls to the left."
+                if re.search(rf"\b({PARTS['brakes']})\b", tail):
+                    out.add("brakes")  # "pulls (to the right) when braking"
+    return out
+
+
 def clauses(text):
-    """[(clause, [check ids it mentions], 'issue'|'other')] split on sentence ends, commas, colons, contrast."""
-    out = []
+    """[(clause, [check ids it mentions], 'issue'|'other', {checks a part-bound complaint is tied to})], split on
+    sentence ends, commas, colons, contrast. 'issue' is for complaints that count wherever they appear."""
+    out, prev = [], ()
     for c in re.split(rf"[.;:!?,]|{CONTRAST}", _norm(text)):
         if c.strip():
-            out.append((c, [cid for cid, rx in OBS if re.search(rx, c)], clause_polarity(c)))
+            tied = _tied(NEGATED.sub(" ", c), prev)
+            ids = [cid for cid, rx in OBS if re.search(rx, c) or cid in tied]
+            out.append((c, ids, clause_polarity(c), tied))
+            prev = ids
     return out
 
 
 def check_polarity(text, cid):
-    """Polarity of one remark for one inspection check. Safe direction: an issue anywhere that isn't clearly
-    about another check counts; 'ok' only when every clause is plain praise in the template (see _ok_clause)."""
+    """Polarity of one remark for one inspection check. Safe direction: a complaint anywhere that isn't clearly
+    about another check counts; a part-bound one counts only for the part it's tied to; 'ok' only when every
+    clause is plain praise in the template (see _ok_clause)."""
     cl = clauses(text)
-    mine = [p for c, ids, p in cl if cid in ids]
-    loose = [p for c, ids, p in cl if not ids]   # clauses naming no check ("a bit rough")
-    if "issue" in mine or "issue" in loose or (not mine and any(p == "issue" for _, _, p in cl)):
+    mine = [p == "issue" or cid in tied for c, ids, p, tied in cl if cid in ids]
+    loose = [p == "issue" for c, ids, p, _ in cl if not ids]   # clauses naming no check ("a bit rough")
+    if any(mine) or any(loose) or (not mine and any(p == "issue" for _, _, p, _ in cl)):
         return "issue"
     if "?" in (text or "") or re.search(CONTRAST, _norm(text)):
         return "neutral"
-    verdicts = [_ok_clause(c, cid) for c, _, _ in cl]
+    verdicts = [_ok_clause(c, cid) for c, _, _, _ in cl]
     return "ok" if True in verdicts and False not in verdicts else "neutral"
 
 
 def polarity(text):
     """'issue', 'ok' or 'neutral' for one remark as a whole (the notes file, the report)."""
     cl = clauses(text)
-    if any(p == "issue" for _, _, p in cl):
+    if any(p == "issue" or tied for _, _, p, tied in cl):
         return "issue"
-    ids = [cid for _, i, _ in cl for cid in i] or [None]
+    ids = [cid for _, i, _, _ in cl for cid in i] or [None]
     return "ok" if all(check_polarity(text, cid) == "ok" for cid in ids) else "neutral"
 
 
 def classify(text):
     t = text.lower()
     label = next((l for l, rx in EVENTS if re.search(rx, t)), None)
-    checks = [c for c, rx in OBS if re.search(rx, t)]
+    named = {cid for _, ids, _, _ in clauses(t) for cid in ids}  # topic words, plus parts a complaint is tied to
+    checks = [c for c, rx in OBS if re.search(rx, t) or c in named]
     pol = polarity(t)
     kind = "observation" if checks and pol != "neutral" else ("event" if label else ("observation" if checks else "note"))
     return label or "", checks, pol, kind
@@ -209,26 +266,6 @@ def safe_polarity(note, cid=None):
 def hms_to_s(s):
     h, m, sec = (s.split(":") + ["0"])[:3]
     return int(h) * 3600 + int(m) * 60 + float(sec)
-
-
-class Unwrap:
-    """Clock times (seconds of day) in file order → a monotonic timeline: a time that jumps back by more than
-    12 h crossed midnight, so it and everything after it gets +24 h (drives logged 23:58 → 00:03)."""
-    def __init__(self):
-        self.prev, self.days = None, 0
-
-    def __call__(self, sod):
-        if self.prev is not None and sod + self.days * 86400 < self.prev - 43200:
-            self.days += 1
-        self.prev = sod + self.days * 86400
-        return self.prev
-
-
-def near_log(sod, log_a, log_b):
-    """A remark's clock time (seconds of day) on the log's timeline: the day (−1, 0, +1) that puts it in or
-    nearest the log, so a remark at 00:01 lands in a 23:58 → 00:03 log, not 24 h before it."""
-    dist = lambda t: max(log_a - t, t - log_b, 0)  # noqa: E731
-    return min((sod + k * 86400 for k in (0, 1, -1)), key=dist)
 
 
 def s_to_hms(s):
@@ -319,7 +356,7 @@ def transcribe(audio, out, start=None, model="small.en"):
 
 # ---------- log ----------
 def load_log(path):
-    rows, last, unwrap = [], {}, Unwrap()
+    rows, last, unwrap = [], {}, MidnightUnwrap()
     with open(path, encoding="utf-8") as f:
         for r in csv.DictReader(f):
             d = {"wall": r["wall"], "w": unwrap(hms_to_s(r["wall"]))}
@@ -470,7 +507,7 @@ def align_score(label, rows, t):
 
 
 def best_offset(notes, rows, span=120):
-    ev = [(n["label"], near_log(hms_to_s(n["wall"]), rows[0]["w"], rows[-1]["w"])) for n in notes
+    ev = [(n["label"], nearest_day(hms_to_s(n["wall"]), rows[0]["w"], rows[-1]["w"])) for n in notes
           if n["label"] in ALIGNABLE]
     if len(ev) < 2:
         return 0, None
@@ -514,7 +551,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
     log_a, log_b = rows[0]["w"], rows[-1]["w"]
     results = []
     for n in notes:
-        t = near_log(hms_to_s(n["wall"]), log_a, log_b) + off
+        t = nearest_day(hms_to_s(n["wall"]), log_a, log_b) + off
         r = {"wall": s_to_hms(t), "t": t, "text": n["text"], "label": n["label"], "checks": n["checks"].split(),
              "polarity": safe_polarity(n), "kind": n["kind"], "in_log": log_a <= t <= log_b}
         r["check_polarity"] = {cid: safe_polarity(n, cid) for cid in r["checks"]}
@@ -532,7 +569,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
         w.writeheader()
         pending = sorted(results, key=lambda r: r["t"])
         i = 0
-        unwrap = Unwrap()
+        unwrap = MidnightUnwrap()
         for raw in rd:
             ws = unwrap(hms_to_s(raw["wall"]))
             note = []

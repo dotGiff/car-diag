@@ -54,6 +54,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from platform_util import MidnightUnwrap, nearest_day  # noqa: E402
 
 THRESHOLDS = {
     "rest_ok": 12.4, "rest_low": 12.2, "surface": 12.9,
@@ -314,25 +315,15 @@ def parse_marks(path):
 def unwrapped_walls(rows):
     """Each row's wall clock as seconds on one timeline (None where unreadable): a clock that jumps back by
     more than 12 h crossed midnight, so +24 h from there on (a log from 23:59 → 00:03)."""
-    out, days, prev = [], 0, None
-    for r in rows:
-        w = secs_of_day(r["wall"])
-        if w is not None:
-            if prev is not None and w + days * 86400 < prev - 43200:
-                days += 1
-            w = prev = w + days * 86400
-        out.append(w)
-    return out
+    unwrap = MidnightUnwrap()
+    return [None if w is None else unwrap(w) for w in (secs_of_day(r["wall"]) for r in rows)]
 
 
 def mark_time(sod, walls):
     """A mark's clock time (secs of day) on the log's timeline: the day (−1, 0, +1) that puts it in or nearest
     the log, so a mark at 00:00:50 lands in a log that started at 23:59:00."""
     known = [w for w in walls if w is not None]
-    if not known:
-        return sod
-    a, b = known[0], known[-1]
-    return min((sod + k * 86400 for k in (0, 1, -1)), key=lambda t: max(a - t, t - b, 0))
+    return nearest_day(sod, known[0], known[-1]) if known else sod
 
 
 def t_at(rows, t, walls=None):

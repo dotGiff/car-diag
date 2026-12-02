@@ -198,6 +198,52 @@ class TemplateOk(unittest.TestCase):
         self.assertEqual(dn.check_polarity("brakes fine apart from the noise", "brakes"), "issue")
 
 
+# PR #72 review: a part-bound complaint word (stuck, heavy, late, pull, stopped) is an issue only when it is tied
+# to a part in the same clause. Ordinary narration about traffic, the lot, time or the car stopping stays neutral.
+NOT_ISSUES = [
+    ("Hard brake. It stopped.", "brakes"), ("Brakes good, stuck in traffic", "brakes"),
+    ("shifts smooth, heavy traffic", "trans_shifts"), ("shifts smooth, running late", "trans_shifts"),
+    ("Steering is fine, pulling out of the lot", "steering_suspension"),
+    ("brakes fine, pulled over", "brakes"), ("steering fine, got stuck behind a truck", "steering_suspension"),
+    ("shifts smooth, late for work", "trans_shifts"), ("brakes fine, heavy rain", "brakes"),
+    ("the steering was fine and then we got stuck", "steering_suspension"),
+]
+PART_BOUND_ISSUES = [
+    ("brakes are pulling", "brakes"), ("pulls to the left", "steering_suspension"),
+    ("it pulls to the right when braking", "brakes"), ("it pulls to the right when braking", "steering_suspension"),
+    ("Brakes. Pulls to the left.", "brakes"), ("Steering, pulls to the right", "steering_suspension"),
+    ("transmission is stuck", "trans_shifts"), ("transmission stuck in second gear", "trans_shifts"),
+    ("shift was late", "trans_shifts"), ("the 2-3 shift is late", "trans_shifts"), ("shifts late", "trans_shifts"),
+    ("steering feels heavy", "steering_suspension"), ("steering is heavy", "steering_suspension"),
+    ("window stuck", "electrics_ac"), ("driver window is stuck down", "electrics_ac"), ("AC stopped", "electrics_ac"),
+    ("the radio stopped", "electrics_ac"), ("pulls when braking", "brakes"),
+]
+
+
+class PartBoundComplaints(unittest.TestCase):
+    def test_narration_is_not_an_issue(self):
+        for t, cid in NOT_ISSUES:
+            self.assertNotEqual(dn.polarity(t), "issue", t)
+            for c in set(dn.classify(t)[1]) | {cid}:
+                self.assertNotEqual(dn.check_polarity(t, c), "issue", (t, c))
+
+    def test_part_bound_words_tied_to_a_part_are_issues(self):
+        for t, cid in PART_BOUND_ISSUES:
+            self.assertEqual(dn.polarity(t), "issue", t)
+            self.assertIn(cid, dn.classify(t)[1], t)
+            self.assertEqual(dn.check_polarity(t, cid), "issue", (t, cid))
+
+    def test_tied_word_is_an_issue_only_for_its_own_part(self):
+        self.assertEqual(dn.check_polarity("steering heavy, shifts smooth", "steering_suspension"), "issue")
+        self.assertNotEqual(dn.check_polarity("steering heavy, shifts smooth", "trans_shifts"), "issue")
+        self.assertEqual(dn.check_polarity("steering heavy when braking", "steering_suspension"), "issue")
+        self.assertNotEqual(dn.check_polarity("steering heavy when braking", "brakes"), "issue")
+
+    def test_negated_part_bound_word(self):
+        self.assertEqual(dn.check_polarity("no pulling", "steering_suspension"), "neutral")  # names no part
+        self.assertNotEqual(dn.check_polarity("steering isn't heavy", "steering_suspension"), "issue")
+
+
 class ApplyAndMidnight(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -246,6 +292,20 @@ class ApplyAndMidnight(unittest.TestCase):
     def test_apply_brakes_complaint_after_praise_warns(self):
         _, C, _, _ = self.run_apply([("10:01:00", "brakes fine apart from the noise")], statuses={"brakes": "pending"})
         self.assertEqual(C["brakes"]["status"], "warn")
+
+    def test_apply_narration_never_warns(self):
+        """PR #72 review: traffic, lot and time talk on --apply leaves each check as it was (or passes it)."""
+        ids = ("brakes", "trans_shifts", "steering_suspension")
+        for t, cid in NOT_ISSUES[:5]:
+            _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={c: "pending" for c in ids})
+            for c in ids:
+                self.assertNotEqual(C[c]["status"], "warn", (t, c, C[c]))
+
+    def test_apply_part_bound_complaint_warns(self):
+        for t, cid in (("brakes are pulling", "brakes"), ("transmission is stuck", "trans_shifts"),
+                       ("steering feels heavy", "steering_suspension"), ("Brakes. Pulls to the left.", "brakes")):
+            _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={cid: "pending"})
+            self.assertEqual(C[cid]["status"], "warn", (t, C[cid]))
 
     def test_apply_smooth_transmission_is_not_a_warning(self):
         _, C, _, _ = self.run_apply([("10:01:00", "Transmission feels smooth")],
