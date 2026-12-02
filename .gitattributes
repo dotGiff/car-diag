@@ -1,0 +1,8 @@
+# Normalize line endings in the repo; check out shell scripts with LF and Windows scripts with CRLF.
+* text=auto
+*.sh text eol=lf
+diag text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+# CSVs are tool output (Python's csv module writes CRLF rows): store them byte for byte.
+*.csv -text
