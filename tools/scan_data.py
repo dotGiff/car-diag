@@ -263,18 +263,45 @@ def _quiet_line(line):
             or (u.startswith("BUS INIT") and "ERROR" not in u))
 
 
+def _short_can(lines):
+    """True when a CAN message arrived shorter than its own length: a single frame with fewer bytes than its PCI
+    length ('7E9 06'), or a first frame whose consecutive frames didn't all come (lost frames, BUFFER FULL)."""
+    want, got = {}, {}
+    for line in lines:
+        fr = parse_frame(line)
+        if not fr or header_kind(fr[0]) == "noncan" or not fr[1]:
+            continue
+        hdr, b = fr
+        pci = b[0] >> 4
+        if pci == 0 and len(b) - 1 < (b[0] & 0xF):
+            return True
+        if pci == 1:
+            if hdr in want and got[hdr] < want[hdr]:
+                return True
+            want[hdr], got[hdr] = (((b[0] & 0xF) << 8) | b[1]) if len(b) > 1 else 1 << 16, len(b) - 2
+        elif pci == 2 and hdr in want:
+            got[hdr] += len(b) - 1
+    return any(got[h] < want[h] for h in want)
+
+
 def dtc_undecoded(lines, per_ecu=None):
     """True when a mode 03/07/0A reply can't be trusted as a complete code list. Then the scan must say
     "couldn't decode", never "none": an unread reply must not look like a code-free car. That is:
       - any line that is neither hex data nor a quiet status (NO DATA, SEARCHING..., BUS INIT: ...OK): CAN ERROR,
         BUS ERROR, UNABLE TO CONNECT, STOPPED, BUFFER FULL, ?, or a frame flagged <DATA ERROR / <RX ERROR;
-      - a CAN reply whose count byte promises more codes than arrived (truncated ISO-TP: lost consecutive frames);
+      - a CAN reply whose count byte promises more codes than arrived (truncated ISO-TP: lost consecutive frames),
+        or any CAN frame shorter than its own length (_short_can);
+      - an ECU whose last message is 7F xx 78 ("response pending") with no answer after it. Other negative
+        replies (7F xx 11/12/31: not supported) are a real answer;
       - data lines that decode to no ECU at all, unless every message was a negative reply (7F: not supported).
     NO DATA alone, or only 7F replies, is not undecoded."""
     per_ecu = decode_dtcs(lines) if per_ecu is None else per_ecu
-    if any(not _data_line(l) and not _quiet_line(l) for l in lines):
+    if any(not _data_line(l) and not _quiet_line(l) for l in lines) or _short_can(lines):
         return True
     for hdr, msgs in ecu_messages(lines).items():
+        last = [m for m in msgs if m][-1:]
+        if last and len(last[0]) >= 3 and last[0][0] == 0x7F and last[0][2] == 0x78:
+            return True
         if header_kind(hdr) == "noncan":
             continue
         for d in msgs:

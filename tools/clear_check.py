@@ -80,8 +80,10 @@ def verdict(rec, prev=None):
     inc = [k for k in incomplete if not k.startswith("EVAPORATIVE")]
     codes = rec.get("codes") or {}
     active = set(codes.get("stored") or []) | set(codes.get("pending") or [])
-    perm_only = [c for c in codes.get("permanent") or [] if c not in active]
-    unread = unreadable(rec)  # code lists the scan couldn't decode: unknown, never "none" (#39)
+    unread = unreadable(rec)  # code lists the scan couldn't decode, even partly: unknown, never "none" (#39)
+    # "Permanent with no stored code" needs complete stored and pending lists (a cut-short stored list makes a
+    # stored code look missing) and a permanent list: otherwise it can't be checked, and isn't claimed.
+    perm_only = [] if unread else [c for c in codes.get("permanent") or [] if c not in active]
     dropped = counters_dropped(prev, rec)
 
     have_counters = mi is not None or wu is not None

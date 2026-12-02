@@ -136,8 +136,8 @@ CHECK_SHAPES = {cid: re.compile(x) for cid, x in {
     "codes_not_cleared": rf"(?:{_MI}) mi(?: · {_WU})?|{_WU}",
     "readiness": r"\d{1,2}/\d{1,2} complete",
     "mil_off": r"ON|off",
-    "stored_codes": rf"{_CODES}|none",
-    "permanent_codes": r"\d{1,2} permanent|none",
+    "stored_codes": rf"(?:{_CODES})(?: {re.escape(S.PARTIAL)})?|none",
+    "permanent_codes": rf"\d{{1,2}} permanent(?: {re.escape(S.PARTIAL)})?|none",
     "misfires": r"\d{1,3}(?: / \d{1,3}){0,11}",
     "cam_timing": r"\d{1,2}\.\d–\d{1,2}\.\d° error",
     "catalyst_b1": rf"{_DEC}(?: / {_DEC})?",
@@ -450,7 +450,8 @@ def codes_info(sc, width=LINE_MAX):
                               "Stored/pending codes present (not read)"))
         if pm:
             parts.append(part("permanent ", p_all, kp, "permanent codes present"))
-        return (f"{lamp}. " if lamp else "") + "Codes: " + "; ".join(parts)
+        more = " " + S.PARTIAL if (st and st.get("incomplete")) or (pm and pm.get("incomplete")) else ""
+        return (f"{lamp}. " if lamp else "") + "Codes: " + "; ".join(parts) + more
     ks, kp = len(s_all), len(p_all)
     while len(line(ks, kp)) > width and (ks > 1 or kp > 1):
         if ks > 1:

@@ -233,8 +233,10 @@ def print_scan(r):
     none_txt = ("codes unreadable (the scan couldn't decode the reply)" if unread & {"stored", "pending"}
                 else "no evap codes stored/pending")
     print(f"EVAP from {Path(r['scan']).name}")
-    print(f"• Codes: {', '.join(active) or none_txt}"
-          + (f"; permanent {', '.join(c['permanent'])}" if c["permanent"] else "")
+    part = " (couldn't decode the rest: more may be missing)"
+    print(f"• Codes: {(', '.join(active) + (part if unread & {'stored', 'pending'} else '')) if active else none_txt}"
+          + (f"; permanent {', '.join(c['permanent'])}" + (part if "permanent" in unread else "")
+             if c["permanent"] else "")
           + ("; permanent codes unreadable" if "permanent" in unread and not c["permanent"] else ""))
     mon = r["evap_readiness"]
     print(f"• Evap monitor: {mon.upper() if mon else 'not reported'}"
@@ -245,7 +247,8 @@ def print_scan(r):
         print(f"• Note: repair-log shows a code clear on {date} ({what}). This scan may predate it.")
     print("\nDetails")
     for k, label in (("stored", "Stored"), ("pending", "Pending"), ("permanent", "Permanent")):
-        print(f"  {label:10s} {', '.join(r['all_codes'][k]) or ('unreadable' if k in unread else 'none')}")
+        got = ", ".join(r["all_codes"][k])
+        print(f"  {label:10s} {(got + (part if k in unread else '')) if got else ('unreadable' if k in unread else 'none')}")
     for code, m in r["code_meanings"].items():
         print(f"  {code}  {m}")
     if r["warmups_since_clear"] is not None:
@@ -541,7 +544,7 @@ def print_monitor(r):
         if s["gross_090_values"]:
             g += f" ({s['gross_090_values'][0]:g} Pa)"
         print(f"  {s['scan']:24s} {'hot' if s['hot'] else 'key-on':6s}  evap {s['evap'] or '?':10s} {wu:14s} "
-              f"0.090\" {g:18s} codes {', '.join(s['evap_codes']) or ('unreadable' if s.get('codes_unreadable') else 'none')}")
+              f"0.090\" {g:18s} codes {(', '.join(s['evap_codes']) + (' + unreadable rest' if s.get('codes_unreadable') else '')) if s['evap_codes'] else ('unreadable' if s.get('codes_unreadable') else 'none')}")
     for x in r["logs"]:
         if x["minutes"] < 15:
             continue

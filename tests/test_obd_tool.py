@@ -442,6 +442,107 @@ class ReviewConsumers(unittest.TestCase):
         self.assertIn("P0442", c["detail"])
 
 
+class ReviewPartialDecodes(unittest.TestCase):
+    """Round-2 review of #39: a code list that decoded only partly is never shown or used as complete."""
+
+    def scorecard(self, stored, undecoded, permanent=()):
+        import scorecard
+        sc = {"vehicle": {}, "listing": {"asking_price": 5000},
+              "checks": [scorecard.new_check(r) for r in scorecard.STANDARD_CHECKS]}
+        scan = {"vin": None, "dtcs": {"stored": list(stored), "pending": [], "permanent": list(permanent)},
+                "dtcs_undecoded": list(undecoded), "mil": None, "monitors": {}, "distance_km": None,
+                "warmups": None, "minutes_since_clear": None, "calid": None, "cvn": None, "mode06": [], "date": None}
+        scorecard.apply_scan(sc, scan, 1)
+        return sc
+
+    def test_clear_check_no_perm_only_from_partial_stored(self):
+        import clear_check
+        ready = {"MISFIRE_MONITORING": "complete", "FUEL_SYSTEM_MONITORING": "complete",
+                 "COMPONENT_MONITORING": "complete", "CATALYST_MONITORING": "incomplete"}
+        codes = {"stored": ["P0430", "P0457"], "pending": [], "permanent": ["P0455"]}
+        self.assertEqual(clear_check.verdict(scan_rec(readiness=ready, codes=codes))["verdict"], "recent")  # control
+        for modes in (["03"], ["07"]):
+            with self.subTest(modes=modes):
+                r = clear_check.verdict(scan_rec(readiness=ready, codes=codes, dtc_undecoded=modes))
+                self.assertNotEqual(r["verdict"], "recent")
+                self.assertEqual(r["verdict"], "unknown")
+                self.assertFalse(any("P0455 with no stored code" in e for e in r["evidence"]), r["evidence"])
+                self.assertTrue(any("can't be checked" in e for e in r["evidence"]), r["evidence"])
+                for t in r["text"].values():
+                    self.assertNotIn("P0455", t)
+        rc = clear_check.verdict(scan_rec(readiness=ready, codes=codes, dtc_undecoded=["03"],
+                                          since_clear={"distance_km": 8000.0, "warmups": 200, "minutes": None}))
+        self.assertFalse(any("P0455 with no stored code" in e for e in rc["evidence"]), rc["evidence"])
+
+    def test_scorecard_partial_stored_is_marked_and_provisional(self):
+        import scorecard
+        sc = self.scorecard(["P0430", "P0457"], ["stored"])
+        c = scorecard.check_map(sc)["stored_codes"]
+        self.assertEqual(c["status"], "fail")
+        self.assertTrue(c["incomplete"])
+        self.assertEqual(c["value"], "P0430, P0457 " + scorecard.PARTIAL)
+        self.assertIn(scorecard.PARTIAL, c["detail"])
+        full = scorecard.check_map(self.scorecard(["P0430", "P0457"], []))["stored_codes"]
+        self.assertEqual((full["value"], full["incomplete"]), ("P0430, P0457", False))  # control
+        p = scorecard.check_map(self.scorecard([], [], permanent=["P0455"]))["permanent_codes"]
+        self.assertNotIn(scorecard.PARTIAL, p["value"])
+        p = scorecard.check_map(self.scorecard([], ["permanent"], permanent=["P0455"]))["permanent_codes"]
+        self.assertEqual(p["value"], "1 permanent " + scorecard.PARTIAL)
+
+    def test_compare_handoff_sheet_keep_the_marker(self):
+        import compare
+        import handoff
+        import scorecard
+        sc = self.scorecard(["P0430", "P0457"], ["stored"])
+        row = compare.car("x", sc)
+        self.assertIn(row["status"], ("provisional", "walk_away"))
+        self.assertTrue(any("code list incomplete" in w for w in row["pending"]), row["pending"])
+        full = compare.car("x", self.scorecard(["P0430", "P0457"], []))
+        self.assertFalse(any("code list incomplete" in w for w in full["pending"]))
+        h = handoff.handoff_text(handoff.handoff_data(sc))
+        self.assertIn(scorecard.PARTIAL, h)
+        g = scorecard.compute_grade(sc)
+        shown, _ = scorecard.sheet_flags(sc, g, limit=10)
+        st = [f for f in shown if f["id"] == "stored_codes"]
+        self.assertTrue(st and scorecard.PARTIAL in st[0]["value"], shown)
+
+    def test_evap_check_marks_partial_list(self):
+        import contextlib
+        import io
+        import tempfile
+        import evap_check
+        md = ("# Scan 2026-12-02_1200\nStored (confirmed)   PCM: P0455; couldn't decode the rest (reply incomplete, "
+              "more codes may be missing; see Raw DTC replies)\nPending              none\nPermanent            none\n")
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "scans").mkdir()
+            f = Path(t) / "scans" / "scan_2026-12-02_1200.md"
+            f.write_text(md, encoding="utf-8")
+            r = evap_check.scan_report(Path(t), f)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                evap_check.print_scan(r)
+                evap_check.print_monitor(evap_check.monitor_report(Path(t)))
+        self.assertIn("P0455 (couldn't decode the rest: more may be missing)", out.getvalue())
+        self.assertIn("unreadable rest", out.getvalue())
+
+    def test_response_pending_without_answer_is_undecoded(self):
+        self.assertTrue(sd.dtc_undecoded(["7E8 03 7F 03 78"]))
+        self.assertTrue(sd.dtc_undecoded(["7E8 03 7F 03 78", "7E9 02 43 00"]))  # PCM must not drop out silently
+        self.assertTrue(sd.dtc_undecoded(["18 DA F1 10 03 7F 07 78"]))
+        self.assertFalse(sd.dtc_undecoded(["7E8 03 7F 03 78", "7E8 06 43 02 04 30 04 57"]))  # answer came later
+        for nrc in ("11", "12", "31"):
+            with self.subTest(nrc=nrc):
+                self.assertFalse(sd.dtc_undecoded([f"7E8 03 7F 0A {nrc}"]))  # really not supported
+
+    def test_frame_shorter_than_its_length_is_undecoded(self):
+        for lines in (["7E9 06"], ["7E8 02 43 00", "7EA 01"], ["7E8 06 43 02 04 30"],
+                      ["7E8 10 0A 43 04 04 30 04 57"],
+                      ["7E8 10 0E 43 06 01 71 01 74", "7E8 21 03 00 04 20 04 30"]):
+            with self.subTest(lines=lines):
+                self.assertTrue(sd.dtc_undecoded(lines))
+        self.assertFalse(sd.dtc_undecoded(["7E8 10 08 43 03 07 00 07 31", "7E8 21 07 41 00 00 00 00 00"]))
+
+
 class ReviewFixCheckPermanent(unittest.TestCase):
     """Review of #39: an undecoded permanent reply never reads as 'erased'."""
 
