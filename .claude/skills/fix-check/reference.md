@@ -2,8 +2,8 @@
 
 ## How `fix_check status` decides (in order, per code)
 1. **Back** → didn't hold. The code is stored or pending in a scan after the baseline. Without a clear, a code that was already set at the baseline only counts as back if a scan in between was clean (otherwise it's just still set: "waiting, not cleared").
-2. **Mode 06 failed fresh** → didn't hold. A FAIL row for the code's monitor (catalyst P0430 → MID 0x22 only) in a scan after a clear, or a row that changed from the baseline. An unchanged row without a clear is "stale": maybe the old result.
-3. **Monitor ran** → held. Readiness "complete" after a clear; or a fresh Mode 06 pass; or, with no clear, the code went away by itself and the monitor reads complete.
+2. **Mode 06 failed fresh** → didn't hold. A FAIL row for the code's monitor (its own test only: catalyst P0430 → MID 0x22; evap P0455/P0457 → 0x3A 0.090", P0442 → 0x3B 0.040", P0456 → 0x3C 0.020", purge P0441/P0496/P0497 → 0x3D; other evap codes need every evap MID; misfire P0301–P0312 → 0xA2–0xAD) in a scan after a clear, or a row that changed from the baseline. An unchanged row without a clear is "stale": maybe the old result.
+3. **Monitor ran** → held. Readiness "complete" after a clear; or a fresh Mode 06 pass of the code's own test, counted only when every row of it ran and passed (some rows still NOT RUN = "partial", not a pass); or, with no clear, the code went away by itself and the monitor reads complete.
 4. **Continuous monitors** (misfire, fuel system, components, thermostat, maker codes, and any monitor the car doesn't support) read "complete" all the time, so they're judged by drives: 3+ warm-ups since the repair (since-clear counter after a clear, else the counter's rise since the baseline, else `--drives N` from the owner) with no code → held.
 5. Otherwise → waiting, with what's missing and the recipe.
 

@@ -203,13 +203,51 @@ class Judging(Temp):
         self.assertEqual({r["reason"] for r in res["codes"]}, {"no_scan"})
         self.assertEqual({p["code"] for p in res["permanent"]}, {"P0455", "P0430", "P0457"})
 
+    def _set_evap(self, rec, mids, status, value):
+        for m in rec["mode06"]:
+            if m["mid"] in mids:
+                m.update(value=value, min=-8192.0, max=8191.75, status=status)
+
+    def test_purge_pass_alone_is_not_a_leak_pass(self):
+        # review #4 round 1: 0x3D purge passing while the 0.090" leak test is NOT RUN must not read as held
+        d = self.copy("waiting")
+        rec = self.scan(d, "scan_2026-12-03_0800")
+        self._set_evap(rec, {0x3D}, "PASS", -1.0)
+        self.put_scan(d, rec)
+        res = evaluate(d)
+        for code in ("P0455", "P0457"):
+            r = by_code(res)[code]
+            self.assertEqual((r["verdict"], r["reason"], r["mode06"]), ("waiting", "monitor_incomplete", "not_run"))
+        self.assertEqual(res["verdict"], "waiting")
+
+    def test_partial_leak_test_is_not_a_pass(self):
+        d = self.copy("waiting")
+        rec = self.scan(d, "scan_2026-12-03_0800")
+        rows = [m for m in rec["mode06"] if m["mid"] == 0x3A]
+        rows[0].update(value=-2400.0, min=-8192.0, max=8191.75, status="PASS")  # one of three 0x3A rows ran
+        self.put_scan(d, rec)
+        r = by_code(evaluate(d))["P0455"]
+        self.assertEqual((r["verdict"], r["mode06"]), ("waiting", "partial"))
+
+    def test_own_leak_test_passing_is_held(self):
+        d = self.copy("waiting")
+        rec = self.scan(d, "scan_2026-12-03_0800")
+        self._set_evap(rec, {0x3A}, "PASS", -2400.0)  # every 0.090" row ran and passed; monitor still incomplete
+        self.put_scan(d, rec)
+        r = by_code(evaluate(d))["P0455"]
+        self.assertEqual((r["verdict"], r["reason"], r["mode06"]), ("held", "mode06_pass", "pass"))
+
 
 class Monitors(unittest.TestCase):
     def test_code_to_monitor(self):
-        cases = {"P0420": ("catalyst", [0x21]), "P0430": ("catalyst", [0x22]), "P0455": ("evap", None),
-                 "P0457": ("evap", None), "P0442": ("evap", None), "P0135": ("o2_heater", None),
+        cases = {"P0420": ("catalyst", [0x21]), "P0430": ("catalyst", [0x22]), "P0455": ("evap", [0x3A]),
+                 "P0457": ("evap", [0x3A]), "P0442": ("evap", [0x3B]), "P0456": ("evap", [0x3C]),
+                 "P0441": ("evap", [0x3D]), "P0446": ("evap", [0x39, 0x3A, 0x3B, 0x3C, 0x3D]),
+                 "P0135": ("o2_heater", None),
                  "P0136": ("o2", None), "P2195": ("o2", None), "P0401": ("egr_vvt", None),
                  "P0011": ("egr_vvt", None), "P0302": ("misfire", [0xA3]), "P0300": ("misfire", None),
+                 "P0310": ("misfire", [0xAB]), "P0312": ("misfire", [0xAD]), "P0301": ("misfire", [0xA2]),
+                 "P0316": ("misfire", None),
                  "P0171": ("fuel", [0x81]), "P0174": ("fuel", [0x82]), "P0128": ("thermostat", None),
                  "P0113": ("component", None), "P1000": ("maker", None), "U0100": ("maker", None),
                  "P0411": ("secondary_air", None)}

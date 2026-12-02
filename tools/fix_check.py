@@ -40,7 +40,7 @@ status --json (schema 1): {"schema", "vehicle", "fix": {the record}, "baseline":
   "latest_taken_at": "YYYY-MM-DDTHH:MM" | null, "post_scans": [stem], "cleared": {"cleared": bool, "how": "noted" | "counters" | null, "scan": stem | null},
   "drives_since_repair": int | null, "verdict": "held" | "not_held" | "waiting",
   "codes": [{"code", "monitor", "monitor_name", "continuous", "readiness", "verdict", "reason", "text",
-             "missing": [str], "recipe": str, "mode06": "pass" | "fail" | "not_run" | "stale" | null,
+             "missing": [str], "recipe": str, "mode06": "pass" | "fail" | "partial" | "not_run" | "stale" | null,
              "permanent": bool}],
   "permanent": [{"code", "targeted": bool, "reason", "text"}],
   "permanent_cleared": [{"code", "scan"}]}
@@ -56,6 +56,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from clear_check import counters_dropped  # noqa: E402  (#2: one rule for 'cleared in between')
 from scan_data import load_scan, scan_files  # noqa: E402
 
 SCHEMA = 1
@@ -119,6 +120,14 @@ MONITORS = {
 }
 
 
+# Evap codes judged on their own Mode 06 test, not the whole evap family (a purge pass says nothing about a leak).
+# Codes not listed use every evap MID, which only counts as a pass when all of them ran and passed.
+EVAP_CODE_MIDS = {"P0455": [0x3A], "P0457": [0x3A],   # gross leak / cap off: the 0.090" test
+                  "P0442": [0x3B],                     # 0.040"
+                  "P0456": [0x3C],                     # 0.020"
+                  "P0441": [0x3D], "P0496": [0x3D], "P0497": [0x3D]}  # purge flow
+
+
 def code_monitor(code):
     """(monitor key, Mode 06 MIDs for this code)."""
     c = (code or "").upper().strip()
@@ -139,7 +148,7 @@ def code_monitor(code):
     if 0x0430 <= n <= 0x0434:
         return mon("catalyst", [0x22])
     if 0x0440 <= n <= 0x0457 or 0x0496 <= n <= 0x0499 or n in (0x2400, 0x2401, 0x2402, 0x2418, 0x2419, 0x2450):
-        return mon("evap")
+        return mon("evap", EVAP_CODE_MIDS.get(c))
     if (0x0030 <= n <= 0x0064) or n in (0x0135, 0x0141, 0x0155, 0x0161):
         return mon("o2_heater")
     if 0x0130 <= n <= 0x0167 or 0x2195 <= n <= 0x2198 or 0x2270 <= n <= 0x2273 or 0x2A00 <= n <= 0x2A03:
@@ -148,10 +157,10 @@ def code_monitor(code):
         return mon("egr_vvt")
     if 0x0410 <= n <= 0x0419 or 0x2440 <= n <= 0x2444:
         return mon("secondary_air")
-    if 0x0300 <= n <= 0x0312:
-        cyl = n - 0x0300
-        return mon("misfire", [0xA1 + cyl] if cyl else None)
-    if n == 0x0316:
+    if c[1:3] == "03" and c[3:].isdigit() and int(c[3:]) <= 12:
+        cyl = int(c[3:])  # decimal: P0310 is cylinder 10, not 0x10
+        return mon("misfire", [0xA1 + cyl] if 1 <= cyl <= 12 else None)
+    if 0x0313 <= n <= 0x0316:  # misfire with low fuel, single-cylinder, rough road, at startup
         return mon("misfire")
     if n in (0x0171, 0x0172) or n in (0x2187, 0x2188):
         return mon("fuel", [0x81])
@@ -246,15 +255,6 @@ def _counter(rec, key):
     return (rec.get("since_clear") or {}).get(key)
 
 
-def counters_reset(prev, cur):
-    """True when a since-clear counter went down between two scans: codes were cleared in between."""
-    for k in ("distance_km", "warmups", "minutes"):
-        a, b = _counter(prev, k), _counter(cur, k)
-        if a is not None and b is not None and b < a:
-            return True
-    return False
-
-
 def clear_info(fix, base, post):
     """Index into post of the first scan known to be after a clear since the repair, and how we know."""
     if fix.get("cleared"):
@@ -266,7 +266,7 @@ def clear_info(fix, base, post):
                 return i, "noted"
     prev = base
     for i, (_, rec) in enumerate(post):
-        if counters_reset(prev, rec):
+        if counters_dropped(prev, rec):
             return i, "counters"
         prev = rec
     return None, None
@@ -277,7 +277,8 @@ def m6_rows(rec, mids):
 
 
 def mode06_state(rec, base, mids, fresh):
-    """pass / fail / not_run / stale / None (no rows) for this monitor's Mode 06 tests."""
+    """pass / fail / partial / not_run / stale / None (no rows) for this code's Mode 06 tests.
+    pass needs every row to have run and passed; some rows still NOT RUN (none failed) is "partial"."""
     rows = m6_rows(rec, mids)
     if not rows:
         return None
@@ -289,7 +290,9 @@ def mode06_state(rec, base, mids, fresh):
         now = {(r.get("mid"), r.get("index")): (r.get("value"), r.get("status")) for r in ran}
         if all(before.get(k) == v for k, v in now.items()):
             return "stale"  # unchanged since the baseline: may be the old result, not a new run
-    return "fail" if any(r.get("status") == "FAIL" for r in ran) else "pass"
+    if any(r.get("status") == "FAIL" for r in ran):
+        return "fail"
+    return "pass" if len(ran) == len(rows) else "partial"
 
 
 def num(v):

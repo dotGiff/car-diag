@@ -16,6 +16,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`, `F="./diag $V fix_check"`. 
 
 ## 1. Record the repair (right after it, before any clear)
 Ask in one message: what was done, which codes it was meant to fix, odometer, parts cost, and whether codes were already cleared.
+Show the brief for the test you'll rerun: `./diag run brief <test>`.
 1. `./diag $V obd_tool probe`, then key ON, engine off: `./diag $V obd_tool scan`. Verify the VIN against the profile. This is the **baseline**: codes, readiness, permanent codes and Mode 06 as they were after the repair.
 2. `$F start --codes P0455 P0457 --odometer <mi> --work "Replaced filler neck" [--parts-cost 85] [--cleared]` → `$D/fixes.json` plus a `repair-log.csv` row (`--no-log` if that row already exists). It prints each code's monitor and drive recipe.
 3. Clear only with the owner's OK: `./diag $V obd_tool clear --yes`, then `$F cleared` (the clear saves no scan, so note it). Clears are also spotted later from the since-clear counters.
@@ -36,12 +37,12 @@ Ask in one message: what was done, which codes it was meant to fix, odometer, pa
 ## 3. Each later scan
 1. Key-on scan (`obd_tool scan`), ideally the morning after a recipe drive.
 2. `$F status` (`--json` for numbers). Per code:
-   - **Fix held**: the monitor completed since the clear (or the code's Mode 06 test passed fresh, or 3+ warm-up drives on a continuous monitor) and the code never came back.
+   - **Fix held**: the monitor completed since the clear (or every row of the code's own Mode 06 test ran and passed fresh, or 3+ warm-up drives on a continuous monitor) and the code never came back.
    - **Waiting**: the monitor hasn't run. It says what's still missing (warm-ups and miles since the clear, Mode 06 rows still NOT RUN, O2 monitor before catalyst, soak and fuel level for evap) and repeats the recipe.
    - **Didn't hold**: back as pending or stored, or its Mode 06 test failed after the repair. Go back to the skill that found it (`/evap-leak`, `/cooling`, `/check-engine`).
    - **Permanent codes**: each one with why it's still there (monitor not run / passed, needs one more passing drive / fault back / not part of this repair) and when one erased.
-3. Not sure codes were cleared, or someone else cleared them? `clear_check` (#2, in review) gives that verdict; until it lands, `fix_check` reads the since-clear counters.
-4. Fuel-trim repairs (vacuum leak, MAF): the code is only half of it. Re-run the same test B / cruise log and compare trims (`lean_check`, #6 in review, when it lands; `trend` meanwhile).
+3. Not sure codes were cleared, or someone else cleared them? `./diag $V clear_check` gives that verdict. `fix_check` uses the same counter rule (`clear_check.counters_dropped`) to spot a clear between scans.
+4. Fuel-trim repairs (vacuum leak, MAF): the code is only half of it. Re-run the same test B / cruise log and compare trims with `lean_check` (see `/lean-vacuum`) and `trend`.
 5. Save it: `$F status --apply --odometer <mi>` writes the check to `fixes.json`, a marked line at the top of the profile's **Current status**, and one `repair-log.csv` row each time a code is newly decided. Run it every session you scan.
 
 ## 4. Stop and say so
