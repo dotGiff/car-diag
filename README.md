@@ -84,6 +84,8 @@ devlog/              optional decision log (format in devlog/README.md; entries 
 On every OS: `./diag <vehicle> obd_tool ports` lists the serial ports it found and marks the adapter candidates (it never opens a port); `--port <port>` or the `OBD_PORT` environment variable overrides detection.
 Optional HEIC photo conversion off macOS: `pip install -r requirements-optional.txt` into the venv (Pillow + pillow-heif).
 
+**Raspberry Pi (in the car, no laptop):** see [docs/raspberry-pi.md](docs/raspberry-pi.md).
+
 **WSL:** not recommended. USB serial devices need `usbipd-win` to be passed through to WSL, and speech and keep-awake don't reach Windows from there. Use native Windows instead.
 
 ## Try it without a car
