@@ -29,6 +29,7 @@ Worked example: `examples/2012-ford-fusion/reports/2026-11-28_report.md`. Trims 
 2. `./diag $V obd_tool scan` writes `$D/scans/scan_*.md`. **The VIN must match the profile.** If it doesn't, stop and ask.
 3. **Freeze frame:** the scan's own section usually says `None`. Read it raw (reference §Freeze frame) for RPM, speed, load, coolant temperature, trims and loop status when the code set. That tells you *when* the fault happens (cold idle, hot cruise), and so which test to run.
 4. **Diff** against the last scan or report (`./diag $V latest "scans/scan_*.md" -n 2`): which codes are new, which are gone, which changed type (pending → confirmed, or only permanent left). Note readiness and distance/warm-ups since the last clear: small numbers with incomplete monitors mean a recent clear. Note MIL on or off, and every Mode 06 row that fails or sits near its limit.
+   `./diag $V clear_check --for owner` gives the cleared-codes verdict in owner words ("monitors not ready yet, the light may come back"). Show its first line, and lead with it when it says recently cleared.
 5. Tell the owner in 5 lines or fewer: the codes in plain words, the light's state, anything urgent, and the first test.
 
 ## 3. Triage: which family to work first

@@ -25,6 +25,7 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 1. "Turn the key to ON, engine off (push-button: press twice without the brake). Say ready."
 2. `./diag $V obd_tool scan` → `scans/scan_*.md`. First request shows `SEARCHING...`; that's normal.
 3. Immediately: `$SC fill-obd $D --scan <that scan path>` (pass `--scan` explicitly; no `--log` yet).
+   Then `./diag $V clear_check --speak` (says the verdict out loud when voice is on). Its first line is the **first line** of your report below. fill-obd already wrote the same verdict into `codes_not_cleared`.
 4. Report in ≤ 5 lines:
    - **VIN** vs the listing/scorecard. Mismatch → stop and say so plainly (dealbreaker).
    - **Codes recently cleared?** From `codes_not_cleared` + `readiness`: miles and warm-ups since clear, incomplete monitors. If it failed or warned, say it plainly: "Codes were cleared about N miles ago. Whatever was wrong may not show yet. Ask the seller why."

@@ -23,6 +23,10 @@ import statistics
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clear_check  # noqa: E402  (codes_not_cleared verdict and its thresholds)
+from scan_data import load_scan  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "templates" / "purchase-report.html"
 KM_TO_MI = 0.621371
@@ -370,17 +374,16 @@ def apply_scan(sc, scan, banks):
             setc(C["vin_match"], "pass", scan["vin"], "The car's computer reports the same VIN as the listing")
         else:
             setc(C["vin_match"], "fail", scan["vin"], f"The car reports {scan['vin']}, but the listing says {v['vin']}")
-    # codes_not_cleared
-    if scan["distance_km"] is not None and scan["warmups"] is not None:
-        mi, wu = scan["distance_km"] * KM_TO_MI, scan["warmups"]
-        st = "fail" if mi < 200 or wu < 20 else ("warn" if mi < 500 or wu < 40 else "pass")
-        val = f"{round(mi):,} mi · {int(wu)} warm-ups"
-        det = {"pass": "Codes were last cleared long enough ago that the monitors would have caught hidden faults",
-               "warn": "Codes were cleared fairly recently. Ask the seller why",
-               "fail": "Codes were cleared very recently. Faults may be hidden. Ask the seller why"}[st]
-        if scan["minutes_since_clear"] is not None:
-            det += f" ({scan['minutes_since_clear'] / 60:,.0f} engine hours since the clear)"
-        setc(C["codes_not_cleared"], st, val, det)
+    # codes_not_cleared: one verdict, thresholds in tools/clear_check.py
+    rec = scan.get("record") or {
+        "since_clear": {"distance_km": scan["distance_km"], "minutes": scan["minutes_since_clear"],
+                        "warmups": int(scan["warmups"]) if scan["warmups"] is not None else None},
+        "readiness": scan["monitors"], "codes": scan["dtcs"]}
+    cc = clear_check.verdict(rec)
+    val = cc["value"].replace(" and ", " · ") if cc["value"] else None
+    det = cc["text"]["buyer"] + (f" ({cc['engine_hours']:,.0f} engine hours since the clear)"
+                                 if cc["engine_hours"] is not None and cc["verdict"] != "unknown" else "")
+    setc(C["codes_not_cleared"], cc["status"], val, det)
     # readiness
     if scan["monitors"]:
         inc = [k for k, s in scan["monitors"].items() if s == "incomplete" and not k.startswith("EVAPORATIVE")]
@@ -571,6 +574,11 @@ def cmd_fill_obd(a):
     if log_p and not log_p.is_absolute() and not log_p.exists():
         log_p = d / log_p
     scan = parse_scan(scan_p) if scan_p else None
+    if scan:
+        try:  # structured record for the cleared-codes verdict (the .json twin, else converted from the .md)
+            scan["record"] = load_scan(scan_p)
+        except (OSError, ValueError):
+            pass
     drive = extra = None
     if log_p:
         drive, extra = analyze_log(log_p)

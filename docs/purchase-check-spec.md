@@ -99,7 +99,7 @@ Each check: `{ "id", "group", "label", "source", "severity", "dealbreaker", "sta
 | electrics_ac | inspection | A/C, heat, windows, lights | inspection | low | false | manual |
 
 ### fill-obd rules (thresholds)
-- **codes_not_cleared:** distance since clear < 200 mi or warm-ups < 20 → `fail`; < 500 mi or < 40 → `warn`; else `pass`. Value e.g. "1,212 mi · 68 warm-ups". Scan reports km; convert ×0.621371.
+- **codes_not_cleared:** the `clear_check` verdict (thresholds live only in `tools/clear_check.py`). Distance since clear < 200 mi or warm-ups < 20 → `fail`; < 500 mi or < 40 → `warn`; else `pass`, except 2+ non-evap monitors incomplete on old counters → `warn` (can't tell). No counters → `pending`, or `warn` when 2+ monitors are incomplete. Value e.g. "1,212 mi · 68 warm-ups". Scan reports km; convert ×0.621371.
 - **readiness:** count INCOMPLETE monitors excluding EVAPORATIVE: 0 → pass, 1 → warn, ≥2 → fail. Evap incomplete alone is normal.
 - **mil_off:** MIL ON → fail.
 - **stored_codes:** any stored → fail; only pending → warn; none → pass. Value lists codes.
