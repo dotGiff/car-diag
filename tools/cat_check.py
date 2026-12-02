@@ -332,20 +332,29 @@ def scan_part(d):
         if t is None:
             continue
         lim = t.get("max")
-        m06.append({"bank": b, "mid": mid, "tid": t.get("tid"), "value": t.get("value"), "limit": lim,
+        m06.append({"bank": b, "mid": mid, "tid": t.get("tid"), "index": (t.get("indexes") or [None])[0] or 0,
+                    "value": t.get("value"), "limit": lim,
                     "status": t.get("status"),
                     "used_pct": round(100 * t["value"] / lim) if lim and t.get("value") is not None else None})
     return {"rec": rec, "codes": codes, "m06": m06,
             "readiness": {"catalyst": ready.get("CATALYST_MONITORING"), "o2": ready.get("OXYGEN_SENSOR_MONITORING")}}
 
 
-def trend_part(d):
+def trend_part(d, scan=None):
+    """One trend row per bank: the measure (trend keys them per MID and row index) of the test the newest scan's
+    mid_result picked for that bank (scan_part's "index"), else the MID's first index."""
     data, _ = run_json([TOOLS / "trend.py", d, "--json"])
-    out = []
+    want = {x["bank"]: x.get("index", 0) for x in (scan or {}).get("m06", [])}
+    picked = {}
     for m in (data or {}).get("measures", []):
         b = CAT_MIDS.get(m.get("mid"))
         if b is None or m.get("kind") != "mode06" or not m.get("points"):
             continue
+        key = (m.get("index") != want.get(b), m.get("index") or 0)  # the scan's test first, then lowest index
+        if b not in picked or key < picked[b][0]:
+            picked[b] = (key, m)
+    out = []
+    for b, (_, m) in picked.items():
         last = m["points"][-1]
         lim = ((m.get("limit") or {}).get("active") or {}).get("max")
         out.append({"bank": b, "id": m["id"], "latest": last["value"], "limit": lim,
@@ -466,7 +475,7 @@ def analyse(d, log=None, test_b=None):
     text = profile_text(d)
     positions = bank_positions(text)
     scan = scan_part(d)
-    trend = trend_part(d)
+    trend = trend_part(d, scan)
     log = Path(log) if log else pick_cruise_log(d)
     if log and not log.exists() and (d / "logs" / log.name).exists():
         log = d / "logs" / log.name
@@ -531,17 +540,22 @@ def render(r):
         out.append(f"Catalyst monitor {rd['catalyst']}: Mode 06 may be old or not run (/fix-check has the drive).")
     out.append("")
     out.append("Mode 06 catalyst (lower is better; over the limit = FAIL):")
+    now = {m["bank"]: m for m in r["mode06"]}
     for t in r["trend"] or []:
         pts = t["points"]
         hist = " → ".join(f"{p['value']:.3f}" for p in pts[-4:])
-        out.append(f"  {bank_name(r, t['bank'])}: {t['latest']:.3f} vs limit {fmt_ratio(t['limit'])} = "
-                   f"{t['used_pct']}% of the limit"
+        m = now.get(t["bank"])
+        tid = f" TID 0x{m['tid']:02X}" if m and isinstance(m.get("tid"), int) else ""
+        out.append(f"  {bank_name(r, t['bank'])}: {t['latest']:.3f} vs limit {fmt_ratio(t['limit'])}"
+                   + (f" = {t['used_pct']}% of the limit" if t["used_pct"] is not None else "")
+                   + (f" (newest scan{tid}: {fmt_ratio(m['value'])} {m['status']})" if m else "")
                    + (f", {abs(t['headroom']):.3f} over" if t["headroom"] is not None and t["headroom"] < 0 else
                       (f", {t['headroom']:.3f} headroom" if t["headroom"] is not None else ""))
                    + f". Trend {t['verdict']}" + (f": {hist} ({pts[0]['date']} → {pts[-1]['date']})" if len(pts) > 1 else ""))
-    if not r["trend"]:
-        for m in r["mode06"]:
+    for m in r["mode06"]:
+        if m["bank"] not in {t["bank"] for t in r["trend"] or []}:
             out.append(f"  {bank_name(r, m['bank'])}: {fmt_ratio(m['value'])} vs limit {fmt_ratio(m['limit'])} {m['status']}")
+    if not r["trend"]:
         if not r["mode06"]:
             out.append("  none in the scans (the car may not report it, or the monitor hasn't run).")
     out.append("")

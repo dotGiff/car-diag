@@ -230,6 +230,36 @@ class GateExtraBlocks(unittest.TestCase):
         self.assertEqual(bank(r, 2)["verdict"], "failing")
         self.assertIn("TID 0x82", cc.render(r))
 
+    def test_split_tids_one_trend_row_per_bank_with_status_now(self):
+        """Review PR #31 (4773177014): MID 0x22 reporting two TIDs (rows index 0 and 1) gave two bank 2 trend rows,
+        and the trend lines hid the newest scan's FAIL. One row per bank (the TID mid_result picks), status shown."""
+        d, _ = fusion_copy(self.tmp)
+
+        def split(rec):
+            rows = [x for x in rec["mode06"] if x.get("mid") != 0x22]
+            rows += [{"mid": 0x22, "index": 0, "tid": 0x81, "value": 0.30, "min": 0.0, "max": 0.449, "status": "PASS"},
+                     {"mid": 0x22, "index": 1, "tid": 0x82, "value": 0.547, "min": 0.0, "max": 0.449, "status": "FAIL"}]
+            rec["mode06"] = rows
+        edit_newest_scan(d, split)
+        r = cc.analyse(d)
+        rows = [t for t in r["trend"] if t["bank"] == 2]
+        self.assertEqual([t["id"] for t in rows], ["mode06:0x22:1"])
+        m06 = cc.render(r).split("O2 switching")[0].splitlines()
+        lines = [x for x in m06 if x.startswith("  Bank 2 (front bank): ")]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("FAIL", lines[0])
+        self.assertIn("TID 0x82", lines[0])
+
+    def test_trend_without_limit_has_no_none_percent(self):
+        """Review PR #31 (4773177005): a trend row with no active limit printed '= None% of the limit'."""
+        r = cc.analyse(FUSION)
+        for t in r["trend"]:
+            t.update(limit=None, used_pct=None, headroom=None)
+        txt = cc.render(r)
+        self.assertNotIn("None%", txt)
+        self.assertNotIn("% of the limit", txt.split("O2 switching")[0])
+        self.assertIn("Bank 2 (front bank): 0.547 vs limit ?", txt)
+
 
 class RepeatFails(unittest.TestCase):
     def test_round3_probe4_run_minutes_dont_open_either_tool(self):
