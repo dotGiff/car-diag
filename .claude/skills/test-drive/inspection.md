@@ -33,4 +33,5 @@ The checks a scan tool can't do (fluids, leaks, tires, brakes, body, rust, under
 ## 2. After the last step
 - `./diag run inspection status $D`. Tell the owner the concerns and fails, then "Not checked: …" in one line.
 - Fails and concerns need repair prices in `/car-grade` (`repairs[]` with the `check_ids`).
+- Overruling a photo (the mechanic found it dry on the lift): `scorecard set <check> pass --supersede "why"`. Without a reason it's refused; the reason stays on the check and in the report. A re-plan keeps it; only a new answer on that step undoes it.
 - Then the items photos can't cover, with `scorecard set`: `trans_shifts`, `steering_suspension` (from the drive), `brakes` (pedal feel, pulsing, pulling), `electrics_ac` (A/C, heat, windows), `listing.claims`.

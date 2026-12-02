@@ -26,7 +26,9 @@ Rules:
   - Only `--from report` can turn a history check `ok`.
   - total_loss_flood changes only from a flood, total-loss or theft fact (--loss-record, --title flood).
   - --cleared-days goes through clear_check's FAIL_*/WARN_* thresholds (the only copy): recent → codes_not_cleared
-    fail (dealbreaker), fairly recent → warn, older → value only (the key-on scan decides).
+    fail, graded "can't judge yet" (a red flag that weighs heavily: provisional, and the ladder holds back
+    scorecard.CLEARED_RESERVE_SHARE of the value) until a key-on scan's clear_check verdict settles it; not a
+    dealbreaker F. Fairly recent → warn, older → value only (the key-on scan decides).
   - A report moves a history check pending → ok only, never problem → ok. No answer moves a check fail → warn.
   - --issue yes records "admitted, not priced yet". --price-repair adds that issue's `repair` (its `item` and
     `fixes` are printed by `draft`): use it only when the seller's words name the fault that repair fixes.
@@ -361,7 +363,8 @@ def fact_cleared_days(sc, days, origin, quote, today=None):
               f"clear: about {need} more day{'s' if need != 1 else ''} of normal driving. Or ask what the code was. "
               "The key-on scan replaces this")
     return bad(sc, "codes_not_cleared", level, f"seller: {when} ({est})", detail,
-               f"codes_not_cleared → {level} ({when}, {est})" + (": DEALBREAKER" if level == "fail" else ""))
+               f"codes_not_cleared → {level} ({when}, {est})"
+               + (": CAN'T JUDGE YET, red flag; the key-on scan settles it" if level == "fail" else ""))
 
 
 def fact_cleared(sc, val, origin, quote):
@@ -624,6 +627,10 @@ def cmd_answer(a):
     S.save(d, sc)
     print(f"Grade before: {ladder_line(before)}")
     print(f"Grade now:    {ladder_line(g)}" + ("  · PROVISIONAL" if g["provisional"] else ""))
+    if g.get("cant_judge"):
+        print(f"              {S.CANT_JUDGE_LABEL}: a red flag that weighs heavily"
+              + (f" (prices hold back {S.money(g['risk_reserve'])})" if g.get("risk_reserve") else "")
+              + ". The key-on scan settles it.")
     if g["dealbreakers"]:
         print("DEALBREAKER: " + ", ".join(g["dealbreakers"]))
 

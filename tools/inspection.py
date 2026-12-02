@@ -231,9 +231,18 @@ def superseded(step):
     return out
 
 
-def strip_walkthrough(detail):
-    """A detail without the walkthrough's own segment (it is rewritten on every record)."""
+def strip_walkthrough(detail, wrote=None):
+    """A detail without the walkthrough's own segment (it is rewritten on every record). With `wrote` (the detail
+    the walkthrough last wrote) only that exact segment is cut, so text another writer appended after it (a
+    drive_notes quote) is kept; otherwise everything from "Walkthrough: " on is the walkthrough's."""
     detail = detail or ""
+    seg = None
+    if wrote and "Walkthrough: " in wrote:
+        seg = wrote[wrote.index("Walkthrough: "):]
+    if seg and seg in detail:
+        i = detail.index(seg)
+        head, tail = detail[:i].rstrip(" ·;"), detail[i + len(seg):].lstrip(" ·;")
+        return " · ".join(x for x in (head, tail) if x) or None
     i = detail.find("Walkthrough: ")
     return (detail[:i] if i >= 0 else detail).rstrip(" ·") or None
 
@@ -242,20 +251,44 @@ def refresh_base(sc, check_id):
     """The check as its other writers left it, kept in inspection.base[check]. Taken whenever the check's last
     writer (`set_by`) isn't the walkthrough: fill-obd, `scorecard set`, previsit, drive_notes, the listing. A check
     the walkthrough wrote that no longer matches what it wrote was changed by an unstamped writer (a hand edit of
-    the JSON): that is a new base too. The walkthrough's own value and detail segment are dropped from a base."""
+    the JSON): that is a new base too. The walkthrough's own value and detail segment are dropped from a base.
+    An override write (`scorecard set --supersede`, or a later set at that override's status) is never a base: it
+    is recorded as the hand decision (`inspection.hand[check]` = override id) and, while that override stands, the
+    effective base is its `to`. Once it is undone, the stored pre-override base counts again."""
     ins = sc["inspection"]
     ch = scorecard.check_map(sc).get(check_id)
     if ch is None:
         return None
     live = {k: ch.get(k) for k in FIELDS}
     wrote = (ins.get("applied") or {}).get(check_id)
+    hand = scorecard.override_write(ch)
     if ch.get("set_by") == "walkthrough" and (wrote is None or live == wrote):
-        return (ins.get("base") or {}).get(check_id)
+        pass  # the walkthrough's own result: nothing new
+    elif hand:
+        ins.setdefault("hand", {})[check_id] = hand["id"]
+    elif ch.get("set_by") == "manual" and ch.get("override_write") is not None:
+        pass  # an undone override's write: still no base, the pre-override base counts again
+    else:
+        new_base(ins, ch, check_id, live, wrote)
+    hid = (ins.get("hand") or {}).get(check_id)
+    ov = next((o for o in scorecard.standing_overrides(ch) if hid is not None and o.get("id") == hid), None)
+    if ov:  # the hand decision: the override's status over the base's own text (the override's text stays on it)
+        pre = (ins.get("base") or {}).get(check_id) or {}
+        clean = not scorecard.is_assumed(pre)
+        return {"status": ov["to"], "value": pre.get("value") if clean else None,
+                "detail": pre.get("detail") if clean else None, "set_by": "manual",
+                "set_at": ov.get("at"), "override": ov["id"]}
+    return (ins.get("base") or {}).get(check_id)
+
+
+def new_base(ins, ch, check_id, live, wrote):
+    """Another writer's result becomes the base; it also ends any override hand decision."""
+    (ins.get("hand") or {}).pop(check_id, None)
     b = dict(live, set_by=ch.get("set_by") if ch.get("set_by") != "walkthrough" else "unstamped",
              set_at=ch.get("set_at"))
     if wrote and b["value"] == wrote.get("value"):
         b["value"] = None  # `scorecard set leaks warn` keeps the walkthrough's value; it isn't the writer's
-    b["detail"] = strip_walkthrough(b["detail"])
+    b["detail"] = strip_walkthrough(b["detail"], (wrote or {}).get("detail"))
     ins.setdefault("base", {})[check_id] = b
     return b
 
@@ -283,6 +316,27 @@ def walkthrough_verdict(steps, check_id):
     return ("pass" if full and all(r == "pass" for r in res) else "pending"), full
 
 
+def undo_overrides(sc, check_id):
+    """A new answer on a step a `scorecard set --supersede` overruled undoes that override: the photos count again.
+    Marks it `undone` and returns one message per override undone (record prints them). Its hand decision stops
+    counting: the check goes back to the pre-override base + the photos. A re-plan adds no answers, so it never
+    undoes one."""
+    ch = scorecard.check_map(sc).get(check_id)
+    if not ch:
+        return []
+    steps = {s["id"]: s for s in sc["inspection"]["steps"]}
+    out = []
+    for ov in scorecard.standing_overrides(ch):
+        new = [sid for sid in ov.get("steps", []) if sid in steps
+               and len(steps[sid].get("history") or []) > (ov.get("seen") or {}).get(sid, 0)]
+        if not new:
+            continue
+        ov["undone"] = {"at": dt.datetime.now().isoformat(timespec="seconds"), "by": "walkthrough", "steps": new}
+        out.append(f"{check_id}: override undone (\"{ov.get('reason')}\"): a newer answer on "
+                   f"{', '.join(new)} counts again. Re-run `scorecard set ... --supersede` to overrule it again.")
+    return out
+
+
 def apply_to_check(sc, check_id):
     """Recompute one scorecard check: combine(base, walkthrough). Only checks with an answered step change.
     Orphaned steps (no longer in the plan) still count toward the check they were answered for."""
@@ -292,13 +346,18 @@ def apply_to_check(sc, check_id):
     if ch is None or not any(s["recorded_at"] for s in steps):
         return None
     base = refresh_base(sc, check_id) or {}
-    wt, full = walkthrough_verdict(steps, check_id)
+    # steps a standing `scorecard set --supersede` overruled (no new answer since) don't vote: the hand decides
+    over = [s for s in steps if scorecard.override_covers(ch, s)]
+    voting = [s for s in steps if s not in over]
+    wt, full = walkthrough_verdict(voting, check_id) if voting else ("pending", False)
     res = [s["status"] for s in steps]
     done = sum(1 for r in res if r != "not_checked")
-    flagged = [s for s in steps if s["status"] == "fail"] + [s for s in steps if s["status"] == "concern"]
+    flagged = [s for s in voting if s["status"] == "fail"] + [s for s in voting if s["status"] == "concern"]
     wt_value = scorecard.soft_lower(flagged[0]["title"]) if flagged else f"{done}/{len(steps)} checked"
-    shown = flagged or [s for s in steps if s["status"] == "pass"]
+    shown = flagged or [s for s in voting if s["status"] == "pass"]
     bits = [step_line(s) for s in shown[:3]]
+    if over:
+        bits.append("Overruled by hand: " + ", ".join(step_line(s) for s in over))
     for s in steps:
         for e, why in superseded(s):
             bits.append(f"Superseded {MARK[e['result']]} {s['title']}: {e['reason']} (replaced: {why})")
@@ -306,7 +365,7 @@ def apply_to_check(sc, check_id):
     if missing:
         bits.append("Not checked: " + ", ".join(scorecard.soft_lower(s["title"]) + (f" ({s['reason']})" if s["reason"] else "")
                                                for s in missing))
-    if not full and wt == "pending" and all(r == "pass" for r in res):
+    if not full and wt == "pending" and all(s["status"] == "pass" for s in voting) and voting:
         bits.append("Photos cover only part of this check; finish it by hand")
     by_eye = [s for s in steps if s["evidence"] == "owner" and s["status"] != "not_checked"]
     if by_eye:
@@ -327,7 +386,7 @@ def apply_to_check(sc, check_id):
     detail = ((lead + " · ") if lead else "") + "Walkthrough: " + ". ".join(bits)
     ch["status"], ch["value"], ch["detail"] = status, value, detail
     scorecard.stamp(ch, "walkthrough")
-    ins.setdefault("applied", {})[check_id] = {"status": status, "value": value, "detail": detail}
+    ins.setdefault("applied", {})[check_id] = {k: ch.get(k) for k in FIELDS}
     return ch
 
 
@@ -506,6 +565,9 @@ def record(d, step_id, result, reason, photo_path=None, by_eye=False, supersede=
     s["status"], s["reason"], s["evidence"] = eff["result"], eff["reason"], eff["evidence"]
     s["photos"] = [ph for e in s["history"] for ph in e.get("photos") or []]
     s["recorded_at"] = entry["at"]
+    notes = undo_overrides(sc, s["check"])
+    for n in notes:
+        print(n)
     ch = apply_to_check(sc, s["check"])
     apply_to_issue(sc, s)
     scorecard.save(d, sc)

@@ -551,9 +551,40 @@ footer ul { margin: 0; padding-left: 18px; }
     charging: "Charging voltage out of range", cam_timing: "Cam timing off target", title_clean: "Title problem",
     vin_match: "VIN mismatch", mileage_consistent: "Mileage doesn't add up", open_recalls: "Open safety recalls"
   };
+  /* the latest active `scorecard set --supersede` override: not undone by a newer photo answer (an earlier one can
+     be active when a later one was undone). The pill shows while any override is active, whatever the status */
+  /* one rule (same as scorecard.py): an override is active while no newer photo answer undid it */
+  function inEffect(c, o) { return !o.undone; }
+  function overrideInEffect(c) {
+    var ov = null;
+    (c.overrides || []).forEach(function (o) { if (inEffect(c, o)) ov = o; });
+    return ov;
+  }
+  /* override text is never stored in the detail: rendered here from overrides[] (active, latest first), the same
+     as scorecard.override_lines: line, "(check now X)" off its status, then its own --value/--detail */
+  function overrideSeg(c, o) {
+    var w = o.wrote || {}, seg = o.line;
+    if (o.to && o.to !== c.status) seg += " (check now " + c.status + ")";
+    if (w.value) seg += " (" + w.value + ")";
+    if (w.detail) seg += " · " + w.detail;
+    return seg;
+  }
+  function shownDetail(c) {
+    var lines = (c.overrides || []).filter(function (o) { return o.line && inEffect(c, o); })
+      .map(function (o) { return overrideSeg(c, o); }).reverse();
+    return lines.concat(c.detail ? [c.detail] : []).join(" · ");
+  }
+  /* a check set by hand over a photo-backed walkthrough concern/fail says so, with its reason (every list) */
+  function ovPill(c) {
+    var ov = overrideInEffect(c);
+    return ov ? '<span class="pill">Photo overruled</span>' +
+      (ov.reason ? ' <span class="ovr">(' + esc(ov.reason) + ")</span>" : "") : "";
+  }
   function item(c, cls, mark, title, pill) {
+    var op = ovPill(c);
+    if (op) pill = (pill ? pill + " " : "") + op;
     return '<li class="' + cls + '"><span class="mark">' + mark + '</span><div><div class="t">' + esc(title) + (pill ? " " + pill : "") +
-      "</div>" + (c.detail ? '<div class="d">' + esc(c.detail) + "</div>" : "") + '</div><span class="val">' + esc(c.value || "") + "</span></li>";
+      "</div>" + (shownDetail(c) ? '<div class="d">' + esc(shownDetail(c)) + "</div>" : "") + '</div><span class="val">' + esc(c.value || "") + "</span></li>";
   }
   var passes = checks.filter(function (c) { return c.status === "pass" && !assumed(c); })
     .sort(function (a, b) { return rank(a) - rank(b); });
@@ -567,13 +598,17 @@ footer ul { margin: 0; padding-left: 18px; }
       $("assumedList").innerHTML = assumedList.map(function (c) { return "<li>" + esc(c.label) + "</li>"; }).join("");
     }
   }
+  /* a recent code clear the seller admitted: can't judge yet, a red flag listed first, not a dealbreaker */
+  var cantJudge = {};
+  (G.cant_judge || []).forEach(function (x) { cantJudge[x.id] = true; });
   var flags = checks.filter(function (c) { return c.status === "fail" || c.status === "warn"; })
-    .sort(function (a, b) { return (a.status !== "fail") - (b.status !== "fail") || rank(a) - rank(b); });
+    .sort(function (a, b) { return (!cantJudge[a.id]) - (!cantJudge[b.id]) || (a.status !== "fail") - (b.status !== "fail") || rank(a) - rank(b); });
   if (flags.length) {
     show("flagPanel", true);
     $("flagList").innerHTML = flags.map(function (c) {
       var t = FLAG_TITLE[c.id] || c.label;
-      var pill = sevPill(c.severity) + (c.dealbreaker && c.status === "fail" ? ' <span class="pill bad">Dealbreaker</span>' : "");
+      var pill = sevPill(c.severity) + (cantJudge[c.id] ? ' <span class="pill bad">Can\'t judge yet</span>'
+        : c.dealbreaker && c.status === "fail" ? ' <span class="pill bad">Dealbreaker</span>' : "");
       return item(c, c.status === "fail" ? "no" : "wn", c.status === "fail" ? "✕" : "!", t, pill);
     }).join("");
   }
@@ -741,7 +776,7 @@ footer ul { margin: 0; padding-left: 18px; }
       var d = s.reason || (IM[s.status] ? "" : "Not answered");
       if (s.evidence === "owner" && IM[s.status]) d += " (buyer's word, no photo)";
       return '<li class="' + m[0] + '"><span class="mark">' + m[1] + '</span><div><div class="t">' + esc(s.title) + " " + pill + "</div>" +
-        '<div class="d">' + esc(d) + '</div></div><span class="val"></span></li>";
+        '<div class="d">' + esc(d) + '</div></div><span class="val"></span></li>';
     }).join("");
   }
 
@@ -751,11 +786,13 @@ footer ul { margin: 0; padding-left: 18px; }
   if (pend.length) {
     show("pendPanel", true);
     var nh = pend.filter(function (c) { return c.severity === "high"; }).length;
-    $("pendLead").textContent = nh ? "The grade is provisional until the high-severity items are checked." : "None of these is high severity, so the grade stands.";
+    $("pendLead").textContent = nh ? "The grade is provisional until the high-severity items are checked."
+      : nonEmpty(G.cant_judge) ? "None of these is high severity, but the grade is provisional: the codes were cleared recently, and a key-on scan settles it."
+      : "None of these is high severity, so the grade stands.";
     var SRC = { listing: "from the listing", research: "research", obd: "OBD scan or drive", inspection: "look or feel", owner: "ask the owner" };
     $("pendList").innerHTML = pend.map(function (c) {
-      return '<li class="pd"><span class="mark">?</span><div><div class="t">' + esc(c.label) + " " + sevPill(c.severity) + "</div>" +
-        '<div class="d">' + esc(c.detail || ("How: " + (SRC[c.source] || c.source))) + '</div></div><span class="val">' + esc(c.value || "") + "</span></li>";
+      return '<li class="pd"><span class="mark">?</span><div><div class="t">' + esc(c.label) + " " + sevPill(c.severity) + (ovPill(c) ? " " + ovPill(c) : "") + "</div>" +
+        '<div class="d">' + esc(shownDetail(c) || ("How: " + (SRC[c.source] || c.source))) + '</div></div><span class="val">' + esc(c.value || "") + "</span></li>";
     }).join("");
   }
 

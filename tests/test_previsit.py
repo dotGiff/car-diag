@@ -135,7 +135,9 @@ class ReviewRepros(unittest.TestCase):
         c = C(self.sc, "codes_not_cleared")
         self.assertEqual(c["status"], "fail")
         self.assertIn("7 days ago", c["value"])
-        self.assertEqual(S.compute_grade(self.sc)["letter"], "F")
+        g = S.compute_grade(self.sc)
+        self.assertEqual(g["cant_judge"][0]["id"], "codes_not_cleared")  # #13: can't judge yet, not F
+        self.assertTrue(g["provisional"])
         sugg = [f for _, fl in pv.suggest(self.sc, "title is clean, no accidents, codes cleared last week") for f in fl]
         self.assertIn("--cleared-days 7", sugg)
 
@@ -204,13 +206,21 @@ class Facts(unittest.TestCase):
     def test_fixture_grade_before(self):
         self.assertEqual((self.before["letter"], self.before["price"]), ("B-", 3200))
 
-    def test_cleared_yesterday_is_a_dealbreaker(self):
+    def test_cleared_yesterday_is_cant_judge_yet(self):
+        # Owner decision (#13): an admitted recent clear is "can't judge yet", a red flag that weighs heavily,
+        # not a dealbreaker F, until a key-on scan settles it.
         apply(self.sc, ("cleared_days", 1), quote="cleared them yesterday")
         c = C(self.sc, "codes_not_cleared")
         self.assertEqual(c["status"], "fail")
         self.assertIn("cleared recently", c["detail"])  # clear_check's buyer wording
         self.assertIn(f"{clear_check.WARN_MI}+ mi", c["detail"])
-        self.assertEqual(S.compute_grade(self.sc)["letter"], "F")
+        g = S.compute_grade(self.sc)
+        self.assertNotEqual(g["letter"], "F")
+        self.assertEqual(g["dealbreakers"], [])
+        self.assertTrue(g["provisional"])
+        self.assertEqual(g["label"], S.CANT_JUDGE_LABEL)
+        self.assertEqual(g["red_flags"][0], "codes_not_cleared")
+        self.assertTrue(g["headline"].startswith("Can't judge yet"))
 
     def test_cleared_uses_clear_check_thresholds(self):
         with mock.patch.multiple(clear_check, FAIL_MI=10, FAIL_WARMUPS=0, WARN_MI=1000, WARN_WARMUPS=0):
@@ -439,10 +449,12 @@ class Cli(unittest.TestCase):
             out = run("answer", td, "--from", "seller", "--quote", "cleared it yesterday, title's clean",
                       "--cleared-days", "1", "--title", "clean")
             self.assertIn("Grade before: B−", out)
-            self.assertIn("Grade now:    F", out)
+            self.assertIn("PROVISIONAL", out)
+            self.assertIn(S.CANT_JUDGE_LABEL, out)
             sc = json.loads((Path(td) / "scorecard.json").read_text())
             self.assertEqual([a["fact"] for a in sc["seller_answers"]], ["title", "cleared_days"])
-            self.assertEqual(sc["grade"]["letter"], "F")
+            self.assertEqual(sc["grade"]["cant_judge"][0]["id"], "codes_not_cleared")
+            self.assertNotEqual(sc["grade"]["letter"], "F")
             r = subprocess.run([sys.executable, str(TOOL), "answer", td, "--from", "seller"],
                                capture_output=True, text=True, env=env)
             self.assertNotEqual(r.returncode, 0)  # no fact flag → refuses
@@ -452,6 +464,172 @@ class Cli(unittest.TestCase):
                 r = subprocess.run([sys.executable, str(TOOL), "answer", td, *args], capture_output=True, text=True, env=env)
                 self.assertNotEqual(r.returncode, 0, args)
             self.assertEqual((Path(td) / "scorecard.json").read_bytes(), before)
+
+
+
+class AdmittedClear(unittest.TestCase):
+    """Owner decision on #13: a seller's (or report's) admitted recent clear → "can't judge yet": provisional, a red
+    flag listed first, weighs heavily on price; never a final F, never better than no admission; a key-on scan
+    settles it."""
+
+    def setUp(self):
+        self.sc = fresh()
+        self.before = S.compute_grade(self.sc)
+        apply(self.sc, ("cleared_days", 1), quote="cleared them yesterday")
+        self.g = S.compute_grade(self.sc)
+
+    def test_weighs_heavily_on_every_rung(self):
+        res = self.g["risk_reserve"]
+        gmid = sum(self.sc["market"]["tiers"]["good"]) / 2
+        self.assertEqual(res, S.round50(S.CLEARED_RESERVE_SHARE * gmid))
+        self.assertGreater(res, 0)
+        for b, a in zip(self.before["ladder"], self.g["ladder"]):
+            if b["max"] is not None:
+                self.assertLessEqual(a["max"], max(0, b["max"] - res + 50), b["grade"])  # 50: rounding
+                self.assertLess(a["max"], b["max"], b["grade"])
+
+    def test_never_better_than_without_it(self):
+        order = ["A", "B+", "B", "B-", "C", "C-", "D", "F"]
+        self.assertGreaterEqual(order.index(self.g["letter"]), order.index(self.before["letter"]))
+        for price in (500, 1500, 2500, 3200, 5000):
+            for sc in (self.sc,):
+                sc["listing"]["asking_price"] = price
+                other = copy.deepcopy(sc)
+                S.check_map(other)["codes_not_cleared"].update(status="pending", set_by="obd")
+                self.assertGreaterEqual(order.index(S.compute_grade(sc)["letter"]),
+                                        order.index(S.compute_grade(other)["letter"]), price)
+
+    def test_red_flag_first_on_sheet_and_status(self):
+        apply(self.sc, ("accidents", "major"), ("mil", "on"))
+        g = S.compute_grade(self.sc)
+        self.assertEqual(g["red_flags"][0], "codes_not_cleared")
+        s = S.sheet_data(self.sc, g)
+        self.assertEqual(s["flags"][0]["id"], "codes_not_cleared")
+        self.assertTrue(s["flags"][0]["cant_judge"])
+        txt = S.sheet_text(s)
+        self.assertIn("RED FLAG: codes cleared recently", txt)
+        self.assertIn("1. Codes recently cleared", txt)
+        self.assertIn(S.CANT_JUDGE_COST, txt)
+        html = S.sheet_html(s, "t")
+        self.assertIn("RED FLAG: codes cleared recently", html)
+        self.assertLess(html.index("Codes recently cleared"), html.index("Check engine light on"))
+
+    def test_real_dealbreaker_still_f(self):
+        apply(self.sc, ("title", "salvage"))
+        g = S.compute_grade(self.sc)
+        self.assertEqual(g["letter"], "F")
+        self.assertEqual(g["dealbreakers"], ["title_clean"])
+
+    def test_condition_only_grade_is_serious_and_provisional(self):
+        self.sc["market"] = {}
+        g = S.compute_grade(self.sc)
+        self.assertEqual((g["letter"], g["provisional"]), ("D", True))
+        self.assertEqual(g["label"], S.CANT_JUDGE_LABEL)
+
+    def test_key_on_scan_settles_it(self):
+        # fill-obd writes clear_check's verdict and stamps the check `obd`: then it's a normal check again.
+        ch = C(self.sc, "codes_not_cleared")
+        S.setc(ch, "fail", "12 mi · 1 warm-up", "cleared recently")  # the scan confirms the clear
+        g = S.compute_grade(self.sc)
+        self.assertEqual(g["cant_judge"], [])
+        self.assertEqual(g["letter"], "F")  # a scan-proven recent clear stays a dealbreaker
+        sc = fresh()
+        apply(sc, ("cleared_days", 1))
+        S.setc(C(sc, "codes_not_cleared"), "pass", "4,000 mi · 60 warm-ups", "not cleared recently")
+        g = S.compute_grade(sc)
+        self.assertEqual((g["cant_judge"], g["risk_reserve"]), ([], 0))
+
+    def test_real_key_on_scan_settles_it(self):
+        # The Fusion example scan through apply_scan (what fill-obd does): its clear_check verdict re-stamps the
+        # check `obd`, so "can't judge yet" ends either way.
+        scan_p = ROOT / "examples" / "2012-ford-fusion" / "scans" / "scan_2026-12-01_1714.md"
+        scan = S.parse_scan(scan_p)
+        scan["record"] = S.load_scan(scan_p)
+        S.apply_scan(self.sc, scan, 2)
+        ch = C(self.sc, "codes_not_cleared")
+        self.assertEqual(ch["set_by"], "obd")
+        self.assertEqual(S.compute_grade(self.sc)["cant_judge"], [])
+
+    def test_scan_that_cant_tell_leaves_it_open(self):
+        scan_p = ROOT / "examples" / "2012-ford-fusion" / "scans" / "scan_2026-12-01_1714.md"
+        scan = S.parse_scan(scan_p)
+        scan["record"] = S.load_scan(scan_p)
+        pending = {"status": "pending", "miles": None, "warmups": None, "cleared_since_prev": False,
+                   "value": None, "text": {"buyer": ""}, "engine_hours": None, "verdict": "unknown"}
+        with mock.patch.object(S.clear_check, "verdict", return_value=pending):
+            S.apply_scan(self.sc, scan, 2)
+        self.assertEqual(C(self.sc, "codes_not_cleared")["set_by"], "previsit")
+        self.assertTrue(S.compute_grade(self.sc)["cant_judge"])
+
+    def test_still_before_the_drive(self):
+        # finding 3: the admitted clear is no OBD result; the "if the drive is clean" caveat stays
+        self.assertTrue(self.before["pre_drive"])
+        self.assertTrue(self.g["pre_drive"])
+        self.assertIn("Before the drive", self.g["explanation"])
+        self.assertIn("Before the drive", S.sheet_text(S.sheet_data(self.sc, self.g)) + " ".join(
+            S.sheet_html(S.sheet_data(self.sc, self.g), "t").split()))
+
+    def test_any_previsit_obd_answer_is_still_before_the_drive(self):
+        # round 4: a warn-level admitted clear (20 days) or the seller's "light is on" is no OBD result either
+        for facts in ((("cleared_days", 20),), (("mil", "on"),), (("cleared_days", 20), ("mil", "on"))):
+            sc = fresh()
+            apply(sc, *facts, quote="x")
+            self.assertTrue(any(c.get("set_by") == "previsit" and c.get("source") == "obd" for c in sc["checks"]), facts)
+            g = S.compute_grade(sc)
+            self.assertTrue(g["pre_drive"], facts)
+            self.assertIn("Before the drive", g["explanation"], facts)
+        sc = fresh()  # a real OBD result still ends "before the drive"
+        apply(sc, ("cleared_days", 20), quote="x")
+        S.check_map(sc)["misfires"].update(status="pass", set_by="obd")
+        self.assertFalse(S.compute_grade(sc)["pre_drive"])
+
+    def test_no_pass_label_as_a_problem(self):
+        # finding 4: never "Problems found: codes not recently cleared" (the passing label)
+        self.assertNotIn("codes not recently cleared", self.g["explanation"].lower())
+        self.assertNotIn("Problems found", self.g["explanation"])
+        apply(self.sc, ("mil", "on"))
+        g = S.compute_grade(self.sc)
+        self.assertIn("Problems found: check engine light on.", g["explanation"])
+
+    def test_provisional_wording_without_pending(self):
+        # round 3: only the admitted clear is provisional → no "Provisional until these are checked: ." and the
+        # report's pending lead says provisional, not "the grade stands"
+        for c in self.sc["checks"]:
+            if c["status"] == "pending":
+                c["status"] = "pass"
+        g = S.compute_grade(self.sc)
+        self.assertEqual((g["pending_high"], g["provisional"]), ([], True))
+        self.assertNotIn("Provisional until these are checked: .", g["explanation"])
+        self.assertNotIn("checked: .", g["explanation"])
+        self.assertIn("Can't judge yet", g["explanation"])
+        tpl = S.TEMPLATE.read_text(encoding="utf-8")
+        lead = tpl[tpl.index('$("pendLead").textContent'):]
+        lead = lead[:lead.index(";\n")]
+        self.assertIn("nonEmpty(G.cant_judge) ? ", lead)
+        self.assertLess(lead.index("nonEmpty(G.cant_judge)"), lead.index("so the grade stands"))
+
+    def test_seller_cant_lift_it(self):
+        apply(self.sc, ("cleared", "never"), ("cleared_days", 400))
+        self.assertTrue(S.compute_grade(self.sc)["cant_judge"])
+
+    def test_compare_calls_it_provisional(self):
+        import compare
+        good = copy.deepcopy(self.sc)
+        S.check_map(good)["codes_not_cleared"].update(status="pending", set_by="obd")
+        row = compare.car("x", self.sc)
+        self.assertEqual(row["status"], "provisional")
+        self.assertTrue(any("can't judge until the key-on scan" in w for w in row["pending"]))
+        self.assertFalse(any(w.startswith("Codes not recently cleared") for w in row["pending"]))
+        base = compare.car("y", good)
+        self.assertEqual(row["true_cost"][1] - base["true_cost"][1], self.g["risk_reserve"])
+        self.assertIn("Codes recently cleared", row["flags"][0])
+
+    def test_handoff_lists_it_first(self):
+        import handoff
+        apply(self.sc, ("mil", "on"))
+        flags = handoff.red_flags(self.sc, S.compute_grade(self.sc))
+        self.assertIn("can't judge yet", flags[0]["title"])
+        self.assertIn("rescan", flags[0]["look"])
 
 
 if __name__ == "__main__":

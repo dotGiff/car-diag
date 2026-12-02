@@ -19,7 +19,9 @@ Rules (dangerous direction first: never recommend a car on missing data; anythin
   neither a shop nor a DIY range, or the range is null: the sheet's "not priced yet"), codes or the check engine
   light no priced repair explains (see uncovered_codes), a model issue confirmed on this car (this_car == "yes")
   with no priced repair structurally linked to it (see admitted_unpriced), a repair with no shop price ("shop
-  price unknown"), or an assumed price ("no asking price"). A provisional car wins only when the top of its true cost is below the low end of every fully checked
+  price unknown"), an assumed price ("no asking price"), or a recent code clear a seller or report admitted that no
+  key-on scan has settled (scorecard.admitted_clear: "can't judge yet"; its risk_reserve is added to the top of the
+  true-cost range). A provisional car wins only when the top of its true cost is below the low end of every fully checked
   car (so with no fully checked car it never wins). Otherwise: "can't call it yet".
 - Top two within TIE_USD by midpoint → "too close to call".
 - Two cars with the same year/make/model get a distinguishing label: mileage, else trim, else the folder.
@@ -111,9 +113,9 @@ def unpriced_flags(sc, g):
     ids = [f["id"] for f in shown if not f["other"] and not priced(f)]
     covered = {cid for r in repairs if priced(r) for cid in r.get("check_ids") or []}
     ids += [c["id"] for c in sc.get("checks", []) if c["status"] in ("fail", "warn") and c["id"] not in covered]
-    out = []
+    out, later = [], {x["id"] for x in g.get("cant_judge") or []}  # listed on their own ("can't judge yet")
     for cid in ids:
-        if cid in C and cid not in S.SYMPTOMS and C[cid] not in out:
+        if cid in C and cid not in S.SYMPTOMS and cid not in later and C[cid] not in out:
             out.append(C[cid])
     return out
 
@@ -189,11 +191,14 @@ def car(d, sc, offer=None, label=None):
     dly = diy_only(sc)
     extra = S.sum_ranges(dly, "diy")
     price = g["price"]
-    true = None if price is None else [price + shop[0] + extra[0], price + shop[1] + extra[1]]
+    reserve = g.get("risk_reserve") or 0  # an admitted recent clear: what it may hide, on the top of the range
+    true = None if price is None else [price + shop[0] + extra[0], price + shop[1] + extra[1] + reserve]
     missing, unexplained = uncovered_codes(sc)
     code_why = ((["codes with no repair priced: " + ", ".join(missing)] if missing else [])
                 + [S.FLAG_TITLES.get(c["id"], c["label"]) + ": no repair priced" for c in unexplained])
     why = ([lab(i) + " not checked" for i in g["pending_high"]]
+           + ["codes cleared recently" + (f" ({x['value']})" if x.get("value") else "") + ": can't judge until the "
+              "key-on scan" + (f" (up to {S.money(reserve)} held back)" if reserve else "") for x in g.get("cant_judge") or []]
            + code_why
            + [c["label"] + ": no repair priced" for c in unpriced_flags(sc, g)]
            + list(dict.fromkeys(admitted_reason(mi, n) for mi, n in admitted_unpriced(sc)))

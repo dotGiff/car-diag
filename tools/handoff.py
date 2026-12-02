@@ -486,13 +486,16 @@ def red_flags(sc, g):
     ids = [i for i in ids if not (real and i in covered)] if real else \
         ids[:1] + [i for i in ids[1:] if i not in covered]
     rows = []  # (severity rank, 0 fail / 1 warn, flag)
+    later = {x["id"] for x in g.get("cant_judge") or []}  # an admitted recent clear: first, "can't judge yet"
     for cid in ids:
         c = C.get(cid) or {"id": cid, "label": cid, "source": None}
         look = LOOK.get(cid) or LIFT.get(cid) or f"Confirm: {label_of(c).lower()}"
         title = title_of(c)
+        if cid in later:
+            title += " (seller or report says): can't judge yet"
         if c.get("source") != "obd":
             title = f"{title}: {STATUS_WORD.get(c.get('status'), 'open')}"
-        rows.append((S.SEV_RANK.get(c.get("severity"), 3), 0 if c.get("status") == "fail" else 1,
+        rows.append((-1 if cid in later else S.SEV_RANK.get(c.get("severity"), 3), 0 if c.get("status") == "fail" else 1,
                      {"id": cid, "title": title, "value": trusted_value(c.get("value"), cid) if c.get("source") == "obd" else None,
                       "look": look, "fix": FIX.get(cid)}))
     found = []

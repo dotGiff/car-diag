@@ -5,7 +5,7 @@ Contract: docs/purchase-check-spec.md (schema 1, standard checks, fill-obd thres
 
     ./diag run scorecard init    <dir> --year Y --make M --model M [--trim ... --price N ...]
     ./diag run scorecard fill-obd <dir> [--scan PATH] [--log PATH]
-    ./diag run scorecard set     <dir> <check_id> <status> [--value V] [--detail D]
+    ./diag run scorecard set     <dir> <check_id> <status> [--value V] [--detail D] [--supersede WHY]
     ./diag run scorecard status  <dir>
     ./diag run scorecard grade   <dir>
     ./diag run scorecard render  <dir> [--out PATH]
@@ -79,6 +79,13 @@ GRADE_LABELS = {
 }
 # condition-only labels (no market tiers)
 COND_LABELS = {"B": "No problems found", "C": "Minor problems found", "D": "Serious problems found", "F": "Walk away"}
+
+# A seller (or report) admitted a recent code clear (previsit answer --cleared-days at the fail level): the car
+# can't be judged yet, but it weighs heavily against it until a key-on scan's clear_check verdict settles it.
+# Not a dealbreaker F (owner decision, issue #13). Every ladder rung holds back this share of the good-condition
+# value for whatever the clear may hide; compare adds it to the top of the true-cost range.
+CANT_JUDGE_LABEL = "Can't judge yet: codes were cleared recently"
+CLEARED_RESERVE_SHARE = 0.25
 
 # How a failed/warned check reads in a red-flag list (the check labels are phrased as the passing state).
 FLAG_TITLES = {
@@ -366,7 +373,43 @@ def stamp(ch, by):
 
 def setc(ch, status, value=None, detail=None, by="obd"):
     ch["status"], ch["value"], ch["detail"] = status, value, detail
+    ch.pop("override_write", None)  # another writer's result: a new base, not an override's hand decision
     stamp(ch, by)
+
+
+def override_lines(ch):
+    """Display-time text for the check's active `scorecard set --supersede` overrides (not undone: the one rule,
+    the same one that silences their steps), latest first. Each is the override's line, "(check now <status>)"
+    when the check has since moved off the override's `to`, and the override's own --value/--detail (`wrote`).
+    None of this is ever stored in the check's value/detail: every view renders it from `overrides[]` (the report's
+    shownDetail() does the same), so no writer has to keep it in sync."""
+    out = []
+    for ov in reversed(standing_overrides(ch)):
+        if not ov.get("line"):
+            continue
+        w = ov.get("wrote") or {}
+        seg = ov["line"]
+        if ov.get("to") and ov["to"] != ch.get("status"):
+            seg += f" (check now {ch.get('status')})"
+        if w.get("value"):
+            seg += f" ({w['value']})"
+        if w.get("detail"):
+            seg += " · " + w["detail"]
+        out.append(seg)
+    return out
+
+
+def display_detail(ch):
+    """The check's detail as shown: the active overrides' text first, then the stored detail."""
+    return " · ".join(override_lines(ch) + ([ch["detail"]] if ch.get("detail") else [])) or None
+
+
+def override_write(ch):
+    """The standing override this check's last write restated (`scorecard set` at that override's status), or
+    None. Such a write is the hand decision of that override, never a walkthrough base."""
+    if ch.get("set_by") != "manual" or not ch.get("override_write"):
+        return None
+    return next((ov for ov in standing_overrides(ch) if ov.get("id") == ch["override_write"]), None)
 
 
 def band(x, ok, warn):
@@ -666,21 +709,122 @@ def cmd_init(a):
     print(f"created {sc_path(d)}  ({len(sc['checks'])} checks pending)")
 
 
+SET_RANK = {"pass": 0, "na": 0, "pending": 1, "warn": 2, "fail": 3}
+STEP_RANK = {"concern": 2, "fail": 3}  # a walkthrough step's result as a check rank (concern → warn)
+
+
+def standing_overrides(ch):
+    """The check's active `scorecard set --supersede` overrides: not undone by a newer photo answer. The one rule for
+    "active": these silence their steps and are always shown."""
+    return [ov for ov in ch.get("overrides") or [] if not ov.get("undone")]
+
+
+def override_covers(ch, step):
+    """True when a standing override overruled this step and the step has had no new answer since."""
+    n = len(step.get("history") or [])
+    return any(step.get("id") in ov.get("steps", []) and (ov.get("seen") or {}).get(step.get("id")) == n
+               for ov in standing_overrides(ch))
+
+
+def step_floor(ch, step):
+    """The lowest check rank `scorecard set` may go to without a new reason, for a photo-backed step: its own result
+    (concern = warn, fail = fail), or, when a standing override covers it, the most lenient such override's `to`."""
+    n = len(step.get("history") or [])
+    tos = [SET_RANK.get(ov.get("to"), 0) for ov in standing_overrides(ch)
+           if step.get("id") in ov.get("steps", []) and (ov.get("seen") or {}).get(step.get("id")) == n]
+    return min(tos) if tos else STEP_RANK[step["status"]]
+
+
+def photo_backed(sc, ch, status=None):
+    """Walkthrough steps for this check (tools/inspection.py) whose answer is a concern/fail backed by a photo, as
+    (step, floor). With `status`: only those that status would go below (they need a reason). Decided from the
+    steps, not from who last wrote the check."""
+    import inspection  # noqa: E402  (imports this module; loaded lazily to avoid a cycle)
+    out = []
+    for st in (sc.get("inspection") or {}).get("steps") or []:
+        if st.get("check") == ch["id"] and st.get("status") in STEP_RANK and any(
+                e.get("evidence") == "photo" and e.get("result") in STEP_RANK for e in inspection.window(st)):
+            floor = step_floor(ch, st)
+            if status is None or SET_RANK.get(status, 0) < floor:
+                out.append((st, floor))
+    return out
+
+
+def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
+    """`scorecard set`. Making a check milder than a photo-backed walkthrough concern/fail needs `supersede` (why);
+    the override is kept on the check (`overrides[]`) and shown ahead of its detail (display_detail). Making a check worse never needs one.
+    Returns (check, override or None). Raises SystemExit on refusal."""
+    C = check_map(sc)
+    if check_id not in C:
+        sys.exit(f"unknown check '{check_id}'. Known: " + ", ".join(C))
+    ch = C[check_id]
+    supersede = " ".join(str(supersede or "").split()) or None
+    if status == "na" and photo_backed(sc, ch):
+        shown = ", ".join(soft_lower(st.get("title") or st["id"]) for st, _ in photo_backed(sc, ch))
+        sys.exit(f"{check_id}: a photo shows something ({shown}), so it can't be \"not applicable\". "
+                 f"Use pending, warn or pass with --supersede \"why\".")
+    steps = [st for st, _ in photo_backed(sc, ch, status)]
+    names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in steps)
+    if steps and not supersede:
+        worst = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
+        sys.exit(f"{check_id}: the photo walkthrough has a {worst} ({names}). Setting it {status} overrules "
+                 f"a photo: add --supersede \"why\" (e.g. the mechanic found it dry on the lift), or re-answer the "
+                 f"step with `inspection record ... --supersede`.")
+    eff, plain, from_ov = None, None, False  # the walkthrough's effective base now, and the check's text that isn't an override's
+    if (sc.get("inspection") or {}).get("steps"):
+        import inspection  # noqa: E402  (lazy: it imports this module)
+        eff = inspection.refresh_base(sc, check_id) or {}  # what the check was before this write stays the base
+        pre = (sc["inspection"].get("base") or {}).get(check_id) or {}
+        # Invariant: an override's own value/detail lives only on the override (`wrote`) and is shown (by
+        # display_detail) only while it is active. The check's value/detail never hold it: an override write, a
+        # restating write and a write leaving the override's status all keep only the base's own text (`plain`).
+        from_ov = eff.get("override") is not None or bool(ch.get("override_write"))
+        plain = {k: (None if is_assumed(pre) else pre.get(k)) for k in ("value", "detail")}
+    ov = None
+    if steps:
+        mine = [st for st in (sc.get("inspection") or {}).get("steps") or [] if st.get("check") == check_id]
+        ov = {"id": len(ch.get("overrides") or []) + 1, "reason": supersede, "by": "manual",
+              "at": dt.datetime.now().isoformat(timespec="seconds"),
+              "to": status, "was": {k: ch.get(k) for k in ("status", "value", "set_by", "set_at")},
+              "steps": [st["id"] for st in steps], "seen": {st["id"]: len(st.get("history") or []) for st in mine},
+              "undone": None, "wrote": {"value": value, "detail": detail}}
+        was = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
+        ov["line"] = f"Override: photo walkthrough {was} ({names}) → {status} by hand: {supersede}"
+        ch.setdefault("overrides", []).append(ov)
+    hand = ov or next((o for o in reversed(standing_overrides(ch)) if o.get("to") == status), None)
+    ch["status"] = status
+    if plain is not None and (hand or from_ov):
+        # an override write, or one leaving it: the check keeps only text that isn't the override's (the base's)
+        ch["value"], ch["detail"] = plain["value"], plain["detail"]
+    if not hand:  # a plain hand result: its own text goes on the check
+        if value is not None:
+            ch["value"] = value
+        if detail is not None:
+            ch["detail"] = detail
+    # A write at a standing override's status restates that override (its hand decision, not a base); any other
+    # write is a plain hand result. Override lines are never put in `detail` (display_detail renders them).
+    if hand:
+        ch["override_write"] = hand.get("id")
+        if not ov:  # restating: --value/--detail given now belong to the override, never to the check
+            hand.setdefault("wrote", {"value": None, "detail": None})
+            for k, v in (("value", value), ("detail", detail)):
+                if v is not None:
+                    hand["wrote"][k] = v
+    else:
+        ch.pop("override_write", None)
+    stamp(ch, "manual")
+    return ch, ov
+
+
 def cmd_set(a):
     d = resolve_dir(a.dir)
     sc = load(d)
-    C = check_map(sc)
-    if a.check_id not in C:
-        sys.exit(f"unknown check '{a.check_id}'. Known: " + ", ".join(C))
-    ch = C[a.check_id]
-    ch["status"] = a.status
-    if a.value is not None:
-        ch["value"] = a.value
-    if a.detail is not None:
-        ch["detail"] = a.detail
-    stamp(ch, "manual")
+    ch, ov = set_check(sc, a.check_id, a.status, a.value, a.detail, a.supersede)
     save(d, sc)
-    print(f"{ch['id']}: {ch['status']}" + (f" ({ch['value']})" if ch["value"] else "") + (f" · {ch['detail']}" if ch["detail"] else ""))
+    shown = display_detail(ch)
+    print(f"{ch['id']}: {ch['status']}" + (f" ({ch['value']})" if ch["value"] else "") + (f" · {shown}" if shown else ""))
+    if a.supersede and not ov:
+        print("(--supersede not needed: this doesn't overrule a photo-backed walkthrough answer; nothing recorded for it)")
 
 
 # ----------------------------------------------------------------------------- grading
@@ -722,13 +866,21 @@ def is_assumed(c):
     return c["status"] == "pass" and (c.get("detail") or "").lower().startswith("not inspected")
 
 
+def admitted_clear(sc):
+    """The codes_not_cleared check when a seller or report admitted a recent clear (previsit set it to fail) and no
+    key-on scan has settled it yet (fill-obd's clear_check verdict re-stamps it `obd`; `scorecard set` → manual)."""
+    c = check_map(sc).get("codes_not_cleared")
+    return c if c and c.get("status") == "fail" and c.get("set_by") == "previsit" else None
+
+
 def compute_grade(sc):
     checks = sc.get("checks", [])
     fails = [c for c in checks if c["status"] == "fail"]
-    dealbreakers = [c["id"] for c in fails if c.get("dealbreaker")]
+    adm = admitted_clear(sc)
+    dealbreakers = [c["id"] for c in fails if c.get("dealbreaker") and c is not adm]
     high_fail = any(c["severity"] == "high" for c in fails)
     red = sorted((c for c in checks if c["status"] in ("fail", "warn")),
-                 key=lambda c: (c["status"] != "fail", SEV_RANK.get(c["severity"], 3)))
+                 key=lambda c: (c is not adm, c["status"] != "fail", SEV_RANK.get(c["severity"], 3)))
     pending_high = [c["id"] for c in checks if c["status"] == "pending" and c["severity"] == "high"]
     repairs = sc.get("repairs") or []
     diy, shop = sum_ranges(repairs, "diy"), sum_ranges(repairs, "shop")
@@ -740,9 +892,14 @@ def compute_grade(sc):
     good = (sc.get("market", {}).get("tiers") or {}).get("good")
     g = {"letter": None, "label": None, "price": price, "price_is_assumed": assumed, "ladder": [],
          "as_is": None, "as_is_mid": None, "repairs": {"diy": diy, "shop": shop}, "repair_share_pct": None,
-         "provisional": bool(pending_high), "red_flags": [c["id"] for c in red], "pending_high": pending_high,
+         "provisional": bool(pending_high or adm), "red_flags": [c["id"] for c in red], "pending_high": pending_high,
+         "cant_judge": ([{"id": adm["id"], "value": adm.get("value"), "settled_by": "key-on scan (clear_check)"}]
+                        if adm else []), "risk_reserve": 0,
          "dealbreakers": dealbreakers, "basis": "price" if good else "condition",
-         "pre_drive": all(c["status"] == "pending" for c in checks if c.get("source") == "obd"),
+         # an admitted clear (set_by previsit) is no OBD result: the car is still before its drive
+         # what a seller or report said (set_by previsit) is no OBD result: the car is still before its drive
+         "pre_drive": all(c["status"] == "pending" for c in checks
+                          if c.get("source") == "obd" and c.get("set_by") != "previsit"),
          "note": ("The ladder is against private-party value; dealer prices typically run higher, so compare "
                   "against dealer retail too" if lst.get("seller_type") == "dealer" else None),
          "computed_at": dt.datetime.now().isoformat(timespec="seconds")}
@@ -752,9 +909,10 @@ def compute_grade(sc):
         smid = (shop[0] + shop[1]) / 2
         g["as_is"] = [max(0, glo - shop[1]), max(0, ghi - shop[0])]
         g["as_is_mid"] = max(0, round(gmid - smid))
-        top = max(0, round50(g["as_is_mid"] - 0.10 * gmid))  # never a negative price
-        bminus = max(top, round50(g["as_is"][1]))
-        cminus = max(bminus, ceil50(ghi - diy[0]))
+        res = g["risk_reserve"] = round50(CLEARED_RESERVE_SHARE * gmid) if adm else 0
+        top = max(0, round50(g["as_is_mid"] - 0.10 * gmid - res))  # never a negative price
+        bminus = max(top, round50(g["as_is"][1] - res))
+        cminus = max(bminus, ceil50(ghi - diy[0] - res))
         topg = "B+" if high_fail else "A"
         g["ladder"] = [{"grade": topg, "max": top, "label": GRADE_LABELS[topg]},
                        {"grade": "B-", "max": bminus, "label": GRADE_LABELS["B-"]},
@@ -769,6 +927,8 @@ def compute_grade(sc):
         g["letter"], g["label"] = letter, COND_LABELS[letter]
     if dealbreakers:
         g["letter"], g["label"] = "F", GRADE_LABELS["F"]
+    elif adm:
+        g["label"] = CANT_JUDGE_LABEL
     g["headline"], g["explanation"] = explain(sc, g)
     return g
 
@@ -786,6 +946,13 @@ def explain(sc, g):
         parts.append("Dealbreaker: " + ", ".join(lab(i).lower() for i in g["dealbreakers"]) + " failed. Walk away at any price.")
         head = "Walk away: " + lab(g["dealbreakers"][0]).lower() + " failed."
         return head, " ".join(parts)
+    if g.get("cant_judge"):
+        cj = g["cant_judge"][0]
+        parts.append("Can't judge yet: the codes were cleared recently" + (f" ({cj['value']})" if cj.get("value") else "")
+                     + ". Whatever was wrong may not show yet. That weighs heavily against this car"
+                     + (f": every price below holds back {money(g['risk_reserve'])} for what the clear may hide"
+                        if g.get("risk_reserve") else "")
+                     + ". A key-on scan after a week of normal driving settles it.")
     if passed:
         ph = [PASS_PHRASES[i] for i in passed[:5]]
         good_txt = ", ".join(ph[:-1]) + (" and " if len(ph) > 1 else "") + ph[-1]
@@ -800,11 +967,14 @@ def explain(sc, g):
         parts.append(s)
     covered = {cid for r in sc.get("repairs") or [] if repair_priced(r) for cid in r.get("check_ids") or []}
     symptoms = {"mil_off", "stored_codes", "permanent_codes"}
-    unpriced = [c for c in fails if c["id"] not in covered and c["id"] not in symptoms]
+    judged_later = {x["id"] for x in g.get("cant_judge") or []}  # said above: a red flag, not a repair to price
+    unpriced = [c for c in fails if c["id"] not in covered and c["id"] not in symptoms and c["id"] not in judged_later]
     if unpriced:
         parts.append("Not priced in yet: " + ", ".join(c["label"].lower() for c in unpriced) + ".")
     elif fails and not shop[1]:
-        parts.append("Problems found: " + ", ".join(c["label"].lower() for c in fails) + ".")
+        found = [c for c in fails if c["id"] not in judged_later]
+        if found:
+            parts.append("Problems found: " + ", ".join(FLAG_TITLES.get(c["id"], c["label"]).lower() for c in found) + ".")
     letter = pretty(g["letter"])
     if g["basis"] == "condition":
         parts.append(f"No market prices yet, so this is a condition-only grade: {letter}.")
@@ -824,12 +994,15 @@ def explain(sc, g):
         elif g["letter"] == "B-":
             parts.append(f"At {money(top['max'])} or less it's a good deal.")
         head = f"{g['label']}. Fair price as-is: {mrange(g['as_is'])}."
+    if g.get("cant_judge"):
+        head = CANT_JUDGE_LABEL + " (" + (pretty(g["letter"]) or "–") + " for now). A key-on scan settles it."
     if g.get("pre_drive"):
         parts.append("Before the drive: this grade assumes the drive and inspection come out clean.")
     if g["provisional"]:
         ph = g["pending_high"]
-        parts.append(("Provisional until these are checked: " + ", ".join(lab(i).lower() for i in ph) + ".") if len(ph) <= 4
-                     else f"Provisional: {len(ph)} high-severity checks are still pending.")
+        if ph:  # an admitted clear alone makes it provisional: said above, no empty list here
+            parts.append(("Provisional until these are checked: " + ", ".join(lab(i).lower() for i in ph) + ".") if len(ph) <= 4
+                         else f"Provisional: {len(ph)} high-severity checks are still pending.")
     return head, " ".join(parts)
 
 
@@ -859,6 +1032,10 @@ def print_grade(sc, g):
         print("Red flags: " + ", ".join(g["red_flags"]))
     if g["dealbreakers"]:
         print("DEALBREAKER: " + ", ".join(g["dealbreakers"]))
+    if g.get("cant_judge"):
+        print("CAN'T JUDGE YET: " + ", ".join(x["id"] for x in g["cant_judge"]) + " (seller or report admitted a recent"
+              " clear; the key-on scan settles it)" + (f" · ladder holds back {money(g['risk_reserve'])}"
+                                                       if g.get("risk_reserve") else ""))
     if g["pending_high"]:
         print("Pending (high): " + ", ".join(g["pending_high"]))
 
@@ -887,7 +1064,8 @@ def cmd_status(a):
         print("Red flags:")
         for c in red:
             mark = "✕" if c["status"] == "fail" else "!"
-            db = " DEALBREAKER" if c["status"] == "fail" and c.get("dealbreaker") else ""
+            db = (" CAN'T JUDGE YET (key-on scan settles it)" if c is admitted_clear(sc) else
+                  " DEALBREAKER" if c["status"] == "fail" and c.get("dealbreaker") else "")
             print(f" {mark} {FLAG_TITLES.get(c['id'], c['label'])}" + (f": {c['value']}" if c["value"] else "") + db)
     pend = sorted((c for c in checks if c["status"] == "pending"), key=lambda c: SEV_RANK.get(c["severity"], 3))
     high = [c for c in pend if c["severity"] == "high"]
@@ -1003,7 +1181,8 @@ def sheet_flags(sc, g, limit=SHEET_FLAGS):
                                     "shop": range_of(r, "shop"), "diy": range_of(r, "diy"), "other": False})
         elif not (cid in SYMPTOMS and folded):
             entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": None,
-                            "shop": None, "diy": None, "other": False})
+                            "shop": None, "diy": None, "other": False,
+                            "cant_judge": any(x["id"] == cid for x in g.get("cant_judge") or [])})
     for i, r in enumerate(repairs):
         if i not in used:
             entries.append({"id": None, "title": "Other repair", "value": None, "repair": r.get("item"),
@@ -1012,8 +1191,13 @@ def sheet_flags(sc, g, limit=SHEET_FLAGS):
     return shown, {"count": len(rest), "shop": sum_ranges(rest, "shop"), "diy": sum_ranges(rest, "diy")}
 
 
+CANT_JUDGE_COST = "can't judge yet: weighs heavily; the key-on scan settles it"
+
+
 def cost_text(f):
     """Shop range first; DIY-only repairs still show their cost; 'not priced yet' only when neither is known."""
+    if f.get("cant_judge"):
+        return CANT_JUDGE_COST
     if f["shop"]:
         return f"shop {mrange(f['shop'])}, DIY {mrange(f['diy']) if f['diy'] else '?'}"
     if f["diy"]:
@@ -1036,6 +1220,7 @@ def sheet_data(sc, g=None):
             "pending_high": [C[i]["label"] if i in C else i for i in g["pending_high"]], "pre_drive": g.get("pre_drive"),
             "dealbreakers": [C[i]["label"] if i in C else i for i in g["dealbreakers"]],
             "negotiation": negotiation(g), "flags": flags, "hidden": hidden,
+            "cant_judge": bool(g.get("cant_judge")), "risk_reserve": g.get("risk_reserve") or 0,
             "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None,
             "inspection": inspection_summary(sc)}
 
@@ -1052,6 +1237,8 @@ def sheet_text(s):
     lines = [s["name"] + (f" · {s['mileage']:,} mi" if s["mileage"] else "") + (f" · VIN …{s['vin6']}" if s["vin6"] else "")]
     p = "" if s["price"] is None else f" at {money(s['price'])}" + (" (assumed)" if s["price_is_assumed"] else "")
     lines.append(f"Grade {pretty(s['letter']) or '–'}{p}: {s['label'] or 'no price'}" + (" · provisional" if s["provisional"] else ""))
+    if s.get("cant_judge"):
+        lines.append(cant_judge_text(s))
     n = s["negotiation"]
     if n and n["walk_away_any_price"]:
         lines.append("WALK AWAY at any price: " + ", ".join(x.lower() for x in s["dealbreakers"]) + " failed.")
@@ -1079,6 +1266,11 @@ def sheet_text(s):
     if s.get("inspection") and s["inspection"]["not_checked"]:
         lines.append(inspection_gap_text(s["inspection"]))
     return "\n".join(lines)
+
+
+def cant_judge_text(s):
+    return ("RED FLAG: codes cleared recently. Can't judge the car until a key-on scan after a week of driving"
+            + (f"; offers hold back {money(s['risk_reserve'])} for what the clear may hide." if s.get("risk_reserve") else "."))
 
 
 def inspection_gap_text(ins):
@@ -1127,6 +1319,8 @@ def sheet_html(s, title):
     out.append(f"<header><h1>{e(s['name'])}</h1>" + (f'<p class="muted">{e(sub)}</p>' if sub else "") + "</header>")
     p = "" if s["price"] is None else f" at {money(s['price'])}" + (" (assumed)" if s["price_is_assumed"] else "")
     out.append(f'<p class="grade">Grade {e(pretty(s["letter"]) or "–")}{e(p)}: {e((s["label"] or "no price").lower())}</p>')
+    if s.get("cant_judge"):
+        out.append(f'<div class="card stop">{e(cant_judge_text(s))}</div>')
     if n and n["walk_away_any_price"]:
         out.append(f'<div class="card stop">Walk away at any price: {e(", ".join(x.lower() for x in s["dealbreakers"]))} failed.</div>')
     elif n and n["upside_down"]:
@@ -1146,7 +1340,9 @@ def sheet_html(s, title):
         for f in s["flags"]:
             head = f"<b>{e(f['title'])}</b>" + (f' <span class="muted">{e(f["value"])}</span>' if f["value"] else "")
             what = f' · {e(f["repair"])}' if f["repair"] else ""
-            if f["shop"]:
+            if f.get("cant_judge"):
+                body = f'<p class="muted">{e(CANT_JUDGE_COST)}</p>'
+            elif f["shop"]:
                 body = (f'<div class="cost">{e(mrange(f["shop"]))}</div>'
                         f'<p class="muted">shop · DIY {e(mrange(f["diy"]) if f["diy"] else "?")}{what}</p>')
             elif f["diy"]:
@@ -1231,6 +1427,8 @@ def main():
     p.add_argument("status", choices=STATUSES)
     p.add_argument("--value")
     p.add_argument("--detail")
+    p.add_argument("--supersede", metavar="WHY", help="required to make milder a check the photo walkthrough set "
+                   "to concern/fail: why the photo is overruled (kept on the check and shown in the report)")
     p.set_defaults(fn=cmd_set)
     p = sp.add_parser("status", help="phone-readable summary")
     p.add_argument("dir")
