@@ -8,7 +8,8 @@ One row per date for each tracked measure, with its limit, and a flag on any mea
 its limit by a meaningful amount (first reading vs latest). Sources, all already saved for the vehicle:
 
   scans/scan_*.json|md   Mode 06 test results (via scan_data.load_scans and scan_data.mode06_tests, one per
-                         real test; the last scan of a day wins)
+                         real test; per test, the last scan of a day that ran it wins, so a NOT RUN
+                         re-scan after a clear doesn't erase that day's reading)
   logs/*.csv             warm-idle fuel trims, cruise trims, cruise λ, charging volts (obd_log CSVs; slow
                          PIDs forward-filled before windowing; warm idle and cruise are found with the same
                          rules as scorecard fill-obd: idle < 1 mph, < 1,000 RPM, coolant ≥ 80 °C; cruise
@@ -54,7 +55,9 @@ Step: Mode 06 = 10% of the range; trims 5 points; λ 0.02; volts 0.3 V. The Mode
 both ends are real (a 0 floor counts), else the size of the one real limit (if that limit is 0: the
 largest reading's size). A Mode 06 limit at the end of
 the 16-bit encoding (65535 counts, ±8192 Pa, 7995 mV: 65535, 32767 or −32768 × a J1979 scaling factor) is a
-placeholder, i.e. no limit on that side. Mode 06 counts with no real limit (misfire counters) are judged by
+placeholder, i.e. no limit on that side. With the scan's unit/scaling ID only that ID's ends count; without
+it, a limit must sit within half a scale step of some ID's end, so round real limits (100 ms, 200, 50) stay
+limits. Mode 06 counts with no real limit (misfire counters) are judged by
 the value itself: a rise of 10 counts or more is "worse".
 The same verdict is also worked out for the last step (previous reading vs latest, with 3+ dates). A measure
 is flagged when either one is "worse", so a recent turn for the worse is caught even when an old reading
@@ -156,19 +159,48 @@ def bank_of(name):
 
 
 # ----------------------------------------------------------------------------- limits and verdicts
-# J1979 Mode 06 unit/scaling factors (Appendix E, unsigned and signed IDs). A limit that equals the 16-bit
-# end of the encoding (65535, 32767 or -32768 × a factor) is a placeholder: "no limit on that side".
-SCALES = (1, 0.1, 0.01, 0.001, 0.0001, 0.0000305, 0.000305, 0.25, 0.5, 0.122, 0.00390625, 0.0117, 0.079, 10,
-          100, 2, 0.05, 0.00024414, 0.001526, 0.003052, 0.0039062)
-EXTREMES = (65535, 32767, -32768)
+# J1979 Mode 06 unit/scaling IDs (Appendix E): (scale, offset). A limit that equals the 16-bit end of the
+# encoding (raw 65535 unsigned; 32767 or -32768 signed, IDs >= 0x80) is a placeholder: "no limit on that side".
+UAS_SCALE = {
+    0x01: (1, 0), 0x02: (0.1, 0), 0x03: (0.01, 0), 0x04: (0.001, 0), 0x05: (0.0000305, 0), 0x06: (0.000305, 0),
+    0x07: (0.25, 0), 0x08: (0.01, 0), 0x09: (1, 0), 0x0A: (0.122, 0), 0x0B: (0.001, 0), 0x0C: (0.01, 0),
+    0x0D: (0.00390625, 0), 0x0E: (0.001, 0), 0x0F: (0.01, 0), 0x10: (1, 0), 0x11: (100, 0), 0x12: (1, 0),
+    0x13: (1, 0), 0x14: (1, 0), 0x15: (1, 0), 0x16: (0.1, -40.0), 0x17: (0.01, 0), 0x18: (0.0117, 0),
+    0x19: (0.079, 0), 0x1A: (1, 0), 0x1B: (10, 0), 0x1C: (0.01, 0), 0x1D: (0.5, 0), 0x1E: (0.0000305, 0),
+    0x1F: (0.05, 0), 0x20: (0.00390625, 0), 0x21: (1, 0), 0x22: (1, 0), 0x23: (1, 0), 0x24: (1, 0), 0x25: (1, 0),
+    0x26: (0.1, 0), 0x27: (0.01, 0), 0x28: (1, 0), 0x29: (0.25, 0), 0x2A: (0.001, 0), 0x2B: (1, 0),
+    0x2C: (0.01, 0), 0x2D: (0.01, 0), 0x2F: (0.01, 0), 0x30: (0.001526, 0), 0x31: (0.001, 0),
+    0x32: (0.0000305, 0), 0x33: (0.00024414, 0), 0x34: (1, 0), 0x35: (10, 0), 0x36: (0.01, 0), 0x37: (0.1, 0),
+    0x38: (1, 0), 0x39: (0.01, -327.68), 0x3A: (0.001, 0), 0x3B: (0.0001, 0), 0x3C: (0.1, 0), 0x3D: (0.01, 0),
+    0x3E: (0.00006103516, 0), 0x3F: (0.01, 0), 0x40: (1, 0), 0x41: (0.01, 0),
+    0x81: (1, 0), 0x82: (0.1, 0), 0x83: (0.01, 0), 0x84: (0.001, 0), 0x85: (0.0000305, 0), 0x86: (0.000305, 0),
+    0x87: (1, 0), 0x8A: (0.122, 0), 0x8B: (0.001, 0), 0x8C: (0.01, 0), 0x8D: (0.00390625, 0), 0x8E: (0.001, 0),
+    0x90: (1, 0), 0x96: (0.1, 0), 0x99: (0.1, 0), 0x9C: (0.01, 0), 0x9D: (0.5, 0), 0xA8: (1, 0), 0xA9: (0.25, 0),
+    0xAD: (0.01, 0), 0xAE: (0.1, 0), 0xAF: (0.01, 0), 0xB0: (0.003052, 0), 0xB1: (2, 0), 0xFC: (0.01, 0),
+    0xFD: (0.001, 0), 0xFE: (0.25, 0),
+}
 
 
-def is_placeholder(b):
+def placeholder_values(uas):
+    """[(value, scale)] at the ends of the 16-bit encoding for one unit/scaling ID."""
+    scale, off = UAS_SCALE[uas]
+    raws = (32767, -32768) if uas >= 0x80 else (65535,)
+    return [(r * scale + off, scale) for r in raws]
+
+
+ALL_PLACEHOLDERS = sorted({pv for u in UAS_SCALE for pv in placeholder_values(u)})
+
+
+def is_placeholder(b, uas=None):
+    """True when limit b is the end of the 16-bit encoding (no real limit). With the scan's unit/scaling ID,
+    only that ID's ends count. Without it, every ID's ends are tried, but within half a scale step only (so a
+    round real limit such as 100 ms or 200 is not mistaken for 65535 x 0.001526 = 100.006)."""
     if b is None or b == 0:
         return False
     if not math.isfinite(b):
         return True
-    return any(abs(b / s - e) <= 2e-4 * abs(e) for s in SCALES for e in EXTREMES)
+    cands = placeholder_values(uas) if uas in UAS_SCALE else ALL_PLACEHOLDERS
+    return any(abs(b - v) <= s / 2 + 1e-9 * abs(v) for v, s in cands)
 
 
 # Fallback only, for scans that didn't record the unit/scaling ID (converted markdown, older obd_tool): a
@@ -195,24 +227,24 @@ def zero_floor_for(units, values, uas=None, signed=None):
     return none_below and (units or "").strip().lower() in NONNEG_UNITS, "unit_guess"
 
 
-def active_limits(kind, lo, hi, zero_floor=True):
+def active_limits(kind, lo, hi, zero_floor=True, uas=None):
     """Mode 06 limits worth approaching. A limit at the end of the 16-bit encoding (65535 counts, ±8192 Pa,
     7995 mV...) is a placeholder, and min = 0 is the floor of a lower-is-better test when zero_floor (an
     unsigned unit, no reading below 0): neither counts."""
     if kind == "fail":
-        if (lo == 0 and zero_floor) or is_placeholder(lo):
+        if (lo == 0 and zero_floor) or is_placeholder(lo, uas):
             lo = None
-        if is_placeholder(hi):
+        if is_placeholder(hi, uas):
             hi = None
     return lo, hi
 
 
-def span(kind, lo, hi, values=()):
+def span(kind, lo, hi, values=(), uas=None):
     """Scale for steps and "near the limit": the min..max range when both ends are real (a 0 floor counts),
     else the size of the one real limit (when that limit is 0: the largest reading's size)."""
     if kind == "fail":
-        lo = None if is_placeholder(lo) else lo
-        hi = None if is_placeholder(hi) else hi
+        lo = None if is_placeholder(lo, uas) else lo
+        hi = None if is_placeholder(hi, uas) else hi
     if lo is not None and hi is not None:
         return hi - lo if hi > lo else None
     one = hi if hi is not None else lo
@@ -221,10 +253,10 @@ def span(kind, lo, hi, values=()):
     return abs(one) if one else None
 
 
-def headroom(value, kind, lo, hi, zero_floor=True):
+def headroom(value, kind, lo, hi, zero_floor=True, uas=None):
     if value is None:
         return None
-    lo, hi = active_limits(kind, lo, hi, zero_floor)
+    lo, hi = active_limits(kind, lo, hi, zero_floor, uas)
     d = [x for x in ((value - lo) if lo is not None else None, (hi - value) if hi is not None else None)
          if x is not None]
     return min(d) if d else None
@@ -233,7 +265,7 @@ def headroom(value, kind, lo, hi, zero_floor=True):
 def step_for(m):
     if m["kind"] == "log":
         return LOG_MEASURES[m["id"]][4]
-    sp = span("fail", m["limit"]["min"], m["limit"]["max"], [p["value"] for p in m["points"]])
+    sp = span("fail", m["limit"]["min"], m["limit"]["max"], [p["value"] for p in m["points"]], m.get("uas"))
     return M06_STEP * sp if sp else None
 
 
@@ -256,14 +288,14 @@ def is_context(m):
 
 def near_limit(m, h):
     """Mode 06: latest headroom inside the half of the range (see span) nearest the limit."""
-    sp = span("fail", m["limit"]["min"], m["limit"]["max"], [p["value"] for p in m["points"]])
+    sp = span("fail", m["limit"]["min"], m["limit"]["max"], [p["value"] for p in m["points"]], m.get("uas"))
     return h is None or not sp or h < NEAR * sp
 
 
 def lims(m):
     """A measure's active limits (see active_limits), with its own zero-floor decision."""
     return active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"],
-                         m["limit"].get("zero_floor", True))
+                         m["limit"].get("zero_floor", True), m.get("uas"))
 
 
 def is_count_without_limit(m):
@@ -316,13 +348,13 @@ def add_point(measures, m, pt):
 
 
 def collect_scans(vdir, measures, sources):
-    last_of_day = {}
-    for rec in load_scans(vdir):  # oldest first, so a later scan of the same day replaces an earlier one
+    """One Mode 06 point per test per date: the day's last scan that ran that test. A later same-day scan with
+    the test NOT RUN (a re-scan after a clear) doesn't erase the day's real reading."""
+    latest = {}  # (measure id, date) -> (measure, point, split indexes or None)
+    for rec in load_scans(vdir):  # oldest first, so a later run scan of the same day replaces an earlier one
         if not rec.get("taken_at"):
             continue
-        last_of_day[rec["taken_at"][:10]] = rec
-    for date, rec in sorted(last_of_day.items()):
-        sources["scans"].append(rec.get("file"))
+        date = rec["taken_at"][:10]
         rows = {(r.get("mid"), r.get("index", 0)): r for r in rec.get("mode06") or []}
         # one result per real test: an evap split-limit pair is one test, judged on its passing range
         for t in mode06_tests(rec):
@@ -332,12 +364,18 @@ def collect_scans(vdir, measures, sources):
             r = rows.get((t["mid"], idx[0]), {})
             m = new_measure(t["mid"], idx[0], t.get("mid_name"), t.get("units"), t.get("tid"))
             m["indexes"], m["split"] = idx, bool(t.get("split"))
-            add_point(measures, m, {"date": date, "value": t["value"], "min": t.get("min"), "max": t.get("max"),
-                                    "source": "scan", "file": rec.get("file"), "samples": None, "note": None,
-                                    "status": (t.get("status") or "").lower() or None,
-                                    "_uas": r.get("uas"), "_signed": r.get("signed")})
-            if t.get("split"):  # the measure may already exist (history.csv): mark it as the merged test
-                measures[m["id"]]["indexes"], measures[m["id"]]["split"] = idx, True
+            pt = {"date": date, "value": t["value"], "min": t.get("min"), "max": t.get("max"),
+                  "source": "scan", "file": rec.get("file"), "samples": None, "note": None,
+                  "status": (t.get("status") or "").lower() or None,
+                  "_uas": r.get("uas"), "_signed": r.get("signed")}
+            latest[(m["id"], date)] = (m, pt, idx if t.get("split") else None)
+    used = {}
+    for (_, date), (m, pt, split_idx) in sorted(latest.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        add_point(measures, m, pt)
+        if split_idx:  # the measure may already exist (history.csv): mark it as the merged test
+            measures[m["id"]]["indexes"], measures[m["id"]]["split"] = split_idx, True
+        used.setdefault(pt["file"], date)
+    sources["scans"].extend(sorted(used, key=lambda f: (used[f], f or "")))  # scans that gave a reading
 
 
 def log_files(vdir):
@@ -486,7 +524,7 @@ def finish(m):
         zf, basis = False, None
     m["limit"]["zero_floor"], m["limit"]["zero_floor_basis"] = zf, basis
     for p in m["points"]:
-        h = headroom(p["value"], kind, *lo_hi(p), zf)
+        h = headroom(p["value"], kind, *lo_hi(p), zf, m["uas"] if m["kind"] == "mode06" else None)
         p["headroom"] = round(h, 6) if h is not None else None
         if p["status"] is None and h is not None:
             p["status"] = ("pass" if h >= 0 else "fail") if kind == "fail" else ("inside" if h >= 0 else "outside")

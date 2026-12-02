@@ -18,7 +18,8 @@ Plain-language verdict first, details below:
             open), still rising at the end (too short to judge), or too hot
   loop      time to closed loop: PID 0x03 when logged, else inferred from short-term trim starting to move
   trims/λ   per bank (total = STFT + LTFT) and wideband λ, by phase: cold (<60 °C), warming (60–80 °C),
-            warm (≥80 °C), compared with --warm (a warm-idle log) when given
+            warm (≥80 °C), compared with --warm (a warm-idle log) when given. Lean = over +15% or λ over 1.05;
+            borderline = +10 to +15% or λ 1.03–1.05; within normal = ±10% and λ in band
   volts     resting volts at key-on (before the crank) and charging volts running
 Thresholds follow CLAUDE.md "Analysis rules" and the /cold-start skill. Stdlib only.
 """
@@ -46,6 +47,7 @@ RICH = -10.0
 STFT_PINNED = 45.0
 BANK_GAP = 10.0      # % points between banks
 LAMBDA_LEAN, LAMBDA_RICH = 1.05, 0.97
+LAMBDA_HI = 1.03     # closed loop hovers 0.97–1.03: 1.03–1.05 is borderline lean
 LOOP_OK, LOOP_SLOW = 60, 120   # s to closed loop
 
 
@@ -60,9 +62,24 @@ def cf(c):
     return f"{c:.0f} °C / {c * 9 / 5 + 32:.0f} °F"
 
 
-def med(vals):
+def med(vals, digits=2):
+    """Median of the non-None values, rounded to `digits` (None = unrounded: compare thresholds on that)."""
     vals = [v for v in vals if v is not None]
-    return round(statistics.median(vals), 2) if vals else None
+    if not vals:
+        return None
+    m = statistics.median(vals)
+    return m if digits is None else round(m, digits)
+
+
+def round_floats(x, digits=2):
+    """A copy of a JSON-ish structure with every float rounded for output (thresholds use the raw values)."""
+    if isinstance(x, float):
+        return round(x, digits)
+    if isinstance(x, dict):
+        return {k: round_floats(v, digits) for k, v in x.items()}
+    if isinstance(x, list):
+        return [round_floats(v, digits) for v in x]
+    return x
 
 
 def pct(v):
@@ -139,9 +156,10 @@ def bank_stats(rows, closed_only=False):
         tot = [a + c for a, c in zip(s, lt) if a is not None and c is not None]
         lam = [r.get(f"b{b}s1_lambda") for r in rows]
         lam = [x for x in lam if x is not None and 0.5 < x < 1.9]
-        out[f"B{b}"] = {"total_pct": med(tot), "stft_pct": med(s), "ltft_pct": med(lt),
+        # unrounded: the trim/λ thresholds compare these; analyse rounds r["phases"] for output
+        out[f"B{b}"] = {"total_pct": med(tot, None), "stft_pct": med(s, None), "ltft_pct": med(lt, None),
                         "stft_max": max((x for x in s if x is not None), default=None),
-                        "lambda": med(lam)}
+                        "lambda": med(lam, None)}
     return out
 
 
@@ -210,7 +228,7 @@ def coolant_message(c):
 
 def is_closed(r):
     v = r.get("fuel_sys")
-    return v is not None and int(v) & 2 == 2
+    return v is not None and bool(int(v) & (2 | 16))   # 16 = closed loop with an O2 sensor fault
 
 
 def analyse(path, warm_path=None):
@@ -429,14 +447,40 @@ def analyse(path, warm_path=None):
         msg = (f"Trims at {label} idle (closed loop, extra fuel the computer adds): B1 {pct(b1)}, B2 {pct(b2)}"
                + (f"; λ {c['B1']['lambda']:.2f} / {c['B2']['lambda']:.2f}" if len(lams) == 2 else
                   f"; λ {lams[0]:.2f}" if lams else "") + ".")
-        lean = [b for b, v in (("B1", b1), ("B2", b2)) if v is not None and v > LEAN]
-        rich = [b for b, v in (("B1", b1), ("B2", b2)) if v is not None and v < RICH] or \
-               [b for b, v in (("B1", c["B1"]["lambda"]), ("B2", c["B2"]["lambda"])) if v is not None and v < LAMBDA_RICH]
+        lam_b = {"B1": c["B1"]["lambda"], "B2": c["B2"]["lambda"]}
+        tot_b = {"B1": b1, "B2": b2}
+        # lean = total over +15% or λ over 1.05 (really lean whatever the trims say); borderline = +10 to +15%
+        # or λ 1.03–1.05; only within ±10% and λ in band is "within normal" (CLAUDE.md analysis rules)
+        lean = [b for b in tot_b if (tot_b[b] is not None and tot_b[b] > LEAN)
+                or (lam_b[b] is not None and lam_b[b] > LAMBDA_LEAN)]
+        rich = [b for b, v in tot_b.items() if v is not None and v < RICH] or \
+               [b for b, v in lam_b.items() if v is not None and v < LAMBDA_RICH]
+        border = [b for b in tot_b if b not in lean and ((tot_b[b] is not None and NORMAL_TRIM < tot_b[b] <= LEAN)
+                  or (lam_b[b] is not None and LAMBDA_HI < lam_b[b] <= LAMBDA_LEAN))]
         if lean:
-            msg += f" LEAN correction on {', '.join(lean)} (over +{LEAN:.0f}%; ±{NORMAL_TRIM:.0f}% is normal)."
+            lam_only = [b for b in lean if not (tot_b[b] is not None and tot_b[b] > LEAN)]
+            msg += f" LEAN on {', '.join(lean)} (over +{LEAN:.0f}% total trim or λ over {LAMBDA_LEAN:.2f}; " \
+                   f"±{NORMAL_TRIM:.0f}% is normal)."
+            if lam_only:
+                msg += (f" {', '.join(lam_only)} reads lean on wideband λ while its trims stay small: really lean, "
+                        "or an exhaust leak ahead of that upstream sensor, or the sensor reads lean.")
+            # the other bank rich (trim below −10% or λ below 0.97): say so, it doesn't hide behind the lean one
+            for b in tot_b:
+                if b not in lean and ((tot_b[b] is not None and tot_b[b] < RICH)
+                                      or (lam_b[b] is not None and lam_b[b] < LAMBDA_RICH)):
+                    msg += (f" {b} runs RICH ({pct(tot_b[b])}" + (f", λ {lam_b[b]:.2f}" if lam_b[b] is not None
+                                                                  else "") + ") while the other bank is lean: check "
+                            "that bank's injectors and upstream O2 sensor too.")
         elif rich:
             msg += (f" RICH on {', '.join(rich)}: think leaking injector, coolant sensor reading cold, or purge "
                     "stuck open.")
+            other = [b for b in border if b not in rich]
+            if other:
+                msg += f" {', '.join(other)} is BORDERLINE lean (+10 to +15% or λ 1.03–1.05) at the same time."
+        elif border:
+            msg += (f" BORDERLINE on {', '.join(border)}: above +{NORMAL_TRIM:.0f}% total trim or λ above "
+                    f"{LAMBDA_HI:.2f}, under the +{LEAN:.0f}% / λ {LAMBDA_LEAN:.2f} lean line. Not normal, not a clear "
+                    "lean condition: compare with warm idle (test B).")
         elif tot:
             msg += " Within normal."
         pinned = [b for b in ("B1", "B2") if (c[b]["stft_max"] or 0) >= STFT_PINNED]
@@ -452,7 +496,8 @@ def analyse(path, warm_path=None):
         if warm_key and warm_key != cold_key:
             w = ph[warm_key]
             wb1, wb2 = w["B1"]["total_pct"], w["B2"]["total_pct"]
-            wl = [b for b, v in (("B1", wb1), ("B2", wb2)) if v is not None and v > LEAN]
+            wl = [b for b, v in (("B1", wb1), ("B2", wb2)) if (v is not None and v > LEAN)
+                  or (w[b]["lambda"] is not None and w[b]["lambda"] > LAMBDA_LEAN)]
             src = "later in this log" if warm_key.startswith("warm (") else f"in {warm_key.split('from ')[-1]}"
             txt = f"Warm idle {src}: B1 {pct(wb1)}, B2 {pct(wb2)}."
             if lean and wl:
@@ -492,6 +537,8 @@ def analyse(path, warm_path=None):
             V.append(f"Charging {vm:.1f} V running (range {vmin:.1f}–{vmax:.1f} V): {j}.")
     r["notes"].append("Misfire can't be read from this log: re-scan after the test (Mode 06 per-cylinder counts, "
                       "pending P0300–P0306 / P0316).")
+    if "phases" in r:
+        r["phases"] = round_floats(r["phases"])
     return r
 
 

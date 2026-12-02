@@ -538,6 +538,21 @@ class TestRanking(unittest.TestCase):
         self.assertTrue(any("DIY-only pricing" in n for n in r["notes"]))
         self.assertIn("+ DIY-only $300–500, shop ?", compare.text(r))
 
+    def test_unpriced_unlinked_repair_is_provisional(self):
+        """#43: a repair with no shop or DIY range and no linked check ("Other repair") makes the car provisional."""
+        sc = variant(self.base, "Chain")
+        sc["repairs"].append({"item": "Timing chain (seller mentioned rattle)", "diy": None, "shop": None, "check_ids": []})
+        r = self.cmp(sc, load(FUSION))
+        c = next(c for c in r["cars"] if c["name"] == "2011 Toyota Chain")
+        self.assertEqual(c["status"], "provisional")
+        self.assertIn("no price for timing chain (seller mentioned rattle)", c["pending"])
+        self.assertNotEqual(r["verdict"]["pick"], "2011 Toyota Chain")  # $4,050–4,400 top isn't below the Fusion's low
+        self.assertEqual(r["verdict"]["kind"], "cant_call")
+        for shape in ({"shop": [0, 0], "diy": [0, 0]}, {"shop": [None, None]}, {}):
+            sc["repairs"][-1] = {"item": "Timing chain", "check_ids": [], **shape}
+            c = next(c for c in self.cmp(sc, load(FUSION))["cars"] if c["name"] == "2011 Toyota Chain")
+            self.assertIn("no price for timing chain", c["pending"], shape)
+
     def test_all_in_lines_add_up(self):
         mixed = variant(self.base, "Mixed", price=2000)
         mixed["repairs"].append({"item": "Window regulator", "diy": [60, 90], "check_ids": ["electrics_ac"]})

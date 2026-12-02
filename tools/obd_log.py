@@ -9,8 +9,10 @@
                    before logging, instead of failing. Use this for cold starts: start it, then plug in / key on.
       --cue TEXT   speak TEXT once the first row is saved (follows `diag voice`). Tell the owner to crank
                    only after this cue: then the logger is guaranteed to catch the start.
+      --out PATH   write exactly this CSV (used by `drive start`); refuses to overwrite an existing file.
 
-Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv. Read-only: only sends mode 01 requests.
+Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv (YYYY-MM-DD_HHMM_<test>.csv if that exists, then _2, _3 ...:
+a restart never overwrites a log). Read-only: only sends mode 01 requests.
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
 
 Priority PIDs (rpm, MAF, trims, wideband, narrowband upstream O2 0x14/0x18 on cars without wideband,
@@ -30,16 +32,18 @@ from pathlib import Path
 
 import re
 
-from obd_tool import open_adapter
+from serial import SerialException
+
+from obd_tool import open_adapter, wait_for_adapter
 from scan_data import ecu_messages, header_kind, pcm_payload
-from platform_util import find_ports, speak, take_port_arg
+from platform_util import open_new, speak, take_port_arg
 
 ECU_OK = re.compile(r"41\s?00")  # positive reply to 0100
 
 
 def take_flags(args):
-    """Strip --wait [S] and --cue TEXT from args. Returns (args, wait_s or 0, cue or None)."""
-    out, wait, cue, i = [], 0.0, None, 0
+    """Strip --wait [S], --cue TEXT and --out PATH from args. Returns (args, wait_s or 0, cue or None, out)."""
+    out, wait, cue, dest, i = [], 0.0, None, None, 0
     while i < len(args):
         a = args[i]
         if a == "--wait":
@@ -52,36 +56,63 @@ def take_flags(args):
             cue = args[i + 1]; i += 1
         elif a.startswith("--cue="):
             cue = a.split("=", 1)[1]
+        elif a == "--out" and i + 1 < len(args):
+            dest = args[i + 1]; i += 1
+        elif a.startswith("--out="):
+            dest = a.split("=", 1)[1]
         else:
             out.append(a)
         i += 1
-    return out, wait, cue
+    return out, wait, cue, dest
 
 
 def wait_for_car(limit):
-    """Block until an adapter port exists and the ECU answers 0100 (key on). Returns the open adapter."""
+    """Block until an adapter port exists, the adapter answers (it has car power), and the ECU answers 0100
+    (key on). Returns the open adapter. Never gives up before `limit` seconds."""
     end = time.time() + limit
-    if not find_ports():
-        print("Waiting for the OBD adapter to be plugged in...", flush=True)
-        while not find_ports():
-            if time.time() > end:
-                sys.exit(f"No adapter after {limit:.0f}s.")
-            time.sleep(1)
-        time.sleep(2)  # let the port settle after it appears
-    e = open_adapter(verbose=False)
-    e.cmd("ATH1")
     said = False
     while True:
-        r = e.cmd("0100", wait=10)
-        if ECU_OK.search(" ".join(r)):
-            print("Car answered (key on).", flush=True)
-            return e
-        if not said:
-            print(f"Adapter ready; waiting for key ON ({' '.join(r)[:40] or 'no reply'})...", flush=True)
-            said = True
-        if time.time() > end:
-            sys.exit(f"The car never answered within {limit:.0f}s: is the key on?")
-        time.sleep(2)
+        e = wait_for_adapter(max(0.0, end - time.time()))
+        try:
+            e.cmd("ATH1")
+            while True:
+                r = e.cmd("0100", wait=10)
+                if ECU_OK.search(" ".join(r)):
+                    print("Car answered (key on).", flush=True)
+                    return e
+                if not said:
+                    print(f"Adapter ready; waiting for key ON ({' '.join(r)[:40] or 'no reply'})...", flush=True)
+                    said = True
+                if time.time() > end:
+                    sys.exit(f"The car never answered within {limit:.0f}s: is the key on?")
+                time.sleep(2)
+        except (OSError, SerialException):  # unplugged while waiting: start over
+            try:
+                e.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if time.time() > end:
+                sys.exit(f"The adapter went away and didn't come back within {limit:.0f}s.")
+            print("Adapter disconnected; waiting for it again...", flush=True)
+            time.sleep(1)
+
+
+def log_path(test, out=None):
+    """Open the CSV for a new run; never replaces an earlier log. Returns (file, path).
+    out: exact path wanted (drive start picks it so its watcher watches the same file); refuses if taken.
+    Else logs/<date>_<test>.csv, or logs/<date>_<HHMM>_<test>.csv if that's taken, then _2, _3 ..."""
+    if out:
+        path = Path(out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            return path.open("x", newline="", encoding="utf-8"), path
+        except FileExistsError:
+            sys.exit(f"{path} already exists; not overwriting it. Pick another --out.")
+    Path("logs").mkdir(exist_ok=True)
+    path = Path("logs") / f"{dt.date.today()}_{test}.csv"
+    if path.exists():
+        path = path.with_name(f"{dt.datetime.now():%Y-%m-%d_%H%M}_{test}.csv")
+    return open_new(path, newline="")
 
 
 def u16(a, b):
@@ -192,7 +223,7 @@ def pids_per_request(lines):
 
 
 def main():
-    args, wait, cue = take_flags(take_port_arg(sys.argv[1:]))
+    args, wait, cue, out = take_flags(take_port_arg(sys.argv[1:]))
     if wait:
         e = wait_for_car(wait)
     else:
@@ -221,15 +252,12 @@ def main():
 
     test = args[0] if args else "test"
     secs = float(args[1]) if len(args) > 1 else 300
-    Path("logs").mkdir(exist_ok=True)
-    path = Path("logs") / f"{dt.date.today()}_{test}.csv"
-    if path.exists():  # never overwrite an earlier run
-        path = path.with_name(f"{dt.datetime.now():%Y-%m-%d_%H%M}_{test}.csv")
+    f, path = log_path(test, out)  # never overwrites an earlier run
     cols = ["t_s", "wall"] + columns(pri) + columns(sec)
     print(f"Logging {len(pri) + len(sec)} PIDs to {path} for {secs:.0f}s (Ctrl-C stops)")
     t0, n = time.time(), 0
     sec_cols, last_sec = set(columns(sec)), {}
-    with path.open("w", newline="", encoding="utf-8") as f:
+    with f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         try:

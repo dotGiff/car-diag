@@ -768,9 +768,21 @@ def photo_backed(sc, ch, status=None):
     return out
 
 
+def eye_backed(sc, ch, status):
+    """Walkthrough steps for this check whose concern/fail is the buyer's word only (`--by-eye`, no photo) and that
+    `status` would go below. Overruling them needs no reason, but it is recorded as an override all the same, so
+    the step stops voting until it gets a newer answer (#65)."""
+    photo = {st["id"] for st, _ in photo_backed(sc, ch)}
+    return [st for st in (sc.get("inspection") or {}).get("steps") or []
+            if st.get("check") == ch["id"] and st.get("status") in STEP_RANK and st["id"] not in photo
+            and SET_RANK.get(status, 0) < step_floor(ch, st)]
+
+
 def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
     """`scorecard set`. Making a check milder than a photo-backed walkthrough concern/fail needs `supersede` (why);
     the override is kept on the check (`overrides[]`) and shown ahead of its detail (display_detail). Making a check worse never needs one.
+    Making it milder than a by-eye concern/fail needs no reason but is recorded the same way (`by_eye: true`), so
+    the overruled step stops voting until it gets a newer answer.
     Returns (check, override or None). Raises SystemExit on refusal."""
     C = check_map(sc)
     if check_id not in C:
@@ -781,6 +793,13 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         shown = ", ".join(soft_lower(st.get("title") or st["id"]) for st, _ in photo_backed(sc, ch))
         sys.exit(f"{check_id}: a photo shows something ({shown}), so it can't be \"not applicable\". "
                  f"Use pending, warn or pass with --supersede \"why\".")
+    if status == "na":  # a by-eye concern/fail saw something too: na would drop it from every list, unshown
+        seen = [st for st in (sc.get("inspection") or {}).get("steps") or []
+                if st.get("check") == check_id and st.get("status") in STEP_RANK]
+        if seen:
+            shown = ", ".join(soft_lower(st.get("title") or st["id"]) for st in seen)
+            sys.exit(f"{check_id}: a by-eye answer saw something ({shown}), so it can't be \"not applicable\". "
+                     f"Answer that step again instead, or use pending, warn or pass.")
     steps = [st for st, _ in photo_backed(sc, ch, status)]
     names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in steps)
     if steps and not supersede:
@@ -798,16 +817,22 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         # restating write and a write leaving the override's status all keep only the base's own text (`plain`).
         from_ov = eff.get("override") is not None or bool(ch.get("override_write"))
         plain = {k: (None if is_assumed(pre) else pre.get(k)) for k in ("value", "detail")}
+    eye = eye_backed(sc, ch, status)
     ov = None
-    if steps:
+    if steps or eye:
         mine = [st for st in (sc.get("inspection") or {}).get("steps") or [] if st.get("check") == check_id]
         ov = {"id": len(ch.get("overrides") or []) + 1, "reason": supersede, "by": "manual",
               "at": dt.datetime.now().isoformat(timespec="seconds"),
               "to": status, "was": {k: ch.get(k) for k in ("status", "value", "set_by", "set_at")},
-              "steps": [st["id"] for st in steps], "seen": {st["id"]: len(st.get("history") or []) for st in mine},
+              "steps": [st["id"] for st in steps + eye], "seen": {st["id"]: len(st.get("history") or []) for st in mine},
               "undone": None, "wrote": {"value": value, "detail": detail}}
-        was = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
-        ov["line"] = f"Override: photo walkthrough {was} ({names}) → {status} by hand: {supersede}"
+        allst = steps + eye
+        was = "fail" if any(st["status"] == "fail" for st in allst) else "concern"
+        names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in allst)
+        if not steps:  # only by-eye answers overruled: no reason needed, and the line says so
+            ov["by_eye"] = True
+        ov["line"] = (f"Override: {'photo' if steps else 'by-eye'} walkthrough {was} ({names}) → {status} by hand"
+                      + (f": {supersede}" if supersede else ""))
         ch.setdefault("overrides", []).append(ov)
     hand = ov or next((o for o in reversed(standing_overrides(ch)) if o.get("to") == status), None)
     ch["status"] = status
@@ -874,6 +899,17 @@ def repair_priced(r):
     return any(any(range_of(r, k) or [0, 0]) for k in ("shop", "diy"))
 
 
+def shop_or_diy(r):
+    """What the grade counts for a repair: its shop range, else its DIY range as a floor (a shop never charges less
+    than the parts), else None. A DIY-only repair is never $0 in the grade (it also makes the grade provisional)."""
+    return range_of(r, "shop") if any(range_of(r, "shop") or [0, 0]) else (range_of(r, "diy") if any(range_of(r, "diy") or [0, 0]) else None)
+
+
+def shop_unknown(repairs):
+    """Repairs priced DIY only (no real shop range): the grade counts them at the DIY range until a shop quote."""
+    return [r for r in repairs if not any(range_of(r, "shop") or [0, 0]) and any(range_of(r, "diy") or [0, 0])]
+
+
 def sum_ranges(repairs, key):
     """Sum of the repairs' [lo, hi] ranges; a missing or null range counts as unpriced ($0), never a crash."""
     rs = [range_of(r, key) or [0, 0] for r in repairs]
@@ -905,6 +941,11 @@ def compute_grade(sc):
     pending_high = [c["id"] for c in checks if c["status"] == "pending" and c["severity"] == "high"]
     repairs = sc.get("repairs") or []
     diy, shop = sum_ranges(repairs, "diy"), sum_ranges(repairs, "shop")
+    # as-is value and the ladder: shop prices, with DIY-only repairs counted at their DIY range (never $0)
+    dly = shop_unknown(repairs)
+    unpriced = [r for r in repairs if not repair_priced(r)]  # neither range: counted $0, so the grade can't be firm
+    cost = [sum(x[0] for x in (shop_or_diy(r) or [0, 0] for r in repairs)),
+            sum(x[1] for x in (shop_or_diy(r) or [0, 0] for r in repairs))]
     lst = sc.get("listing", {})
     price = lst.get("asking_price")
     assumed = False
@@ -912,8 +953,11 @@ def compute_grade(sc):
         price, assumed = lst["assumed_price"], True
     good = (sc.get("market", {}).get("tiers") or {}).get("good")
     g = {"letter": None, "label": None, "price": price, "price_is_assumed": assumed, "ladder": [],
-         "as_is": None, "as_is_mid": None, "repairs": {"diy": diy, "shop": shop}, "repair_share_pct": None,
-         "provisional": bool(pending_high or adm), "red_flags": [c["id"] for c in red], "pending_high": pending_high,
+         "as_is": None, "as_is_mid": None, "repairs": {"diy": diy, "shop": shop, "counted": cost,
+                                          "shop_unknown": [str(r.get("item") or "a repair") for r in dly],
+                                          "unpriced": [str(r.get("item") or "a repair") for r in unpriced]},
+         "repair_share_pct": None,
+         "provisional": bool(pending_high or adm or dly or unpriced), "red_flags": [c["id"] for c in red], "pending_high": pending_high,
          "cant_judge": ([{"id": adm["id"], "value": adm.get("value"), "settled_by": "key-on scan (clear_check)"}]
                         if adm else []), "risk_reserve": 0,
          "dealbreakers": dealbreakers, "basis": "price" if good else "condition",
@@ -927,8 +971,8 @@ def compute_grade(sc):
     if good:
         glo, ghi = good
         gmid = (glo + ghi) / 2
-        smid = (shop[0] + shop[1]) / 2
-        g["as_is"] = [max(0, glo - shop[1]), max(0, ghi - shop[0])]
+        smid = (cost[0] + cost[1]) / 2
+        g["as_is"] = [max(0, glo - cost[1]), max(0, ghi - cost[0])]
         g["as_is_mid"] = max(0, round(gmid - smid))
         res = g["risk_reserve"] = round50(CLEARED_RESERVE_SHARE * gmid) if adm else 0
         top = max(0, round50(g["as_is_mid"] - 0.10 * gmid - res))  # never a negative price
@@ -939,7 +983,7 @@ def compute_grade(sc):
                        {"grade": "B-", "max": bminus, "label": GRADE_LABELS["B-"]},
                        {"grade": "C-", "max": cminus, "label": GRADE_LABELS["C-"]},
                        {"grade": "D", "max": None, "label": GRADE_LABELS["D"]}]
-        g["repair_share_pct"] = [round(100 * shop[0] / ghi), round(100 * shop[1] / glo)] if glo and ghi else None
+        g["repair_share_pct"] = [round(100 * cost[0] / ghi), round(100 * cost[1] / glo)] if glo and ghi else None
         if price is not None:
             rung = next(r for r in g["ladder"] if r["max"] is None or price <= r["max"])
             g["letter"], g["label"] = rung["grade"], rung["label"]
@@ -986,6 +1030,17 @@ def explain(sc, g):
             lo, hi = g["repair_share_pct"]
             s += f" That's {lo}–{hi}% of what a good-condition example sells for."
         parts.append(s)
+    unknown = g["repairs"].get("shop_unknown") or []
+    if unknown:
+        dly = sum_ranges(shop_unknown(sc.get("repairs") or []), "diy")
+        what = unknown[0] if len(unknown) == 1 else f"{len(unknown)} repairs ({' · '.join(unknown)})"
+        parts.append((f"Shop price unknown for {what}"
+                      + f": counted at the DIY price ({mrange(dly)}) until a shop quote is in, so the real cost is"
+                      " likely higher."))
+    nop = g["repairs"].get("unpriced") or []
+    if nop:
+        what = nop[0] if len(nop) == 1 else f"{len(nop)} repairs ({' · '.join(nop)})"
+        parts.append(f"No price yet for {what}: counted as $0 until it's priced, so the real cost is higher.")
     covered = {cid for r in sc.get("repairs") or [] if repair_priced(r) for cid in r.get("check_ids") or []}
     symptoms = {"mil_off", "stored_codes", "permanent_codes"}
     judged_later = {x["id"] for x in g.get("cant_judge") or []}  # said above: a red flag, not a repair to price
@@ -1021,6 +1076,10 @@ def explain(sc, g):
         parts.append("Before the drive: this grade assumes the drive and inspection come out clean.")
     if g["provisional"]:
         ph = g["pending_high"]
+        if g["repairs"].get("shop_unknown"):
+            parts.append("Provisional until a shop quote is in for the DIY-only repairs.")
+        if g["repairs"].get("unpriced"):
+            parts.append("Provisional until every repair is priced.")
         if ph:  # an admitted clear alone makes it provisional: said above, no empty list here
             parts.append(("Provisional until these are checked: " + ", ".join(lab(i).lower() for i in ph) + ".") if len(ph) <= 4
                          else f"Provisional: {len(ph)} high-severity checks are still pending.")
@@ -1136,7 +1195,7 @@ def cmd_render(a):
     if len(model) <= 3 and v.get("make"):  # "2015 Mazda 3", not "2015 3"
         model = f"{v['make']} {model}"
     title = " ".join(str(x) for x in (v.get("year"), model) if x) + " Buy Check"
-    data = dict(sc)
+    data = vin_safe_copy(sc)  # a published page: VIN last 6 only, everywhere in the embedded JSON
     data["_render"] = {"date": dt.date.today().isoformat(), "title": title}
     blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\!--")
     html = TEMPLATE.read_text(encoding="utf-8")
@@ -1176,6 +1235,50 @@ def negotiation(g):
             "opening": lad[0]["max"], "target": by.get("B-"), "walk_away": by.get("C-")}
 
 
+# a VIN-like run standing on its own: 17 VIN characters with at least one letter and one digit, not part of a
+# longer letter/digit run (a 17-digit listing id, a hash or a part number survives); the car's own VIN is also
+# caught glued to text by vin_tail_masker's known-VIN pattern
+VIN_RUN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Za-z0-9])", re.I)
+
+
+def vin_tail_masker(sc):
+    """Shared pages show a VIN as its last 6 only: the car's VIN (separators allowed between its characters) and
+    any 17-character VIN-like run (e.g. a different VIN read from the car on a mismatch) become "…<last 6>"."""
+    known = re.sub(r"[^A-Za-z0-9]", "", str((sc.get("vehicle") or {}).get("vin") or "").split("*")[0])
+    # a masked VIN ("3FAHP0HG5CR******") goes whole, stars included
+    rx = re.compile(r"[^A-Za-z0-9]*".join(map(re.escape, known)) + r"\**", re.I) if len(known) >= 8 else None
+
+    def tail(m):
+        flat = re.sub(r"[^A-Za-z0-9]", "", m.group(0))
+        return "…" + flat[-6:].upper() if len(flat) == 17 else "[VIN]"
+
+    def mask(t):
+        if t is None:
+            return t
+        t = str(t)
+        t = rx.sub(tail, t) if rx else t
+        return VIN_RUN_RE.sub(tail, t)
+    return mask
+
+
+def vin_safe_copy(sc):
+    """A deep copy for a shared page: every string through vin_tail_masker, and vehicle.vin as "…<last 6>" (None
+    when the last 6 aren't known). The scorecard itself keeps the full VIN."""
+    mask = vin_tail_masker(sc)
+
+    def walk(o):
+        if isinstance(o, dict):
+            return {k: walk(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [walk(v) for v in o]
+        return mask(o) if isinstance(o, str) else o
+    out = walk(sc)
+    vin = re.sub(r"[^A-Za-z0-9*]", "", str((sc.get("vehicle") or {}).get("vin") or ""))
+    if isinstance(out.get("vehicle"), dict) and "vin" in out["vehicle"]:
+        out["vehicle"]["vin"] = "…" + vin[-6:].upper() if len(vin) == 17 and "*" not in vin[-6:] else None
+    return out
+
+
 def sheet_flags(sc, g, limit=SHEET_FLAGS):
     """Red flags in grade order, one entry per repair (each listed once, with its own ranges), then repairs that
     cover no red flag ("other"), then nothing else. Returns (shown, hidden) where hidden = {count, shop, diy},
@@ -1208,6 +1311,9 @@ def sheet_flags(sc, g, limit=SHEET_FLAGS):
         if i not in used:
             entries.append({"id": None, "title": "Other repair", "value": None, "repair": r.get("item"),
                             "shop": range_of(r, "shop"), "diy": range_of(r, "diy"), "other": True})
+    mask = vin_tail_masker(sc)
+    for f in entries:  # values and repair items go on shared pages (sheet, compare): VIN last 6 only
+        f["value"], f["repair"] = mask(f["value"]), mask(f["repair"])
     shown, rest = entries[:limit], entries[limit:]
     return shown, {"count": len(rest), "shop": sum_ranges(rest, "shop"), "diy": sum_ranges(rest, "diy")}
 
@@ -1242,11 +1348,24 @@ def sheet_data(sc, g=None):
             "dealbreakers": [C[i]["label"] if i in C else i for i in g["dealbreakers"]],
             "negotiation": negotiation(g), "flags": flags, "hidden": hidden,
             "cant_judge": bool(g.get("cant_judge")), "risk_reserve": g.get("risk_reserve") or 0,
-            "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None,
+            "repairs": g["repairs"], "as_is": g["as_is"], "codes": vin_tail_masker(sc)(codes[0]) if codes else None,
             "inspection": inspection_summary(sc)}
 
 
 UPSIDE_DOWN = "Repairs cost more than the car is worth: walk away, or parts-car price only."
+
+
+def price_gap_lines(s):
+    """Provisional because a repair isn't fully priced: the offer numbers count it at $0 (no price) or at its DIY
+    price (no shop price), so they run high."""
+    out, r = [], s.get("repairs") or {}
+    n = len(r.get("unpriced") or [])
+    if n:
+        out.append(f"Provisional: {n} repair{'s' if n > 1 else ''} not priced yet, counted as $0: offer numbers run high.")
+    n = len(r.get("shop_unknown") or [])
+    if n:
+        out.append(f"Provisional: no shop price for {n} repair{'s' if n > 1 else ''}, counted at the DIY price.")
+    return out
 
 
 def hidden_text(h):
@@ -1282,6 +1401,7 @@ def sheet_text(s):
     sh, dy = s["repairs"]["shop"], s["repairs"]["diy"]
     if sh[1]:
         lines.append(f"Repairs total: shop {mrange(sh)} · DIY {mrange(dy)}")
+    lines += price_gap_lines(s)
     if s["codes"]:
         lines.append(f"Show the seller: codes {s['codes']}")
     if s.get("inspection") and s["inspection"]["not_checked"]:
@@ -1377,7 +1497,7 @@ def sheet_html(s, title):
     if sh[1]:
         out.append(f'<div class="card total"><span>Repairs, shop</span><span>{e(mrange(sh))}</span>'
                    f'<span class="muted">Repairs, DIY</span><span class="muted">{e(mrange(dy))}</span></div>')
-    notes = []
+    notes = price_gap_lines(s)
     if s["codes"]:
         notes.append(f"Show the seller: codes {s['codes']} and the scan.")
     if s["pre_drive"]:

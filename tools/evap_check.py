@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scan_data import mode06_tests  # noqa: E402
 from scorecard import parse_scan, resolve_dir  # noqa: E402  (stdlib-only module, same folder)
+from cold_check import COLD_MAX, SOAK_GAP  # noqa: E402  (stdlib-only: cold engine ≤ COLD_MAX; soaked = coolant within SOAK_GAP of intake air)
 
 PA_PER_INH2O = 249.089
 FUEL_LO, FUEL_HI = 25.0, 75.0
@@ -105,18 +106,126 @@ def all_scans(d):
     return sorted((d / "scans").glob("scan_*.md"), key=lambda p: p.name)
 
 
-def clears_from_repair_log(d):
-    """Repair-log rows that mention a code clear: [(date, text)]."""
+CLEAR_MARKER = re.compile(r"\[(?:maint:)?clear\]", re.I)    # typed marker: the clear was done
+CLEAR_MENTION = re.compile(r"\w*clear\w*|\berase\w*|\breset\w*|\bmode ?0?4\b", re.I)
+CLEAR_DONE = re.compile(r"\bcleared\b|\berased\b|\bclear --yes\b", re.I)
+CLEAR_HEDGE = re.compile(r"\b(?:recommend\w*|need(?:s|ed)?|due|will|to be|should|plan\w*|pending|scheduled|next|"
+                         r"todo|to-do|later|declined|not|never|without|unclear|if|whether|maybe|may|might|"
+                         r"\w+n't)\b", re.I)
+NO_BEFORE = re.compile(r"\bno\s+(?:(?:codes?|dtcs?)\s+)?$", re.I)   # "no clear", "no codes cleared"
+
+
+def clear_kind(text):
+    """How a repair-log text speaks of a code clear: "cleared" (a [clear] / [maint:clear] marker, or a clause
+    with done wording such as "cleared"/"erased"/"clear --yes" and no intent, hedge or negation word: will,
+    should, recommended, pending, not, never, …n't; "no" only right before the clear word), "maybe" (it
+    mentions clearing/erasing/resetting codes some other way: the reader must check the quote), or None.
+    Clauses split at ; , . ( ) — a dash or colon doesn't end one."""
+    text = str(text or "")
+    if CLEAR_MARKER.search(text):
+        return "cleared"
+    if not CLEAR_MENTION.search(text):
+        return None
+    for clause in re.split(r"[;,.()]", text):
+        for m in CLEAR_DONE.finditer(clause):
+            if not CLEAR_HEDGE.search(clause) and not NO_BEFORE.search(clause[:m.start()]):
+                return "cleared"
+    return "maybe"
+
+
+def says_cleared(text):
+    """True only for a confident clear (see clear_kind)."""
+    return clear_kind(text) == "cleared"
+
+
+def repair_log_clears(d):
+    """Repair-log rows that mention a code clear: [(date, text, kind)], kind "cleared" (text = work_done) or
+    "maybe" (text = the field that mentions it, for the quote).
+    A row is "cleared" when any of work_done / codes_after says so, else "maybe" when either mentions it."""
     f = d / "repair-log.csv"
     if not f.exists():
         return []
     out = []
     with f.open(newline="", encoding="utf-8") as fh:
         for r in csv.DictReader(fh):
-            txt = " ".join(str(r.get(k) or "") for k in ("work_done", "codes_after"))
-            if re.search(r"\bclear", txt, re.I):
-                out.append((r.get("date") or "", (r.get("work_done") or "").strip()))
+            kinds = {k: clear_kind(r.get(k)) for k in ("work_done", "codes_after")}
+            if "cleared" in kinds.values():
+                out.append((r.get("date") or "", (r.get("work_done") or "").strip(), "cleared"))
+            elif "maybe" in kinds.values():   # quote the words that mention it
+                field = next(k for k, v in kinds.items() if v == "maybe")
+                out.append((r.get("date") or "", (r.get(field) or "").strip(), "maybe"))
     return out
+
+
+def clears_from_repair_log(d):
+    """Repair-log rows that say codes were cleared: [(date, text)]."""
+    return [(dd, t) for dd, t, k in repair_log_clears(d) if k == "cleared"]
+
+
+def possible_clears_from_repair_log(d):
+    """Repair-log rows that mention a clear but don't clearly say it was done: [(date, text)]. Never treat
+    these as "not cleared": quote them for the reader."""
+    return [(dd, t) for dd, t, k in repair_log_clears(d) if k == "maybe"]
+
+
+def scan_engine(path):
+    """(rpm, coolant_C) from a scan .md's live snapshot; None for what it didn't record."""
+    rpm = cool = None
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"\s*Engine RPM\s+(-?[\d.]+)", line)
+        if m:
+            rpm = float(m.group(1))
+        m = re.match(r"\s*Engine Coolant Temperature\s+(-?[\d.]+)", line)
+        if m:
+            cool = float(m.group(1))
+    return rpm, cool
+
+
+KEY_ON_LEAD = dt.timedelta(minutes=20)  # a key-on scan this long before a log start can borrow its intake air
+SAME_COOLANT_C = 3  # the log's first coolant within this of the scan's: the engine didn't run in between
+
+
+def keeps_soak(scan, logs):
+    """True when a scan is a key-on, engine-off look at a still-cold engine, so it doesn't end the soak: RPM 0,
+    coolant ≤ cold_check.COLD_MAX (a heat-soaked engine on a hot day can sit near intake air), and the next log starts within KEY_ON_LEAD with its first coolant within SAME_COOLANT_C of the scan's
+    (the engine didn't run in between) and the scan's coolant within SOAK_GAP of that log's starting intake
+    air (either way). Anything missing or inconsistent → False: the scan counts as activity, as before."""
+    t, rpm, cool = scan["time"], scan.get("rpm"), scan.get("coolant_C")
+    if t is None or rpm is None or rpm > 0 or cool is None or cool > COLD_MAX:
+        return False
+    nxt = next((x for x in logs if t <= x["start"] <= t + KEY_ON_LEAD), None)
+    if not nxt or nxt["iat_start_C"] is None or nxt.get("coolant_start_C") is None:
+        return False
+    return abs(nxt["coolant_start_C"] - cool) <= SAME_COOLANT_C and abs(cool - nxt["iat_start_C"]) <= SOAK_GAP
+
+
+def clear_before_scan(prev, cur):
+    """A since-clear counter (warm-ups or distance) dropped between two scans: a clear happened between them."""
+    if not prev or not cur:
+        return False
+    return bool((prev["km"] is not None and cur["km"] is not None and cur["km"] < prev["km"] - 1)
+                or (prev["warmups"] is not None and cur["warmups"] is not None and cur["warmups"] < prev["warmups"]))
+
+
+SAME_DAY_CLEAR_MAX_WARMUPS = 1   # since-clear counters that fit a clear earlier the same day as the scan
+SAME_DAY_CLEAR_MAX_KM = 80       # ≈ 50 mi
+
+
+def clears_after(clears, scan, prev, possible=()):
+    """Repair-log clears that may come after `scan`: a later date, or the scan's own date unless the scan
+    shows that clear: its since-clear counters dropped since `prev` and fit a clear that same day (at most
+    SAME_DAY_CLEAR_MAX_WARMUPS warm-ups and SAME_DAY_CLEAR_MAX_KM), and exactly one logged clear, counting
+    `possible` (maybe) rows, falls between `prev`'s date and the scan's date (inclusive), on the scan's day.
+    The repair log has dates, not times, so anything else is ambiguous and the clear counts as after."""
+    if not scan or not scan["time"]:
+        return list(clears)
+    day = scan["time"].date().isoformat()
+    since = prev["time"].date().isoformat() if prev and prev.get("time") else None
+    between = [c for c in list(clears) + list(possible) if since is not None and since <= c[0] <= day]
+    fits = (scan.get("warmups") is not None and scan["warmups"] <= SAME_DAY_CLEAR_MAX_WARMUPS
+            and scan.get("km") is not None and scan["km"] <= SAME_DAY_CLEAR_MAX_KM)
+    shown = len(between) == 1 and between[0][0] == day and fits and clear_before_scan(prev, scan)
+    return [c for c in clears if c[0] > day or (c[0] == day and not shown)]
 
 
 # ----------------------------------------------------------------------------- scan
@@ -216,14 +325,23 @@ def scan_report(d, path):
     codes = {k: [c for c in v if c in EVAP_CODES] for k, v in s["dtcs"].items()}
     evap_mon = next((st for k, st in s["monitors"].items() if k.startswith("EVAPORATIVE")), None)
     t = scan_time(path)
-    later_clears = [c for c in clears_from_repair_log(d) if t and c[0] >= t.date().isoformat()]
+    prev_p = next((q for q in reversed(all_scans(d)) if q.name < Path(path).name), None)
+    prev = None
+    if prev_p is not None:
+        ps = parse_scan(prev_p)
+        prev = {"time": scan_time(prev_p), "km": ps["distance_km"], "warmups": ps["warmups"]}
+    possible = possible_clears_from_repair_log(d)
+    later_clears = clears_after(clears_from_repair_log(d), {"time": t, "km": s["distance_km"],
+                                                            "warmups": s["warmups"]}, prev, possible) if t else []
+    maybe_later = [c for c in possible if not t or c[0] >= t.date().isoformat()]
     return {"scan": str(path), "scan_time": t.isoformat() if t else None, "vin": s["vin"], "mil": s["mil"],
             "codes": codes, "all_codes": s["dtcs"], "codes_unreadable": list(s.get("dtcs_undecoded") or []),
             "code_meanings": {c: EVAP_CODES[c] for v in codes.values() for c in v},
             "evap_readiness": evap_mon, "warmups_since_clear": s["warmups"],
             "distance_since_clear_km": s["distance_km"], "mode06_evap": rows, "mode06_evap_rows": raw,
             "mode06_verdict": {EVAP_MIDS[m]: st for m, st in mid_verdict(rows).items()},
-            "interpretation": interpret(rows), "clears_on_or_after_scan": later_clears}
+            "interpretation": interpret(rows), "clears_on_or_after_scan": later_clears,
+            "possible_clears_on_or_after_scan": maybe_later}
 
 
 def print_scan(r):
@@ -245,6 +363,9 @@ def print_scan(r):
     print(f"• {r['interpretation']}")
     for date, what in r["clears_on_or_after_scan"]:
         print(f"• Note: repair-log shows a code clear on {date} ({what}). This scan may predate it.")
+    for date, what in r.get("possible_clears_on_or_after_scan", []):
+        print(f"• Possible clear, check: '{what}' (repair-log {date}). If codes were cleared, this scan may "
+              f"predate it.")
     print("\nDetails")
     for k, label in (("stored", "Stored"), ("pending", "Pending"), ("permanent", "Permanent")):
         got = ", ".join(r["all_codes"][k])
@@ -440,8 +561,9 @@ def log_span(p):
     if t1 < t0:
         t1 += dt.timedelta(days=1)
     first_iat = next((r["iat_C"] for r in rows if r.get("iat_C") is not None), None)
+    first_cool = next((r["coolant_C"] for r in rows if r.get("coolant_C") is not None), None)
     fuel = [r["fuel_level_pct"] for r in rows if r.get("fuel_level_pct") is not None]
-    return {"log": p.name, "start": t0, "end": t1, "iat_start_C": first_iat,
+    return {"log": p.name, "start": t0, "end": t1, "iat_start_C": first_iat, "coolant_start_C": first_cool,
             "fuel_last_pct": fuel[-1] if fuel else None, "fuel_range": (min(fuel), max(fuel)) if fuel else None}
 
 
@@ -454,16 +576,20 @@ def monitor_report(d, now=None):
         scans.append({"scan": p.name, "time": t, "evap": next((st for k, st in s["monitors"].items()
                                                                  if k.startswith("EVAPORATIVE")), None),
                       "warmups": s["warmups"], "km": s["distance_km"], "mil": s["mil"],
+                      **dict(zip(("rpm", "coolant_C"), scan_engine(p))),
                       "evap_codes": sorted({c for v in s["dtcs"].values() for c in v if c in EVAP_CODES}),
                       "codes_unreadable": list(s.get("dtcs_undecoded") or []),
                       "gross_090": mid_verdict(rows).get(0x3A),
                       "gross_090_values": [x["value"] for x in rows if x["mid"] == 0x3A and x["status"] != "NOT RUN"]})
     logs = [x for x in (log_span(p) for p in (d / "logs").glob("*.csv") if "annotated" not in p.name) if x]
     logs.sort(key=lambda x: x["start"])
-    events = [(s["time"], "scan", s["scan"]) for s in scans if s["time"]] + \
+    for s in scans:  # a key-on look at a still-cold engine (standard procedure: scan, then logger) isn't a run
+        s["key_on_cold"] = keeps_soak(s, logs)
+    events = [(s["time"], "scan", s["scan"]) for s in scans if s["time"] and not s["key_on_cold"]] + \
              [(x["end"], "log", x["log"]) for x in logs]
     events.sort()
-    # soak before each logged drive = gap since the previous log end / scan (estimate: unlogged drives don't show)
+    # soak before each logged drive = gap since the previous log end / scan that may have run the engine
+    # (estimate: unlogged drives don't show)
     for x in logs:
         prev = [t for t, _, name in events if t <= x["start"] and name != x["log"]]
         x["soak_before_h_est"] = round((x["start"] - max(prev)).total_seconds() / 3600, 1) if prev else None
@@ -481,8 +607,10 @@ def monitor_report(d, now=None):
         if a["warmups"] is not None and b["warmups"] is not None and b["warmups"] < a["warmups"]:
             clears.append(f"between {a['scan']} and {b['scan']} (warm-ups {a['warmups']:.0f} → {b['warmups']:.0f})")
     last = scans[-1] if scans else None
-    last_scan_date = last["time"].date().isoformat() if last and last["time"] else ""
-    log_clears = [c for c in clears_from_repair_log(d) if c[0] >= last_scan_date]
+    possible = possible_clears_from_repair_log(d)
+    log_clears = clears_after(clears_from_repair_log(d), last, scans[-2] if len(scans) > 1 else None, possible)
+    last_day = last["time"].date().isoformat() if last and last["time"] else ""
+    maybe_clears = [c for c in possible if c[0] >= last_day]   # on or after the latest scan's day: ambiguous
     fuel_log = next((x for x in reversed(logs) if x["fuel_last_pct"] is not None), None)
     last_activity = events[-1][0] if events else None
     soak_now = round((now - last_activity).total_seconds() / 3600, 1) if last_activity else None
@@ -494,6 +622,9 @@ def monitor_report(d, now=None):
             blockers.append(f"Codes were cleared on {log_clears[-1][0]} (repair-log), after the latest scan: "
                             f"readiness restarted from zero, and the evap monitor usually takes several "
                             f"cold-soak + drive cycles.")
+        elif maybe_clears:
+            blockers.append(f"Possible clear, check: '{maybe_clears[-1][1]}' (repair-log {maybe_clears[-1][0]}). "
+                            f"If codes were cleared after the latest scan, readiness restarted from zero.")
         if last["gross_090"] == "FAIL":
             blockers.append("The 0.090\" leak test is failing: the monitor can't pass until the leak is fixed; "
                             "it will keep failing or stay incomplete.")
@@ -515,14 +646,19 @@ def monitor_report(d, now=None):
         headline = "No scans yet: run `obd_tool scan` (key on, engine off) first."
     elif last["evap"] == "complete" and not log_clears:
         headline = (f"Evap monitor COMPLETE at {last['scan']}"
-                    + (" but the 0.090\" test fails" if last["gross_090"] == "FAIL" else "") + ".")
+                    + (" but the 0.090\" test fails" if last["gross_090"] == "FAIL" else "")
+                    + (f", but it may have been reset since (possible clear, check: '{maybe_clears[-1][1]}')"
+                       if maybe_clears else "") + ".")
     else:
         headline = f"Evap monitor {('INCOMPLETE' if last['evap'] == 'incomplete' else last['evap'] or 'not reported')} " \
-                   f"at {last['scan']}" + (" and codes were cleared since" if log_clears else "") + "."
+                   f"at {last['scan']}" + (" and codes were cleared since" if log_clears else
+                                           f"; it may have been reset since (possible clear, check: "
+                                           f"'{maybe_clears[-1][1]}')" if maybe_clears else "") + "."
     return {"headline": headline, "blockers": blockers, "do_this": DO_THIS, "enable_conditions": ENABLE,
             "scans": [{**s, "time": s["time"].isoformat() if s["time"] else None} for s in scans],
             "readiness_changes": changes, "clears_seen_in_scans": clears,
             "clears_in_repair_log_since_latest_scan": log_clears,
+            "possible_clears_in_repair_log_since_latest_scan": maybe_clears,
             "last_fuel": {"log": fuel_log["log"], "last_pct": fuel_log["fuel_last_pct"],
                           "range": fuel_log["fuel_range"]} if fuel_log else None,
             "logs": [{**x, "start": x["start"].isoformat(), "end": x["end"].isoformat()} for x in logs],
@@ -558,6 +694,8 @@ def print_monitor(r):
         print(f"  Clear seen in scans: {c}")
     for date, what in r["clears_in_repair_log_since_latest_scan"]:
         print(f"  Repair-log clear {date}: {what}")
+    for date, what in r.get("possible_clears_in_repair_log_since_latest_scan", []):
+        print(f"  Possible clear, check: '{what}' (repair-log {date})")
     if r["last_fuel"]:
         lf = r["last_fuel"]
         print(f"  Last logged fuel: {lf['last_pct']:.0f}% (range {lf['range'][0]:.0f}–{lf['range'][1]:.0f}%) in {lf['log']}")
