@@ -79,23 +79,17 @@ ALIASES = {"rest": "rest", "resting": "rest", "key_off": "rest", "keyon": "key_o
 
 # ======================================================================================== log (hardware)
 def log_cmd(secs=600, wait=0.0):
-    from obd_tool import open_adapter, parse_volts
-    from platform_util import find_ports
+    from obd_tool import open_adapter, parse_volts, wait_for_adapter
+    from platform_util import open_new
 
-    if wait and not find_ports():
-        print("Waiting for the OBD adapter to be plugged in...", flush=True)
-        end = time.time() + wait
-        while not find_ports():
-            if time.time() > end:
-                sys.exit(f"No adapter after {wait:.0f}s.")
-            time.sleep(1)
-        time.sleep(2)
-    e = open_adapter(verbose=False)
+    # --wait: keep trying until the adapter is plugged in AND answers (USB up before the OBD plug is in)
+    e = wait_for_adapter(wait) if wait else open_adapter(verbose=False)
     e.cmd("ATH1")
     Path("logs").mkdir(exist_ok=True)
     path = Path("logs") / f"{dt.date.today()}_charging.csv"
-    if path.exists():  # never overwrite an earlier run
+    if path.exists():  # never overwrite an earlier run (open_new adds _2, _3 ... on a same-minute restart)
         path = path.with_name(f"{dt.datetime.now():%Y-%m-%d_%H%M}_charging.csv")
+    f, path = open_new(path, newline="")
     print(f"Logging battery volts to {path} for {secs:.0f}s (Ctrl-C stops)", flush=True)
 
     single = [False]  # True once the multi-PID request fails but single PIDs work (most non-CAN cars)
@@ -113,7 +107,7 @@ def log_cmd(secs=600, wait=0.0):
         return got
 
     t0, n, online, next_try, warned = time.time(), 0, False, 0.0, False
-    with path.open("w", newline="", encoding="utf-8") as f:
+    with f:
         w = csv.DictWriter(f, fieldnames=["t_s", "wall", "batt_V", "module_V", "rpm"])
         w.writeheader()
         try:

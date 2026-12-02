@@ -28,7 +28,7 @@ from pathlib import Path
 import serial
 
 import scan_data as sd
-from platform_util import find_ports, no_port_help, port_table, take_port_arg
+from platform_util import find_ports, no_port_help, open_new, port_table, take_port_arg
 from scan_data import ECU_NAMES, decode_dtcs, isotp_payloads  # noqa: F401  (obd_log imports isotp_payloads)
 
 BAUDS = [115200, 38400, 9600, 230400, 500000, 57600]
@@ -56,16 +56,21 @@ class Elm:
         self.s.close()
 
 
-def open_adapter(verbose=True):
+def open_adapter(verbose=True, give_up=True):
+    """Find the adapter and initialise it. give_up=False: return None instead of exiting when there's no port
+    or nothing answers (wait_for_adapter retries)."""
     ports = find_ports()
     if not ports:
+        if not give_up:
+            return None
         sys.exit(no_port_help())
     for port in ports:
         for baud in BAUDS:
             try:
                 e = Elm(port, baud)
             except serial.SerialException as ex:
-                print(f"  {port}: can't open ({ex})")
+                if verbose or give_up:  # wait_for_adapter retries quietly
+                    print(f"  {port}: can't open ({ex})")
                 break
             e.s.write(b"\r\r")
             time.sleep(0.2)
@@ -77,7 +82,36 @@ def open_adapter(verbose=True):
                     e.cmd(c, wait=3)
                 return e
             e.close()
+    if not give_up:
+        return None
     sys.exit(f"Port(s) {ports} opened but nothing answered ATI at any baud rate.")
+
+
+def wait_for_adapter(limit, poll=2.0):
+    """Like open_adapter, but keeps trying for up to `limit` seconds instead of exiting: waits for the port
+    to appear AND for the adapter to answer. With the laptop's USB plugged in first, the port exists while
+    the adapter itself has no power until its OBD plug goes into the car."""
+    end = time.time() + limit
+    said_port = said_power = False
+    while True:
+        if not find_ports():
+            if not said_port:
+                print("Waiting for the OBD adapter to be plugged in...", flush=True)
+                said_port = True
+        else:
+            if said_port and not said_power:
+                time.sleep(2)  # let the port settle after it appears
+            e = open_adapter(verbose=False, give_up=False)
+            if e:
+                return e
+            if not said_power:
+                print("Adapter port found but the adapter isn't answering: is its plug in the car's OBD port? "
+                      "Waiting...", flush=True)
+                said_power = True
+        if time.time() > end:
+            sys.exit(f"No answering adapter after {limit:.0f}s." if find_ports()
+                     else f"No adapter after {limit:.0f}s.")
+        time.sleep(poll)
 
 
 def ports():
@@ -336,9 +370,9 @@ def live(seconds=120):
             C.COMMANDED_EQUIV_RATIO]
     cmds = [x for x in want if c.supports(x)]
     OUT.mkdir(exist_ok=True)
-    path = OUT / f"live_{dt.datetime.now():%Y-%m-%d_%H%M}.csv"
+    f, path = open_new(OUT / f"live_{dt.datetime.now():%Y-%m-%d_%H%M}.csv", newline="")  # never overwrite
     print(f"Logging {len(cmds)} PIDs for {seconds}s to {path}  (Ctrl-C to stop early)")
-    with path.open("w", newline="", encoding="utf-8") as f:
+    with f:
         w = csv.writer(f)
         w.writerow(["t_s"] + [x.name for x in cmds])
         t0 = time.time()

@@ -8,7 +8,8 @@
 
 start  Checks the adapter is plugged in, then starts (in the background, so they keep running if
        your SSH/phone session drops):
-         • obd_log  → logs/<date>_test_drive_<HHMM>.csv (speed + throttle every row)
+         • obd_log  → logs/<date>_test_drive_<HHMM>.csv (speed + throttle every row; _2, _3 ... on a
+           same-minute restart, so no earlier drive is ever overwritten)
          • drive_watch --speak → logs/<date>_test_drive_<HHMM>_watch.txt, and says alerts out loud
            ("Coolant 110 degrees. Pull over safely.") plus "Logging" once data is flowing
          • with --mic: records the cabin mic → logs/<date>_test_drive_<HHMM>_memo.mka
@@ -26,6 +27,7 @@ name from `drive mics` (required). Needs ffmpeg. macOS asks for microphone permi
 Read-only with respect to the car: only obd_log talks to the adapter, and it only reads.
 """
 import argparse
+import csv
 import json
 import os
 import platform
@@ -47,56 +49,142 @@ IS_WIN = os.name == "nt"
 
 
 # ---------------------------------------------------------------------------- process helpers
+# What each background process's command line contains, so a PID left in .drive.json from before a reboot
+# (or a crash) that now belongs to some other program is never signalled. Windows only shows the image name.
+EXPECT = {"log": ("obd_log", "python"), "watch": ("drive_watch", "python"), "mic": ("ffmpeg", "ffmpeg")}
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
 def spawn(argv, out_path, stdin=False):
     """Start a background process that survives this one; stdout+stderr go to out_path."""
-    out = open(out_path, "ab")
-    kw = dict(stdout=out, stderr=subprocess.STDOUT, cwd=os.getcwd(),
-              stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-              env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"))
-    if IS_WIN:
-        kw["creationflags"] = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-    else:
-        kw["start_new_session"] = True
-        # a parent that ignores SIGINT (some background shells) would leave Python/ffmpeg ignoring it too
-        kw["preexec_fn"] = lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)
-    return subprocess.Popen(argv, **kw).pid
+    with open(out_path, "ab") as out:  # the child keeps its own handle
+        kw = dict(stdout=out, stderr=subprocess.STDOUT, cwd=os.getcwd(),
+                  stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                  env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"))
+        if not IS_WIN:
+            kw["start_new_session"] = True
+            # a parent that ignores SIGINT (some background shells) would leave Python/ffmpeg ignoring it too
+            kw["preexec_fn"] = lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)
+            return subprocess.Popen(argv, **kw).pid
+        # Windows: diag.py runs us inside a kill-on-close job object, which would kill these when `drive start`
+        # returns. Break away from it (the job allows that); retry without if this job forbids it.
+        base = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        try:
+            return subprocess.Popen(argv, creationflags=base | CREATE_BREAKAWAY_FROM_JOB, **kw).pid
+        except OSError:
+            return subprocess.Popen(argv, creationflags=base, **kw).pid
+
+
+def boot_id():
+    """An id that changes every boot (Linux boot_id, macOS boot session UUID), or None if unknown.
+    Unlike a boot time it doesn't move when a Pi with no RTC syncs its clock mid-drive."""
+    try:
+        if pu.IS_LINUX:
+            return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+        if pu.IS_MAC:
+            r = subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"], capture_output=True, text=True, timeout=5)
+            return r.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def proc_cmdline(pid):
+    """The process's command line (Windows: its image name), "" if it doesn't exist, None if unknown."""
+    try:
+        if IS_WIN:
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                               capture_output=True, text=True, timeout=10)
+            for row in csv.reader(r.stdout.splitlines()):
+                if len(row) > 1 and row[1].strip() == str(pid):
+                    return row[0]
+            return ""
+        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def alive(pid):
+    """Is a process with this PID running (and not a zombie we started)?"""
     if not pid:
         return False
     if IS_WIN:
-        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
-        return str(pid) in r.stdout
+        return bool(proc_cmdline(pid))
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
+    except PermissionError:  # another user's process: we start ours as this user, so it isn't one of ours
+        return False
     try:  # a finished child we started is a zombie until reaped; treat it as gone
         return os.waitpid(pid, os.WNOHANG) == (0, 0)
     except ChildProcessError:
         return True
 
 
+def ours(st, key):
+    """Is st[key_pid] still the process this drive started? Checks it's alive, that the computer hasn't
+    rebooted since (boot id), and that its command line is the expected program. Unsure → not ours: never
+    signal a stranger."""
+    pid = st.get(key + "_pid")
+    if not alive(pid):
+        return False
+    then, now = st.get("boot_id"), boot_id()
+    if then and now and then != now:
+        return False
+    cmd = proc_cmdline(pid)
+    if cmd is None:  # can't tell what it is: only trust it if the boot id proved this is the same boot
+        return bool(then and now)
+    token = EXPECT[key][1 if IS_WIN else 0]
+    return token in cmd.lower()
+
+
 def stop_pid(pid, wait=12):
-    """Ask nicely (SIGINT: logger saves, ffmpeg finalizes), then force. Returns how it ended."""
+    """Ask nicely (SIGINT: logger saves, ffmpeg finalizes), then force. Returns how it ended.
+    Call only for a PID `ours()` vouched for."""
     if not alive(pid):
         return "already stopped"
     if IS_WIN:  # no SIGINT across consoles; the CSV is flushed per row and .mka survives a hard stop
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
         return "stopped"
-    os.kill(pid, signal.SIGINT)
-    for _ in range(wait * 4):
-        time.sleep(0.25)
-        if not alive(pid):
-            return "stopped"
-    os.kill(pid, signal.SIGTERM)
-    time.sleep(1)
-    if alive(pid):
-        os.kill(pid, signal.SIGKILL)
+    try:
+        os.kill(pid, signal.SIGINT)
+        for _ in range(wait * 4):
+            time.sleep(0.25)
+            if not alive(pid):
+                return "stopped"
+        os.kill(pid, signal.SIGTERM)
+        time.sleep(1)
+        if alive(pid):
+            os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return "stopped"
     return "forced"
+
+
+def stop_one(st, key, wait=12):
+    """Stop st's <key> process if it's still ours; never raises (one stuck process mustn't block the rest)."""
+    if not st.get(key + "_pid"):
+        return None
+    try:
+        if not ours(st, key):
+            return "already stopped"
+        return stop_pid(st[key + "_pid"], wait=wait)
+    except OSError as ex:
+        return f"couldn't stop ({ex})"
+
+
+def free_stem(now):
+    """logs/<date>_test_drive_<HHMM>, plus _2, _3 ... if any file of that drive already exists (a restart in
+    the same minute must never overwrite the earlier log, watch file or recording)."""
+    base = Path("logs") / f"{now:%Y-%m-%d}_test_drive_{now:%H%M}"
+    n = 1
+    while True:
+        stem = Path(str(base) + (f"_{n}" if n > 1 else ""))
+        if not any(Path(str(stem) + ext).exists() for ext in (".csv", "_obd.out", "_watch.txt", "_memo.mka", "_mic.out")):
+            return stem
+        n += 1
 
 
 def tail_text(p, chars=1200):
@@ -183,20 +271,21 @@ def load():
 
 def start(a):
     st = load()
-    if st and any(alive(st.get(k)) for k in ("log_pid", "watch_pid", "mic_pid")):
+    if st and any(ours(st, k) for k in ("log", "watch", "mic")):
         sys.exit(f"A drive is already running (started {st['started']}). `drive status` or `drive stop`.")
     if not os.environ.get("OBD_PORT") and not pu.find_ports():
         sys.exit(pu.no_port_help())
     Path("logs").mkdir(exist_ok=True)
     now = datetime.now()
-    name = f"test_drive_{now:%H%M}"
-    stem = Path("logs") / f"{now:%Y-%m-%d}_{name}"
-    csv_path = stem.with_suffix(".csv")
+    name = f"test_drive_{now:%H%M}"  # "drive" in the test name: obd_log reads speed + throttle every row
+    stem = free_stem(now)
+    csv_path = Path(str(stem) + ".csv")
     st = {"started": now.strftime("%Y-%m-%d %H:%M:%S"), "start_hms": now.strftime("%H:%M:%S"),
-          "log": str(csv_path), "out": str(stem) + "_obd.out", "vehicle_dir": os.getcwd()}
+          "log": str(csv_path), "out": str(stem) + "_obd.out", "vehicle_dir": os.getcwd(), "boot_id": boot_id()}
     py = sys.executable
-    st["log_pid"] = spawn([py, str(ROOT / "diag.py"), os.getcwd(), "obd_log", name, str(int(a.hours * 3600))],
-                          st["out"])
+    # --out: the logger writes exactly the file the watcher, status and stop read (it never renames it)
+    st["log_pid"] = spawn([py, str(ROOT / "diag.py"), os.getcwd(), "obd_log", name, str(int(a.hours * 3600)),
+                           "--out", str(csv_path.resolve())], st["out"])
     if not a.no_watch:
         st["watch"] = str(stem) + "_watch.txt"
         argv = [py, str(ROOT / "tools" / "drive_watch.py"), str(csv_path), "--speak", "--every", "300"]
@@ -237,9 +326,9 @@ def start(a):
     if note:
         print("  ⚠ " + note)
     if not ok_log:  # don't leave a watcher saying "data stopped" or a mic recording nothing useful
-        for k in ("watch_pid", "mic_pid", "log_pid"):
-            if st.get(k):
-                stop_pid(st.pop(k), wait=3)
+        for k in ("watch", "mic", "log"):
+            stop_one(st, k, wait=3)
+            st.pop(k + "_pid", None)
         st["stopped"] = "start failed"
         STATE.write_text(json.dumps(st, indent=2), encoding="utf-8")
         sys.exit("Nothing is running now. Fix the adapter/logger, then `drive start` again.")
@@ -266,7 +355,7 @@ def status(_a):
     if not st:
         print("No drive started here.")
         return
-    run = {k: alive(st.get(k + "_pid")) for k in ("log", "watch", "mic")}
+    run = {k: ours(st, k) for k in ("log", "watch", "mic")}
     if st.get("stopped") and not any(run.values()):
         print(f"Last drive {st['started']}: stopped ({st['stopped']}). Nothing running.")
         return
@@ -290,9 +379,16 @@ def stop(a):
     if not st:
         sys.exit("No drive started here.")
     res = {}
-    for k in ("mic", "log", "watch"):  # mic first so the recording doesn't outlast the log by much
-        if st.get(k + "_pid"):
-            res[k] = stop_pid(st[k + "_pid"])
+    try:
+        for k in ("mic", "log", "watch"):  # mic first so the recording doesn't outlast the log by much
+            r = stop_one(st, k)
+            if r:
+                res[k] = r
+    finally:  # always record the stop, so a stale state file can't block `drive start`
+        st["stopped"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for k in ("log_pid", "watch_pid", "mic_pid"):
+            st.pop(k, None)
+        STATE.write_text(json.dumps(st, indent=2), encoding="utf-8")
     pu.speak("Drive stopped.")
     s = csv_stats(st["log"]) or {"rows": 0}
     print(f"Drive {st['started']} stopped: " + ", ".join(f"{k} {v}" for k, v in res.items()))
@@ -300,10 +396,6 @@ def stop(a):
     if st.get("watch"):
         alerts = alerts_in(st["watch"])
         print(f"  Alerts during the drive: {len(alerts)}" + "".join(f"\n    {l}" for l in alerts[-10:]))
-    st["stopped"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    for k in ("log_pid", "watch_pid", "mic_pid"):
-        st.pop(k, None)
-    STATE.write_text(json.dumps(st, indent=2), encoding="utf-8")
 
     memo = st.get("memo")
     if memo and Path(memo).exists() and Path(memo).stat().st_size > 4096 and not a.no_notes:
