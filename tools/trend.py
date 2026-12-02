@@ -28,9 +28,13 @@ Measure ids (stable; skills match on them):
   charging_volts         median module volts with the engine running (> 500 RPM) normal 13.2..15.0
 
 Flag rule. Headroom = distance from the value to the nearest active limit (negative = outside). Mode 06
-limits are the scan's min/max. A min of 0 is "no lower limit" (lower is better) only when the unit can't go
-negative (ratio, count, ms, A, V, %, degree...) and no reading is below 0; for signed units (pascal, mV/s)
-or unknown ones, 0 is a real lower limit (limit.zero_floor in the JSON). Log measures
+limits are the scan's min/max. A min of 0 is "no lower limit" (lower is better) only when the test can't
+read below 0 and no reading did; otherwise 0 is a real lower limit (limit.zero_floor in the JSON). "Can't
+read below 0" comes from the scan's unit/scaling ID when it recorded one (scan_data "uas"/"signed": signed
+IDs >= 0x80 and 0x39 can go negative). Scans without it (converted markdown) fall back to a guess from the
+unit name (ratio, count, ms, A, V, %, degree... count as unsigned; pascal, mV/s and unknown units don't):
+the scan didn't record signedness, so the guess can be wrong (limit.zero_floor_basis "unit_guess"). Log
+measures
 use the normal ranges above. Verdict, first reading vs latest:
   worse   headroom fell by ≥ the step, or the value crossed a limit  → flagged. For Mode 06 the latest
           value must also sit in the half of the range nearest the limit
@@ -58,6 +62,8 @@ contradicted.
    "measures": [{
      "id", "name", "kind": "mode06" | "log", "units",
      "mid": int | null, "index": int | null, "tid": int | null, "bank": int | null,
+     "uas": int | null, "signed": bool | null,           Mode 06 unit/scaling ID and signedness from the latest
+                                                        scan that recorded them; null when none did
      "limit": {"min": float|null, "max": float|null,     raw, from the latest reading (scan min/max, which
                                                         may be placeholders such as 65535 or ±8192)
                "kind": "fail" | "normal",
@@ -65,10 +71,12 @@ contradicted.
                                                         ends are null, and so is a Mode 06 min of 0 when
                                                         zero_floor; for log measures, the normal range
                "zero_floor": bool,                      Mode 06 min 0 is the floor of a lower-is-better test
-                                                        (unit can't go negative, e.g. ratio/count/ms, and no
-                                                        reading below 0). False for signed units (pascal,
-                                                        mV/s...), unknown units, any reading below 0, and
-                                                        log measures: then 0 is a real lower limit
+                                                        (the test can't read below 0, and no reading did).
+                                                        False for signed tests, any reading below 0, and log
+                                                        measures: then 0 is a real lower limit
+               "zero_floor_basis": "scan" | "unit_guess" | null,   scan = from the recorded unit/scaling ID;
+                                                        unit_guess = a guess from the unit name, the scan
+                                                        didn't record signedness; null for log measures
                "rule": "headroom" | "count_rise" | "none"},   how the verdict was judged: distance to the
                                                         active limits; a rise in a Mode 06 count with no real
                                                         limit; or nothing to judge against ("no limit")
@@ -154,16 +162,28 @@ def is_placeholder(b):
     return any(abs(b / s - e) <= 2e-4 * abs(e) for s in SCALES for e in EXTREMES)
 
 
-# Units (python-OBD names) whose readings can't go below 0: for these a Mode 06 min of 0 is the floor of a
-# lower-is-better test, not a limit. Signed units (pascal, mV/s, ...) and unknown ones keep 0 as a real limit.
+# Fallback only, for scans that didn't record the unit/scaling ID (converted markdown, older obd_tool): a
+# guess from the unit name. python-OBD uses the same names for signed and unsigned IDs (millivolt is 0x0A and
+# 0x8A), so it can be wrong. Signed-only units (pascal, mV/s, ...) and unknown ones keep 0 as a real limit.
 NONNEG_UNITS = {"ratio", "count", "millisecond", "second", "minute", "ampere", "milliampere", "volt", "millivolt",
                 "ohm", "kiloohm", "milliohm", "hertz", "kilohertz", "millihertz", "kilometer", "gram",
                 "gram / second", "percent", "degree", "kilogram / hour", "liter", "inch"}
 
 
-def zero_floor_for(units, values):
-    """True when a Mode 06 min of 0 is a floor: an unsigned unit and no reading below 0."""
-    return (units or "").strip().lower() in NONNEG_UNITS and all(v >= 0 for v in values if v is not None)
+def can_go_negative(uas):
+    """J1979 unit/scaling ID: signed IDs (>= 0x80), and unsigned 0x39 (percent with a -327.68 offset)."""
+    return uas >= 0x80 or uas == 0x39
+
+
+def zero_floor_for(units, values, uas=None, signed=None):
+    """(zero_floor, basis). zero_floor: a Mode 06 min of 0 is a floor, i.e. the test can't read below 0 and
+    no reading did. basis "scan" when the scan recorded the unit/scaling ID (or signed), else "unit_guess"."""
+    none_below = all(v >= 0 for v in values if v is not None)
+    if uas is not None:
+        return none_below and not can_go_negative(uas), "scan"
+    if signed is not None:
+        return none_below and not signed, "scan"
+    return none_below and (units or "").strip().lower() in NONNEG_UNITS, "unit_guess"
 
 
 def active_limits(kind, lo, hi, zero_floor=True):
@@ -300,7 +320,8 @@ def collect_scans(vdir, measures, sources):
             m = new_measure(r["mid"], r.get("index", 0), r.get("mid_name"), r.get("units"), r.get("tid"))
             add_point(measures, m, {"date": date, "value": r["value"], "min": r.get("min"), "max": r.get("max"),
                                     "source": "scan", "file": rec.get("file"), "samples": None, "note": None,
-                                    "status": (r.get("status") or "").lower() or None})
+                                    "status": (r.get("status") or "").lower() or None,
+                                    "_uas": r.get("uas"), "_signed": r.get("signed")})
 
 
 def log_files(vdir):
@@ -435,8 +456,19 @@ def finish(m):
                 p["min"], p["max"] = m["limit"]["min"], m["limit"]["max"]
     lo_hi = lambda p: (p["min"], p["max"]) if m["kind"] == "mode06" else (m["limit"]["min"], m["limit"]["max"])
     kind = m["limit"]["kind"]
-    zf = zero_floor_for(m["units"], [p["value"] for p in m["points"]]) if m["kind"] == "mode06" else False
-    m["limit"]["zero_floor"] = zf
+    src = next((p for p in reversed(m["points"]) if p.get("_uas") is not None or p.get("_signed") is not None),
+               {})
+    m["uas"], m["signed"] = src.get("_uas"), src.get("_signed")
+    if m["uas"] is not None:
+        m["signed"] = m["uas"] >= 0x80
+    for p in m["points"]:
+        p.pop("_uas", None)
+        p.pop("_signed", None)
+    if m["kind"] == "mode06":
+        zf, basis = zero_floor_for(m["units"], [p["value"] for p in m["points"]], m["uas"], m["signed"])
+    else:
+        zf, basis = False, None
+    m["limit"]["zero_floor"], m["limit"]["zero_floor_basis"] = zf, basis
     for p in m["points"]:
         h = headroom(p["value"], kind, *lo_hi(p), zf)
         p["headroom"] = round(h, 6) if h is not None else None

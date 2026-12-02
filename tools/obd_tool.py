@@ -262,11 +262,16 @@ def scan():
         if r.is_null():
             continue
         mid = int(cmd.command[2:4], 16)
+        try:  # unit/scaling ID per TID, so readers know which tests are signed
+            uas = sd.mode06_uas(r.messages[0].data) if r.messages else {}
+        except (AttributeError, IndexError, TypeError):
+            uas = {}
         for test in r.value.tests if hasattr(r.value, "tests") else []:
             if test.value is None:
                 continue
             try:
-                st = sd.add_mode06(rec, mid, cmd.desc, test.tid, test.desc, test.value, test.min, test.max)["status"]
+                st = sd.add_mode06(rec, mid, cmd.desc, test.tid, test.desc, test.value, test.min, test.max,
+                                   uas=uas.get(test.tid))["status"]
             except (TypeError, ValueError):  # value not a number: keep it in the .md only
                 st = m6_status(test)
             flag = {"FAIL": "   <-- FAIL", "NOT RUN": "   (not run)"}.get(st, "")

@@ -141,13 +141,56 @@ class Mode06AndHistory(unittest.TestCase):
         self.assertEqual(trend.verdict(0.3, 0.25, 0.1), ("steady", False))
 
 
-def measure(mid, index, units, lo, hi, values, name=None, statuses=None):
+def measure(mid, index, units, lo, hi, values, name=None, statuses=None, uas=None, signed=None):
     m = trend.new_measure(mid, index, name, units)
     for i, v in enumerate(values):
         m["points"].append({"date": f"2026-0{i + 1}-01", "value": v, "min": lo, "max": hi, "source": "scan",
                             "file": None, "samples": None, "note": None,
-                            "status": statuses[i] if statuses else None})
+                            "status": statuses[i] if statuses else None, "_uas": uas, "_signed": signed})
     return trend.finish(m)
+
+
+class ReviewRound4(unittest.TestCase):
+    """Signedness comes from the scan's unit/scaling ID when it recorded one; the unit name is only a guess."""
+
+    def test_mode06_uas_from_raw_reply(self):
+        import scan_data as sd
+        data = [0x46, 0x3A, 0x80, 0xFE, 0xFD, 0xF6, 0xF8, 0x36, 0x7F, 0xFF,
+                0x3A, 0x81, 0x0A, 0, 0, 0, 0, 0, 0, 0xAA]    # trailing partial byte ignored
+        self.assertEqual(sd.mode06_uas(bytearray(data)), {0x80: 0xFE, 0x81: 0x0A})
+        rec = sd.new_scan("2026-12-02_0900")
+        row = sd.add_mode06(rec, 0x3A, "x", 0x80, "Unknown", -522.5, -2000.0, 8191.75, units="pascal", uas=0xFE)
+        self.assertEqual((row["uas"], row["signed"]), (0xFE, True))
+        row = sd.add_mode06(rec, 0x01, "x", 0x01, "Unknown", 450.0, 0.0, 7995.27, units="millivolt", uas=0x0A)
+        self.assertEqual((row["uas"], row["signed"]), (0x0A, False))
+        row = sd.add_mode06(rec, 0x01, "x", 0x02, "Unknown", 450.0, 0.0, 7995.27, units="millivolt")
+        self.assertNotIn("uas", row)
+
+    def test_signed_millivolt_closing_on_zero_is_flagged(self):
+        m = measure(0x01, 1, "millivolt", 0.0, 1000.0, [500, 250, 20], uas=0x8A)
+        self.assertEqual((m["uas"], m["signed"]), (0x8A, True))
+        self.assertEqual((m["limit"]["zero_floor"], m["limit"]["zero_floor_basis"]), (False, "scan"))
+        self.assertEqual((m["better"], m["change"]["verdict"], m["flag"]), ("inside", "worse", True))
+
+    def test_unsigned_millivolt_still_a_floor(self):
+        m = measure(0x01, 1, "millivolt", 0.0, 1000.0, [500, 250, 20], uas=0x0A)
+        self.assertEqual((m["limit"]["zero_floor"], m["limit"]["zero_floor_basis"]), (True, "scan"))
+        self.assertEqual((m["better"], m["change"]["verdict"], m["flag"]), ("lower", "better", False))
+        m = measure(0x01, 1, "millivolt", 0.0, 1000.0, [500, 250, 20], signed=False)
+        self.assertEqual((m["limit"]["zero_floor"], m["limit"]["zero_floor_basis"]), (True, "scan"))
+
+    def test_uas_0x39_percent_can_go_negative(self):
+        m = measure(0x81, 0, "percent", 0.0, 50.0, [30, 5], uas=0x39)
+        self.assertEqual((m["signed"], m["limit"]["zero_floor"]), (False, False))
+
+    def test_no_uas_falls_back_to_unit_guess(self):
+        m = measure(0x01, 1, "millivolt", 0.0, 1000.0, [500, 250, 20])
+        self.assertEqual((m["uas"], m["signed"]), (None, None))
+        self.assertEqual((m["limit"]["zero_floor"], m["limit"]["zero_floor_basis"]), (True, "unit_guess"))
+        res, _ = build(FUSION)   # example scans were converted from markdown: no uas recorded
+        cat = by_id(res)["mode06:0x22:0"]
+        self.assertEqual((cat["limit"]["zero_floor_basis"], cat["uas"]), ("unit_guess", None))
+        self.assertTrue(all("_uas" not in p for p in cat["points"]))
 
 
 class ReviewRound3(unittest.TestCase):
