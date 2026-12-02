@@ -69,6 +69,7 @@ Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, ap
 1. **Clear codes only after a repair** and only with the owner's explicit OK this session: save a scan, then `./diag $V obd_tool clear --yes` (key on, engine off). A clear without a repair just restarts the wait.
 2. Monitor enable (typical; varies by maker): **6–8 h cold soak**, tank **¼–¾**, mild ambient (≈ 4–35 °C / 40–95 °F), then a normal drive with some steady cruise. Some makers run it with the key off after parking.
 3. Re-scan next morning or after the drive, then `$E scan $D` and `$E monitor $D`: readiness complete? Mode 06 value now past its limit? Codes back as pending = not fixed. A permanent code erases itself once the monitor passes.
+4. `/fix-check` tracks this across scans: record the repair with `fix_check start`, then `fix_check status` after each scan.
 
 ## 7. Write it down
 - `$D/reports/YYYY-MM-DD_report.md`: codes, Mode 06 evap values vs limits, purge/pressure pattern, likely cause with confidence, one next action.
