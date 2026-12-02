@@ -49,6 +49,11 @@ An owned car (e.g. `examples/2012-ford-fusion/`) can also have a `scorecard.json
   "mode06_history": { "catalyst_limit": 0.449,
                       "catalyst": [ { "date": "2026-10-24", "b1": null, "b2": 0.379 }, { "date": "2026-12-01", "b1": 0.121, "b2": 0.547 } ] },
   "seller_questions": ["..."],
+  "seller_message": { "text": "...", "questions": ["..."], "drafted": "2026-12-02" },   // previsit draft (see Pre-visit)
+  "history_checks": [ { "id": "title_brand", "topic": "title", "item": "...", "look_for": "...", "dealbreaker": "...",
+                        "status": "pending | ok | problem", "answer": null, "source": [ { "label": "...", "url": "..." } ] } ],
+  "seller_answers": [ { "at": "2026-12-02T10:15:00", "from": "seller | report", "topic": "codes_cleared",
+                        "text": "Codes were cleared yesterday", "effect": "codes_not_cleared → fail (...)" } ],
   "watchlist": ["model-specific things to watch during the drive"],
   "before_you_pay": ["..."],
   "grade": { /* written by `scorecard.py grade`; see Grading */ },
@@ -131,7 +136,29 @@ Inputs: `market.tiers.good` = [good_lo, good_hi], good_mid = mean. Repairs summe
 - Also: repair_share = [shop_lo / good_hi, shop_hi / good_lo] as percents.
 Writes `grade = { letter, label, price, price_is_assumed, ladder: [{grade,max,label}], as_is: [lo,hi], as_is_mid, repairs: {diy:[..], shop:[..]}, repair_share_pct: [..], provisional, red_flags: [ids], pending_high: [ids], computed_at }`.
 
-## Acceptance (Fusion reference)
+## Pre-visit: seller message, history checklist, answers (`tools/previsit.py`)
+Schema additions are optional and additive (older scorecards stay valid): `seller_message`, `history_checks[]`, `seller_answers[]`, and on each `model_issues[]` item:
+- `seller_question`: one model-specific question for the seller message (the first one found is used).
+- `keywords`: words in a seller answer that mean this issue (default: the words of `area`).
+- `repair`: `{ item, fixes, diy:[lo,hi], shop:[lo,hi], check_ids }`, the cost if the seller confirms the problem. Copied into `repairs[]` (with `"source": "seller answer"`) when an answer admits it, so the ladder moves.
+- `history_dealbreaker`: overrides the default "No: if not done, price the repair in" in the checklist.
+
+`draft` rules: the message always asks when codes were last cleared (or the battery disconnected), service records (naming the top two `model_issues` areas), known problems, and title (clean, in the seller's name, no lien, accidents). Then, while there's room (6 questions max, 700 characters max): the VIN if `vehicle.vin` is empty, the first `seller_question`, and a receipt for the first listing claim about work done. It ends with "please don't start it before I get there". It never includes the buyer's name, phone, email or address. `history_checks`: 7 generic checks (title brands, title in the seller's name, lien, odometer, total loss / flood / theft, accidents, recalls) with sources, plus one "Records: <area>" per model issue (not `check_by_vin` ones). Re-drafting keeps recorded statuses.
+
+`answer` rules (each pasted line is sorted into a topic unless `--topic` is given):
+| topic | answer | effect |
+|---|---|---|
+| title | salvage / flood / junk / total loss / rebuilt title | `title_clean` fail (dealbreaker → F), `listing.title_status`, `title_brand` problem |
+| title | no title / lost title | `title_clean` fail |
+| title | lien / still owe / financed | `title_clean` warn, `title_status: lien` |
+| title | not in the seller's name | `title_clean` warn |
+| codes_cleared | a time ("yesterday", "3 weeks ago") or miles ("50 miles ago") | miles = days × the car's own average (mileage ÷ age; 30 mi/day if unknown), warm-ups = days. Through `clear_check` FAIL_*/WARN_* (the only thresholds): under FAIL → `codes_not_cleared` fail (dealbreaker), under WARN → warn, else value only (stays pending). "never" / "don't know" → recorded only |
+| accident | airbags / frame / structural | `body_accident` fail; other accidents → warn |
+| mileage | TMU / not actual / exempt / cluster replaced / rolled back | `mileage_consistent` fail (dealbreaker) |
+| price | "I'd take $2,700" | `listing.asking_price` |
+| service_records, known_issues, other | matches a model issue's keywords | problem → `this_car: yes` and its `repair` added; work done → `this_car: fixed`; unmatched problem → a `notes` line "not priced yet"; "no records" → model history checks `problem` |
+`--from report` (a history report, not the seller): clean findings set the matching history checks to `ok`. A seller's "clean" never does. The OBD scan and the inspection later replace any seller-based check status (`fill-obd`, `set`).
+
 `examples/2012-ford-fusion/scorecard.json` with today's data must grade: price 2,860 (assumed) → **C−**; ladder top ≤ 1,200 (B+, since high-severity fails exist), B− ≤ 2,200, C− ≤ 2,900, D above; as_is 810–2,210; shop 1,050–2,050; diy 400–900; repair share 32–72%.
 Rounding: top and B− thresholds to the nearest $50; the C− threshold UP to the next $50 (2,860 → 2,900), so a car priced exactly at good_lo still lands in C−.
 

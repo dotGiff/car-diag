@@ -39,6 +39,7 @@ Red-flag phrasing to note in `notes`: "needs a sensor", "just needs a recharge",
 - `$NH complaints <make> <model> <year> --top 8` → evidence for the top problem areas.
 - Web search for this model/year/engine's known problems (owner forums, TSBs, consumer sites). **Open every page you cite**; never cite a search snippet. Check the problem applies to *this* engine and transmission (e.g. a 3.5L problem isn't a 3.0L problem).
 - Write 3–8 `model_issues[]`, most expensive first, each with `area`, `problem`, `signs`, `this_car: not_checked` (or `check_by_vin`), `watch_on_drive` (what to look for in the data or by feel: e.g. "λ bank 1 > 1.05 at cruise", "flare between 2–3 shift", "coolant above 105 °C at idle"), and `source {label, url}`.
+- Optional per issue (used by `previsit`): `seller_question` (one model-specific question), `keywords` (words a seller would use for it), and `repair {item, fixes, diy, shop, check_ids}` (rough cost if the seller admits it). Spec: "Pre-visit".
 - Engine facts the drive needs: number of banks (inline engines: no bank 2, those checks become `na`), whether the car reports wideband λ, timing belt or chain and its interval.
 
 ## 5. Market value (`market`)
@@ -58,6 +59,7 @@ Leave OBD and inspection checks pending; `/test-drive` fills them.
 
 ## 7. Questions, watchlist, before-you-pay
 - `seller_questions`: 5–8, highest value first. Always include: "Has the check engine light been on, or any codes cleared recently?", "Any accidents? Title in your name?", "Service records (oil, timing belt, transmission fluid)?", plus model-specific ones ("Has the water pump been replaced?").
+- **Seller message + history checklist:** `./diag run previsit draft $D`. It writes `seller_message` and `history_checks` and prints both. Send the owner the message as printed (it already asks when codes were last cleared, records, known issues, title, and not to start the car). Never add the owner's name, number or address to it.
 - `watchlist`: the `watch_on_drive` items as short lines for use at the car.
 - `before_you_pay`: title in seller's name and matches the VIN, no lien, open recalls, a history report (Carfax/AutoCheck) if the owner wants one, and a shop pre-purchase inspection if the grade lands B− or worse.
 
@@ -68,10 +70,17 @@ Optional: `$SC render $D` and publish the HTML with the Artifact tool (icon `car
 ## 9. Reply to the owner (phone-readable)
 1. One line: what the car is, price vs market, provisional grade at the asking price.
 2. **The 3–5 things that matter most** for this car (top model problems, title, claims to verify).
-3. **Ask the seller now:** the top 3 questions, plus: **"Please don't start or warm up the car before I arrive."** A cold start is the best test, and a warmed engine hides rattles, smoke and hard starts.
+3. **Ask the seller now:** the drafted seller message (from `previsit draft`, ready to copy), or the top 3 questions, plus: **"Please don't start or warm up the car before I arrive."** A cold start is the best test, and a warmed engine hides rattles, smoke and hard starts.
 4. **Bring:** laptop (charged, lid stays open), OBDLink EX + USB cable, flashlight, paper towels (oil and transmission dipsticks), a phone for photos. Optional: a helper to drive while you watch the data.
 5. After that: "When you're at the car, say 'at the car' and I'll start `/test-drive`."
 Don't recommend buying parts or paying for anything yet.
+
+## Seller answers (when the owner pastes them back)
+`./diag run previsit answer $D "answer one" "answer two"` (or `--file answers.txt`, one per line). Each line is sorted into a topic and written to `seller_answers`; it prints the grade before → after.
+- Check what it understood. If a line landed in the wrong topic, re-run that line with `--topic`.
+- Salvage / rebuilt / flood title, no title, TMU mileage, or codes cleared recently → F. Say so plainly. For a recent clear, the output says how many more days of driving would make the scan meaningful: offer that, or walk away.
+- An admitted model problem with a `repair` estimate moves the ladder. "Not priced yet" lines need a repair estimate in `repairs[]` (research it, label it approximate), then `$SC grade $D`.
+- History report results: `--from report` (only a report, never the seller's word, ticks a history check `ok`).
 
 ## 10. Decision log
 Append entries to `devlog/YYYY-MM-DD.md` (format in `devlog/README.md`): the listing source and what could or couldn't be fetched, values that were approximate, which model problems were dropped as not applicable, and anything the tools got wrong. Log your own mistakes.
