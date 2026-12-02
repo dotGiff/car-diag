@@ -33,6 +33,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. Read `$D/profile.md` first.
 - Coolant level in the reservoir **with the engine cold** (between MIN and MAX?). Topped up recently, and how much?
 - How long has it sat? A 6+ h soak lets `cooling_check` test the sensor (coolant vs intake air). Rough outside temperature?
 - Is it safe to drive 15 min? If it's already overheating: no drive; idle test only (§5).
+Then send what to bring: `./diag run brief cooling`.
 
 ## 3. Data: one log, read by `cooling_check`
 1. `./diag $V obd_tool probe`, then key ON engine OFF: `./diag $V obd_tool scan`. Verify the VIN. Note coolant at key-on (live snapshot) and the codes. Freeze frame (check-engine reference §Freeze frame) tells you if a code set cold, at idle or at speed.

@@ -17,6 +17,7 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 - Messages: short, phone-readable, one next action. Values in plain units (°C and °F, mph, %).
 
 ## 1. Arrive and connect
+0. Not at the car yet? Send `./diag run brief test-drive` (what to bring, one safety line).
 1. Ask: "Has the car been started today?" A cold engine (sat 6+ h) is the best test. If the seller warmed it, note it in `notes` and in the `cold_start` detail; that's a mild yellow flag on its own.
 2. Have the owner plug the OBDLink into the port under the dash (key off) and the USB into the laptop. `./diag $V obd_tool ports` (lists ports without opening them; the adapter is a `*` line: macOS `/dev/cu.usbserial-*`, Windows `COMn`, Linux `/dev/ttyUSB0`). Wait a few seconds and recheck before declaring failure.
 3. `./diag $V obd_tool probe`. Infer state from voltage: ~12.4–12.7 V off; < 12.2 V weak battery (note it); 13.5–14.5 V means the engine is running (it was warmed up).
