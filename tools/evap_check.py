@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """EVAP (fuel vapor) verdicts from saved scans and logs. Read-only: never talks to the adapter.
 
-    .venv/bin/python tools/evap_check.py scan    <dir> [scan.md]  [--json]   # codes, readiness, Mode 06 evap tests
-    .venv/bin/python tools/evap_check.py log     <dir> [log.csv]  [--json]   # purge windows vs tank pressure
-    .venv/bin/python tools/evap_check.py monitor <dir>            [--json]   # could the evap monitor have run?
+    ./diag run evap_check scan    <dir> [scan.md]  [--json]   # codes, readiness, Mode 06 evap tests
+    ./diag run evap_check log     <dir> [log.csv]  [--json]   # purge windows vs tank pressure
+    ./diag run evap_check monitor <dir>            [--json]   # could the evap monitor have run?
 
 <dir> is a vehicle directory: a path (vehicles/2012-ford-fusion), a name under vehicles/, or omitted
 when run from inside the vehicle dir (./diag <vehicle> evap_check scan). Defaults: the newest
@@ -110,7 +110,7 @@ def clears_from_repair_log(d):
     if not f.exists():
         return []
     out = []
-    with f.open(newline="") as fh:
+    with f.open(newline="", encoding="utf-8") as fh:
         for r in csv.DictReader(fh):
             txt = " ".join(str(r.get(k) or "") for k in ("work_done", "codes_after"))
             if re.search(r"\bclear", txt, re.I):
@@ -123,7 +123,7 @@ def evap_rows(path):
     """Mode 06 evap rows from a scan .md, in order. MID/TID come from the [MID xx TID yy] tag when the
     scan has one (scans from 2026-12-02 on), else from the test name (TID unknown)."""
     rows = []
-    for line in Path(path).read_text(errors="replace").splitlines():
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
         if "val=" not in line or not line.startswith("  "):
             continue
         s = line.strip()
@@ -240,7 +240,7 @@ def print_scan(r):
 # ----------------------------------------------------------------------------- log
 def load_rows(path):
     """CSV rows with every numeric column forward-filled (slow PIDs are read about 1 row in 4)."""
-    with open(path, newline="") as f:
+    with open(path, newline="", encoding="utf-8") as f:
         rdr = csv.DictReader(f)
         cols = rdr.fieldnames or []
         rows, last = [], {}
@@ -258,7 +258,7 @@ def newest_log(d):
     for p in (d / "logs").glob("*.csv"):
         if "annotated" in p.name:
             continue
-        with p.open() as f:
+        with p.open(encoding="utf-8") as f:
             head = f.readline()
         if "purge_cmd_pct" in head and (best is None or (p.stat().st_mtime, p.name) > (best.stat().st_mtime, best.name)):
             best = p

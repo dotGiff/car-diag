@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Watch a growing obd_log CSV during a test drive and print one line per event (for Claude Code's Monitor).
 
-  .venv/bin/python tools/drive_watch.py <log.csv> [--every 300] [--watch key=value ...] [--evap]
+  ./diag run drive_watch <log.csv> [--every 300] [--watch key=value ...] [--evap]
 
 Each stdout line is one notification, so output is sparse and flushed per line:
   WATCHING ...  once at start

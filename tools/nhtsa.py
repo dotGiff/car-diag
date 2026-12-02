@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """NHTSA lookups for a used-car check (public APIs, no key). Prints JSON to stdout.
 
-  .venv/bin/python tools/nhtsa.py decode <VIN>                         # vPIC: year/make/model/engine/...
-  .venv/bin/python tools/nhtsa.py recalls <make> <model> <year>         # recall campaigns for the model
-  .venv/bin/python tools/nhtsa.py complaints <make> <model> <year> [--top N]
+  ./diag run nhtsa decode <VIN>                         # vPIC: year/make/model/engine/...
+  ./diag run nhtsa recalls <make> <model> <year>         # recall campaigns for the model
+  ./diag run nhtsa complaints <make> <model> <year> [--top N]
                                                                        # owner complaints counted by component
 
 Recalls are per model/year, not per VIN: whether a recall is still open on a specific car needs the

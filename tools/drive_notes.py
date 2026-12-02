@@ -2,15 +2,19 @@
 """Driver narration for test drives: transcribe a voice memo, line it up with the OBD log,
 check each spoken event against the data, and record what the driver felt.
 
-  .venv/bin/python tools/drive_notes.py transcribe <audio> --out <notes.csv> [--start HH:MM:SS] [--model small.en]
-  .venv/bin/python tools/drive_notes.py analyze <vehicle_dir> --notes <notes.csv> [--log <csv>] [--align auto|none] [--apply]
-  .venv/bin/python tools/drive_notes.py run <vehicle_dir> <audio> [--start HH:MM:SS] [--apply]     # both steps
+  ./diag run drive_notes transcribe <audio> --out <notes.csv> [--start HH:MM:SS] [--model small.en]
+  ./diag run drive_notes analyze <vehicle_dir> --notes <notes.csv> [--log <csv>] [--align auto|none] [--apply]
+  ./diag run drive_notes run <vehicle_dir> <audio> [--start HH:MM:SS] [--apply]     # both steps
+  (Windows cmd/PowerShell: .\\diag.cmd run drive_notes ...)
 
-The driver starts an iPhone Voice Memo before pulling out and talks normally: "idle", "hard accelerate",
+The driver starts a voice recording on their phone (any voice recorder app: iPhone Voice Memos,
+Android Recorder, ...) before pulling out and talks normally: "idle", "hard accelerate",
 "braking hard", "backing up", "cruising at 60", "clunk over that bump", "shifts feel smooth".
+Copy the file to the laptop any way (AirDrop, USB cable, cloud drive). Any format ffmpeg reads works.
 
-Timing: the recording's wall-clock start comes from --start (Voice Memos shows it), else the file's
-creation_time metadata, else the file's birth time (warns: AirDrop can change it). With --align auto,
+Timing: the recording's wall-clock start comes from --start (read it off the recorder app's list),
+else the file's creation_time metadata, else the file's creation time on disk (macOS/Windows; Linux
+has only the modified time) with a warning, since copying the file can change it. With --align auto,
 events the log can see (idle, hard accelerate, hard brake) refine the offset by up to ±120 s.
 
 Outputs: notes CSV (transcribe); <vehicle>/reports/<date>_drive-notes.md, an annotated copy of the log
@@ -104,8 +108,14 @@ def audio_start(path, override):
     except Exception as ex:  # noqa: BLE001
         print(f"  (couldn't read audio metadata: {ex})", file=sys.stderr)
     st_ = Path(path).stat()
-    born = dt.datetime.fromtimestamp(getattr(st_, "st_birthtime", st_.st_mtime))
-    return born.hour * 3600 + born.minute * 60 + born.second, born.date(), "file birth time (unreliable after AirDrop: pass --start)"
+    # creation time where the OS has one: st_birthtime (macOS; Windows on Python 3.12+), st_ctime on
+    # Windows (creation time there, unlike Unix), else the modified time (Linux)
+    ts = getattr(st_, "st_birthtime", None)
+    if ts is None:
+        ts = st_.st_ctime if sys.platform == "win32" else st_.st_mtime
+    born = dt.datetime.fromtimestamp(ts)
+    return (born.hour * 3600 + born.minute * 60 + born.second, born.date(),
+            "file time on disk (unreliable after copying it over: pass --start)")
 
 
 # ---------- transcribe ----------
@@ -116,8 +126,12 @@ def transcribe(audio, out, start=None, model="small.en"):
     print(f"Recording start {s_to_hms(t0)} ({how}). Transcribing with {model}…", file=sys.stderr)
     m = WhisperModel(model, device="cpu", compute_type="int8")
     # decode ourselves: faster-whisper's own decoder breaks on PyAV ≥ 15 (metadata_errors kwarg)
+    import shutil
     import subprocess
     import numpy as np
+    if not shutil.which("ffmpeg"):
+        sys.exit("ffmpeg not found on PATH. Install it: macOS `brew install ffmpeg`, Linux "
+                 "`sudo apt install ffmpeg`, Windows `winget install Gyan.FFmpeg` (then open a new terminal).")
     pcm = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(audio), "-f", "s16le",
                           "-ac", "1", "-ar", "16000", "-"], capture_output=True, check=True).stdout
     samples = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
@@ -146,7 +160,7 @@ def transcribe(audio, out, start=None, model="small.en"):
         rows.append({"wall": s_to_hms(t0 + a), "audio_s": round(a, 1), "end_s": round(b, 1),
                      "text": text, "label": label, "checks": " ".join(checks), "polarity": pol, "kind": kind})
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", newline="") as f:
+    with open(out, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["wall", "audio_s", "end_s", "text", "label", "checks", "polarity", "kind"])
         w.writeheader()
         w.writerows(rows)
@@ -159,7 +173,7 @@ def transcribe(audio, out, start=None, model="small.en"):
 # ---------- log ----------
 def load_log(path):
     rows, last = [], {}
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         for r in csv.DictReader(f):
             d = {"wall": r["wall"], "w": hms_to_s(r["wall"])}
             for k, v in r.items():
@@ -339,7 +353,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
     if not Path(log_path).is_absolute() and not log_path.exists():
         log_path = vdir / log_path
     rows = load_log(log_path)
-    with open(notes_path) as f:
+    with open(notes_path, encoding="utf-8") as f:
         notes = list(csv.DictReader(f))
     if not notes:
         sys.exit("No remarks in the notes file.")
@@ -361,7 +375,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
 
     # annotated log copy
     ann = log_path.with_name(log_path.stem + "_annotated.csv")
-    with open(log_path) as f_in, open(ann, "w", newline="") as f_out:
+    with open(log_path, encoding="utf-8") as f_in, open(ann, "w", newline="", encoding="utf-8") as f_out:
         rd = csv.DictReader(f_in)
         w = csv.DictWriter(f_out, fieldnames=rd.fieldnames + ["note"])
         w.writeheader()
@@ -400,7 +414,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
     if issues:
         lines += ["", "**What you felt (goes to the inspection checks):**"]
         lines += [f"- {r['wall']} {', '.join(r['checks'])}: “{r['text']}”" for r in issues]
-    out.write_text("\n".join(lines) + "\n")
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # print phone-readable summary
     print(f"Log {log_path.name}: {s_to_hms(log_a)}–{s_to_hms(log_b)}" + (f" · shifted notes {off:+d} s to match the data" if off else ""))
@@ -415,7 +429,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
         if not sc_path.exists():
             print("No scorecard.json; skipped --apply.")
             return results
-        sc = json.loads(sc_path.read_text())
+        sc = json.loads(sc_path.read_text(encoding="utf-8"))
         sc.setdefault("drive", {})["notes"] = [{k: r[k] for k in ("wall", "text", "label", "checks", "polarity", "flags", "data")} for r in results]
         sc["drive"]["notes_file"] = str(Path(notes_path).name)
         checks = {c["id"]: c for c in sc.get("checks", [])}
@@ -439,7 +453,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
                     c["status"], c["value"] = "warn", "possible flare in data"
                     c["detail"] = "; ".join(x for x in [c.get("detail") if "assume" not in (c.get("detail") or "") else "", r["flags"][0]] if x)
                     changed.append("trans_shifts → warn (data)")
-        sc_path.write_text(json.dumps(sc, indent=2, ensure_ascii=False) + "\n")
+        sc_path.write_text(json.dumps(sc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print("Scorecard: " + (", ".join(changed) if changed else "notes saved, no check changes"))
     return results
 

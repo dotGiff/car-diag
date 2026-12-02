@@ -3,12 +3,12 @@
 
 Contract: docs/purchase-check-spec.md (schema 1, standard checks, fill-obd thresholds, grading).
 
-    .venv/bin/python tools/scorecard.py init    <dir> --year Y --make M --model M [--trim ... --price N ...]
-    .venv/bin/python tools/scorecard.py fill-obd <dir> [--scan PATH] [--log PATH]
-    .venv/bin/python tools/scorecard.py set     <dir> <check_id> <status> [--value V] [--detail D]
-    .venv/bin/python tools/scorecard.py status  <dir>
-    .venv/bin/python tools/scorecard.py grade   <dir>
-    .venv/bin/python tools/scorecard.py render  <dir> [--out PATH]
+    ./diag run scorecard init    <dir> --year Y --make M --model M [--trim ... --price N ...]
+    ./diag run scorecard fill-obd <dir> [--scan PATH] [--log PATH]
+    ./diag run scorecard set     <dir> <check_id> <status> [--value V] [--detail D]
+    ./diag run scorecard status  <dir>
+    ./diag run scorecard grade   <dir>
+    ./diag run scorecard render  <dir> [--out PATH]
 
 <dir> is a vehicle directory: a path (vehicles/prospects/2026-12-05-2014-honda-civic) or a name
 under vehicles/ (2012-ford-fusion, prospects/2026-12-05-2014-honda-civic). Stdlib only.
@@ -107,11 +107,11 @@ def load(d):
     f = sc_path(d)
     if not f.exists():
         sys.exit(f"no scorecard: {f}  (run init first)")
-    return json.loads(f.read_text())
+    return json.loads(f.read_text(encoding="utf-8"))
 
 
 def save(d, sc):
-    sc_path(d).write_text(json.dumps(sc, indent=2, ensure_ascii=False) + "\n")
+    sc_path(d).write_text(json.dumps(sc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def money(v):
@@ -175,7 +175,7 @@ def parse_scan(path):
     out = {"vin": None, "dtcs": {"stored": [], "pending": [], "permanent": []}, "mil": None,
            "monitors": {}, "distance_km": None, "warmups": None, "minutes_since_clear": None,
            "calid": None, "cvn": None, "mode06": [], "date": None}
-    text = Path(path).read_text(errors="replace")
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
     m = re.search(r"scan_(\d{4}-\d{2}-\d{2})", str(path))
     if m:
         out["date"] = m.group(1)
@@ -244,7 +244,7 @@ def fnum(x):
 
 def load_log(path):
     """Read an obd_log CSV, forward-filling slow PIDs (read every ~4th row)."""
-    with open(path, newline="") as f:
+    with open(path, newline="", encoding="utf-8") as f:
         rdr = csv.DictReader(f)
         cols = rdr.fieldnames or []
         rows, last = [], {}
@@ -844,14 +844,14 @@ def cmd_render(a):
     data = dict(sc)
     data["_render"] = {"date": dt.date.today().isoformat(), "title": title}
     blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\!--")
-    html = TEMPLATE.read_text()
+    html = TEMPLATE.read_text(encoding="utf-8")
     if "/*SCORECARD_JSON*/" not in html:
         sys.exit(f"template missing /*SCORECARD_JSON*/ placeholder: {TEMPLATE}")
     esc = title.replace("&", "&amp;").replace("<", "&lt;")
     html = html.replace("{{TITLE}}", esc).replace("/*SCORECARD_JSON*/", blob)
     out = Path(a.out) if a.out else d / "reports" / f"{dt.date.today().isoformat()}_purchase-report.html"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(html)
+    out.write_text(html, encoding="utf-8")
     print_grade(sc, sc["grade"])
     print(out)
 
