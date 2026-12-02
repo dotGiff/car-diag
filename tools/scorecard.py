@@ -1118,7 +1118,7 @@ def cmd_handoff(a):
     import handoff  # noqa: E402  (imports this module; loaded lazily to avoid a cycle)
     d = resolve_dir(a.dir)
     sc = load(d)
-    h = handoff.handoff_data(sc)
+    h = handoff.handoff_data(sc, d)
     v = sc.get("vehicle", {})
     title = " ".join(str(x) for x in (v.get("year"), v.get("model")) if x) + " Mechanic Handoff"
     out = Path(a.out) if a.out else d / "reports" / f"{dt.date.today().isoformat()}_mechanic-handoff.html"
