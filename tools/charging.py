@@ -25,7 +25,9 @@ check  Offline verdicts from a saved log (never opens the port). Uses the marks 
        (default <log>_marks.txt); without marks it infers rest (key-off rows; the whole log if the computer
        never answered), crank (cranking RPM, or a 1 V+ sag after key-on; says so when it didn't start), idle
        and ~2,000 RPM from the data (loads can't be inferred). Also reads plain obd_log CSVs (module_V, ~1 read in 4 rows): running volts
-       and overcharging only, since the crank dip falls between reads.
+       and overcharging only, since the crank dip falls between reads. Battery-volts-only logs (no RPM, no
+       module volts): hand marks are trusted as written; without marks, rest = the start, a 1 V+ sag = crank,
+       13.2 V+ held = running (volts that never rise after a crank give CHECK: not started or not charging).
 
 Thresholds (plain, 12 V lead-acid, about 20 °C; tools apply the numbers in THRESHOLDS below):
   resting    ≥ 12.4 V OK · 12.2–12.4 V low (half charged: charge, retest) · < 12.2 V weak or flat
@@ -357,6 +359,9 @@ def infer_windows(rows, volts):
     cranking = [i for i in range(end) if rows[i]["rpm_read"] and 0 < rows[i]["rpm"] < RUNNING]
     i_crank = cranking[0] if cranking else i_run
     if i_on is None:
+        vw = volts_steps(rows, volts)
+        if vw:  # battery volts only (no RPM, no module volts): steps from the volts themselves
+            return vw, True
         w["rest"] = (t[0], t[-1] + 1)
     elif i_on > 0:
         w["rest"] = (t[0], t[i_on])
@@ -385,6 +390,34 @@ def infer_windows(rows, volts):
     if i_run is not None:
         w["running"] = (t[i_run], t[-1] + 1)
     return w, i_on is None or i_on > 0
+
+
+RUN_V = 13.2      # V held for RUN_READS reads in a row = engine running (volts-only logs)
+RUN_READS = 5
+
+
+def volts_steps(rows, volts):
+    """Steps for a log with battery volts only (older car, or the computer never answered): rest = the start,
+    crank = a sag of 1 V+ below the starting volts, running = from the first RUN_READS reads in a row at RUN_V+.
+    None when the volts never sag or rise (then the whole log is a key-off rest)."""
+    rv = [(r["t_s"], volts(r)) for r in rows if volts(r) is not None]
+    if len(rv) < 3:
+        return None
+    base = statistics.median(v for _, v in rv[:10])
+    i_up = next((i for i in range(len(rv) - RUN_READS + 1)
+                 if all(v >= RUN_V for _, v in rv[i:i + RUN_READS])), None)
+    if i_up is not None and rv[i_up][1] < base + 0.5:
+        i_up = None  # high from the start (surface charge or already running): no start seen
+    sag = [i for i in range(i_up if i_up is not None else len(rv)) if rv[i][1] < base - 1.0]
+    if i_up is None and not sag:
+        return None
+    first = sag[0] if sag else i_up
+    w = {"rest": (rv[0][0], rv[first][0])}
+    if sag:
+        w["crank"] = (rv[sag[0]][0] - 0.5, (rv[i_up][0] if i_up is not None else rv[sag[-1]][0]) + 0.5)
+    if i_up is not None:
+        w["running"] = (rv[i_up][0], rows[-1]["t_s"] + 1)
+    return w
 
 
 def analyse(path, marks=None):
@@ -422,6 +455,17 @@ def analyse(path, marks=None):
     r["step_source"] = source
     i_run = next((i for i, x in enumerate(rows) if (x["rpm"] or 0) >= RUNNING), None)
     t_run = rows[i_run]["t_s"] if i_run is not None else None
+    no_rpm = not any(x["rpm_read"] for x in rows)
+    run_steps = [n for n in ("idle", "loads", "rpm2000") if n in win]
+    if no_rpm:
+        # battery volts only: the engine ran from the first running-step mark, or from where the volts rose
+        if source == "marks":
+            t_run = min(win[n][0] for n in run_steps) if run_steps else None
+            r["notes"].append("No RPM in this log (battery volts only): steps taken from the marks as written.")
+        else:
+            t_run = win["running"][0] if "running" in win else None
+            r["notes"].append(f"No RPM in this log (battery volts only): a 1 V+ sag = crank, {RUN_V} V+ held "
+                              "= running.")
 
     def in_win(name, settle=0):
         a, b = win[name]
@@ -442,17 +486,22 @@ def analyse(path, marks=None):
         S["crank"] = stats(v for _, v in cv)
         if S["crank"] is not None:
             S["crank"]["started"] = t_run is not None and t_run >= a
+            if no_rpm and source != "marks" and t_run is None:
+                S["crank"]["started"] = None  # volts only, never rose: running-but-not-charging looks like key-on
             S["crank"]["dip"] = crank_dip(cv)
     # ------------------------------------------------ running steps
     if source == "marks":
         for name in ("idle", "loads", "rpm2000"):
             if name in win:
-                xs = in_win(name, SETTLE[name])
-                if name == "rpm2000":
+                xs = in_win(name, SETTLE[name] if not (no_rpm and name == "rpm2000") else 5)
+                if name == "rpm2000" and not no_rpm:
                     xs = [x for x in xs if RPM2000[0] <= (x["rpm"] or 0) <= RPM2000[1]]
                 S[name] = stats(V(x) for x in xs)
-                if S[name]:
-                    S[name]["rpm"] = round(statistics.median([x["rpm"] for x in xs if x["rpm"] is not None]))
+                rpms = [x["rpm"] for x in xs if x["rpm"] is not None]
+                if S[name] and rpms:
+                    S[name]["rpm"] = round(statistics.median(rpms))
+    elif "running" in win and no_rpm:
+        S["running"] = stats(V(x) for x in in_win("running", 10))
     elif "running" in win:
         run = [x for x in in_win("running", 10) if (x["rpm"] or 0) >= RUNNING]
         parked = [x for x in run if not x["speed_kph"]]
@@ -466,6 +515,10 @@ def analyse(path, marks=None):
         S["running"] = stats(V(x) for x in run)
     S = r["steps"] = {k: v for k, v in S.items() if v}
     running_rows = [x for x in rows if t_run is not None and x["t_s"] >= t_run + 10 and (x["rpm"] or 0) >= RUNNING]
+    if no_rpm and source == "marks":
+        running_rows = [x for n in run_steps for x in in_win(n, SETTLE[n])]
+    elif no_rpm and "running" in win:
+        running_rows = in_win("running", 10)
 
     verdicts = r["verdicts"]
     # ------------------------------------------------ battery
@@ -491,7 +544,11 @@ def analyse(path, marks=None):
     crank = S.get("crank")
     if crank and crank.get("dip") is not None:
         v = crank["dip"]
-        if not crank.get("started"):
+        if crank.get("started") is None:
+            r["notes"].append(f"Battery volts only and they never rose to {RUN_V} V after the crank: either the "
+                              "engine didn't start, or it ran without charging. Mark the steps with "
+                              "`charging guide` (or by hand) to tell which.")
+        elif not crank.get("started"):
             r["notes"].append("The engine cranked (or the volts sagged) but didn't start in this log.")
             b_txt.append("it cranked but the engine didn't start")
         if v >= T["crank_ok"]:
@@ -596,6 +653,10 @@ def analyse(path, marks=None):
                      "then a free alternator test at a parts store")
     never = ("under 10 s of running data in this log (too short to judge)" if t_run is not None
              else "the engine never ran in this log")
+    if crank and crank.get("started") is None and not a_status:
+        a_status.append("warn")
+        a_txt.append(f"not seen charging: the volts never rose above {RUN_V} V after the crank. If the engine "
+                     "was running, the alternator isn't charging; if it didn't start, mark the steps and retest")
     verdicts["alternator"] = worst(a_status, a_txt, never)
 
     # ------------------------------------------------ overcharging
@@ -648,7 +709,8 @@ def analyse(path, marks=None):
         word = "none" if (k == "overcharging" and v["status"] == "ok") else words[v["status"]]
         r["verdict"].append(f"{names[k]}: {word}. {v['text'][:1].upper() + v['text'][1:]}.")
     if source == "inferred" and not marks:
-        r["notes"].append("No marks file: steps inferred from RPM (no loaded-idle step). For the full test run "
+        r["notes"].append(f"No marks file: steps inferred from {'the volts' if no_rpm else 'RPM'} (no loaded-idle "
+                          "step). For the full test run "
                           "`charging log` with `charging guide`.")
     return r
 

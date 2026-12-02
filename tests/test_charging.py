@@ -326,6 +326,67 @@ class ReviewRound3(unittest.TestCase):
         self.assertTrue(log[1].endswith(",12.4,12.5,0.0"), log[1])
 
 
+def atrv_only(rest=12.6, crank=10.2, run=14.2):
+    """SYNTHETIC battery-volts-only log (older car, or the computer never answered): no RPM, no module volts.
+    40 s rest, 2 s crank, then 160 s running, at 5 reads a second (like the coordinator's probe)."""
+    rows = [(round(i * 0.2, 1), rest, None, None) for i in range(200)]
+    rows += [(round(40 + i * 0.2, 1), crank, None, None) for i in range(10)]
+    rows += [(round(42 + i * 0.2, 1), run, None, None) for i in range(800)]
+    return rows
+
+
+ATRV_MARKS = "rest 10:00:00\ncrank 10:00:39\nidle 10:00:45\nloads 10:01:30\nrpm2000 10:02:20\nend 10:03:10\n"
+
+
+class ReviewRound4(unittest.TestCase):
+    """Battery-volts-only logs (no RPM, no module volts). All SYNTHETIC."""
+
+    def test_hand_marks_are_trusted_without_rpm(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = write_log(d, atrv_only())
+            m = Path(d) / "log_marks.txt"
+            m.write_text(ATRV_MARKS)
+            r = charging.analyse(p, m)  # used to crash: StatisticsError on the rpm median
+        self.assertTrue({"rest", "crank", "idle", "loads", "rpm2000"} <= set(r["steps"]))
+        self.assertTrue(r["steps"]["crank"]["started"])
+        self.assertAlmostEqual(r["steps"]["crank"]["dip"], 10.2, delta=0.05)
+        self.assertNotIn("rpm", r["steps"]["idle"])
+        self.assertAlmostEqual(r["steps"]["rpm2000"]["median"], 14.2, delta=0.05)
+        self.assertEqual(r["verdicts"]["battery"]["status"], "ok")
+        self.assertEqual(r["verdicts"]["alternator"]["status"], "ok")
+        self.assertEqual(r["verdicts"]["overcharging"]["status"], "ok")
+        self.assertIn("14.2", r["verdicts"]["overcharging"]["text"])  # judged on the running rows
+        self.assertTrue(any("No RPM" in n for n in r["notes"]))
+
+    def test_no_marks_infers_steps_from_the_volts(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, atrv_only()))
+        self.assertAlmostEqual(r["steps"]["rest"]["median"], 12.6, delta=0.05)  # not 14.2
+        self.assertAlmostEqual(r["steps"]["crank"]["dip"], 10.2, delta=0.05)
+        self.assertTrue(r["steps"]["crank"]["started"])
+        self.assertAlmostEqual(r["steps"]["running"]["median"], 14.2, delta=0.05)
+        self.assertEqual(r["verdicts"]["alternator"]["status"], "ok")
+        self.assertNotIn("never ran", r["verdicts"]["alternator"]["text"])
+        self.assertNotIn("surface charge", r["verdicts"]["battery"]["text"])
+        self.assertIn("14.2", r["verdicts"]["overcharging"]["text"])
+        self.assertFalse(any("inferred from RPM" in n for n in r["notes"]))
+
+    def test_no_marks_dead_alternator_volts_only(self):
+        with tempfile.TemporaryDirectory() as d:  # runs at 12.3 V: never rises, so no running step can be seen
+            r = charging.analyse(write_log(d, atrv_only(run=12.3)))
+        self.assertAlmostEqual(r["steps"]["rest"]["median"], 12.6, delta=0.05)
+        self.assertIsNone(r["steps"]["crank"]["started"])  # can't tell "didn't start" from "not charging"
+        self.assertEqual(r["verdicts"]["alternator"]["status"], "warn")
+        self.assertIn("isn't charging", r["verdicts"]["alternator"]["text"])
+        self.assertFalse(any("didn't start in this log" in n for n in r["notes"]))
+
+    def test_flat_volts_only_log_is_still_a_rest(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, key_off(60, 12.6)))
+        self.assertEqual(set(r["steps"]), {"rest"})
+        self.assertAlmostEqual(r["steps"]["rest"]["median"], 12.6, delta=0.05)
+
+
 class Marks(unittest.TestCase):
     def test_marks_and_cue_lines(self):
         with tempfile.TemporaryDirectory() as d:
