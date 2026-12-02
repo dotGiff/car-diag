@@ -1,0 +1,37 @@
+{
+ "_comment": "SYNTHETIC: the example Fusion right after its 2026-12-01 Mode 04 clear (repair-log: stored/pending none, permanent P0455 P0430 P0457 remain, MIL off, monitors reset). No scan was saved after that clear, so this record is modelled on it. Trimmed to the fields clear_check reads.",
+ "schema": 1,
+ "source": "obd_tool",
+ "file": "scan_2026-12-01_1745",
+ "taken_at": "2026-12-01T17:45",
+ "battery_v": 12.3,
+ "vin": null,
+ "vin_last6": null,
+ "ecus": {"PCM": {"header": "7E8", "stored": [], "pending": [], "permanent": ["P0455", "P0430", "P0457"]}},
+ "codes": {"stored": [], "pending": [], "permanent": ["P0455", "P0430", "P0457"]},
+ "mil": false,
+ "dtc_count": 0,
+ "ignition": "spark",
+ "readiness": {
+  "MISFIRE_MONITORING": "complete",
+  "FUEL_SYSTEM_MONITORING": "complete",
+  "COMPONENT_MONITORING": "complete",
+  "CATALYST_MONITORING": "incomplete",
+  "EVAPORATIVE_SYSTEM_MONITORING": "incomplete",
+  "OXYGEN_SENSOR_MONITORING": "incomplete",
+  "OXYGEN_SENSOR_HEATER_MONITORING": "incomplete",
+  "EGR_VVT_SYSTEM_MONITORING": "incomplete",
+  "HEATED_CATALYST_MONITORING": "not_supported",
+  "SECONDARY_AIR_SYSTEM_MONITORING": "not_supported"
+ },
+ "since_clear": {"distance_km": 0.0, "warmups": 0, "minutes": 0.0},
+ "mil_on": {"distance_km": 0.0, "minutes": 0.0},
+ "pids": {
+  "DISTANCE_SINCE_DTC_CLEAR": {"value": 0.0, "units": "kilometer"},
+  "WARMUPS_SINCE_DTC_CLEAR": {"value": 0.0, "units": "count"},
+  "TIME_SINCE_DTC_CLEARED": {"value": 0.0, "units": "minute"}
+ },
+ "freeze_frame": {"dtc": null, "pids": {}},
+ "mode06": [],
+ "raw_dtc": {}
+}
