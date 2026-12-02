@@ -10,6 +10,8 @@ Re-run to regenerate (deterministic): python tests/fixtures/misfire/make_fixture
                   cylinder 1 (coil verdict)
   stayed/         same before scan; after the swap the misfire is still on cylinder 2 (stayed verdict)
   spread/         P0300 with counts on cylinders 1, 3, 4 and 6 (lean path)
+  few/            cylinders 2 and 4 misfiring; after a swap on cylinder 2 only cylinder 4 is left (unchanged)
+  recently_cleared/  codes cleared minutes ago: monitor complete, counts 0, since_clear 0 km / 0 warm-ups / 1 min
 """
 import json
 from pathlib import Path
@@ -24,7 +26,7 @@ PROFILE = """# Synthetic test car (misfire fixtures)
 """
 
 
-def scan(stamp, counts, codes):
+def scan(stamp, counts, codes, since_clear=None):
     """counts {cyl: (avg10, current)}; codes {"stored": [...], "pending": [...], "permanent": [...]}."""
     base = json.loads(SRC.read_text(encoding="utf-8"))
     rec = {k: base[k] for k in ("schema", "protocol", "ignition", "readiness")}
@@ -41,6 +43,8 @@ def scan(stamp, counts, codes):
             r["value"] = float(counts[c][0 if r["tid"] == 0x0B else 1])
         rows.append(r)
     rec["mode06"] = rows
+    if since_clear:
+        rec["since_clear"] = since_clear
     return rec
 
 
@@ -59,3 +63,6 @@ write("stayed", [BEFORE, scan("2026-12-05_1130", {2: (24, 52), 1: (0, 1)},
                               {"stored": ["P0302"], "pending": ["P0302"]})])
 write("spread", [scan("2026-12-06_0800", {1: (6, 14), 3: (5, 11), 4: (7, 16), 6: (4, 9), 2: (0, 2)},
                       {"stored": ["P0300"], "pending": ["P0300"]})])
+write("few", [scan("2026-12-07_0900", {2: (18, 40), 4: (14, 30)}, {"stored": ["P0300"], "pending": ["P0302", "P0304"]}),
+              scan("2026-12-07_1130", {2: (16, 1), 4: (15, 30)}, {"stored": ["P0300"], "pending": ["P0304"]})])
+write("recently_cleared", [scan("2026-12-08_0900", {}, {}, {"distance_km": 0.0, "warmups": 0, "minutes": 1.0})])

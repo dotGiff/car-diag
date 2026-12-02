@@ -15,16 +15,17 @@ Supports `SKILL.md`. `tools/misfire.py` applies the numbers marked *; if this fi
 - **Floor*:** a cylinder counts at 5+ misfires on the last drive, or 2+ on the 10-drive average. The last drive is used when any cylinder reaches its floor, else the average.
 - **Share*:** a cylinder is flagged when it also has at least half the worst cylinder's count.
 - 1 flagged = `single`, 2 = `few`, 3+ = `spread`.
-- `misfires_ruled_out` is true only for `none` (no codes, counts under the floor) and `no_data` (no per-cylinder counts on this car, no codes; confidence low). **Both need Mode 06 rows in the scan and `MISFIRE_MONITORING` = complete.** Otherwise: `monitor_incomplete` (monitor incomplete) or `unknown` (Mode 06 empty, or the monitor missing / not_supported), both false. Stored, pending or permanent P0300–P0316 keep it false.
+- `misfires_ruled_out` is true only for `none` (no codes, counts under the floor) and `no_data` (no per-cylinder counts on this car, no codes; confidence low). **Both need Mode 06 rows in the scan and `MISFIRE_MONITORING` = complete.** Codes cleared recently (`clear_check`'s fail thresholds: few miles or warm-ups since the clear; the numbers live only in `tools/clear_check.py`) → `recently_cleared`, false: right after a clear the monitor can read complete with every count at 0. MID 0xA2+ rows with no TID 0x0B/0x0C value count as no per-cylinder data. Otherwise: `monitor_incomplete` (monitor incomplete) or `unknown` (Mode 06 empty, or the monitor missing / not_supported), both false. Stored, pending or permanent P0300–P0316 keep it false.
 
 ## JSON for other skills (`misfire check --json`, schema 1)
 `{"schema": 1, "tool": "misfire", "scan", "taken_at", "verdict", "misfires_ruled_out", "ruled_out_basis", "confidence", "basis", "worst_cylinders", "cylinders": [{"cylinder", "current", "avg10", "flagged"}], "codes", "code_cylinders", "monitor", "summary", "next", "route"}`.
 `/catalyst` reads `misfires_ruled_out`: don't judge a converter while it's false.
 
 ## Swap plan (`misfire_swap.json`)
-`{"schema": 1, "created", "cylinder", "before_scan", "basis", "coil_type", "before_counts": {"2": {"current", "avg10"}}, "moves": {"coil": 1, "plug": 3}, "layout": {"banks", "source"}, "steps": [{"n", "text", "cue"}], "results": [verdict…]}`.
+`{"schema": 1, "created", "cylinder", "before_scan", "basis", "coil_type", "before_flagged", "before_counts": {"2": {"current", "avg10"}}, "moves": {"coil": 1, "plug": 3}, "layout": {"banks", "source"}, "steps": [{"n", "text", "cue"}], "results": [verdict…]}`.
 Each part goes to a different cylinder, so one drive separates them. Targets: same bank, nearest position, never a misfiring cylinder; other bank only when the bank runs out.
-After-swap verdict*: the old cylinder is quiet when it's under the floor or under 25% of its before count. The misfire "moved" when a flagged cylinder is where a part went: one destination with the old cylinder quiet = that part; not quiet = `partly`; flagged on the old cylinder too = `mixed`; two destinations = `both_moved`. `other` only when no flagged cylinder is a destination.
+After-swap verdict*: the old cylinder is quiet when it's under the floor or under 25% of its before count. The misfire "moved" when a flagged cylinder is where a part went: one destination with the old cylinder quiet = that part; not quiet = `partly`; flagged on the old cylinder too = `mixed`; two destinations = `both_moved`. `other` only when no flagged cylinder is a destination. Cylinders flagged before the swap that weren't part of it (`before_flagged`) stay out of the ladder and are listed as `still_misfiring` (unchanged: they need their own swap test).
+Some ECUs reset the TID 0x0C current-drive count at a new key cycle, so a `gone` result after the re-scan should be confirmed with a second drive.
 Coil type*: `cop` and `unknown` move coil + plug (unknown never claims coil-on-plug); `waste` and `distributor` move plug + plug wire and refuse a coil swap. The re-scan step names the vehicle (`./diag <slug> obd_tool scan`).
 
 ## Codes

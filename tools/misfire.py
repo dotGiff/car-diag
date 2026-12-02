@@ -20,6 +20,9 @@ check   verdict  "none"      no misfire codes, counts under the floor, monitor c
                                                                              -> misfires_ruled_out true
                  "no_data"   Mode 06 answered and the monitor is complete, but this car has no per-cylinder
                              counts; no codes                                -> ruled out on codes only (low)
+                             (also when MID 0xA2+ rows exist but none has a TID 0x0B/0x0C count)
+                 "recently_cleared"  no codes or counts, but clear_check says the codes were cleared recently
+                             (its fail thresholds: few miles or warm-ups since the clear) -> not ruled out
                  "monitor_incomplete"  no codes or counts, misfire monitor incomplete -> not ruled out
                  "unknown"   no codes, but Mode 06 empty or the misfire monitor missing / not_supported
                                                                              -> not ruled out
@@ -43,7 +46,9 @@ verdict Reads the newest scan taken after the plan's before-scan. verdict: "coil
         the old cylinder isn't quiet yet: re-drive to confirm) | "both_moved" (on two destinations: both parts,
         or a shared cause) | "mixed" (flagged on the old cylinder and a destination) | "stayed" (next: injector,
         then compression) | "gone" (no misfires on the drive) | "other" (no flagged cylinder is a destination)
-        | "spread". Appends it to the plan's results.
+        | "spread". Cylinders already flagged before the swap that weren't part of it are left out of the
+        ladder and listed in "still_misfiring" (unchanged: they need their own swap test). Appends it to the
+        plan's results.
 say     Speaks step N's cue (follows ./diag voice; prints `CUE HH:MM:SS text` either way).
 
 --json (check) schema 1, for /catalyst and other skills:
@@ -54,7 +59,7 @@ say     Speaks step N's cue (follows ./diag voice; prints `CUE HH:MM:SS text` ei
    "code_cylinders": [int], "monitor": "complete"|"incomplete"|"not_supported"|null,
    "summary": str, "next": str, "route": "/misfire swap" | "/lean-vacuum" | null}
   misfires_ruled_out is true only for "none" and "no_data", which both need Mode 06 rows in the scan and
-  MISFIRE_MONITORING "complete". /catalyst should wait while it is false.
+  MISFIRE_MONITORING "complete", and no recent clear (clear_check). /catalyst should wait while it is false.
 Stdlib only.
 """
 import argparse
@@ -66,6 +71,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scan_data import load_scan, scan_files  # noqa: E402
+import clear_check  # noqa: E402  (the one set of recently-cleared thresholds)
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = 1
@@ -122,6 +128,9 @@ def analyse(rec):
     active_codes = codes["stored"] + codes["pending"]
     code_cyls = sorted({c for c in map(code_cyl, active_codes + codes["permanent"]) if c})
     monitor = (rec.get("readiness") or {}).get("MISFIRE_MONITORING")
+    has_counts = any(c["current"] is not None or c["avg10"] is not None for c in cyls.values())
+    cleared = clear_check.verdict(rec)
+    recently_cleared = cleared["verdict"] == "recent" and cleared["level"] == "fail"
 
     basis = None
     for b in ("current", "avg10"):
@@ -175,6 +184,17 @@ def analyse(rec):
                  next="It erases itself once the misfire monitor passes on later drives. Re-scan after a few "
                       "drives; if counts or a pending code come back, run the swap test.",
                  ruled_out_basis="permanent misfire code not yet erased")
+    elif recently_cleared:
+        sc = rec.get("since_clear") or {}
+        since = clear_check._since(sc["distance_km"] * clear_check.MI_PER_KM if sc.get("distance_km") is not None
+                                   else None, sc.get("warmups"))
+        r.update(verdict="recently_cleared", confidence="low",
+                 summary=f"No misfire codes or counts, but codes were cleared recently ({since or 'counters low'}): "
+                         "a clear zeroes the counts and the monitor can read complete before it has seen much.",
+                 next="Drive normally for a few days (several warm-ups, 200+ mi) and re-scan before calling "
+                      "misfires clean.",
+                 ruled_out_basis=f"codes cleared recently ({since or 'clear_check: recent'}); counts not "
+                                 "rebuilt yet")
     elif monitor == "incomplete":
         r.update(verdict="monitor_incomplete", confidence="low",
                  summary="No misfire codes or counts, but the misfire monitor hasn't completed.",
@@ -187,7 +207,7 @@ def analyse(rec):
                  summary=f"No misfire codes, but {why}, so misfires can't be ruled out.",
                  next="Re-scan after a drive (key on, engine off) so readiness and Mode 06 are read.",
                  ruled_out_basis=why)
-    elif not cyls:
+    elif not has_counts:
         r.update(verdict="no_data", misfires_ruled_out=True, confidence="low",
                  summary="No misfire codes. This car doesn't report per-cylinder misfire counts in Mode 06.",
                  next="Nothing to do for misfires. Live per-cylinder counts need OEM software (Mode 22).",
@@ -382,6 +402,7 @@ def make_plan(d, scan_path, cyl=None, parts=None, dest=None, banks=None, coil_ty
     cyls = {c["cylinder"]: c for c in a["cylinders"]}
     plan = {"schema": SCHEMA, "created": dt.datetime.now().strftime("%Y-%m-%dT%H:%M"), "cylinder": cyl,
             "before_scan": rec.get("file"), "basis": a["basis"], "coil_type": coil_type,
+            "before_flagged": a["worst_cylinders"],
             "before_counts": {str(n): {"current": c["current"], "avg10": c["avg10"]} for n, c in cyls.items()},
             "moves": moves, "layout": layout,
             "steps": build_steps(cyl, moves, layout, coil_type, vehicle_arg(d)), "results": []}
@@ -391,12 +412,27 @@ def make_plan(d, scan_path, cyl=None, parts=None, dest=None, banks=None, coil_ty
 
 
 # ----------------------------------------------------------------------------- verdict after the swap drive
+def before_flagged(plan):
+    """Cylinders flagged in the before scan (stored in the plan; rebuilt from before_counts for older plans)."""
+    if "before_flagged" in plan:
+        return list(plan["before_flagged"])
+    b = plan.get("basis")
+    if not b:
+        return []
+    vals = {int(n): (c or {}).get(b) or 0 for n, c in plan.get("before_counts", {}).items()}
+    top = max(vals.values(), default=0)
+    return [n for n, x in vals.items() if x >= MIN_COUNT[b] and x >= SHARE * top]
+
+
 def swap_verdict(plan, rec):
     a = analyse(rec)
     cyls = {c["cylinder"]: c for c in a["cylinders"]}
     cyl, moves = plan["cylinder"], plan["moves"]
     where = {v: k for k, v in moves.items()}
-    worst = a["worst_cylinders"] if a["basis"] == "current" else []
+    all_worst = a["worst_cylinders"] if a["basis"] == "current" else []
+    pre = set(before_flagged(plan)) - {cyl} - set(moves.values())
+    unchanged = [c for c in all_worst if c in pre]    # misfired before too and wasn't part of this swap
+    worst = [c for c in all_worst if c not in pre]
     before = (plan["before_counts"].get(str(cyl)) or {}).get("current") or 0
     now = (cyls.get(cyl) or {}).get("current") or 0
     old_quiet = cyl not in worst and (now < MIN_COUNT["current"] or (before and now < QUIET * before))
@@ -405,16 +441,17 @@ def swap_verdict(plan, rec):
     def at(p):
         return f"cylinder {moves[p]} ({cyls[moves[p]]['current']:g})"
     v = {"schema": SCHEMA, "after_scan": rec.get("file"), "taken_at": rec.get("taken_at"), "cylinder": cyl,
-         "moves": moves, "worst_after": worst,
+         "moves": moves, "worst_after": all_worst,
          "counts_after": {str(n): c["current"] for n, c in cyls.items()}}
     injector_left = "injector" not in moves
     if rec.get("file") and plan.get("before_scan") and rec["file"] <= plan["before_scan"]:
         v.update(verdict="no_new_scan", text="This scan isn't newer than the swap. Drive, then re-scan.")
-    elif len(worst) >= 3:
+    elif len(all_worst) >= 3:
         v.update(verdict="spread", text="After the swap the misfires are on 3+ cylinders: think mixture, not parts. "
                                         "Go to /lean-vacuum.")
     elif not worst:
-        v.update(verdict="gone", text=f"No misfires on the drive after the swap (cylinder {cyl}: {now:g}). Either "
+        lead = f"Cylinder {cyl} has no misfires" if unchanged else "No misfires"
+        v.update(verdict="gone", text=f"{lead} on the drive after the swap (cylinder {cyl}: {now:g}). Either "
                  "reseating fixed a bad connection, or this drive didn't trigger it. Drive the same route once more "
                  "and re-scan; if it stays clean, it was the connection. Leave the parts where they are.")
     elif len(moved) >= 2:
@@ -444,6 +481,11 @@ def swap_verdict(plan, rec):
     else:
         v.update(verdict="other", text=f"The misfire is now on cylinder {', '.join(map(str, worst))}, which wasn't "
                  "part of the swap. Recheck every connector and boot you touched, then drive and re-scan.")
+    if unchanged and v["verdict"] not in ("no_new_scan", "spread"):
+        v["still_misfiring"] = unchanged
+        those = ", ".join(f"{c} ({cyls[c]['current']:g})" for c in unchanged)
+        v["text"] += (f" Cylinder {those} misfired before the swap too and wasn't part of it: unchanged, it needs "
+                      f"its own swap test (misfire swap --cyl {unchanged[0]}).")
     return v
 
 

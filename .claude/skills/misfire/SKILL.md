@@ -31,12 +31,14 @@ Verdict rules, the data format and a worked case are in `reference.md` beside th
    - **spread**: 3+ cylinders → `/lean-vacuum`. Stop here.
    - **code_only**: a code but zero counts (cleared, or this drive didn't misfire): drive the drive that sets it, re-scan. A P0301–P0312 code names the cylinder, so the swap can start from it.
    - **clearing**: only a permanent code with clean counts: it erases itself after more drives.
+   - **recently_cleared**: no codes or counts, but the codes were cleared recently (few miles or warm-ups since, per `clear_check`): the counts and monitor haven't had time. Drive a few days (several warm-ups, 200+ mi), re-scan.
    - **monitor_incomplete**: no codes or counts, but the misfire monitor hasn't finished: drive 10–15 min, re-scan.
    - **unknown**: no codes, but Mode 06 didn't answer or the misfire monitor is missing/not supported: re-scan after a drive.
    - **none / no_data**: misfires ruled out (`misfires_ruled_out: true`). Both need Mode 06 rows and the misfire monitor `complete`; `no_data` (no per-cylinder counts on this car) rests on codes only.
 3. Tell the owner the worst cylinder, where it sits (bank, front/rear from the profile), and the plan.
 
 ## 3. Guided swap
+Send what to bring: `./diag run brief misfire-swap`.
 1. `./diag run misfire swap $D` (worst cylinder of the newest scan; `--cyl N` to choose). It picks the nearest cylinders on the same bank that aren't misfiring, swaps the **coil with one and the plug with another**, so one drive tells them apart. It writes `$D/misfire_swap.json` and prints numbered steps with their spoken cue.
    - Layout comes from the profile's `Bank N ... cylinders 1–3` line. No line → it assumes one bank and says so: look up the engine's numbering, add it to the profile, or pass `--banks "1-3/4-6"` (GM V6/V8: `"1,3,5/2,4,6"`).
    - **Coil type first.** Coil-on-plug (one coil per cylinder): coil + plug, the default. **Waste-spark pack, coil rail/cassette or a distributor: one coil fires several cylinders, so never swap coils**: `--coil-type waste` (or `distributor`) moves the plug and its plug wire instead, and the tool refuses a coil swap. Move a whole pack only between positions the manual shows aren't companions. The type comes from `--coil-type` or the profile ("coil-on-plug", "waste spark", "coil pack", "distributor"); unknown → the coil step says to stop if one pack feeds several cylinders. Write the type in the profile's engine facts.
@@ -58,6 +60,7 @@ Verdict rules, the data format and a worked case are in `reference.md` beside th
 | `gone` | no misfires on the drive | reseating fixed a connection, or the drive didn't trigger it: drive the same route again and re-scan |
 | `mixed` / `other` | on the old cylinder and a destination, or only on a cylinder no part went to | recheck every connector and boot touched, drive again |
 | `spread` | 3+ cylinders now | `/lean-vacuum` |
+A cylinder that misfired before the swap and wasn't part of it (the other one of a `few`) is listed as `still_misfiring`, unchanged: give it its own swap test (`--cyl N`).
 Each verdict is appended to `misfire_swap.json` (`results`) for the write-up.
 
 ## 5. Compression (when it stayed after coil, plug and injector)

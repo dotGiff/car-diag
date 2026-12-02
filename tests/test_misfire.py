@@ -98,6 +98,35 @@ class Check(unittest.TestCase):
             rec["mode06"] = [x for x in rec["mode06"] if not 0xA1 <= (x["mid"] or 0) <= 0xAD]
             self.assertFalse(misfire.analyse(rec)["misfires_ruled_out"], state)
 
+    def test_recently_cleared_fixture_is_not_ruled_out(self):
+        r = misfire.analyse(scan("recently_cleared", "scan_2026-12-08_0900.json"))
+        self.assertEqual(r["monitor"], "complete")
+        self.assertEqual((r["verdict"], r["misfires_ruled_out"]), ("recently_cleared", False))
+        self.assertIn("cleared recently", r["ruled_out_basis"])
+
+    def test_fusion_scan_just_cleared(self):
+        rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+        rec["codes"] = {"stored": [], "pending": [], "permanent": []}
+        rec["since_clear"] = {"distance_km": 0.0, "warmups": 0, "minutes": 1.0}
+        r = misfire.analyse(rec)
+        self.assertEqual((r["verdict"], r["misfires_ruled_out"]), ("recently_cleared", False))
+
+    def test_uses_clear_check_thresholds(self):
+        import clear_check
+        rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+        rec["since_clear"] = {"distance_km": (clear_check.FAIL_MI + 50) / clear_check.MI_PER_KM,
+                              "warmups": clear_check.FAIL_WARMUPS + 5, "minutes": None}
+        self.assertEqual(misfire.analyse(rec)["verdict"], "none")   # past clear_check's fail line
+        rec["since_clear"]["warmups"] = clear_check.FAIL_WARMUPS - 1
+        self.assertEqual(misfire.analyse(rec)["verdict"], "recently_cleared")
+
+    def test_cylinder_rows_without_count_tids_are_no_data(self):
+        rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+        rec["mode06"] = [x for x in rec["mode06"] if not (x.get("cylinder") and x["tid"] in (0x0B, 0x0C))]
+        self.assertTrue(any(x.get("cylinder") for x in rec["mode06"]))
+        r = misfire.analyse(rec)
+        self.assertEqual((r["verdict"], r["confidence"]), ("no_data", "low"))
+
     def test_monitor_incomplete_has_its_own_verdict(self):
         rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
         rec["readiness"]["MISFIRE_MONITORING"] = "incomplete"
@@ -244,6 +273,20 @@ class Swap(unittest.TestCase):
         self.assertIn("plug wire", out)
         v = misfire.swap_verdict(json.loads((d / misfire.PLAN).read_text()), self.after({3: 30}))
         self.assertEqual(v["verdict"], "wire")
+
+    def test_few_other_cylinder_is_unchanged_not_other(self):
+        d = self.copy("few")
+        plan = misfire.make_plan(d, d / "scans" / "scan_2026-12-07_0900.json", coil_type="cop")
+        self.assertEqual((plan["cylinder"], sorted(plan["before_flagged"])), (2, [2, 4]))
+        self.assertNotIn(4, plan["moves"].values())
+        v = misfire.swap_verdict(plan, load_scan(d / "scans" / "scan_2026-12-07_1130.json"))
+        self.assertEqual(v["verdict"], "gone")
+        self.assertEqual(v["still_misfiring"], [4])
+        self.assertIn("Cylinder 2 has no misfires", v["text"])
+        self.assertIn("misfire swap --cyl 4", v["text"])
+        del plan["before_flagged"]   # older plans: rebuilt from before_counts
+        self.assertEqual(misfire.swap_verdict(plan, load_scan(d / "scans" / "scan_2026-12-07_1130.json"))["verdict"],
+                         "gone")
 
     def test_say_prints_cue_with_voice_off(self):
         d = self.copy("one_cylinder")
