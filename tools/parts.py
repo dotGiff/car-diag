@@ -28,7 +28,8 @@ always gates the lookup's own part (a different --part is refused).
                misfires_ruled_out (so no recent clear, no permanent misfire code, misfire monitor complete),
                and per-cylinder Mode 06 misfire counts exist and all read 0 (misfire verdict "no_data", no
                per-cylinder counts, blocks a converter; a clear_check "warn" clear is a caution, not a block); and the catalyst Mode 06 test for that bank (0x21 bank 1,
-               0x22 bank 2; the text must name the bank, or a side the profile's "Bank N = ..." line maps) FAILS
+               0x22 bank 2; the text must name the bank, or a side the profile's "Bank N = ..." line maps; a part that
+               names both banks, or "both", needs each bank's test to pass this rule on its own) FAILS
                (any of that MID's tests failing counts) in at least CAT_FAILS separate monitor runs at or after the test B log's start (date + time;
                an undated test B blocks): a fail counts only when it can be shown to be new (Mode 06 keeps the
                last result until the monitor re-runs): its value differs from the result before it (the last scan
@@ -49,7 +50,9 @@ Lookup record (one entry in <vehicle>/parts.json "lookups", schema PARTS_SCHEMA)
   dealer_only    true | false | null (unknown), dealer_only_note
   availability[] {seller, in_stock true|false|null, source_url, checked, [price_usd, price_label, note]}
                  seller = chain or site name only. Never a store address, city or ZIP: the owner's location
-                 is used in the search at run time and never saved.
+                 is used in the search at run time and never saved. validate() checks every string (notes and
+                 fitment_notes too) for a ZIP-like number (not one of the lookup's own part numbers), a street
+                 address, a highway/route number or "City, ST".
   fitment_notes[], not_cited[] (pages that wouldn't open: named, never quoted)
 Every OEM/aftermarket/availability entry needs an http(s) source_url and a checked date (YYYY-MM-DD). Every
 price gets price_label "approximate" (added on save; any other label is refused).
@@ -101,7 +104,18 @@ GATED = ("intake_leak", "catalyst")
 CATEGORIES = GATED + ("other",)
 LOCATION_KEYS = {"zip", "zipcode", "zip_code", "postal", "postal_code", "postcode", "city", "town", "address",
                  "street", "location", "lat", "latitude", "lon", "lng", "longitude", "coords", "store_address"}
-ZIP_RE = re.compile(r"\b\d{5}(?:-\d{4})?\b")
+ZIP_RE = re.compile(r"(?<![$\w.-])\d{5}(?:-\d{4})?\b(?!\s*(?:mi|miles?|km|kms|rpm|ohms?)\b)", re.I)
+STREET_SUFFIX = (r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Hwy|Highway|Pkwy|Parkway"
+                 r"|Ct|Court|Pl|Place|Pike|Tpke|Turnpike|Cir|Circle|Ter|Terrace|Sq|Square|Plaza)")
+US_STATES = ("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY "
+             "NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY").split()
+# A street address, a named street, a highway/route number, or "City, ST": the owner's location in words.
+ADDRESS_RX = re.compile(
+    rf"\b\d{{1,6}}\s+(?:[NSEW]\.?\s+)?(?:[A-Z][A-Za-z'-]*\.?\s+){{1,3}}{STREET_SUFFIX}\b"
+    rf"|\b[A-Z][a-z]+\s+(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Ln|Lane|Hwy|Highway|Pkwy|Parkway)\b"
+    rf"|\b(?:Hwy|Highway|Route|Rte)\.?\s*\d+\b"
+    rf"|\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?,\s*(?:{'|'.join(US_STATES)})\b(?!-)")
+URL_RX = re.compile(r"https?://\S+")
 FULL_VIN_RE = re.compile(r"\b(?=[A-HJ-NPR-Z0-9]*\d)(?=[A-HJ-NPR-Z0-9]*[A-HJ-NPR-Z])[A-HJ-NPR-Z0-9]{17}\b")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ENTRY_LISTS = ("oem", "aftermarket", "availability")
@@ -162,17 +176,27 @@ def bank_layout(d):
     return {w: next(iter(b)) for w, b in words.items() if len(b) == 1}
 
 
-def bank_of(part, d=None):
-    """Bank 1/2 from the text ('bank 2', 'B1'), else from a side word the profile's bank layout names; else None."""
-    m = re.search(r"\b(?:bank\s*|b)([12])\b", part or "", re.I)
-    if m:
-        return int(m.group(1))
+BOTH_BANKS_RX = re.compile(r"\bboth\b|\bbanks?\s*1\s*(?:/|&|and|\+|,)\s*(?:bank\s*)?2\b", re.I)
+
+
+def banks_of(part, d=None):
+    """Every bank the text names: 'bank 2', 'B1', 'bank 1 and bank 2', 'both', else the side words the profile's
+    bank layout names ('front and rear'). Empty set = the text doesn't say."""
+    t = part or ""
+    if BOTH_BANKS_RX.search(t):
+        return {1, 2}
+    banks = {int(m) for m in re.findall(r"\b(?:bank\s*|b)([12])\b", t, re.I)}
+    if banks:
+        return banks
     if d is not None:
-        layout = bank_layout(d)
-        hits = {b for w, b in layout.items() if re.search(rf"\b{w}\b", part or "", re.I)}
-        if len(hits) == 1:
-            return hits.pop()
-    return None
+        return {b for w, b in bank_layout(d).items() if re.search(rf"\b{w}\b", t, re.I)}
+    return set()
+
+
+def bank_of(part, d=None):
+    """The one bank the text names (see banks_of); None when it names none or both."""
+    b = banks_of(part, d)
+    return next(iter(b)) if len(b) == 1 else None
 
 
 def identity(d):
@@ -221,25 +245,26 @@ def _check_catalyst(d, part, scans, trims, reasons, ev, cautions):
     cautions += g["cautions"]
     if not g["scans"]:
         return
-    b = bank_of(part, d)
-    if b is None:
+    banks = banks_of(part, d)
+    if not banks:
         reasons.append("say which bank (bank 1 = the cylinder 1 side; see the profile's Engine facts), e.g. "
                        "'bank 2 catalytic converter': each bank's converter has its own Mode 06 test")
         return
-    mid = CAT_MID[b]
     since = g["since"]
-    fails = converter_gate.bank_fails(g, b)
-    tag = f"MID 0x{mid:02X} (bank {b} catalyst)"
-    if fails:
-        ev.append(f"{tag} FAIL: " + ", ".join(
-            f"{f['file']} {f['value']:.3f} (max {f['max']:.3f})" if f["value"] is not None and f["max"] is not None
-            else f["file"] for f in fails))
-    if len(fails) < CAT_FAILS:
-        reasons.append(f"{tag} fails in {len(fails)} separate run(s) since the test B log"
-                       f"{' (' + since + ')' if since else ''}; need {CAT_FAILS} after the root causes are fixed "
-                       "(a fail counts only when it's provably new: a different value from the result before it, "
-                       "or a code clear after test B; a first fail with nothing earlier to compare is only the "
-                       "baseline, since Mode 06 keeps its last result until the monitor re-runs)")
+    for b in sorted(banks):   # a part covering both converters needs each bank's own repeat fails
+        mid = CAT_MID[b]
+        fails = converter_gate.bank_fails(g, b)
+        tag = f"MID 0x{mid:02X} (bank {b} catalyst)"
+        if fails:
+            ev.append(f"{tag} FAIL: " + ", ".join(
+                f"{f['file']} {f['value']:.3f} (max {f['max']:.3f})"
+                if f["value"] is not None and f["max"] is not None else f["file"] for f in fails))
+        if len(fails) < CAT_FAILS:
+            reasons.append(f"{tag} fails in {len(fails)} separate run(s) since the test B log"
+                           f"{' (' + since + ')' if since else ''}; need {CAT_FAILS} after the root causes are "
+                           "fixed (a fail counts only when it's provably new: a different value from the result "
+                           "before it, or a code clear after test B; a first fail with nothing earlier to compare "
+                           "is only the baseline, since Mode 06 keeps its last result until the monitor re-runs)")
 
 
 def _check_other(d, supported_by, evidence, confirmed, reasons, ev):
@@ -324,9 +349,22 @@ def validate(lookup):
     for path, key, val in _walk(lookup):
         if key.lower() in LOCATION_KEYS:
             errs.append(f"{path}: location fields are never saved (use the location only in the search)")
+    # digit runs of the lookup's own part numbers ("MS 97194") are not ZIP codes wherever they're quoted
+    numbers = {re.sub(r"[^0-9A-Z]", "", str(e.get("number") or "").upper())
+               for name in ("oem", "aftermarket") for e in (lookup.get(name) or []) if isinstance(e, dict)}
     for path, val in _strings(lookup):
         if FULL_VIN_RE.search(val.upper()):
             errs.append(f"{path}: full VIN; save only vin_last6")
+        if path.endswith("source_url") or re.search(r"(^|\.)number$", path):
+            continue
+        text = URL_RX.sub(" ", val)
+        if ADDRESS_RX.search(text):
+            errs.append(f"{path}: looks like a street address, highway or city: location is never saved "
+                        "(name the chain or site only)")
+        zips = [z for z in ZIP_RE.findall(text) if not any(z[:5] in n for n in numbers)]
+        if zips and not path.endswith(".seller"):
+            errs.append(f"{path}: {zips[0]} looks like a ZIP code: location is never saved (a part number "
+                        "belongs in an oem/aftermarket `number`)")
     for name in ENTRY_LISTS:
         entries = lookup.get(name) or []
         if not isinstance(entries, list):
@@ -349,7 +387,7 @@ def validate(lookup):
             if name == "availability":
                 if not (e.get("seller") or "").strip():
                     errs.append(f"{at}: seller missing")
-                if ZIP_RE.search(str(e.get("seller") or "")):    # not `note`: part numbers have five digits
+                if re.search(r"\b\d{5}(?:-\d{4})?\b", str(e.get("seller") or "")):   # any five digits here
                     errs.append(f"{at}.seller: looks like a ZIP code; name the chain or site only")
             if "price_usd" in e and e["price_usd"] is not None:
                 if not isinstance(e["price_usd"], (int, float)) or e["price_usd"] < 0:

@@ -227,6 +227,16 @@ class Category(unittest.TestCase):
         self.assertEqual(parts.bank_of("firewall side converter", FUSION), 1)
         self.assertIsNone(parts.bank_of("passenger side catalytic converter", FUSION))
 
+    def test_both_banks_named(self):
+        # issue #50: a part naming both banks covers both converters; bank_of has no single answer
+        for t in ("bank 1 and bank 2 catalytic converters", "B1 and B2 converters", "both catalytic converters",
+                  "catalytic converters, both banks", "bank 1/2 converter pair"):
+            self.assertEqual(parts.banks_of(t), {1, 2}, t)
+            self.assertIsNone(parts.bank_of(t), t)
+        self.assertEqual(parts.banks_of("front and rear catalytic converters", FUSION), {1, 2})
+        self.assertEqual(parts.banks_of("bank 2 catalytic converter"), {2})
+        self.assertEqual(parts.banks_of("catalytic converter"), set())
+
 
 class GateTable(unittest.TestCase):
     def setUp(self):
@@ -268,6 +278,24 @@ class GateTable(unittest.TestCase):
         g = parts.gate(FUSION, "bank 2 catalytic converter", scans=sc)
         self.assertTrue(g["open"], g["reasons"])
         self.assertTrue(any("fairly recently" in c for c in g["cautions"]), g)
+
+    def test_both_banks_need_both_to_fail(self):
+        # issue #50: bank 1 fails twice, bank 2 passes -> a pair of converters stays blocked, naming bank 2
+        parts.lean_check.analyse_trims = lambda p: {"verdict": dict(STUB_NORMAL)}
+        b1 = [scan("s0", "2026-11-20T08:00", cat_b1="FAIL", cat_b2="PASS"),
+              scan("s1", "2026-12-05T08:00", cat_b1="FAIL", cat_b2="PASS"),
+              scan("s2", "2026-12-09T08:00", cat_b1="FAIL", cat_b2="PASS")]
+        b1[1]["mode06"][0]["value"], b1[2]["mode06"][0]["value"] = 0.62, 0.65
+        self.assertTrue(parts.gate(FUSION, "bank 1 catalytic converter", scans=b1)["open"])
+        for t in ("bank 1 and bank 2 catalytic converters", "both catalytic converters"):
+            g = parts.gate(FUSION, t, scans=b1)
+            self.assertFalse(g["open"], t)
+            self.assertTrue(any("MID 0x22" in r and "fails in 0" in r for r in g["reasons"]), (t, g["reasons"]))
+        # both failing, each with new values -> open
+        both = [dict(x, mode06=[dict(r) for r in x["mode06"]]) for x in b1]
+        for x, v in zip(both, (0.50, 0.55, 0.57)):
+            x["mode06"][1].update(status="FAIL", value=v)
+        self.assertTrue(parts.gate(FUSION, "both catalytic converters", scans=both)["open"])
 
     def test_same_session_counted_once(self):
         same = [PRE, scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T09:10", warmups=70)]
@@ -336,6 +364,13 @@ class GateFusion(unittest.TestCase):
         g = parts.gate(FUSION, "thermostat", confirmed=["x"], supported_by=["y"],
                        evidence=[str(FUSION / "logs" / "2026-12-01_test_drive.csv")])
         self.assertTrue(g["open"], g["reasons"])
+
+    def test_directory_is_not_evidence(self):
+        # issue #48: `--evidence .` (the vehicle dir itself) or a subdirectory is not a log, scan or report
+        for e in (".", "logs", str(FUSION)):
+            g = parts.gate(FUSION, "thermostat", confirmed=["x"], supported_by=["y"], evidence=[e])
+            self.assertFalse(g["open"], e)
+            self.assertFalse(any(x.startswith("file: ") for x in g["evidence"]), (e, g["evidence"]))
 
 
 class GateCatalystRules(unittest.TestCase):
@@ -521,6 +556,32 @@ class Privacy(unittest.TestCase):
         self.assertTrue(any("ZIP" in e for e in parts.validate(lk)))
         # Fel-Pro MS 97194 has five digits: part numbers must not trip the ZIP check
         lk = load(GASKET)
+        lk["availability"][0]["note"] = "Fel-Pro MS 97194 on shelf"
+        self.assertEqual(parts.validate(lk), [])
+
+    def test_location_in_any_string_refused(self):
+        # issue #49: ZIP / street address anywhere, not just availability[].seller
+        cases = [("availability", 0, "seller", "AutoZone Springfield, 123 Main St"),
+                 ("oem", 0, "note", "in stock at the Elm St store, 62704"),
+                 ("availability", 0, "note", "pick up at 4501 W. Oak Avenue"),
+                 ("aftermarket", 0, "note", "store on Route 66 has it"),
+                 ("availability", 0, "note", "Springfield, IL store")]
+        for lst, i, key, text in cases:
+            lk = load(GASKET)
+            lk[lst][i][key] = text
+            self.assertTrue(any("location" in e or "ZIP" in e for e in parts.validate(lk)), (lst, key, text))
+        for text in ("nearest store 62704", "call 62704-1234 store"):
+            lk = load(GASKET)
+            lk["fitment_notes"] = [text]
+            self.assertTrue(any("ZIP" in e for e in parts.validate(lk)), text)
+        lk = load(GASKET)
+        lk["dealer_only_note"] = "dealer at 62704 has it"
+        self.assertTrue(parts.validate(lk))
+
+    def test_part_numbers_and_units_are_not_zips(self):
+        lk = load(GASKET)
+        lk["fitment_notes"] = ["Fel-Pro MS 97194 replaces the old set", "recheck after 100000 miles",
+                               "2 Dr sedan only; 3 way valve stays", "Fusion SE, 4 door"]
         lk["availability"][0]["note"] = "Fel-Pro MS 97194 on shelf"
         self.assertEqual(parts.validate(lk), [])
 
