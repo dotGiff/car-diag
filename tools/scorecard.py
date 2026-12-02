@@ -9,6 +9,7 @@ Contract: docs/purchase-check-spec.md (schema 1, standard checks, fill-obd thres
     ./diag run scorecard status  <dir>
     ./diag run scorecard grade   <dir>
     ./diag run scorecard render  <dir> [--out PATH]
+    ./diag run scorecard sheet   <dir> [--out PATH]   (phone negotiation sheet)
 
 <dir> is a vehicle directory: a path (vehicles/prospects/2026-12-05-2014-honda-civic) or a name
 under vehicles/ (2012-ford-fusion, prospects/2026-12-05-2014-honda-civic). Stdlib only.
@@ -21,6 +22,7 @@ import math
 import re
 import statistics
 import sys
+from html import escape as html_escape
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -887,6 +889,184 @@ def cmd_render(a):
     print(out)
 
 
+# ----------------------------------------------------------------------------- phone negotiation sheet
+SHEET_FLAGS = 5
+SYMPTOMS = {"mil_off", "stored_codes", "permanent_codes"}  # read through the repairs that fix them
+
+
+def negotiation(g):
+    """Opening, target and walk-away, read straight off the grade's ladder (no new math).
+
+    opening = the top rung (good deal), target = B− (fair for its condition), walk_away = C− (above it: D).
+    None when there is no ladder (no market prices). A dealbreaker means walk away at any price.
+    """
+    if g.get("dealbreakers"):
+        return {"walk_away_any_price": True, "opening": None, "target": None, "walk_away": None}
+    lad = g.get("ladder") or []
+    if not lad:
+        return None
+    by = {r["grade"]: r["max"] for r in lad}
+    return {"walk_away_any_price": False, "opening": lad[0]["max"], "target": by.get("B-"), "walk_away": by.get("C-")}
+
+
+def sheet_flags(sc, g, limit=SHEET_FLAGS):
+    """Top red flags in grade order, each with the repair (and its ranges) that fixes it. Returns (flags, hidden)."""
+    C = check_map(sc)
+    repairs = sc.get("repairs") or []
+    fix_for = {cid: i for i, r in enumerate(repairs) for cid in r.get("check_ids") or []}
+    flags, used = [], set()
+    for cid in g.get("red_flags") or []:
+        c = C.get(cid, {"id": cid, "label": cid, "value": None})
+        i = fix_for.get(cid)
+        if i is not None:
+            if i in used:
+                continue
+            used.add(i)
+            r = repairs[i]
+            flags.append({"id": cid, "title": FLAG_TITLES.get(cid, c["label"]), "value": c.get("value"),
+                          "repair": r.get("item"), "shop": r.get("shop"), "diy": r.get("diy")})
+        elif cid in SYMPTOMS and repairs:
+            continue
+        else:
+            flags.append({"id": cid, "title": FLAG_TITLES.get(cid, c["label"]), "value": c.get("value"),
+                          "repair": None, "shop": None, "diy": None})
+    return flags[:limit], max(0, len(flags) - limit)
+
+
+def sheet_data(sc, g=None):
+    """Everything the sheet shows, from compute_grade (the same numbers render puts in the full report)."""
+    g = g or compute_grade(sc)
+    v = sc.get("vehicle", {})
+    vin = str(v.get("vin") or "")
+    vin6 = vin[-6:] if len(vin) >= 6 and "*" not in vin[-6:] else None
+    C = check_map(sc)
+    codes = [C[k]["value"] for k in ("stored_codes",) if k in C and C[k]["status"] in ("fail", "warn") and C[k].get("value")]
+    flags, hidden = sheet_flags(sc, g)
+    return {"name": " ".join(str(x) for x in (v.get("year"), v.get("make"), v.get("model"), v.get("trim")) if x),
+            "mileage": v.get("mileage"), "vin6": vin6, "letter": g["letter"], "label": g["label"],
+            "price": g["price"], "price_is_assumed": g["price_is_assumed"], "provisional": g["provisional"],
+            "pending_high": [C[i]["label"] if i in C else i for i in g["pending_high"]], "pre_drive": g.get("pre_drive"),
+            "dealbreakers": [C[i]["label"] if i in C else i for i in g["dealbreakers"]],
+            "negotiation": negotiation(g), "flags": flags, "flags_hidden": hidden,
+            "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None}
+
+
+def sheet_text(s):
+    lines = [s["name"] + (f" · {s['mileage']:,} mi" if s["mileage"] else "") + (f" · VIN …{s['vin6']}" if s["vin6"] else "")]
+    p = "" if s["price"] is None else f" at {money(s['price'])}" + (" (assumed)" if s["price_is_assumed"] else "")
+    lines.append(f"Grade {pretty(s['letter']) or '–'}{p}: {s['label'] or 'no price'}" + (" · provisional" if s["provisional"] else ""))
+    n = s["negotiation"]
+    if n and n["walk_away_any_price"]:
+        lines.append("WALK AWAY at any price: " + ", ".join(x.lower() for x in s["dealbreakers"]) + " failed.")
+    elif n:
+        lines.append(f"Open {money(n['opening'])} · Target {money(n['target'])} · Walk away above {money(n['walk_away'])}")
+    else:
+        lines.append("No market prices yet: no offer numbers.")
+    for i, f in enumerate(s["flags"], 1):
+        cost = f"shop {mrange(f['shop'])}, DIY {mrange(f['diy'])}" if f["shop"] else "not priced"
+        lines.append(f"{i}. {f['title']}" + (f" ({f['value']})" if f["value"] else "") + f": {cost}")
+    if s["flags_hidden"]:
+        lines.append(f"+ {s['flags_hidden']} more in the full report")
+    sh, dy = s["repairs"]["shop"], s["repairs"]["diy"]
+    if sh[1]:
+        lines.append(f"Repairs total: shop {mrange(sh)} · DIY {mrange(dy)}")
+    if s["codes"]:
+        lines.append(f"Show the seller: codes {s['codes']}")
+    return "\n".join(lines)
+
+
+SHEET_CSS = """
+:root { --bg:#F2F4F5; --surface:#FFFFFF; --ink:#16202A; --muted:#5A6774; --line:#D5DBE0; --accent:#1D5C8C;
+  --good:#2C7A4B; --warn:#A86B12; --bad:#B23A2E; --bad-soft:#F6DEDA; color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#0E141A; --surface:#161F28; --ink:#E5EBF0;
+  --muted:#94A2AF; --line:#2A3643; --accent:#72AADA; --good:#5DC08B; --warn:#E2A94B; --bad:#F07468; --bad-soft:#3B1C19; color-scheme: dark; } }
+:root[data-theme="dark"] { --bg:#0E141A; --surface:#161F28; --ink:#E5EBF0; --muted:#94A2AF; --line:#2A3643; --accent:#72AADA;
+  --good:#5DC08B; --warn:#E2A94B; --bad:#F07468; --bad-soft:#3B1C19; color-scheme: dark; }
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; overflow-x: hidden; }
+main { max-width: 480px; margin: 0 auto; padding: 16px; display: grid; gap: 12px; }
+main > * { min-width: 0; }
+h1 { font-size: 22px; line-height: 1.2; margin: 0; overflow-wrap: anywhere; }
+p { margin: 0; overflow-wrap: anywhere; }
+.muted { color: var(--muted); font-size: 14px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.grade { font-size: 18px; font-weight: 600; }
+.nums { display: grid; gap: 8px; }
+.num { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; }
+.num b { font-size: 40px; line-height: 1.05; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+.num span { font-size: 15px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.open b { color: var(--good); } .target b { color: var(--accent); } .walk b { color: var(--bad); }
+.stop { background: var(--bad-soft); border-color: var(--bad); color: var(--ink); font-size: 20px; font-weight: 700; }
+ol { margin: 0; padding-left: 22px; display: grid; gap: 10px; }
+li { overflow-wrap: anywhere; }
+.cost { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.total { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+"""
+
+
+def sheet_html(s, title):
+    e = lambda x: html_escape(str(x))
+    n = s["negotiation"]
+    out = ["<!doctype html>", '<html lang="en">', "<head>", '<meta charset="utf-8">',
+           '<meta name="viewport" content="width=device-width, initial-scale=1">', f"<title>{e(title)}</title>",
+           f"<style>{SHEET_CSS}</style>", "</head>", "<body>", "<main>"]
+    sub = " · ".join(x for x in ((f"{s['mileage']:,} mi" if s["mileage"] else ""), (f"VIN …{s['vin6']}" if s["vin6"] else "")) if x)
+    out.append(f"<header><h1>{e(s['name'])}</h1>" + (f'<p class="muted">{e(sub)}</p>' if sub else "") + "</header>")
+    p = "" if s["price"] is None else f" at {money(s['price'])}" + (" (assumed)" if s["price_is_assumed"] else "")
+    out.append(f'<p class="grade">Grade {e(pretty(s["letter"]) or "–")}{e(p)}: {e((s["label"] or "no price").lower())}</p>')
+    if n and n["walk_away_any_price"]:
+        out.append(f'<div class="card stop">Walk away at any price: {e(", ".join(x.lower() for x in s["dealbreakers"]))} failed.</div>')
+    elif n:
+        out.append('<section class="card nums" aria-label="Offer numbers">'
+                   f'<div class="num open"><span>Open at</span><b>{money(n["opening"])}</b></div>'
+                   f'<div class="num target"><span>Target</span><b>{money(n["target"])}</b></div>'
+                   f'<div class="num walk"><span>Walk away above</span><b>{money(n["walk_away"])}</b></div>'
+                   '<p class="muted">Between target and walk-away it only pays if you do the repairs yourself.</p></section>')
+    else:
+        out.append('<div class="card">No market prices yet, so no offer numbers. Grade it with market prices first.</div>')
+    if s["flags"]:
+        items = []
+        for f in s["flags"]:
+            head = f"<b>{e(f['title'])}</b>" + (f' <span class="muted">{e(f["value"])}</span>' if f["value"] else "")
+            if f["shop"]:
+                body = (f'<div class="cost">{e(mrange(f["shop"]))}</div>'
+                        f'<p class="muted">shop · DIY {e(mrange(f["diy"]))} · {e(f["repair"])}</p>')
+            else:
+                body = '<p class="muted">not priced yet</p>'
+            items.append(f"<li>{head}{body}</li>")
+        more = f'<p class="muted">+ {s["flags_hidden"]} more in the full report</p>' if s["flags_hidden"] else ""
+        out.append(f'<section class="card"><p class="muted">Red flags</p><ol>{"".join(items)}</ol>{more}</section>')
+    sh, dy = s["repairs"]["shop"], s["repairs"]["diy"]
+    if sh[1]:
+        out.append(f'<div class="card total"><span>Repairs, shop</span><span>{e(mrange(sh))}</span>'
+                   f'<span class="muted">Repairs, DIY</span><span class="muted">{e(mrange(dy))}</span></div>')
+    notes = []
+    if s["codes"]:
+        notes.append(f"Show the seller: codes {s['codes']} and the scan.")
+    if s["pre_drive"]:
+        notes.append("Before the drive: assumes the drive and inspection come out clean.")
+    if s["provisional"] and s["pending_high"]:
+        notes.append("Not checked yet: " + ", ".join(x.lower() for x in s["pending_high"]) + ".")
+    for t in notes:
+        out.append(f'<p class="muted">{e(t)}</p>')
+    out += ["</main>", "</body>", "</html>"]
+    return "\n".join(out) + "\n"
+
+
+def cmd_sheet(a):
+    d = resolve_dir(a.dir)
+    sc = load(d)
+    s = sheet_data(sc)
+    v = sc.get("vehicle", {})
+    title = " ".join(str(x) for x in (v.get("year"), v.get("model")) if x) + " Offer Sheet"
+    out = Path(a.out) if a.out else d / "reports" / f"{dt.date.today().isoformat()}_offer-sheet.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(sheet_html(s, title), encoding="utf-8")
+    print(sheet_text(s))
+    print(out)
+
+
 # ----------------------------------------------------------------------------- CLI
 def main():
     ap = argparse.ArgumentParser(description="Used-car purchase scorecard (docs/purchase-check-spec.md)")
@@ -925,6 +1105,10 @@ def main():
     p.add_argument("dir")
     p.add_argument("--out")
     p.set_defaults(fn=cmd_render)
+    p = sp.add_parser("sheet", help="phone negotiation sheet: top red flags, opening, target, walk-away")
+    p.add_argument("dir")
+    p.add_argument("--out")
+    p.set_defaults(fn=cmd_sheet)
     a = ap.parse_args()
     a.fn(a)
 

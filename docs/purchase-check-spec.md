@@ -143,6 +143,7 @@ Rounding: top and B− thresholds to the nearest $50; the C− threshold UP to t
 - `status <dir>` → phone-readable list: filled / pending (high first), red flags.
 - `grade <dir>` → computes and writes `grade`, prints a short summary (letter, price, ladder, as-is, red flags, provisional).
 - `render <dir> [--out PATH]` → grades, then writes `reports/<YYYY-MM-DD>_purchase-report.html` from `templates/purchase-report.html` (injects scorecard JSON). Prints the path.
+- `sheet <dir> [--out PATH]` → phone offer sheet `reports/<YYYY-MM-DD>_offer-sheet.html` (self-contained, fits 390 px, light/dark) and a text copy on stdout. Numbers come from the same `compute_grade` as the report: opening = top rung max, target = B− max, walk away above C− max (dealbreaker → walk away at any price; no market tiers → no offer numbers). Top 5 red flags in grade order, each with the shop/DIY range of the repair that covers it (codes/MIL fold into those repairs). VIN: last 6 only.
 
 ### tools/nhtsa.py (no vehicle dir; `./diag run nhtsa <cmd>`; stdlib urllib only; prints JSON)
 - `decode <VIN>` → vPIC DecodeVinValues: year, make, model, trim, engine (displacement, cylinders), transmission, drive, plant.
