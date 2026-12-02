@@ -759,6 +759,10 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         sys.exit(f"unknown check '{check_id}'. Known: " + ", ".join(C))
     ch = C[check_id]
     supersede = " ".join(str(supersede or "").split()) or None
+    if status == "na" and photo_backed(sc, ch):
+        shown = ", ".join(soft_lower(st.get("title") or st["id"]) for st, _ in photo_backed(sc, ch))
+        sys.exit(f"{check_id}: a photo shows something ({shown}), so it can't be \"not applicable\". "
+                 f"Use pending, warn or pass with --supersede \"why\".")
     steps = [st for st, _ in photo_backed(sc, ch, status)]
     names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in steps)
     if steps and not supersede:

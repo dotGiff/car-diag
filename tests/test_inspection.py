@@ -1073,6 +1073,45 @@ class TestSetOverrulesPhoto(Base):
         self.assertEqual(self.shown_in_report(ch), shown)
         self.assertEqual(self.pill_in_report(ch)["reason"], "mechanic: dry on lift")
 
+    def test_na_refused_over_a_photo_even_with_a_reason(self):
+        # round 7: na would drop the red flag and hide the override (the report never renders na checks)
+        for extra in ([], ["--supersede", "mechanic: not applicable"]):
+            with self.assertRaises(SystemExit) as cm:
+                scorecard_cli(["set", str(self.d), "oil_condition", "na", *extra])
+            self.assertIn("can't be \"not applicable\"", str(cm.exception))
+            self.assertIn("pending, warn or pass with --supersede", str(cm.exception))
+        ch = self.check("oil_condition")
+        self.assertEqual(ch["status"], "fail")
+        self.assertNotIn("overrides", ch)
+        # still refused while an override stands on that photo
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "lab sample clean"])
+        with self.assertRaises(SystemExit):
+            scorecard_cli(["set", str(self.d), "oil_condition", "na", "--supersede", "n/a"])
+        self.assertEqual(self.check("oil_condition")["status"], "pass")
+        # a check with no photo-backed concern/fail can still be na
+        scorecard_cli(["set", str(self.d), "leaks", "na"])
+        self.assertEqual(self.check("leaks")["status"], "na")
+
+    def test_pending_override_row_has_the_pill(self):
+        # round 7: an override to pending shows in the pending list with the "Photo overruled" pill and reason
+        scorecard_cli(["set", str(self.d), "oil_condition", "pending", "--supersede", "retest after an oil change"])
+        ch = self.check("oil_condition")
+        self.assertEqual(ch["status"], "pending")
+        tpl = inspection.scorecard.TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn('sevPill(c.severity) + (ovPill(c) ? " " + ovPill(c) : "")', tpl)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        import re
+        import subprocess
+        fns = [re.search(r"function " + n + r"\(.*?\) \{.*?\n  \}", tpl, re.S).group(0)
+               for n in ("inEffect", "overrideInEffect", "ovPill")]
+        js = ("function esc(s) { return String(s); }\n" + "\n".join(fns) +
+              "\nconsole.log(ovPill(" + json.dumps(ch) + "));")
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True)
+        self.assertIn("Photo overruled", r.stdout)
+        self.assertIn("(retest after an oil change)", r.stdout)
+
     def test_drive_notes_keeps_override_text_on_the_override(self):
         # round 6 (dn): drive_notes --apply after an override with --detail: its text never reaches the check or base
         import drive_notes

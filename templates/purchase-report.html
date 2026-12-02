@@ -574,11 +574,15 @@ footer ul { margin: 0; padding-left: 18px; }
       .map(function (o) { return overrideSeg(c, o); }).reverse();
     return lines.concat(c.detail ? [c.detail] : []).join(" · ");
   }
-  function item(c, cls, mark, title, pill) {
-    /* a check set by hand over a photo-backed walkthrough concern/fail says so, with its reason */
+  /* a check set by hand over a photo-backed walkthrough concern/fail says so, with its reason (every list) */
+  function ovPill(c) {
     var ov = overrideInEffect(c);
-    if (ov) pill = (pill ? pill + " " : "") + '<span class="pill">Photo overruled</span>' +
-      (ov.reason ? ' <span class="ovr">(' + esc(ov.reason) + ")</span>" : "");
+    return ov ? '<span class="pill">Photo overruled</span>' +
+      (ov.reason ? ' <span class="ovr">(' + esc(ov.reason) + ")</span>" : "") : "";
+  }
+  function item(c, cls, mark, title, pill) {
+    var op = ovPill(c);
+    if (op) pill = (pill ? pill + " " : "") + op;
     return '<li class="' + cls + '"><span class="mark">' + mark + '</span><div><div class="t">' + esc(title) + (pill ? " " + pill : "") +
       "</div>" + (shownDetail(c) ? '<div class="d">' + esc(shownDetail(c)) + "</div>" : "") + '</div><span class="val">' + esc(c.value || "") + "</span></li>";
   }
@@ -787,7 +791,7 @@ footer ul { margin: 0; padding-left: 18px; }
       : "None of these is high severity, so the grade stands.";
     var SRC = { listing: "from the listing", research: "research", obd: "OBD scan or drive", inspection: "look or feel", owner: "ask the owner" };
     $("pendList").innerHTML = pend.map(function (c) {
-      return '<li class="pd"><span class="mark">?</span><div><div class="t">' + esc(c.label) + " " + sevPill(c.severity) + "</div>" +
+      return '<li class="pd"><span class="mark">?</span><div><div class="t">' + esc(c.label) + " " + sevPill(c.severity) + (ovPill(c) ? " " + ovPill(c) : "") + "</div>" +
         '<div class="d">' + esc(shownDetail(c) || ("How: " + (SRC[c.source] || c.source))) + '</div></div><span class="val">' + esc(c.value || "") + "</span></li>";
     }).join("");
   }
