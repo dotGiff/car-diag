@@ -280,7 +280,7 @@ def fact_title(sc, val, origin, quote):
         return "seller says clean title (title_clean pass only if it was pending; confirm on paper)"
     if val in ("salvage", "rebuilt", "flood", "lemon"):
         if val in ("salvage", "rebuilt"):
-            sc["listing"]["title_status"] = val
+            sc.setdefault("listing", {})["title_status"] = val
         problem_hc(sc, "title_brand", quote or val)
         if val == "flood":
             problem_hc(sc, "total_loss_flood", quote or val)
@@ -293,7 +293,7 @@ def fact_title(sc, val, origin, quote):
                    "title_clean → fail (no title): DEALBREAKER")
     if val == "lien":
         if S.check_map(sc)["title_clean"]["status"] != "fail":
-            sc["listing"]["title_status"] = "lien"
+            sc.setdefault("listing", {})["title_status"] = "lien"
         problem_hc(sc, "lien", quote or val)
         return bad(sc, "title_clean", "warn", "lien", f"Lien on the title, {who}: pay through the lender, get the release",
                    "title_clean → warn (lien)")
@@ -383,7 +383,7 @@ def fact_price(sc, n, origin, quote):
         raise SystemExit("--price is the seller's asking or will-accept price: use it only with --from seller")
     if not isinstance(n, int) or n <= 0:
         raise SystemExit("--price must be a whole number above 0")
-    old = sc["listing"].get("asking_price")
+    old = sc.setdefault("listing", {}).get("asking_price")
     sc["listing"]["asking_price"] = n
     sc["listing"]["price_note"] = f"Seller: {quote}" if quote else f"Seller price {S.money(n)}"
     return f"asking price → {S.money(n)}" + (f" (was {S.money(old)})" if old and old != n else "")
@@ -522,7 +522,7 @@ def suggest(sc, text):
         t = c.lower()
         neg = bool(re.search(r"\b(no|never|none|not|nothing)\b|n't\b", t))
         flags = []
-        if re.search(r"\b(salvage|rebuilt|flood|lemon)\b", t) and "title" in whole:
+        if re.search(r"\b(salvage|rebuilt|flood|lemon)\b", t) and "title" in whole and not neg:
             flags.append("--title " + re.search(r"salvage|rebuilt|flood|lemon", t).group(0) + "   # check: title brand?")
         elif re.search(r"\blien|still owe|financed", t) and not neg:
             flags.append("--title lien")
@@ -537,7 +537,7 @@ def suggest(sc, text):
             d = parse_days(t)
             flags.append(f"--cleared-days {d}" if d is not None and not neg else
                          ("--cleared never" if neg else "--cleared unknown   # ask how many days ago"))
-        elif re.search(r"check engine|\bcel\b|engine light", t):
+        elif re.search(r"check engine|\bcel\b|engine light|\blights?\b(?:\W+\w+){0,2}?\W+on\b", t):
             flags.append("--mil off" if neg else "--mil on   # the light, not a clear: ask whether codes were cleared")
         if re.search(r"\$\s?\d|\b\d{3,6}\b", t) and re.search(r"\b(take|accept|asking|lowest|firm|obo)\b", t) \
                 and not re.search(r"\b(cost|paid|spent|bill|quote|charged)\b", t):
