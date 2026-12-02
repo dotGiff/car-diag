@@ -31,6 +31,11 @@ def near(events, hhmmss, slack=4):
     return [e for e in events if abs(lc.secs(e["wall"]) - s) <= slack or abs(lc.secs(e["peak_wall"]) - s) <= slack]
 
 
+def shift(hhmmss, delta):
+    s = (lc.secs(hhmmss) + delta) % 86400
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
 class TrimsFusion(unittest.TestCase):
     def test_fusion_test_b_is_vacuum_leak_both_banks(self):
         r = lc.analyse_trims(LOGS / "2026-11-28_warm_idle_2500.csv")
@@ -176,6 +181,43 @@ class TrimsSynthetic(unittest.TestCase):
         self.assertFalse(v["lean_at_idle"])
         self.assertIsNone(v["lean_at_load"])
         self.assertIsNone(v["lean"])
+
+    def dropout_copy(self, b2_lambda_at):
+        """normal.csv with bank 2's wideband reading 0.3 (adapter dropout) where b2_lambda_at(t) is true:
+        normalize blanks that bank's STFT on those rows."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        out = tmp / "dropout_2500.csv"
+        with open(FIX / "normal.csv", newline="") as f, out.open("w", newline="") as g:
+            rd = csv.DictReader(f)
+            w = csv.DictWriter(g, rd.fieldnames)
+            w.writeheader()
+            for row in rd:
+                if b2_lambda_at(float(row["t_s"])):
+                    row["b2s1_lambda"] = 0.3
+                w.writerow(row)
+        return lc.analyse_trims(out)
+
+    def test_bank_dropout_all_idle_no_crash(self):
+        # review 4773174164: B2 has STFT only at 2,500, none at idle
+        r = self.dropout_copy(lambda t: not 120 <= t < 180)
+        self.assertIsNone(r["phases"]["idle"]["B2"])
+        self.assertIsNone(r["verdict"]["idle_total_pct"]["B2"])
+        self.assertEqual(r["verdict"]["pattern"], "normal")
+        self.assertTrue([n for n in r["notes"] if "B2" in n and "idle" in n], r["notes"])
+
+    def test_bank_dropout_whole_hold_no_crash(self):
+        # review 4773174177: B2 λ reads 0.3 for the whole 2,500 hold
+        r = self.dropout_copy(lambda t: 120 <= t < 180)
+        self.assertIsNone(r["phases"]["hold_2500"]["B2"])
+        self.assertEqual(r["verdict"]["pattern"], "normal")
+
+    def test_bank_dropout_first_idle_only_no_crash(self):
+        # review 4773174187: B2 dropout for the whole first idle, fine afterwards
+        r = self.dropout_copy(lambda t: t < 120)
+        self.assertIsNone(r["phases"]["idle_before"]["B2"])
+        self.assertIsNotNone(r["phases"]["idle"]["B2"])
+        self.assertEqual(r["verdict"]["pattern"], "normal")
 
 
 class SprayFusion(unittest.TestCase):
@@ -340,6 +382,51 @@ class SpraySynthetic(unittest.TestCase):
         res = [(m["label"], m["result"]) for m in r["marks"]]
         self.assertEqual(res, [("PCV hose at valve cover", "hit"), ("brake booster hose", "no_response"),
                                ("throttle body gasket", "masked")])
+
+    def inline4_copy(self, edit, marks_shift=0):
+        """The inline-4 spray fixture with edit(t, row) applied to each row (temp copy, marks shifted along)."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        out = tmp / "2026-01-01_spray_hunt_inline4.csv"
+        with open(FIX / out.name, newline="") as f, out.open("w", newline="") as g:
+            rd = csv.DictReader(f)
+            w = csv.DictWriter(g, rd.fieldnames)
+            w.writeheader()
+            for row in rd:
+                edit(float(row["t_s"]), row)
+                w.writerow(row)
+        marks = tmp / "marks.txt"
+        lines = []
+        for line in (FIX / "2026-01-01_spray_marks.txt").read_text(encoding="utf-8").splitlines():
+            hh, rest = line.split(" ", 1)
+            lines.append(f"{shift(hh, marks_shift)} {rest}")
+        marks.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return lc.analyse_spray(out, [marks])
+
+    def test_blank_stft_cells_start_recovery(self):
+        """review 4773174201: 4 s of blank STFT cells (failed reads) with rows still arriving, then the trim
+        restarts 12 points low and drifts back: recovery, not a spray (load must not forward-fill STFT)."""
+        def edit(t, row):
+            if 120 <= t < 124:
+                row["stft1_pct"] = ""
+            elif 124 <= t < 136:
+                row["stft1_pct"] = round(float(row["stft1_pct"]) - 12 * (136 - t) / 12, 1)
+        r = self.inline4_copy(edit)
+        self.assertEqual(len(r["events"]), 1, walls(r))
+        self.assertTrue(near(r["events"], "10:01:01"), walls(r))
+        _, rows, _ = lc.load(Path(r["log"]))
+        self.assertTrue(all(x["stft1"] is None for x in rows if 120 <= x["t"] < 124))
+
+    def test_spray_log_across_midnight(self):
+        """review 4773174218: the same log and marks moved to 23:59:00 → 00:05:40 read the same."""
+        delta = lc.secs("23:59:00") - lc.secs("10:00:00")
+        r = self.inline4_copy(lambda t, row: row.update(wall=shift(row["wall"], delta)), delta)
+        self.assertEqual(len(r["events"]), 1, walls(r))
+        self.assertEqual(r["events"][0]["wall"][:5], "00:00")
+        res = [(m["label"], m["result"]) for m in r["marks"]]
+        self.assertEqual(res, [("PCV hose at valve cover", "hit"), ("brake booster hose", "no_response"),
+                               ("throttle body gasket", "masked")])
+        self.assertLess(abs(r["marks"][0]["lag_s"]), 5)
 
     def test_mark_appends_line(self):
         tmp = Path(tempfile.mkdtemp())
