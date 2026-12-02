@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Parts and fitment records with the no-premature-parts gate. Offline, stdlib only: no web calls here.
+
+    ./diag <vehicle> parts gate --part "upper intake manifold gasket" [--confirmed TEXT ...]
+                               [--supported-by TEXT --evidence FILE ...] [--trims-log LOG] [--json]
+    ./diag <vehicle> parts template --part "..."           # skeleton lookup JSON to fill from the web
+    ./diag <vehicle> parts check <lookup.json>             # validate a filled lookup (sources, labels, privacy)
+    ./diag <vehicle> parts add <lookup.json> [gate args] [--research]   # gate + validate, then save to parts.json
+    ./diag <vehicle> parts show [--json]                   # what's saved, prices labeled approximate
+    (or ./diag run parts <cmd> <vehicle dir> ...)
+
+The web lookups (OEM number, aftermarket, dealer-only, prices, stock near the owner) are done by Claude at
+run time with WebSearch/WebFetch (the /parts skill). This tool only gates, validates and records them.
+
+Gate (the no-premature-parts rule): a part is OPEN only when a diagnosis verdict supports it.
+  intake_leak  (intake/plenum gasket, manifold, booster port, PCV...): lean_check trims on a test B log says
+               pattern vacuum_leak with confidence not low, AND at least one --confirmed physical check
+               (a spray hit that survived the drift checks, a crack, a snapped bolt). Pattern + physical = two
+               independent pieces of evidence, as /lean-vacuum requires.
+  catalyst     (catalytic converter, manifold converter): lean_check says no lean running (lean false, pattern
+               normal or rich, confidence not low); the newest scan has no misfire codes (P0300-P0312, P0316)
+               and every Mode 06 misfire row reads 0; and the catalyst Mode 06 test for that bank (0x21 bank 1,
+               0x22 bank 2) FAILS in at least CAT_FAILS scans taken on or after the test B log's date, i.e. it
+               still fails over several drive cycles once the mixture is right.
+  other        any other part: at least one --supported-by (the diagnosis skill's verdict in words, e.g.
+               "cooling_check: thermostat stuck_open, confirmed at cruise") with an --evidence file that exists
+               in the vehicle dir (the log, scan or report it came from), AND at least one --confirmed check.
+`add` refuses a BLOCKED part unless --research, which saves it as research_only with the reasons.
+
+Lookup record (one entry in <vehicle>/parts.json "lookups", schema PARTS_SCHEMA):
+  part, category, date, vehicle {description, vin_last6}, status "offered" | "research_only",
+  gate {open, category, reasons[], evidence[]},
+  oem[]          {number, description, source_url, checked, [price_usd, price_label, fits, note]}
+  aftermarket[]  {brand, number, description, source_url, checked, [price_usd, price_label, fits, note]}
+  dealer_only    true | false | null (unknown), dealer_only_note
+  availability[] {seller, in_stock true|false|null, source_url, checked, [price_usd, price_label, note]}
+                 seller = chain or site name only. Never a store address, city or ZIP: the owner's location
+                 is used in the search at run time and never saved.
+  fitment_notes[], not_cited[] (pages that wouldn't open: named, never quoted)
+Every OEM/aftermarket/availability entry needs an http(s) source_url and a checked date (YYYY-MM-DD). Every
+price gets price_label "approximate" (added on save; any other label is refused).
+"""
+import argparse
+import datetime as dt
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lean_check  # noqa: E402
+from scan_data import load_scans  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+PARTS_SCHEMA = 1
+CAT_FAILS = 2              # catalyst must fail in this many scans after the mixture is proven right
+PRICE_LABEL = "approximate"
+CAT_MID = {1: 0x21, 2: 0x22}
+MISFIRE_CODE = re.compile(r"^P03(0\d|1[0-2]|16)$")
+
+CATEGORY_RULES = [  # first match wins: an exhaust manifold with catalyst is a catalyst, not an intake part
+    ("catalyst", re.compile(r"catalyst|catalytic|converter|\bcat\b", re.I)),
+    ("intake_leak", re.compile(r"intake|plenum|vacuum|booster port|\bpcv\b|throttle body gasket|map sensor seal", re.I)),
+]
+LOCATION_KEYS = {"zip", "zipcode", "zip_code", "postal", "postal_code", "postcode", "city", "town", "address",
+                 "street", "location", "lat", "latitude", "lon", "lng", "longitude", "coords", "store_address"}
+ZIP_RE = re.compile(r"\b\d{5}(?:-\d{4})?\b")
+FULL_VIN_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ENTRY_LISTS = ("oem", "aftermarket", "availability")
+
+
+# ------------------------------------------------------------------------------------- helpers
+def resolve_dir(p):
+    for c in (Path(p).expanduser(), ROOT / p, ROOT / "vehicles" / p):
+        if c.is_dir():
+            return c.resolve()
+    sys.exit(f"no vehicle dir: {p}")
+
+
+def category(part):
+    for name, rx in CATEGORY_RULES:
+        if rx.search(part or ""):
+            return name
+    return "other"
+
+
+def bank_of(part):
+    m = re.search(r"\b(?:bank\s*|b)([12])\b", part or "", re.I)
+    return int(m.group(1)) if m else None
+
+
+def identity(d):
+    """(description, vin_last6) from profile.md's Identity section and the newest scan."""
+    desc = None
+    prof = d / "profile.md"
+    if prof.exists():
+        sec = prof.read_text(encoding="utf-8").split("## Identity", 1)
+        if len(sec) == 2:
+            m = re.search(r"^-\s*\*\*(.+?)\*\*", sec[1], re.M)
+            desc = m.group(1).strip() if m else None
+    vin6 = None
+    try:
+        scans = load_scans(d)
+        vin6 = next((s.get("vin_last6") for s in reversed(scans) if s.get("vin_last6")), None)
+    except Exception:  # noqa: BLE001 - no scans is fine here
+        pass
+    return desc, vin6
+
+
+def trims_log(d, given):
+    if given:
+        p = Path(given).expanduser()
+        if not p.exists() and (d / given).exists():
+            p = d / given
+        return p if p.exists() else None
+    return lean_check.newest(d, ["2500"]) if (d / "logs").is_dir() else None
+
+
+# ------------------------------------------------------------------------------------- gate
+def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=None):
+    """{open, category, reasons[], evidence[]} for this part on this vehicle. `scans` overrides load_scans(d)."""
+    cat = category(part)
+    reasons, ev = [], []
+    confirmed = [c for c in confirmed if c and c.strip()]
+    if cat in ("intake_leak", "catalyst"):
+        log = trims_log(d, trims)
+        tv = None
+        if log is None:
+            reasons.append("no test B log (warm idle → 2,500 → idle): run /lean-vacuum §3 first")
+        else:
+            tv = lean_check.analyse_trims(log)["verdict"]
+            ev.append(f"lean_check trims {log.name}: {tv['pattern']} ({tv['scope'] or '-'}), "
+                      f"confidence {tv['confidence']}")
+    if cat == "intake_leak":
+        if tv is not None and not (tv["pattern"] == "vacuum_leak" and tv["confidence"] != "low"):
+            reasons.append(f"test B says {tv['pattern']} (confidence {tv['confidence']}), not a vacuum leak")
+        if not confirmed:
+            reasons.append("no confirmed physical check: a spray hit that passed the drift checks, a crack "
+                           "or a broken part (/lean-vacuum §4)")
+        ev += [f"confirmed: {c}" for c in confirmed]
+    elif cat == "catalyst":
+        if tv is not None and not (tv["lean"] is False and tv["pattern"] in ("normal", "rich")
+                                   and tv["confidence"] != "low"):
+            reasons.append(f"lean running not ruled out (test B: {tv['pattern']}, lean {json.dumps(tv['lean'])}): "
+                           "fix that first, a lean engine kills converters")
+        scans = load_scans(d) if scans is None else scans
+        if not scans:
+            reasons.append("no scans: run obd_tool scan")
+        else:
+            last = scans[-1]
+            codes = last.get("codes") or {}
+            mis = sorted({c for k in ("stored", "pending") for c in codes.get(k, []) if MISFIRE_CODE.match(c)})
+            rows = [r for r in last.get("mode06") or [] if r.get("cylinder")]
+            if mis:
+                reasons.append(f"misfire codes in {last['file']}: {', '.join(mis)}")
+            if not rows:
+                reasons.append(f"no Mode 06 misfire data in {last['file']}: can't rule out misfires")
+            elif any((r.get("value") or 0) > 0 for r in rows):
+                cyl = sorted({r["cylinder"] for r in rows if (r.get("value") or 0) > 0})
+                reasons.append(f"Mode 06 misfire counts above 0 on cylinder {', '.join(map(str, cyl))}")
+            else:
+                ev.append(f"{last['file']}: no misfire codes, Mode 06 misfires 0 on all cylinders")
+            b = bank_of(part)
+            mids = [CAT_MID[b]] if b else list(CAT_MID.values())
+            since = lean_check.log_date(trims_log(d, trims) or "") or ""
+            fails = []
+            for s in scans:
+                if (s.get("taken_at") or "")[:10] < since:
+                    continue
+                if any(r.get("mid") in mids and r.get("status") == "FAIL" for r in s.get("mode06") or []):
+                    fails.append(s["file"])
+            where = f"bank {b}" if b else "either bank"
+            if len(fails) < CAT_FAILS:
+                reasons.append(f"catalyst ({where}) fails in {len(fails)} scan(s) since the test B log"
+                               f"{' (' + since + ')' if since else ''}; need {CAT_FAILS} after the root causes "
+                               "are fixed")
+            else:
+                ev.append(f"catalyst {where} FAIL in {', '.join(fails)}")
+    else:
+        sup = [s for s in supported_by if s and s.strip()]
+        files = []
+        for e in evidence:
+            p = Path(e).expanduser()
+            p = p if p.is_absolute() else d / e
+            if p.exists():
+                files.append(e)
+            else:
+                reasons.append(f"evidence file not found: {e}")
+        if not sup:
+            reasons.append("no diagnosis verdict (--supported-by): which skill or tool said the data points here?")
+        if not files:
+            reasons.append("no --evidence file (the log, scan or report the verdict came from)")
+        if not confirmed:
+            reasons.append("no confirmed physical check (--confirmed)")
+        ev += [f"verdict: {s}" for s in sup] + [f"file: {f}" for f in files] + [f"confirmed: {c}" for c in confirmed]
+    return {"open": not reasons, "category": cat, "part": part, "reasons": reasons, "evidence": ev}
+
+
+# ------------------------------------------------------------------------------------- record format
+def _walk(o, path=""):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield f"{path}.{k}" if path else k, k, v
+            yield from _walk(v, f"{path}.{k}" if path else k)
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            yield from _walk(v, f"{path}[{i}]")
+
+
+def validate(lookup):
+    """List of problems with a filled lookup (empty = fine). Doesn't touch the web."""
+    errs = []
+    if not isinstance(lookup, dict):
+        return ["lookup must be a JSON object"]
+    if not (lookup.get("part") or "").strip():
+        errs.append("part: missing")
+    for path, key, val in _walk(lookup):
+        if key.lower() in LOCATION_KEYS:
+            errs.append(f"{path}: location fields are never saved (use the location only in the search)")
+        if isinstance(val, str) and "vin" in key.lower() and FULL_VIN_RE.search(val.upper()):
+            errs.append(f"{path}: full VIN; save only vin_last6")
+    for name in ENTRY_LISTS:
+        entries = lookup.get(name) or []
+        if not isinstance(entries, list):
+            errs.append(f"{name}: must be a list")
+            continue
+        for i, e in enumerate(entries):
+            at = f"{name}[{i}]"
+            if not isinstance(e, dict):
+                errs.append(f"{at}: must be an object")
+                continue
+            url = e.get("source_url") or ""
+            if not re.match(r"^https?://\S+$", url):
+                errs.append(f"{at}: source_url missing (every number, price and stock claim needs its page)")
+            if not DATE_RE.match(str(e.get("checked") or "")):
+                errs.append(f"{at}: checked date missing (YYYY-MM-DD, the day the page was opened)")
+            if name in ("oem", "aftermarket") and not (e.get("number") or "").strip():
+                errs.append(f"{at}: number missing")
+            if name == "aftermarket" and not (e.get("brand") or "").strip():
+                errs.append(f"{at}: brand missing")
+            if name == "availability":
+                if not (e.get("seller") or "").strip():
+                    errs.append(f"{at}: seller missing")
+                for k in ("seller", "note"):
+                    if ZIP_RE.search(str(e.get(k) or "")):
+                        errs.append(f"{at}.{k}: looks like a ZIP code; name the chain or site only")
+            if "price_usd" in e and e["price_usd"] is not None:
+                if not isinstance(e["price_usd"], (int, float)) or e["price_usd"] < 0:
+                    errs.append(f"{at}.price_usd: must be a number")
+                if e.get("price_label") not in (None, PRICE_LABEL):
+                    errs.append(f"{at}.price_label: must be '{PRICE_LABEL}'")
+    if lookup.get("dealer_only") not in (True, False, None):
+        errs.append("dealer_only: true, false or null")
+    return errs
+
+
+def finalize(lookup, g, d, research=False, today=None):
+    """The record as saved: labels added, gate attached, identity filled."""
+    rec = json.loads(json.dumps(lookup))
+    for name in ENTRY_LISTS:
+        for e in rec.get(name) or []:
+            if e.get("price_usd") is not None:
+                e["price_label"] = PRICE_LABEL
+    desc, vin6 = identity(d)
+    veh = rec.setdefault("vehicle", {})
+    veh.setdefault("description", desc)
+    if vin6:
+        veh.setdefault("vin_last6", vin6)
+    rec["category"] = g["category"]
+    rec["date"] = rec.get("date") or (today or dt.date.today().isoformat())
+    rec["gate"] = g
+    rec["status"] = "offered" if g["open"] else "research_only"
+    if not g["open"] and not research:
+        raise ValueError("gate is BLOCKED")
+    rec.setdefault("dealer_only", None)
+    return rec
+
+
+def load_parts(d):
+    p = d / "parts.json"
+    if p.exists():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return {"schema": PARTS_SCHEMA, "lookups": []}
+
+
+def save_record(d, rec):
+    data = load_parts(d)
+    data["lookups"] = [x for x in data["lookups"]
+                       if not (x.get("part", "").lower() == rec["part"].lower() and x.get("date") == rec["date"])]
+    data["lookups"].append(rec)
+    (d / "parts.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return d / "parts.json"
+
+
+def template(d, part):
+    desc, vin6 = identity(d)
+    src = {"source_url": "https://...", "checked": dt.date.today().isoformat()}
+    return {"part": part, "vehicle": {"description": desc, "vin_last6": vin6},
+            "oem": [{"number": "", "description": "", "fits": "", "price_usd": None, **src}],
+            "aftermarket": [{"brand": "", "number": "", "fits": "", "price_usd": None, **src}],
+            "dealer_only": None, "dealer_only_note": "",
+            "availability": [{"seller": "", "in_stock": None, "price_usd": None, "note": "", **src}],
+            "fitment_notes": [], "not_cited": []}
+
+
+# ------------------------------------------------------------------------------------- printing
+def money(e):
+    p = e.get("price_usd")
+    return f" ~${p:,.2f} ({PRICE_LABEL})" if p is not None else ""
+
+
+def print_gate(g):
+    print(f"{'OPEN' if g['open'] else 'BLOCKED'}: {g['part']} ({g['category']})")
+    for r in g["reasons"]:
+        print(f"  - not yet: {r}")
+    for e in g["evidence"]:
+        print(f"  + {e}")
+    if not g["open"]:
+        print("  Don't offer this part yet. Research only (`add --research`), and say why.")
+
+
+def print_record(r):
+    tag = "" if r.get("status") == "offered" else "  [RESEARCH ONLY: gate blocked, not offered]"
+    print(f"{r['part']} — {(r.get('vehicle') or {}).get('description') or '?'} ({r.get('date')}){tag}")
+    for e in r.get("oem") or []:
+        print(f"  OEM {e['number']} {e.get('description') or ''}{money(e)}".rstrip())
+        print(f"      source: {e['source_url']} (checked {e['checked']})")
+    for e in r.get("aftermarket") or []:
+        print(f"  Aftermarket {e['brand']} {e['number']}{money(e)}")
+        print(f"      source: {e['source_url']} (checked {e['checked']})")
+    do = r.get("dealer_only")
+    print(f"  Dealer-only: {'yes' if do else 'no' if do is False else 'unknown'}"
+          f"{': ' + r['dealer_only_note'] if r.get('dealer_only_note') else ''}")
+    for e in r.get("availability") or []:
+        s = {True: "in stock", False: "not in stock", None: "stock unknown"}[e.get("in_stock")]
+        print(f"  {e['seller']}: {s}{money(e)}{' - ' + e['note'] if e.get('note') else ''}")
+        print(f"      source: {e['source_url']} (checked {e['checked']})")
+    for n in r.get("fitment_notes") or []:
+        print(f"  Fitment: {n}")
+    if not (r.get("gate") or {}).get("open", True):
+        for x in r["gate"]["reasons"]:
+            print(f"  Blocked: {x}")
+
+
+# ------------------------------------------------------------------------------------- CLI
+def _gate_args(p):
+    p.add_argument("--part", help="part description, e.g. 'bank 2 manifold catalytic converter'")
+    p.add_argument("--confirmed", action="append", default=[], help="a physical check that confirmed it")
+    p.add_argument("--supported-by", action="append", default=[], help="the diagnosis verdict in words")
+    p.add_argument("--evidence", action="append", default=[], help="file the verdict came from (vehicle dir)")
+    p.add_argument("--trims-log", help="test B log for lean_check (default: newest logs/*2500*.csv)")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("gate")
+    g.add_argument("dir", nargs="?", default=".")
+    _gate_args(g)
+    g.add_argument("--json", action="store_true")
+    t = sub.add_parser("template")
+    t.add_argument("dir", nargs="?", default=".")
+    t.add_argument("--part", required=True)
+    c = sub.add_parser("check")
+    c.add_argument("args", nargs="+", help="[dir] lookup.json")
+    a_ = sub.add_parser("add")
+    a_.add_argument("args", nargs="+", help="[dir] lookup.json")
+    _gate_args(a_)
+    a_.add_argument("--research", action="store_true", help="save even when BLOCKED, as research_only")
+    s = sub.add_parser("show")
+    s.add_argument("dir", nargs="?", default=".")
+    s.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "gate":
+        if not a.part:
+            sys.exit("gate needs --part")
+        r = gate(resolve_dir(a.dir), a.part, a.confirmed, a.supported_by, a.evidence, a.trims_log)
+        print(json.dumps(r, indent=1, ensure_ascii=False)) if a.json else print_gate(r)
+        return 0 if r["open"] else 2
+    if a.cmd == "template":
+        print(json.dumps(template(resolve_dir(a.dir), a.part), indent=1, ensure_ascii=False))
+        return 0
+    if a.cmd == "show":
+        data = load_parts(resolve_dir(a.dir))
+        if a.json:
+            print(json.dumps(data, indent=1, ensure_ascii=False))
+        elif not data["lookups"]:
+            print("no parts lookups saved yet")
+        for r in data["lookups"]:
+            print_record(r)
+            print()
+        return 0
+    # check / add: [dir] lookup.json
+    d = resolve_dir(a.args[0]) if len(a.args) > 1 else Path.cwd()
+    f = Path(a.args[-1]).expanduser()
+    lookup = json.loads(f.read_text(encoding="utf-8"))
+    errs = validate(lookup)
+    if errs:
+        print("NOT SAVED: fix these first:" if a.cmd == "add" else "problems:")
+        for e in errs:
+            print(f"  - {e}")
+        return 1
+    if a.cmd == "check":
+        print("ok: every entry has a source, a checked date, and no location")
+        return 0
+    part = a.part or lookup["part"]
+    gr = gate(d, part, a.confirmed, a.supported_by, a.evidence, a.trims_log)
+    try:
+        rec = finalize(lookup, gr, d, research=a.research)
+    except ValueError:
+        print_gate(gr)
+        print("NOT SAVED: blocked. Use --research to keep the lookup for later, labeled research only.")
+        return 2
+    out = save_record(d, rec)
+    print_gate(gr)
+    print(f"saved {rec['status']}: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

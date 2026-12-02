@@ -64,6 +64,8 @@ Send `Found / Next / After that`. Any other `obd_log` CSV works too (no marks: i
 | Wiring CHECK | Voltage-drop test with a multimeter (reference §Wiring), or a shop |
 Charging codes with a clean test → intermittent: recheck after a long drive (`obd_log` with `drive_watch`, which alerts on volts), and look at the alternator plug and grounds.
 
+Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, approximate prices and stock, each with its source.
+
 ## 6. Optional: parasitic drain (needs a multimeter with a 10 A range)
 For "battery dies after a day or two" with a healthy test. Follow reference §Drain step by step: modules must fall asleep first (20–60 min), and opening a door or turning the key with the meter on 10 A can blow the meter's fuse. Under 50 mA is normal; over 100 mA is a drain: pull fuses one at a time to find the circuit.
 

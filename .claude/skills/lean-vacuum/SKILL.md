@@ -68,6 +68,8 @@ Warm idle, Park, brake on, hood up, cleaner with the straw nozzle. Spray **one s
 - **You:** eye protection and gloves. Don't spray into the air intake or throttle bore (that tests nothing and can stall it).
 - **Don't** use propane or a lit torch; don't spray a running engine that has a fuel smell or wet fuel anywhere: stop and find that first.
 
+Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, approximate prices and stock, each with its source.
+
 ## 6. Confirm the fix
 1. After the repair, re-run **the same test B**: `$L trims <new log>`, and compare with the old one (`./diag $V latest "logs/*2500*.csv" -n 2`). Success: idle total within ±10% on each bank, λ near 1.00.
 2. Clear codes only with the owner's OK this session, after a repair: save a scan, then `./diag $V obd_tool clear --yes`.
