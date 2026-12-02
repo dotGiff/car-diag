@@ -19,9 +19,9 @@ The checks a scan tool can't do (fluids, leaks, tires, brakes, body, rust, under
    - `concern`: something to price or ask about (damp seal, uneven tread, low coolant).
    - `fail`: clear damage (milky oil, dripping fluid, rust-through, cords showing).
    - `not-checked`: too dark, blurry, too far, the wrong part, or you can't tell. **Never guess a pass from a poor photo.** Ask once for a retake (flashlight, closer, from below); if the second one is no better, record not-checked with the reason.
-4. Record it, one line of reason saying what the photo shows:
+4. Record it, one line of reason (200 characters at most; a longer one is refused) saying what the photo shows:
    `./diag run inspection record $D <step> --result pass|concern|fail|not-checked --reason "Brown oil, between the marks" --photo <tmp>/<step>.jpg`
-   The tool copies the photo to `$D/inspection/` with no EXIF or GPS, sets the step, and updates its scorecard check: fail if any step failed, warn on a concern, pending while any step is not checked, pass only when every step passed. Steps marked partial (brake rotor, dash lights, every weak spot) never pass a check on their own; brakes and electrics_ac never pass from photos. Whatever the check got elsewhere (drive, narration, seller, OBD, `scorecard set`, even after the walkthrough started) is its base: photos only make it worse, or move it from pending to pass. A weak-spot step also sets that model issue's "this car".
+   The tool copies the photo to `$D/inspection/` with no EXIF or GPS, sets the step, and updates its scorecard check: fail if any step failed, warn on a concern, pending while any step is not checked, pass only when every step passed. Steps marked partial (brake rotor, dash lights, every weak spot) never pass a check on their own; brakes and electrics_ac never pass from photos. Whatever the check got elsewhere (drive, narration, seller, OBD, `scorecard set`, even after the walkthrough started) is its base: photos only make it worse, or move it from pending to pass. A weak-spot step also sets that model issue's "this car"; if a later superseding pass clears that step, the "yes" it set goes back (to `no_sign`, or what it was before the walkthrough). A "yes" from the seller, a report or the owner is never cleared.
 5. Tell the owner the result in one line, then the next ask.
 
 - **Owner looked but can't send a photo:** `--by-eye` instead of `--photo`. It's recorded as the buyer's word. Only for a clear answer ("tires say 2223, tread looks even"); anything vague → not-checked.
@@ -33,5 +33,5 @@ The checks a scan tool can't do (fluids, leaks, tires, brakes, body, rust, under
 ## 2. After the last step
 - `./diag run inspection status $D`. Tell the owner the concerns and fails, then "Not checked: …" in one line.
 - Fails and concerns need repair prices in `/car-grade` (`repairs[]` with the `check_ids`).
-- Overruling a photo (the mechanic found it dry on the lift): `scorecard set <check> pass --supersede "why"`. Without a reason it's refused; the reason stays on the check and in the report. A re-plan keeps it; only a new answer on that step undoes it.
+- Overruling a photo (the mechanic found it dry on the lift): `scorecard set <check> pass --supersede "why"`. Without a reason it's refused, and `na` over a photo-backed concern or fail is always refused; the reason stays on the check and in the report. A re-plan keeps it; only a new answer on that step undoes it.
 - Then the items photos can't cover, with `scorecard set`: `trans_shifts`, `steering_suspension` (from the drive), `brakes` (pedal feel, pulsing, pulling), `electrics_ac` (A/C, heat, windows), `listing.claims`.

@@ -45,10 +45,10 @@ More specialized diagnostic skills are planned: sensor circuit. `check-engine/re
 ## Tools (`tools/`)
 One runner, `diag`, for everything (`diag.py`; `./diag` on macOS/Linux/Git Bash, `.\diag.cmd` in Windows cmd/PowerShell, or `python diag.py` anywhere):
 - `./diag <vehicle> <tool> [args]`: car-facing tools, run inside `vehicles/<vehicle>/` so output lands there. `<vehicle>` can also be a path, e.g. `examples/2012-ford-fusion`.
-- `./diag run <tool> [args]`: tools that take paths (scorecard, evap_check, cold_check, cooling_check, lean_check, nhtsa, drive_watch, drive_notes, trend, fix_check, photo), run from the repo root.
+- `./diag run <tool> [args]`: tools that take paths (scorecard, previsit, inspection, evap_check, cold_check, cooling_check, clear_check, lean_check, misfire, cat_check, charging check, maintenance, parts, scan_data, nhtsa, drive_watch, drive_notes, trend, fix_check, brief, photo), run from the repo root.
 - `./diag list`; and file helpers `./diag <vehicle> latest|wait|tail "<glob>"` (see `./diag help`).
 
-It uses the venv's Python, and keeps the computer awake while `obd_log` and `leak_hunt` run.
+It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_hunt` and `charging log` run.
 
 **Speech on/off:** `./diag voice off` silences every spoken cue and alert (they're still printed); `./diag voice on` turns it back on, `./diag voice test` checks the speaker. `CAR_DIAG_VOICE=0` or `1` overrides it for one shell.
 
@@ -57,7 +57,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report plus a JSON twin for other tools. Raw read-only commands. Guarded code clear. |
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
-| `drive start / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` transcribes and lines the notes up with the log |
+| `drive start / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` transcribes and lines the notes up with the log |
 | `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, and logger stopped. `--speak` says them out loud |
 | `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
 | `cold_check` | Cold-start verdict from a saved log: start captured or missed, soak, crank, flare, warm-up and thermostat, closed loop, cold vs warm trims, volts |
@@ -65,22 +65,23 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `charging log / guide / check` | Charging test: fast battery-volts logger (works key off, catches the crank dip), spoken step guide that writes step marks, and battery / alternator / overcharging / wiring verdicts from the saved log |
 | `cooling_check` | Cooling verdict from a saved log: coolant sensor believable, thermostat, fan cycling at idle, temperature under load, overheating |
 | `trend` | Better or worse over time: Mode 06 results, warm-idle and cruise trims, cruise λ and charging volts by date, with limits; flags what moved toward its limit. `--json`, `--chart` (SVG/HTML). Earlier readings from other tools go in the vehicle's `history.csv` |
-| `misfire check / swap / verdict / say` | Misfire counts per cylinder and a verdict (`misfires_ruled_out` in `--json`), a coil/plug swap plan with spoken steps, and the after-swap verdict |
+| `misfire check / swap / verdict / say` | Misfire counts per cylinder and a verdict (`misfires_ruled_out` in `--json`), a coil/plug swap plan with spoken steps (never onto a misfiring cylinder), and the after-swap verdict |
 | `cat_check <dir> [cruise.csv] [--test-b LOG]` | Catalyst verdict per bank (Mode 06 + trend, O2 switching ratio at cruise) and the misfire/lean gate before any converter (`--json` for skills) |
-| `fix_check start / status / recipe` | Did the repair hold? Per-code verdict from the scans since the repair (monitor ran, code back, Mode 06), permanent codes with the reason they remain, drive recipes per monitor |
+| `fix_check start / cleared / status / recipe` | Did the repair hold? Per-code verdict from the scans since the repair (monitor ran, code back, Mode 06), permanent codes with the reason they remain, drive recipes per monitor |
+| `scan_data convert / show` | Turns older markdown scans into the JSON twin the analysis tools read (never overwrites one from `obd_tool`) |
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
 | `clear_check` | Were the codes cleared recently? Clean / recently cleared / can't tell from a key-on scan, with the evidence (miles and warm-ups since the clear, monitors not ready). `--for owner` wording, `--speak`, `--json` |
 | `parts gate / template / check / add / show` | Parts and fitment: gates a part on the diagnosis (no parts before the data supports them), then saves the cited lookup (OEM and aftermarket numbers, dealer-only, approximate prices, stock) to `parts.json`. The `/parts` skill does the web lookup |
 | `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML, `sheet` (phone offer sheet: opening, target, walk-away, top red flags, same numbers as the report), `compare` (two or more prospects side by side, ranked by price + shop repairs) |
 | `scorecard handoff` | One-page mechanic handoff for the pre-purchase inspection: what OBD already cleared (with evidence), red flags to confirm on a lift, and the checks only a lift can do. Printable, phone-readable, no price, VIN last 6 only |
-| `previsit` | Before the trip: seller message, title / history-report checklist, and the seller's answers recorded as typed facts → scorecard |
+| `previsit` | Before the trip: seller message, title / history-report checklist, and the seller's answers recorded as typed facts → scorecard. A code clear the seller admits grades "can't judge yet" (25% of value held back) until the key-on scan |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
 | `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`) |
 | `brief` | What to bring before a hands-on test (tools, consumables, helper, time, one safety line), one shared definition per test in `tools/briefs.json`: `./diag run brief leak-hunt`. `check` validates the skills against it |
 | `cloud` | Keeps each car in a Google Drive folder (a "car file" Doc plus the raw logs) through Claude's Google Drive connector, so another Claude session can pick it up while the Pi is off |
 | `maintenance` | Maintenance due list: overdue / due / unknown / ok for the car's engine at the owner's odometer (`due --odometer N`), from a cited per-vehicle schedule (`maintenance.json`) and `repair-log.csv`. `--explain` shows which log row each item matched (log one done job per row, named plainly in `work_done`, e.g. "Oil change"). `log <item> --odometer N` appends a `[maint:<item>]` row that is read exactly. `show` prints the schedule and sources |
 | `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG, with EXIF/GPS removed |
-| `inspection` | Used-car photo walkthrough: an ordered checklist per model (fluids, leaks, tires, brakes, body, rust, plus that model's weak spots, e.g. the Fusion's transmission seal). Claude reads each photo; the tool records pass / concern / fail / not checked into the scorecard. Unanswered steps show as not checked, never as a pass |
+| `inspection` | Used-car photo walkthrough: an ordered checklist per model (fluids, leaks, tires, brakes, body, rust, plus that model's weak spots, e.g. the Fusion's transmission seal). Claude reads each photo; the tool records pass / concern / fail / not checked into the scorecard. Unanswered steps show as not checked, never as a pass. Overruling a photo's concern or fail by hand (`scorecard set`) needs a `--supersede` reason |
 
 `CLAUDE.md` is the playbook Claude follows: ground rules, analysis rules (fuel trims, λ, catalyst, misfire, evap) and hard-won tooling lessons. It's worth reading even if you don't use Claude. `docs/purchase-check-spec.md` is the scorecard and grading contract.
 
@@ -95,7 +96,9 @@ diag, diag.cmd       thin wrappers that find Python and call diag.py (sh / Windo
 setup.sh, setup.ps1  venv + dependencies (macOS/Linux, Windows)
 tools/               Python tools
 templates/           HTML purchase report template
-docs/                purchase-check spec
+docs/                purchase-check spec, Raspberry Pi guide
+pi/                  Raspberry Pi autostart and power scripts
+tests/               unit tests (python -m unittest discover -s tests)
 .claude/skills/      Claude Code skills
 examples/            a real (sanitized) Fusion: profile, scans, logs, reports, scorecard
 vehicles/<slug>/     one folder per car (git-ignored): profile.md, repair-log.csv, scans/, logs/, reports/

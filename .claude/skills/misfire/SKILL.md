@@ -11,7 +11,7 @@ Verdict rules, the data format and a worked case are in `reference.md` beside th
 ## Rules for this whole skill
 - **Read-only.** Mode 06 and codes from `obd_tool scan`. No clears (Mode 06 TID 0x0C already holds the last drive's count, so the swap needs no clear), no actuator tests, no Mode 22.
 - **Flashing check engine light = active misfire that's cooking the catalytic converter.** No driving except gently to a safe spot. Idle-only checks until it stops flashing.
-- **Spread across 3+ cylinders is not a parts problem.** Go to `/lean-vacuum` (lean mixture, vacuum leak, fuel pressure, MAF). If that skill isn't there yet, use `/check-engine` test B and `leak_hunt`.
+- **Spread across 3+ cylinders is not a parts problem.** Go to `/lean-vacuum` (lean mixture, vacuum leak, fuel pressure, MAF).
 - **Hands-on steps are spoken AND written.** `./diag $V misfire say <step>` speaks a step of the saved plan (prints `CUE HH:MM:SS text` either way). It follows `./diag voice on|off`; never turn voice back on yourself.
 - **Safety:** engine off and cooled (30 min) before pulling plugs: a hot aluminum head strips threads. Nobody touches the laptop while driving. Injector swaps mean opening the fuel system: relieve pressure, new O-rings, no fuel smell afterwards, or leave it to a shop.
 - **No parts until the misfire follows one.** Then check fitment and stock near the owner; say plainly if it's dealer-only.
@@ -39,7 +39,7 @@ Verdict rules, the data format and a worked case are in `reference.md` beside th
 
 ## 3. Guided swap
 Send what to bring: `./diag run brief misfire-swap`.
-1. `./diag run misfire swap $D` (worst cylinder of the newest scan; `--cyl N` to choose). It picks the nearest cylinders on the same bank that aren't misfiring, swaps the **coil with one and the plug with another**, so one drive tells them apart. It writes `$D/misfire_swap.json` and prints numbered steps with their spoken cue.
+1. `./diag run misfire swap $D` (worst cylinder of the newest scan; `--cyl N` to choose). It picks the nearest cylinders on the same bank that aren't misfiring and have no misfire code of their own, swaps the **coil with one and the plug with another**, so one drive tells them apart. It writes `$D/misfire_swap.json` and prints numbered steps with their spoken cue.
    - Layout comes from the profile's `Bank N ... cylinders 1–3` line. No line → it assumes one bank and says so: look up the engine's numbering, add it to the profile, or pass `--banks "1-3/4-6"` (GM V6/V8: `"1,3,5/2,4,6"`).
    - **Coil type first.** Coil-on-plug (one coil per cylinder): coil + plug, the default. **Waste-spark pack, coil rail/cassette or a distributor: one coil fires several cylinders, so never swap coils**: `--coil-type waste` (or `distributor`) moves the plug and its plug wire instead, and the tool refuses a coil swap. Move a whole pack only between positions the manual shows aren't companions. The type comes from `--coil-type` or the profile ("coil-on-plug", "waste spark", "coil pack", "distributor"); unknown → the coil step says to stop if one pack feeds several cylinders. Write the type in the profile's engine facts.
    - Rear bank under the intake (transverse V6)? Move the parts to the front bank instead: `--coil-to 5 --plug-to 4`. Coil only (plugs hard to reach): `--parts coil`.
@@ -69,7 +69,7 @@ Each verdict is appended to `misfire_swap.json` (`results`) for the write-up.
 Needs a **screw-in compression gauge**: a free loaner from most parts stores, or about $30–40. Simplest is a shop (about $100–150). Steps and readings in reference §Compression. One cylinder low → add a teaspoon of oil and retest: rises = rings, stays = valve or head gasket → leak-down test at a shop.
 
 ## 6. Confirm the fix
-After the repair: drive the same drive, re-scan, `misfire check`: the cylinder's last-drive count under 5 and no pending code. Clear codes only with the owner's OK this session (`obd_tool clear --yes`). A permanent code erases itself once the misfire monitor passes.
+After the repair: drive the same drive, re-scan, `misfire check`: the cylinder's last-drive count under 5 and no pending code. Clear codes only with the owner's OK this session (`obd_tool clear --yes`). A permanent code erases itself once the misfire monitor passes. **`/fix-check`** tracks it across scans.
 
 ## 7. Write-up
 `$D/reports/YYYY-MM-DD_report.md`: counts before/after, the swap (what moved where), the verdict, the part. Profile **History** gets the swap line (like the Fusion's Oct 20 row) so it's never repeated. `repair-log.csv` when a part changed (odometer from the owner). Devlog: did the swap verdict hold up after the repair?

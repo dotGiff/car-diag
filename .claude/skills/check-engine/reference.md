@@ -17,7 +17,7 @@ Supports `SKILL.md`. CLAUDE.md "Analysis rules" is the source of truth. If anyth
 Manufacturer codes (P1xxx, P3xxx) and codes not listed here: look up their meaning for this make yourself (a service-info source, not a forum guess) and map them to the nearest family.
 | Codes | Meaning | Usual causes, most common first | First test |
 |---|---|---|---|
-| P0171 / P0174 | System lean, bank 1 / 2 | vacuum leak, MAF dirty or under-reading, weak fuel pump or filter, exhaust leak before the O2 sensor | B |
+| P0171 / P0174 | System lean, bank 1 / 2 | vacuum leak, MAF dirty or under-reading, weak fuel pump or filter, exhaust leak before the O2 sensor | B, then `/lean-vacuum` |
 | P0172 / P0175 | System rich, bank 1 / 2 | purge stuck open, leaking injector, high fuel pressure, coolant sensor reading cold, MAF over-reading | B with purge columns |
 | P2195–P2198 | Upstream O2 stuck lean / rich | the same as lean/rich, so believe it only once trims make sense; then the sensor | B, then λ vs trims |
 | P0100–P0104 | MAF circuit / range | dirty element, air leak after the MAF, connector | RAW maf_gps + MAF check |
@@ -26,13 +26,13 @@ Manufacturer codes (P1xxx, P3xxx) and codes not listed here: look up their meani
 | P0120–P0124, P2135 | Throttle position | sensor, connector; often an electronic throttle body | RAW 0x11 key on, pedal slowly 0 → 100 |
 | P0130–P0167 | O2 sensor circuit, heater, slow response | heater circuit = fuse, wiring or sensor; slow response = an aged sensor or exhaust leak | A (heater), C (response) |
 | P0300 | Random or multiple misfire | lean, low fuel pressure, vacuum leak, worn plugs | M6, then B |
-| P0301–P0312 | Misfire on cylinder N | coil, plug, injector, compression (in that order) | M6 + swap test |
+| P0301–P0312 | Misfire on cylinder N | coil, plug, injector, compression (in that order) | M6 + swap test (`/misfire`) |
 | P0316 | Misfire on startup | cold-start fueling, leaking injector, plugs | A |
 | P0201–P0212, P0351–P0362 | Injector / coil circuit | connector, wiring, driver; electrical, not mixture | row 3 |
 | P0335 / P0340 / P0016–P0019 | Crank/cam sensor, correlation | sensor or connector; correlation codes = stretched chain or jumped timing | oil check, M6 VVT rows, then a shop |
 | P0010–P0025 | VVT actuator / solenoid | low or dirty oil, solenoid, screen | oil check, OEM data |
 | P0400–P0409 | EGR flow / circuit | carbon-clogged passages, valve, sensor | RAW 0x2C/0x2D, M6 EGR rows |
-| P0420 / P0430 | Catalyst efficiency, bank 1 / 2 | only after lean and misfire are clean: the converter, or an exhaust leak at the downstream sensor | C + M6 0x21/0x22 |
+| P0420 / P0430 | Catalyst efficiency, bank 1 / 2 | only after lean and misfire are clean: the converter, or an exhaust leak at the downstream sensor | C + M6 0x21/0x22 (`/catalyst`) |
 | P0440–P0457 | Evap | `/evap-leak` | (skill) |
 | P0500–P0503 | Vehicle speed sensor | sensor, tone ring, ABS module (on newer cars) | C (speed column) |
 | P0505–P0507 | Idle control | dirty throttle body, vacuum leak, idle relearn needed | B |
@@ -66,7 +66,7 @@ Read: cruise trims and λ, downstream O2 0.45 V crossings vs upstream activity p
 Cue SPRAY only when the latest row has no `fan-cycle` event (`./diag $V wait <csv> --until 'event!=fan-cycle'`), about 3 s after the cycle ends. A real hit = λ or STFT drops while MAF stays steady. Confirm with a second spray, then rule out drift (tape the joint, press/wiggle, aim away, proximity photo).
 **Limitation:** it needs STFT and wideband λ on **both banks** (PIDs 06/08/34/38) and skips every row otherwise. On an inline-4 or a narrowband car it logs nothing. Fallback: `obd_log spray_hunt 1200` in the background and read STFT1 from the CSV tail before and after each spray (a drop of 8 points or more within 2–5 s, MAF steady). Mark each spray with `./diag $V lean_check mark "<spot>"` and read them with `./diag run lean_check spray $D` (`/lean-vacuum` §4).
 
-**M6. Mode 06 after a drive:** `./diag $V obd_tool scan` once the drive is done. Misfire MIDs 0xA2+ give per-cylinder "last/current drive" counts and the 10-cycle average. Catalyst 0x21/0x22 (lower is better). The VVT and EGR rows show value vs limit. Zeros on a test since a clear = not run yet, not a pass.
+**M6. Mode 06 after a drive:** `./diag $V obd_tool scan` once the drive is done. Misfire MIDs 0xA2+ give per-cylinder "last/current drive" counts and the 10-cycle average (`./diag run misfire check $D` reads them). Catalyst 0x21/0x22 (lower is better). The VVT and EGR rows show value vs limit. Zeros on a test since a clear = not run yet, not a pass.
 
 **RAW. Extra read-only PIDs** (`./diag $V obd_tool raw ATH1 01xx ...`; most aren't in `obd_log`):
 | PID | What | Decode |

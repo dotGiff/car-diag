@@ -45,22 +45,22 @@ Not measurable: the cranking-voltage dip (volts come ~every 2 s) and individual 
 | Blue/grey smoke at startup that clears | Oil past valve stem seals | Note; recheck after a drive. Purchase: fail |
 | Black smoke | Rich: leaking injector, fuel pressure | `cold_check` λ/trims, then `/check-engine` |
 | Long crank (over ~3 s) then catches | Fuel pressure bleed-down (check valve, leaking injector), weak battery or starter | Check resting volts; repeat on next soak; pressure gauge or shop |
-| Shaking / rough idle, flashing light | Cold misfire | Engine off if flashing. Re-scan Mode 06 → `/check-engine` misfire path |
+| Shaking / rough idle, flashing light | Cold misfire | Engine off if flashing. Re-scan Mode 06 → `/misfire` |
 | Squeal for a few seconds | Belt slipping (cold, wet or worn) | Note; look at the belt later (engine off) |
 | Oil-pressure light stays on past 2–3 s | Low oil or pressure | Engine off now. Check the level |
 
 ## Reading (after `cold_check` and the re-scan)
 | Data | Points to | Next |
 |---|---|---|
-| Lean cold AND at warm idle, normal at 2,500 | Vacuum leak | `/check-engine` test B, then `leak_hunt` |
-| Lean cold AND warm, also at 2,500 / cruise | Fuel delivery or MAF under-reading | `/check-engine` §MAF; fuel pressure = gauge or shop |
+| Lean cold AND at warm idle, normal at 2,500 | Vacuum leak | `/lean-vacuum` (test B, then the spray test) |
+| Lean cold AND warm, also at 2,500 / cruise | Fuel delivery or MAF under-reading | `/lean-vacuum` (`fuel_or_maf`), `/check-engine` §MAF; fuel pressure = gauge or shop |
 | Lean only cold, normal warm | A leak that seals when warm (intake gasket, PCV grommet, cracked hose), or cold fueling | Repeat on the next soak; then `leak_hunt` on a cold engine (short bursts, away from the exhaust) |
-| One bank leaner | That bank: intake runner/gasket, injector, exhaust leak ahead of its upstream sensor | Test B, then `leak_hunt` on that side |
+| One bank leaner | That bank: intake runner/gasket, injector, exhaust leak ahead of its upstream sensor | `/lean-vacuum`: test B, then the spray test on that side |
 | Rich cold (λ < 0.97 closed loop or trims under −10%) | Leaking injector, coolant sensor reading cold, purge stuck open | Coolant vs intake air at key-on (sensor sane?); purge column; `/evap-leak` if purge is wrong |
 | Coolant level-off in the 70s °C, or drop at cruise | Thermostat stuck open | `/cooling`: confirm on a 10+ min drive; then the part |
 | Coolant still rising at the end | Too short to judge | Longer idle, or a short drive |
 | Closed loop late or never | O2 heater (P0135/P0155), coolant sensor | Re-scan codes; Mode 06 O2 heater rows |
-| P0316 / P030x after the start | Cold misfire | `/check-engine` misfire path |
+| P0316 / P030x after the start | Cold misfire | `/misfire` |
 | Engine already running at row 1 | Start missed | Redo after the next soak |
 
 ## Thermostat check by driving (optional, owner's choice)

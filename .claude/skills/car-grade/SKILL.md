@@ -26,7 +26,7 @@ For each `fail` or `warn` that costs money, add a `repairs[]` entry in `scorecar
 - When a repair fixes a model issue, set `model_issue` (the issue's `area` or id; the id when two issues share an area).
 - Free items (open recalls) aren't repairs; list them in `before_you_pay`.
 - Dealbreaker fails (salvage title, VIN mismatch, codes just cleared per the scan, milky oil, slipping transmission, frame rust, overheating) → no repair math needed; the grade is F.
-- A recent clear only the seller or a report admitted (no key-on scan yet) → "can't judge yet", not F: a red flag, provisional, prices held back. Say so, and get the key-on scan.
+- A recent clear only the seller or a report admitted (no key-on scan yet) → "can't judge yet", not F: a red flag listed first, provisional, and every ladder rung holds back 25% of the good-condition value (`compare` adds that reserve to the top of the true cost). Say so, and get the key-on scan; a seller answer never lifts it.
 
 ## 3. Grade
 `$SC grade $D` → letter at the price, ladder, as-is value, repair share, red flags, provisional. Sanity-check it: does the letter match what you'd tell a friend? If not, the inputs are wrong (tiers, repair ranges, a check status); fix those, never the formula.
