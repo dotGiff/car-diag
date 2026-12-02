@@ -156,10 +156,12 @@ def clip(s, n=LINE_MAX):
 
 
 def vin_masker(sc):
-    """Replace the car's VIN (case-insensitive, no word boundaries) and any 17-character VIN-like run."""
+    """Replace the car's VIN (case-insensitive, no word boundaries, separators allowed between its characters)
+    and any 17-character VIN-like run."""
     vin = str((sc.get("vehicle") or {}).get("vin") or "").strip()
-    known = vin.split("*")[0] if "*" in vin else vin
-    rx = re.compile(re.escape(known), re.I) if len(known) >= 8 else None
+    known = re.sub(r"[^A-Za-z0-9]", "", vin.split("*")[0] if "*" in vin else vin)
+    # the known part even with separators between its characters ("1FAHP: 3HN5C: W12…")
+    rx = re.compile(r"[^A-Za-z0-9]*".join(map(re.escape, known)), re.I) if len(known) >= 8 else None
 
     def mask(t):
         if not t:
@@ -181,8 +183,8 @@ def trusted_value(v, cid):
 # a run of 4+ digits (except in a TSB id, 16-0043); a run of 3 digits outside a short model code that mixes
 # letters and digits (6F35, 4T65E, F-150, 4R100); a letter-digit mix longer than 10 (a VIN piece); a price
 # word (2k, 2.8K); a domain or handle shape (dwight.schrute, gmail.com/jdoe). The whole field also fails when,
-# with spaces, dots, slashes and hyphens taken out, it holds the car's VIN (or 6+ visible characters of a
-# masked one) or any 17-character VIN. Model-issue prose (problem, signs) never prints.
+# with everything but letters and digits taken out, it holds 7+ characters in a row of the car's VIN (or a
+# 6+ character visible part of a masked one) or a VIN-shaped run. Model-issue prose (problem, signs) never prints.
 WORD_RE = re.compile(r"[A-Za-z0-9./-]{1,24}:?")
 TSB_RE = re.compile(r"\d\d-\d{3,4}")
 MODEL_CODE_RE = re.compile(r"(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9-]{2,8}")
@@ -191,6 +193,7 @@ DOMAIN_RE = re.compile(r"[A-Za-z]{2,}\.[A-Za-z]{2,}")
 NO_NAME = "Known weak spot (see intake notes)"
 # A VIN with the gaps taken out: check digit (0-9 or X) 9th and a numeric serial at the end, so plain words run
 # together ("Ford 6F35 halfshaft seal") don't read as one.
+VIN_RUN = 7  # this many characters in a row of the car's VIN on file drop a name field
 FLAT_VIN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{8}[0-9X][A-HJ-NPR-Z0-9]{4}[0-9]{4}")
 
 
@@ -209,13 +212,18 @@ def _word_ok(w, max_len):
 
 
 def holds_vin(s, vin=None):
-    """True when `s` holds a 17-character VIN, or, with spaces, dots, slashes and hyphens removed, holds the car's
-    VIN (or a 6+ character visible part of a masked one) or a VIN-shaped run (FLAT_VIN_RE)."""
-    flat = re.sub(r"[\s./-]", "", str(s or "")).upper()
+    """True when `s` holds a 17-character VIN, or, with everything but letters and digits removed, holds a
+    VIN-shaped run (FLAT_VIN_RE), any VIN_RUN (7) characters in a row of the car's VIN, or a whole visible part
+    (6+ characters) of a masked one."""
+    flat = re.sub(r"[^A-Za-z0-9]", "", str(s or "")).upper()
     if VIN_RE.search(str(s or "")) or FLAT_VIN_RE.search(flat):
         return True
-    parts = [p for p in re.split(r"\*+", str(vin or "").upper().strip()) if len(p) >= 6]
-    return any(p in flat for p in parts)
+    for p in re.split(r"[^A-Z0-9]+", str(vin or "").upper()):  # visible parts of a masked VIN, or the whole VIN
+        if len(p) >= 6 and p in flat:
+            return True
+        if any(p[i:i + VIN_RUN] in flat for i in range(len(p) - VIN_RUN + 1)):
+            return True
+    return False
 
 
 def name_ok(s, max_words=6, max_len=24, vin=None):
@@ -413,29 +421,55 @@ def vin_warning(sc, backed, any_passes, files):
 LAMP = {"fail": "Check engine light on", "warn": "Check engine light: needs a look"}
 
 
-def codes_covered(sc):
-    """The code / lamp checks codes_line speaks for (fail or warn); only these may fold out of the flags."""
+def _codes(c):
+    return list(dict.fromkeys(CODE_RE.findall(f"{c.get('detail') or ''} {c.get('value') or ''}")))
+
+
+def codes_info(sc, width=LINE_MAX):
+    """(code line, every permanent code shown). The line is never cut mid-code: when it would pass `width`,
+    whole stored codes go first, then permanent ones, each list ending '+N more codes'."""
     C = S.check_map(sc)
-    return {cid for cid in ("stored_codes", "permanent_codes", "mil_off")
-            if (C.get(cid) or {}).get("status") in ("fail", "warn")}
+    st, pm = C.get("stored_codes"), C.get("permanent_codes")
+    st = st if st and st["status"] in ("fail", "warn") else None
+    pm = pm if pm and pm["status"] in ("fail", "warn") else None
+    s_all, p_all = (_codes(st) if st else []), (_codes(pm) if pm else [])
+    lamp = LAMP.get((C.get("mil_off") or {}).get("status"))
+    if not st and not pm:
+        return lamp, True
+
+    def part(word, codes, k, none):
+        if not codes:
+            return none
+        return word + ", ".join(codes[:k]) + (f" +{len(codes) - k} more codes" if k < len(codes) else "")
+
+    def line(ks, kp):
+        parts = []
+        if st:
+            parts.append(part("stored/pending " if st["status"] == "fail" else "pending ", s_all, ks,
+                              "Stored/pending codes present (not read)"))
+        if pm:
+            parts.append(part("permanent ", p_all, kp, "permanent codes present"))
+        return (f"{lamp}. " if lamp else "") + "Codes: " + "; ".join(parts)
+    ks, kp = len(s_all), len(p_all)
+    while len(line(ks, kp)) > width and (ks > 1 or kp > 1):
+        if ks > 1:
+            ks -= 1
+        else:
+            kp -= 1
+    return line(ks, kp), kp == len(p_all)
 
 
 def codes_line(sc):
+    return codes_info(sc)[0]
+
+
+def codes_covered(sc):
+    """The code / lamp checks codes_line speaks for (fail or warn); only these may fold out of the flags. The
+    permanent-codes check is not covered when the line had to leave a permanent code out."""
     C = S.check_map(sc)
-    parts = []
-    st = C.get("stored_codes")
-    if st and st["status"] in ("fail", "warn"):
-        found = list(dict.fromkeys(CODE_RE.findall(f"{st.get('detail') or ''} {st.get('value') or ''}")))
-        parts.append((("stored/pending " if st["status"] == "fail" else "pending ") + ", ".join(found)) if found
-                     else "Stored/pending codes present (not read)")
-    pm = C.get("permanent_codes")
-    if pm and pm["status"] in ("fail", "warn"):
-        found = list(dict.fromkeys(CODE_RE.findall(f"{pm.get('detail') or ''} {pm.get('value') or ''}")))
-        parts.append(("permanent " + ", ".join(found)) if found else "permanent codes present")
-    lamp = LAMP.get((C.get("mil_off") or {}).get("status"))
-    if not parts:
-        return lamp
-    return (f"{lamp}. " if lamp else "") + "Codes: " + "; ".join(parts)
+    out = {cid for cid in ("stored_codes", "permanent_codes", "mil_off")
+           if (C.get(cid) or {}).get("status") in ("fail", "warn")}
+    return out if codes_info(sc)[1] else out - {"permanent_codes"}
 
 
 def red_flags(sc, g):
@@ -668,7 +702,7 @@ def handoff_html(h, title):
     head += "".join(f'<p class="muted">{t(x)}</p>' for x in (h["sub"], h["spec"]) if x)
     out.append(head + f'<p class="muted">{t(h["source"])}</p></header>')
     if h["codes"]:
-        out.append(f"<p><b>{t(h['codes'])}</b></p>")
+        out.append(f"<p><b>{e(h['codes'])}</b></p>")  # never clipped on paper: it wraps
     if h["vin_warning"]:
         body = f'<p class="stopline">{e(h["vin_warning"])}</p>'
     else:

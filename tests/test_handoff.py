@@ -876,6 +876,103 @@ class RoundFour(unittest.TestCase):
         self.assertFalse(handoff.name_ok("Tel:5550100"))
 
 
+class RoundFive(unittest.TestCase):
+    """Round 5 probes (h17r5 p11-p14): a VIN split by colons, VIN runs of 7+, the codes line on paper."""
+
+    SPLIT = ("Fusion 1FAHP3HN5: CW12 34 56", "1FAHP: 3HN5C: W12: 34: 56")
+
+    # p11: any non-alphanumeric separator, for an unmasked, a masked and a missing VIN on file, through the CLI title
+    def test_colon_split_vin_never_prints(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for n, (vin, val) in enumerate((v, s) for v in ("1FAHP3HN5CW123456", "1FAHP3HN5CW******", None)
+                                       for s in self.SPLIT):
+            self.assertFalse(handoff.name_ok(val, vin=vin), (vin, val))
+            sc = fusion()
+            sc["vehicle"]["vin"] = vin
+            sc["vehicle"]["model"] = val
+            sc["model_issues"].append({"area": val, "this_car": "not_checked"})
+            out = build(sc)[1]
+            self.assertNotIn("1FAHP", out, (vin, val))
+            d = tmp / f"car{n}"
+            shutil.copytree(FUSION, d)
+            (d / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+            run(["handoff", str(d), "--out", str(tmp / f"h{n}.html")])
+            page = (tmp / f"h{n}.html").read_text(encoding="utf-8")
+            self.assertEqual(re.search(r"<title>(.*?)</title>", page).group(1), "2012 Ford SE Mechanic Handoff")
+            self.assertNotIn("1FAHP", page)
+
+    def test_vin_masker_allows_separators(self):
+        mask = handoff.vin_masker({"vehicle": {"vin": "1FAHP3HN5CW123456"}})
+        for s in ("see 1FAHP: 3HN5C: W12: 34: 56 here", "1fahp-3hn5c.w123/456", "1FAHP3HN5CW123456"):
+            self.assertNotIn("1FAHP", mask(s).upper(), s)
+        self.assertEqual(mask("Ford 6F35 halfshaft seal"), "Ford 6F35 halfshaft seal")
+
+    # gap (c): 7+ characters in a row of the VIN on file drop the field
+    def test_vin_run_of_seven_drops_the_field(self):
+        vin = "1FAHP3HN5CW123456"
+        self.assertFalse(handoff.name_ok("Fusion 1FAHP 3HN5CW", vin=vin))
+        self.assertFalse(handoff.name_ok("HN5 CW1 23", vin=vin))  # 7 in a row: HN5CW12
+        self.assertTrue(handoff.name_ok("HN5 CW", vin=vin))  # 5: fine
+        sc = fusion()
+        sc["vehicle"]["vin"] = vin
+        sc["vehicle"]["model"] = "Fusion 1FAHP 3HN5CW"
+        h, out = build(sc)
+        self.assertEqual(h["name"], "2012 Ford SE")
+        self.assertNotIn("3HN5CW", out)
+        # p14: real names on file still print with a VIN on file (the Fusion's own and a random one)
+        for v in (fusion()["vehicle"]["vin"], vin, "3FAHP0HG5CR654321"):
+            sc = fusion()
+            sc["vehicle"]["vin"] = v
+            names = [sc["vehicle"][k] for k in ("make", "model", "trim")] + [m["area"] for m in sc["model_issues"]]
+            for nm in names + ["6F35 transmission", "4T65E", "F-150 EcoBoost", "TSB 16-0043", "CVT judder JF011E"]:
+                self.assertTrue(handoff.name_ok(nm, vin=v), (v, nm))
+
+    # p13: the codes line is never clipped on paper; permanent codes always show
+    def _codes_case(self, mil, stored, perm):
+        sc = fusion()
+        C = scorecard.check_map(sc)
+        C["mil_off"]["status"] = mil
+        C["stored_codes"].update(status="fail", value=", ".join(stored), detail="")
+        C["permanent_codes"].update(status="fail", value=f"{len(perm)} permanent", detail=" ".join(perm))
+        return sc
+
+    def test_codes_line_wraps_on_paper(self):
+        codes = ["P0171", "P0174", "P0300", "P0301", "P0302", "P0420", "P0430", "P0457"]
+        for mil, stored, perm in (("warn", codes[:6], ["P0455"]), ("fail", codes, ["P0455"]),
+                                  ("fail", codes[:5], ["P0300", "P0420", "P0455"])):
+            h = handoff.handoff_data(self._codes_case(mil, stored, perm), FUSION)
+            html = handoff.handoff_html(h, "t")
+            line = re.search(r"<p><b>(.*?)</b></p>", html).group(1)
+            self.assertNotIn('class="prt"', line)  # one copy, the same on screen and paper
+            for c in stored + perm:
+                self.assertIn(c, line, (mil, c))
+            self.assertNotIn("…", line)
+            pages = pdf_pages(html)
+            if pages is not None:
+                self.assertEqual(pages, 1, (mil, len(stored), len(perm)))
+
+    def test_codes_cut_whole_and_permanent_flag_kept(self):
+        many = [f"P0{n}" for n in range(300, 330)]
+        sc = self._codes_case("fail", many, ["P0455", "P0456", "P0457"])
+        line, all_perm = handoff.codes_info(sc)
+        self.assertLessEqual(len(line), handoff.LINE_MAX)
+        self.assertTrue(all_perm)
+        self.assertIn("permanent P0455, P0456, P0457", line)
+        shown = re.findall(r"P0[0-9]{3}", line.split(";")[0])
+        self.assertIn(f"+{len(many) - len(shown)} more codes", line)
+        g = {"red_flags": ["idle_trims", "stored_codes", "permanent_codes"]}
+        self.assertNotIn("permanent_codes", [f["id"] for f in handoff.red_flags(sc, g)])
+        # too many permanent codes to show them all: the permanent flag stays
+        sc = self._codes_case("fail", many, many)
+        line, all_perm = handoff.codes_info(sc)
+        self.assertFalse(all_perm)
+        self.assertRegex(line, r"permanent P0300.* \+\d+ more codes$")
+        ids = [f["id"] for f in handoff.red_flags(sc, g)]
+        self.assertIn("permanent_codes", ids)
+        self.assertNotIn("stored_codes", ids)
+
+
 class RealisticPrint(unittest.TestCase):
     @unittest.skipUnless(pdf_pages("<p>x</p>"), "Chrome not installed")
     def test_p4_realistic_case_prints_on_one_page(self):
