@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scan_data import mode06_tests  # noqa: E402
 from scorecard import parse_scan, resolve_dir  # noqa: E402  (stdlib-only module, same folder)
+from cold_check import SOAK_GAP  # noqa: E402  (stdlib-only; coolant vs intake air within this = soaked)
 
 PA_PER_INH2O = 249.089
 FUEL_LO, FUEL_HI = 25.0, 75.0
@@ -105,6 +106,18 @@ def all_scans(d):
     return sorted((d / "scans").glob("scan_*.md"), key=lambda p: p.name)
 
 
+NEGATED_CLEAR = re.compile(r"\b(?:not|no|never|nor|without|declined|didn'?t|don'?t|won'?t|wasn'?t|weren'?t)"
+                           r"(?:\W+\w+){0,2}\W+$", re.I)
+
+
+def says_cleared(text):
+    """True when the text says codes were cleared: a "clear…" word not negated by not/no/never/declined…
+    within the two words before it, same clause ("not cleared", "no change (not cleared)", "declined clear" don't count)."""
+    text = str(text or "")
+    return any(not NEGATED_CLEAR.search(re.split(r"[;:,.()]", text[:m.start()])[-1])  # same clause only
+               for m in re.finditer(r"\bclear\w*", text, re.I))
+
+
 def clears_from_repair_log(d):
     """Repair-log rows that mention a code clear: [(date, text)]."""
     f = d / "repair-log.csv"
@@ -113,8 +126,7 @@ def clears_from_repair_log(d):
     out = []
     with f.open(newline="", encoding="utf-8") as fh:
         for r in csv.DictReader(fh):
-            txt = " ".join(str(r.get(k) or "") for k in ("work_done", "codes_after"))
-            if re.search(r"\bclear", txt, re.I):
+            if any(says_cleared(r.get(k)) for k in ("work_done", "codes_after")):
                 out.append((r.get("date") or "", (r.get("work_done") or "").strip()))
     return out
 
@@ -132,19 +144,22 @@ def scan_engine(path):
     return rpm, cool
 
 
-COLD_SOAK_DELTA_C = 10  # coolant within this of intake air = still soaked (engine hasn't run)
-KEY_ON_LEAD = dt.timedelta(minutes=60)  # a key-on scan this long before a log start can borrow its intake air
+KEY_ON_LEAD = dt.timedelta(minutes=20)  # a key-on scan this long before a log start can borrow its intake air
+SAME_COOLANT_C = 3  # the log's first coolant within this of the scan's: the engine didn't run in between
 
 
 def keeps_soak(scan, logs):
-    """True when a scan is a key-on, engine-off look at a still-cold engine (RPM 0 and coolant within
-    COLD_SOAK_DELTA_C of the intake air at the start of the log that follows within KEY_ON_LEAD), so it
-    doesn't end the soak. Anything missing (no RPM, no coolant, no log right after) → False: it counts."""
+    """True when a scan is a key-on, engine-off look at a still-cold engine, so it doesn't end the soak: RPM 0,
+    and the next log starts within KEY_ON_LEAD with its first coolant within SAME_COOLANT_C of the scan's
+    (the engine didn't run in between) and the scan's coolant within SOAK_GAP of that log's starting intake
+    air (either way). Anything missing or inconsistent → False: the scan counts as activity, as before."""
     t, rpm, cool = scan["time"], scan.get("rpm"), scan.get("coolant_C")
     if t is None or rpm is None or rpm > 0 or cool is None:
         return False
-    nxt = next((x for x in logs if t <= x["start"] <= t + KEY_ON_LEAD and x["iat_start_C"] is not None), None)
-    return bool(nxt and cool - nxt["iat_start_C"] <= COLD_SOAK_DELTA_C)
+    nxt = next((x for x in logs if t <= x["start"] <= t + KEY_ON_LEAD), None)
+    if not nxt or nxt["iat_start_C"] is None or nxt.get("coolant_start_C") is None:
+        return False
+    return abs(nxt["coolant_start_C"] - cool) <= SAME_COOLANT_C and abs(cool - nxt["iat_start_C"]) <= SOAK_GAP
 
 
 def clear_before_scan(prev, cur):
@@ -156,14 +171,16 @@ def clear_before_scan(prev, cur):
 
 
 def clears_after(clears, scan, prev):
-    """Repair-log clears that may come after `scan`: a later date, or the same date unless the scan's own
-    counters show the clear already happened (they dropped since `prev`) and the log has only one clear that
-    day. The repair log has dates, not times, so a same-day clear with no such evidence still counts."""
+    """Repair-log clears that may come after `scan`: a later date, or the scan's own date unless the scan
+    shows that clear: its since-clear counters dropped since `prev`, and exactly one logged clear falls
+    between `prev`'s date and the scan's date (inclusive), on the scan's day. The repair log has dates, not
+    times, so anything else is ambiguous and the same-day clear still counts as after the scan."""
     if not scan or not scan["time"]:
         return list(clears)
     day = scan["time"].date().isoformat()
-    same = [c for c in clears if c[0] == day]
-    shown = len(same) == 1 and clear_before_scan(prev, scan)
+    since = prev["time"].date().isoformat() if prev and prev.get("time") else None
+    between = [c for c in clears if since is not None and since <= c[0] <= day]
+    shown = len(between) == 1 and between[0][0] == day and clear_before_scan(prev, scan)
     return [c for c in clears if c[0] > day or (c[0] == day and not shown)]
 
 
@@ -268,7 +285,7 @@ def scan_report(d, path):
     prev = None
     if prev_p is not None:
         ps = parse_scan(prev_p)
-        prev = {"km": ps["distance_km"], "warmups": ps["warmups"]}
+        prev = {"time": scan_time(prev_p), "km": ps["distance_km"], "warmups": ps["warmups"]}
     later_clears = clears_after(clears_from_repair_log(d), {"time": t, "km": s["distance_km"],
                                                             "warmups": s["warmups"]}, prev) if t else []
     return {"scan": str(path), "scan_time": t.isoformat() if t else None, "vin": s["vin"], "mil": s["mil"],
@@ -487,8 +504,9 @@ def log_span(p):
     if t1 < t0:
         t1 += dt.timedelta(days=1)
     first_iat = next((r["iat_C"] for r in rows if r.get("iat_C") is not None), None)
+    first_cool = next((r["coolant_C"] for r in rows if r.get("coolant_C") is not None), None)
     fuel = [r["fuel_level_pct"] for r in rows if r.get("fuel_level_pct") is not None]
-    return {"log": p.name, "start": t0, "end": t1, "iat_start_C": first_iat,
+    return {"log": p.name, "start": t0, "end": t1, "iat_start_C": first_iat, "coolant_start_C": first_cool,
             "fuel_last_pct": fuel[-1] if fuel else None, "fuel_range": (min(fuel), max(fuel)) if fuel else None}
 
 

@@ -49,7 +49,7 @@ Then send what to bring: `./diag run brief evap`.
    | \* `evap_Pa` positive and climbing while purging, or P0446 | **Vent valve blocked/stuck** (or clogged canister/filter) |
    | \* Purge pulls some vacuum but 0.090" fails hard | **Big leak downstream**: filler neck, canister, vent stuck open, tank-side hose |
    | \* Fuel level outside ¼–¾ during the drive | Monitor won't run; numbers are stale, not proof |
-5. Monitor stuck incomplete? `$E monitor $D`: readiness and 0.090" values across scans, clears (scans + repair-log), last fuel level, soak before each logged drive (**an estimate** from file times; a key-on scan of a still-cold engine right before a log doesn't end the soak), and what's blocking it. The repair log has dates only: a clear on the latest scan's day counts as after it unless that scan's since-clear counters dropped.
+5. Monitor stuck incomplete? `$E monitor $D`: readiness and 0.090" values across scans, clears (scans + repair-log), last fuel level, soak before each logged drive (**an estimate** from file times; a key-on scan of a still-cold engine (RPM 0, coolant ≈ intake air and ≈ the next log's first coolant, ≤ 20 min before it) doesn't end the soak), and what's blocking it. The repair log has dates only: a clear on the latest scan's day counts as after it unless that scan's since-clear counters dropped and it is the only logged clear since the previous scan. Rows saying "not cleared" are not clears.
 
 ## 4. Pinpoint, cheapest first (say tools/helper/shop up front)
 1. **Cap or capless filler** (free, 2 min, no tools). Cap: tighten to clicks, check the seal for cracks; a new cap only if the seal is visibly bad. Capless: insert the maker's funnel ~10 times, wipe the flap, **no lubricant**, confirm it snaps shut.
