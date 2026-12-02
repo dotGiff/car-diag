@@ -232,6 +232,52 @@ class GateExtraBlocks(unittest.TestCase):
 
 
 class RepeatFails(unittest.TestCase):
+    def test_round3_probe4_run_minutes_dont_open_either_tool(self):
+        """probe4: the pre-fix 0x22 value repeated on three scans after test B (11-29 12:00), each with since-clear
+        minutes (engine run time) and rising warm-ups. Must be NOT YET on cat_check and blocked on /parts."""
+        import parts
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            cases = {
+                "runtime": [("scan_2026-12-01_1714", "2026-12-01T17:14", 62, 2000),
+                            ("scan_2026-12-02_0900", "2026-12-02T09:00", 63, 2040),
+                            ("scan_2026-12-03_0900", "2026-12-03T09:00", 64, 2080)],
+                "zero": [("scan_2026-12-01_1714", "2026-12-01T17:14", 62, 0.0),
+                         ("scan_2026-12-02_0900", "2026-12-02T09:00", 63, 0.0),
+                         ("scan_2026-12-03_0900", "2026-12-03T09:00", 64, 0.0)],
+                "samesess": [("scan_2026-12-01_1700", "2026-12-01T17:00", 62, 5),
+                             ("scan_2026-12-01_1730", "2026-12-01T17:30", 62, 8),
+                             ("scan_2026-12-02_0900", "2026-12-02T09:00", 63, 30)],
+                "runtime_real": [("scan_2026-12-01_1714", "2026-12-01T17:14", 62, 640),
+                                 ("scan_2026-12-02_0900", "2026-12-02T09:00", 63, 680),
+                                 ("scan_2026-12-03_0900", "2026-12-03T09:00", 64, 720)],
+            }
+            for tag, rows in cases.items():
+                d = tmp / tag
+                shutil.copytree(FUSION, d)
+                (d / "logs" / "2026-11-28_warm_idle_2500.csv").unlink()
+                shutil.copy(LEAN_FIX / "normal.csv", d / "logs" / "2026-11-29_1200_warm_idle_2500.csv")
+                old = json.loads((d / "scans" / "scan_2026-11-28_1127.json").read_text(encoding="utf-8"))
+                oldv = next(x["value"] for x in old["mode06"] if x["mid"] == 0x22)
+                base = json.loads((d / "scans" / "scan_2026-12-01_1714.json").read_text(encoding="utf-8"))
+                for f in ("scan_2026-12-01_1714.json", "scan_2026-12-01_1714.md"):
+                    (d / "scans" / f).unlink()
+                for name, ts, wu, mins in rows:
+                    j = json.loads(json.dumps(base))
+                    for x in j["mode06"]:
+                        if x["mid"] == 0x22:
+                            x["value"] = oldv
+                    j.update(file=name, taken_at=ts)
+                    j["since_clear"].update(warmups=wu, minutes=mins)
+                    (d / "scans" / f"{name}.json").write_text(json.dumps(j), encoding="utf-8")
+                r = cc.analyse(d)
+                self.assertTrue(r["gate"]["clear"], (tag, r["gate"]["reasons"]))
+                self.assertFalse(r["converter"]["recommend"], tag)
+                self.assertEqual(r["converter"]["confirmed_fails"][2], 0, tag)
+                self.assertFalse(parts.gate(d, "bank 2 catalytic converter")["open"], tag)
+        finally:
+            shutil.rmtree(tmp)
+
     def test_round2_repro_first_fail_after_test_b_is_baseline(self):
         """Normal test B at 11:00 on 11-28, no earlier scan: the 11:27 fail may predate the fix, so only 12-01
         (a new value) counts -> NOT YET on both tools."""

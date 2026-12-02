@@ -46,7 +46,8 @@ saved files, so it's safe while a logger runs. Five parts:
    which is the lean path itself. Routes: /misfire, /lean-vacuum, /check-engine (rich).
 5. Converter (only when the gate is clear, a bank is failing, and that bank's Mode 06 test failed in
    CAT_FAILS (2) separate monitor runs at or after the test B log's start, a fail counting only when it is
-   provably new (a different value from the result before it, or a code clear after test B; a first fail with
+   provably new (a different value from the result before it, or a since-clear counter drop between two
+   scans after test B; a first fail with
    nothing earlier to compare is only the baseline): /parts' repeat-fail rule, from
    converter_gate.catalyst_fails): where it is, from profile.md (the
    "Bank N = ..." line for the bank's position, the line that mentions the converter/catalyst for the

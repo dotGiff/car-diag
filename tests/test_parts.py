@@ -355,14 +355,12 @@ class GateCatalystRules(unittest.TestCase):
 
     def test_clear_after_test_b_makes_the_first_fail_count(self):
         since = "2026-11-28T11:46"
-        # since-clear minutes: cleared at 07:00 on 12-05, after test B -> that fail is a fresh run
-        s1 = scan("s1", "2026-12-05T08:00", b2_value=0.55)
-        s1["since_clear"]["minutes"] = 60
-        self.assertEqual([f["why"] for f in parts.catalyst_fails([s1], 0x22, since)], ["cleared"])
-        # minutes put the clear before test B -> still only the baseline
-        s1b = scan("s1", "2026-12-05T08:00", b2_value=0.55)
-        s1b["since_clear"]["minutes"] = 60 * 24 * 30
-        self.assertEqual(parts.catalyst_fails([s1b], 0x22, since), [])
+        # since-clear minutes are engine RUN time (PID 0x4E), not clock time: small minutes alone never prove a clear
+        # after test B, with warm-ups rising or the minutes reading 0
+        for mins in (60, 0, 0.0):
+            s1 = scan("s1", "2026-12-05T08:00", b2_value=0.55)
+            s1["since_clear"]["minutes"] = mins
+            self.assertEqual(parts.catalyst_fails([s1], 0x22, since), [], mins)
         # a counter drop between two scans after test B: the clear resets Mode 06, so even the same value counts
         sc = [scan("a", "2026-12-05T08:00", warmups=70, km=2000, b2_value=0.55),
               scan("b", "2026-12-07T08:00", warmups=3, km=40, b2_value=0.55),
@@ -383,6 +381,29 @@ class GateCatalystRules(unittest.TestCase):
         # a new value after test B is a run; the leftover before it still isn't
         fresh = stale[:2] + [scan("s2", "2026-12-09T08:00", b2_value=0.56)]
         self.assertEqual([f["file"] for f in parts.catalyst_fails(fresh, 0x22, "2026-11-28T11:46")], ["s2"])
+
+    def test_run_minutes_never_make_a_stale_fail_count(self):
+        """Round 3 repros (probe4): the 11-28 value repeated after test B with run-time minutes that look recent.
+        Warm-ups keep rising (no clear), so all of it is the old result: zero runs, gate blocked."""
+        since = "2026-11-28T11:46"
+        cases = {
+            "runtime": [("a", "2026-12-01T17:14", 62, 2000), ("b", "2026-12-02T09:00", 63, 2040),
+                        ("c", "2026-12-03T09:00", 64, 2080)],
+            "zero": [("a", "2026-12-01T17:14", 62, 0.0), ("b", "2026-12-02T09:00", 63, 0.0),
+                     ("c", "2026-12-03T09:00", 64, 0.0)],
+            "same session": [("a", "2026-12-01T17:00", 62, 5), ("b", "2026-12-01T17:30", 62, 8),
+                             ("c", "2026-12-02T09:00", 63, 30)],
+            "runtime, realistic": [("a", "2026-12-01T17:14", 62, 640), ("b", "2026-12-02T09:00", 63, 680),
+                                   ("c", "2026-12-03T09:00", 64, 720)],
+        }
+        for name, rows in cases.items():
+            sc = [scan("s0", "2026-11-28T11:27", b2_value=0.578, warmups=61)]
+            for f, t, wu, mins in rows:
+                x = scan(f, t, b2_value=0.578, warmups=wu)
+                x["since_clear"]["minutes"] = mins
+                sc.append(x)
+            self.assertEqual(parts.catalyst_fails(sc, 0x22, since), [], name)
+            self.assertFalse(self.g(sc)["open"], name)
 
     def test_key_on_and_hot_scan_same_value_is_one_run(self):
         same = [PRE, scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T18:10", warmups=71)]

@@ -26,13 +26,13 @@ catalyst_fails(scans, mid, since)   separate monitor runs where that catalyst MI
     (the test B log's start). A run counts only when it can be shown to be new: Mode 06 keeps the last result
     until the monitor re-runs, so a fail is a run only when its value differs from the result before it (the
     last one before `since`, then the previous scan), or when the codes were cleared after `since` and after the
-    previous scan (a clear resets Mode 06). A first fail with nothing earlier to compare against is the
+    previous scan (a clear resets Mode 06; shown only by a since-clear counter drop between two scans after
+    `since`, never by since-clear minutes, which are engine run time). A first fail with nothing earlier to compare against is the
     baseline, not a run. A converter needs CAT_FAILS of them: the fail has to repeat after the mixture is
     proven right.
 """
 import re
 import sys
-from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -91,23 +91,13 @@ def mid_result(s, mid):
     return next((x for x in tests if x.get("status") == "FAIL"), tests[0] if tests else None)
 
 
-def _when(t):
-    try:
-        return datetime.fromisoformat(t) if t else None
-    except ValueError:
-        return None
-
-
 def cleared_after(s, since, last):
-    """True when the codes were provably cleared after `since` and after `last` (the previous scan): the scan's
-    since-clear minutes put the clear after both, or a since-clear counter dropped between `last` (itself at or
-    after `since`) and this scan. A clear resets Mode 06, so the next result is a fresh monitor run."""
-    sc = s.get("since_clear") or {}
-    t = _when(s.get("taken_at"))
-    floor = max([x for x in (_when(since), _when((last or {}).get("taken_at"))) if x], default=None)
-    if sc.get("minutes") is not None and t:
-        return floor is None or t - timedelta(minutes=sc["minutes"]) >= floor
-    return bool(last is not None and (last.get("taken_at") or "") >= since and clear_check.counters_dropped(last, s))
+    """True when the codes were provably cleared after `since` and after `last` (the previous scan): a since-clear
+    counter (warm-ups or distance) dropped between `last` and this scan, both at or after `since`. A clear resets
+    Mode 06, so the next result is a fresh monitor run. Since-clear minutes (PID 0x4E) are engine RUN time, not
+    wall-clock time, so they can only show a clear came before a point, never after one: not used here."""
+    return bool(last is not None and (last.get("taken_at") or "") >= since
+                and (s.get("taken_at") or "") >= since and clear_check.counters_dropped(last, s))
 
 
 def catalyst_fails(scans, mid, since=""):

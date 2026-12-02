@@ -31,7 +31,8 @@ always gates the lookup's own part (a different --part is refused).
                (any of that MID's tests failing counts) in at least CAT_FAILS separate monitor runs at or after the test B log's start (date + time;
                an undated test B blocks): a fail counts only when it can be shown to be new (Mode 06 keeps the
                last result until the monitor re-runs): its value differs from the result before it (the last scan
-               before test B, then the previous scan), or the codes were cleared after test B and the previous scan.
+               before test B, then the previous scan), or a since-clear counter (warm-ups or
+               distance) dropped between two scans after test B (a clear; run-time minutes never count).
                A first fail with nothing earlier to compare is only the baseline (converter_gate.catalyst_fails). A lean
                or rich code (P0171/P0174, P0172/P0175) on the newest scan blocks too, even with a normal test B.
   other        any other part: at least one --supported-by (the diagnosis skill's verdict in words, e.g.
