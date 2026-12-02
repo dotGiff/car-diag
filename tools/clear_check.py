@@ -149,9 +149,15 @@ def verdict(rec, prev=None):
         say_b = "Codes were cleared recently. Ask the seller why."
         say_o = "Codes were cleared recently. Monitors not ready yet." if n_inc else "Codes were cleared recently."
     elif v == "clean":
-        buyer = f"No recent code clear: last cleared {since} ago. The code history is honest."
-        owner = (f"Codes last cleared {since} ago. The monitors have had time to run, "
-                 "so the codes you see are the full story.")
+        if incomplete or perm_only:
+            caveat = ((f" Not run yet: {', '.join(_plain(k) for k in incomplete)}, so a fault there may not show "
+                       "yet." if incomplete else "")
+                      + (f" Permanent {', '.join(perm_only)} with no stored code: an old fault whose monitor "
+                         "hasn't passed since." if perm_only else ""))
+        else:
+            caveat = " Every monitor has run since then."
+        buyer = f"No recent code clear: last cleared {since} ago." + caveat
+        owner = f"Codes last cleared {since} ago, so this isn't a fresh clear." + caveat
         say_b = say_o = "No recent code clear."
     else:
         buyer = f"Can't tell if the codes were cleared: {reason}."
@@ -172,14 +178,20 @@ def verdict(rec, prev=None):
 
 
 # ---------------------------------------------------------------------------- CLI
+def previous_scan(path):
+    """Record of the scan just before this scan file in its vehicle's scans/ dir, or None."""
+    p = Path(path)
+    files = scan_files(p.parent.parent) if p.parent.name == "scans" else []
+    stems = [f.stem for f in files]
+    i = stems.index(p.stem) if p.stem in stems else 0
+    return load_scan(files[i - 1]) if i > 0 else None
+
+
 def pick(path):
     """(scan record, previous record or None) for a vehicle dir / scans dir / scan file."""
     p = Path(path)
     if p.is_file():
-        files = scan_files(p.parent.parent) if p.parent.name == "scans" else []
-        stems = [f.stem for f in files]
-        prev = files[stems.index(p.stem) - 1] if p.stem in stems and stems.index(p.stem) > 0 else None
-        return load_scan(p), (load_scan(prev) if prev else None)
+        return load_scan(p), previous_scan(p)
     d = p.parent if p.name == "scans" else p
     files = scan_files(d)
     if not files:

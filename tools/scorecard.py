@@ -379,11 +379,16 @@ def apply_scan(sc, scan, banks):
         "since_clear": {"distance_km": scan["distance_km"], "minutes": scan["minutes_since_clear"],
                         "warmups": int(scan["warmups"]) if scan["warmups"] is not None else None},
         "readiness": scan["monitors"], "codes": scan["dtcs"]}
-    cc = clear_check.verdict(rec)
-    val = cc["value"].replace(" and ", " · ") if cc["value"] else None
-    det = cc["text"]["buyer"] + (f" ({cc['engine_hours']:,.0f} engine hours since the clear)"
-                                 if cc["engine_hours"] is not None and cc["verdict"] != "unknown" else "")
-    setc(C["codes_not_cleared"], cc["status"], val, det)
+    cc = clear_check.verdict(rec, scan.get("prev_record"))
+    ch = C["codes_not_cleared"]
+    weak = cc["miles"] is None and cc["warmups"] is None and not cc["cleared_since_prev"]
+    # Can't tell → leave it. Never replace a decided check (a fill-obd run or a hand-set value, e.g. from
+    # FORScan) with a weaker verdict that has no since-clear counters behind it.
+    if cc["status"] != "pending" and not (weak and ch["status"] != "pending"):
+        val = cc["value"].replace(" and ", " · ") if cc["value"] else None
+        det = cc["text"]["buyer"] + (f" ({cc['engine_hours']:,.0f} engine hours since the clear)"
+                                     if cc["engine_hours"] is not None and cc["verdict"] != "unknown" else "")
+        setc(ch, cc["status"], val, det)
     # readiness
     if scan["monitors"]:
         inc = [k for k, s in scan["monitors"].items() if s == "incomplete" and not k.startswith("EVAPORATIVE")]
@@ -577,6 +582,7 @@ def cmd_fill_obd(a):
     if scan:
         try:  # structured record for the cleared-codes verdict (the .json twin, else converted from the .md)
             scan["record"] = load_scan(scan_p)
+            scan["prev_record"] = clear_check.previous_scan(scan_p)  # same rule as the clear_check CLI
         except (OSError, ValueError):
             pass
     drive = extra = None

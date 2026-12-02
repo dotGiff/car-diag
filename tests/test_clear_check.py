@@ -52,6 +52,19 @@ class Verdicts(unittest.TestCase):
         self.assertIn("1,212 mi and 68 warm-ups", r["text"]["buyer"])
         self.assertEqual(r["say"]["buyer"], "No recent code clear.")
 
+    def test_clean_wording_is_qualified(self):
+        """Evap not run and permanent P0455: the clean text says so and makes no 'honest'/'full story' claim."""
+        r = cc.verdict(load_scan(LONG_AGO))
+        for t in r["text"].values():
+            self.assertNotIn("honest", t)
+            self.assertNotIn("full story", t)
+            self.assertIn("Not run yet: evaporative", t)
+            self.assertIn("Permanent P0455 with no stored code", t)
+        all_done = dict(SPARK_DONE, EVAPORATIVE_SYSTEM_MONITORING="complete")
+        t = cc.verdict(rec(km=mi(3000), warmups=120, readiness=all_done))["text"]["owner"]
+        self.assertTrue(t.endswith("Every monitor has run since then."))
+        self.assertNotIn("Not run yet", t)
+
     def test_fresh_clear_is_recent(self):
         r = cc.verdict(load_scan(FRESH))
         self.assertEqual((r["verdict"], r["status"], r["level"]), ("recent", "fail", "fail"))
@@ -177,6 +190,55 @@ class ScorecardHiddenHistory(unittest.TestCase):
                 scorecard.cmd_fill_obd(args)
             c = scorecard.check_map(json.loads((tmp / "scorecard.json").read_text()))["codes_not_cleared"]
             self.assertEqual((c["status"], c["value"]), ("pass", "1,212 mi · 68 warm-ups"))
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_no_counters_keeps_a_hand_set_value(self):
+        """A scan without since-clear counters must not wipe a value set by hand (e.g. from FORScan)."""
+        sc = self.card()
+        ch = scorecard.check_map(sc)["codes_not_cleared"]
+        scorecard.setc(ch, "pass", "4,100 mi (FORScan)", "Read with FORScan")
+        scan = scorecard.parse_scan(FUSION / "scans" / "scan_2026-12-01_1714.md")
+        for ready in ({}, dict(SPARK_DONE), dict(SPARK_DONE, CATALYST_MONITORING="incomplete",
+                                                   OXYGEN_SENSOR_MONITORING="incomplete")):
+            scan["record"] = rec(readiness=ready)          # unknown/pending, unknown, and counter-less "recent"
+            scorecard.apply_scan(sc, scan, 2)
+            self.assertEqual((ch["status"], ch["value"]), ("pass", "4,100 mi (FORScan)"))
+        fresh = self.card()                               # still pending: unknown leaves it pending, untouched
+        scan["record"] = rec(readiness={})
+        scorecard.apply_scan(fresh, scan, 2)
+        self.assertEqual(scorecard.check_map(fresh)["codes_not_cleared"]["detail"], None)
+
+    def test_counter_evidence_still_overrides(self):
+        sc = self.card()
+        ch = scorecard.check_map(sc)["codes_not_cleared"]
+        scorecard.setc(ch, "pass", "old", "earlier run")
+        scan = scorecard.parse_scan(FUSION / "scans" / "scan_2026-12-01_1714.md")
+        scan["record"] = load_scan(FRESH)
+        scorecard.apply_scan(sc, scan, 2)
+        self.assertEqual(ch["status"], "fail")
+
+    def test_fill_obd_uses_previous_scan_like_the_cli(self):
+        """Previous scan 9,000 km / 200 warm-ups, current 1,700 km / 60: counters dropped, so both say fail."""
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "scans").mkdir()
+            base = json.loads(LONG_AGO.read_text(encoding="utf-8"))
+            for stem, km, wu in (("scan_2026-11-01_0900", 9000.0, 200), ("scan_2026-12-01_0900", 1700.0, 60)):
+                r = dict(base, file=stem, taken_at=stem[5:15] + "T09:00",
+                         since_clear={"distance_km": km, "warmups": wu, "minutes": None})
+                (tmp / "scans" / f"{stem}.json").write_text(json.dumps(r), encoding="utf-8")
+            cur = tmp / "scans" / "scan_2026-12-01_0900.json"
+            cli = cc.verdict(*cc.pick(cur))
+            self.assertEqual(cli["status"], "fail")
+            self.assertEqual(cc.verdict(load_scan(cur))["status"], "pass")   # without the previous scan
+            (tmp / "scorecard.json").write_text(json.dumps(self.card()), encoding="utf-8")
+            args = mock.Mock(dir=str(tmp), scan=str(cur), log=None)
+            with contextlib.redirect_stdout(io.StringIO()):
+                scorecard.cmd_fill_obd(args)
+            c = scorecard.check_map(json.loads((tmp / "scorecard.json").read_text()))["codes_not_cleared"]
+            self.assertEqual(c["status"], cli["status"])
+            self.assertIn("since the 2026-11-01 scan", c["detail"])
         finally:
             shutil.rmtree(tmp)
 
