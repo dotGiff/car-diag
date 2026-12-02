@@ -265,8 +265,10 @@ def _quiet_line(line):
 
 def _short_can(lines):
     """True when a CAN message arrived shorter than its own length: a single frame with fewer bytes than its PCI
-    length ('7E9 06'), or a first frame whose consecutive frames didn't all come (lost frames, BUFFER FULL)."""
-    want, got = {}, {}
+    length ('7E9 06'), or a first frame whose consecutive frames didn't all come (lost frames, BUFFER FULL).
+    Consecutive frames must count 21, 22, ... 2F, 20, ... per ECU: a repeat, a gap, or one with no first frame
+    before it means frames were lost or doubled, so the message can't be trusted."""
+    want, got, seq = {}, {}, {}
     for line in lines:
         fr = parse_frame(line)
         if not fr or header_kind(fr[0]) == "noncan" or not fr[1]:
@@ -279,9 +281,24 @@ def _short_can(lines):
             if hdr in want and got[hdr] < want[hdr]:
                 return True
             want[hdr], got[hdr] = (((b[0] & 0xF) << 8) | b[1]) if len(b) > 1 else 1 << 16, len(b) - 2
-        elif pci == 2 and hdr in want:
+            seq[hdr] = 1
+        elif pci == 2:
+            if hdr not in want or (b[0] & 0xF) != seq[hdr] or got[hdr] >= want[hdr]:
+                return True
+            seq[hdr] = (seq[hdr] + 1) & 0xF
             got[hdr] += len(b) - 1
     return any(got[h] < want[h] for h in want)
+
+
+NOT_SUPPORTED_NRC = {0x11, 0x12, 0x31}  # service / sub-function not supported, request out of range: a real "no"
+
+
+def _nrc(hdr, msg):
+    """NRC byte of a negative reply (7F SID [PID] NRC), else None. Non-CAN replies may carry a PID byte
+    (7F 03 00 21), so the NRC is the last byte there; CAN messages are cut to their own length (7F 03 21)."""
+    if len(msg) < 3 or msg[0] != 0x7F:
+        return None
+    return msg[-1] if header_kind(hdr) == "noncan" else msg[2]
 
 
 def dtc_undecoded(lines, per_ecu=None):
@@ -291,8 +308,9 @@ def dtc_undecoded(lines, per_ecu=None):
         BUS ERROR, UNABLE TO CONNECT, STOPPED, BUFFER FULL, ?, or a frame flagged <DATA ERROR / <RX ERROR;
       - a CAN reply whose count byte promises more codes than arrived (truncated ISO-TP: lost consecutive frames),
         or any CAN frame shorter than its own length (_short_can);
-      - an ECU whose last message is 7F xx 78 ("response pending") with no answer after it. Other negative
-        replies (7F xx 11/12/31: not supported) are a real answer;
+      - an ECU whose last message is a negative reply other than 7F xx 11/12/31 (not supported: a real answer):
+        78 "response pending" with no answer after it, 21 busy, 22 conditions not correct, 10, or any unknown NRC;
+      - a non-CAN 43/47/4A line cut short: it always carries 3 code slots (6 bytes after the mode byte);
       - data lines that decode to no ECU at all, unless every message was a negative reply (7F: not supported).
     NO DATA alone, or only 7F replies, is not undecoded."""
     per_ecu = decode_dtcs(lines) if per_ecu is None else per_ecu
@@ -300,9 +318,11 @@ def dtc_undecoded(lines, per_ecu=None):
         return True
     for hdr, msgs in ecu_messages(lines).items():
         last = [m for m in msgs if m][-1:]
-        if last and len(last[0]) >= 3 and last[0][0] == 0x7F and last[0][2] == 0x78:
+        if last and last[0][0] == 0x7F and _nrc(hdr, last[0]) not in NOT_SUPPORTED_NRC:
             return True
         if header_kind(hdr) == "noncan":
+            if any(d and d[0] in DTC_RESPONSES and len(d) < 7 for d in msgs):
+                return True
             continue
         for d in msgs:
             if d and d[0] in DTC_RESPONSES and (len(d) < 2 or (len(d) - 2) // 2 < d[1]):
@@ -310,7 +330,7 @@ def dtc_undecoded(lines, per_ecu=None):
     if per_ecu or not any(_data_line(l) for l in lines):
         return False
     msgs = [m for ms in ecu_messages(lines).values() for m in ms]
-    return not (msgs and all(m[:1] == [0x7F] for m in msgs))
+    return not (msgs and all(m[:1] == [0x7F] for m in msgs))  # (only 7F 11/12/31 get here: checked above)
 
 
 def unreadable(rec):

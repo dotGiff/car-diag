@@ -543,6 +543,66 @@ class ReviewPartialDecodes(unittest.TestCase):
         self.assertFalse(sd.dtc_undecoded(["7E8 10 08 43 03 07 00 07 31", "7E8 21 07 41 00 00 00 00 00"]))
 
 
+class ReviewRound3Undecoded(unittest.TestCase):
+    """Round-3 review of #39: negative replies, cut-short non-CAN lines and ISO-TP sequence gaps are undecoded."""
+
+    def test_only_nrc_11_12_31_mean_not_supported(self):
+        for lines in (["7E8 03 7F 03 21"], ["7E8 03 7F 03 21", "7E9 02 43 00"], ["7E8 03 7F 03 78", "7E8 03 7F 03 21"],
+                      ["7E8 03 7F 03 22"], ["7E8 03 7F 03 10"], ["7E8 03 7F 03 7E"], ["48 6B 10 7F 03 00 21 12"],
+                      ["18 DA F1 10 03 7F 07 21"]):
+            with self.subTest(lines=lines):
+                self.assertTrue(sd.dtc_undecoded(lines))
+        for lines in (["7E8 03 7F 0A 11"], ["7E8 03 7F 0A 12"], ["7E8 03 7F 0A 31"], ["18 DA F1 10 03 7F 0A 12"],
+                      ["48 6B 10 7F 0A 00 11 12"], ["7E8 03 7F 0A 11", "7E9 02 4A 00"]):
+            with self.subTest(lines=lines):
+                self.assertFalse(sd.dtc_undecoded(lines))
+
+    def test_busy_pcm_is_never_ruled_out(self):
+        import misfire
+        lines = ["7E8 03 7F 03 21", "7E9 02 43 00"]
+        rec = scan_rec(readiness={"MISFIRE_MONITORING": "complete"}, mode06=[],
+                       since_clear={"distance_km": 5000.0, "warmups": 100, "minutes": None})
+        sd.set_dtcs(rec, "03", sd.decode_dtcs(lines), lines, undecoded=sd.dtc_undecoded(lines))
+        r = misfire.analyse(rec)
+        self.assertEqual(r["verdict"], "codes_unreadable")
+        self.assertFalse(r["misfires_ruled_out"])
+        if HAVE_SERIAL:
+            self.assertIn("couldn't decode the rest", obd_tool.dtc_text(lines, sd.decode_dtcs(lines)))
+
+    def test_cut_short_noncan_line_is_undecoded(self):
+        for lines in (["48 6B 10 43 01"], ["48 6B 10 43 01 33 7A"], ["48 6B 10 47 01 33 04 20 7A"],
+                      ["86 F1 10 4A 01 33 7A"]):
+            with self.subTest(lines=lines):
+                self.assertTrue(sd.dtc_undecoded(lines))
+        for lines in ([j1850(0x10, [0x43, 0x01, 0x33, 0x04, 0x20, 0, 0])],
+                      [iso9141(0x10, [0x43, 0, 0, 0, 0, 0, 0])], [kwp(0x10, [0x47, 0x01, 0x33, 0, 0, 0, 0])],
+                      ["BUS INIT: ...OK", "48 6B 10 43 00 00 00 00 00 00 12"]):
+            with self.subTest(lines=lines):
+                self.assertFalse(sd.dtc_undecoded(lines))
+
+    def test_isotp_sequence_gaps_and_repeats_are_undecoded(self):
+        ff = "7E8 10 0E 43 06 01 01 01 02"
+        for lines in ([ff, "7E8 21 01 03 01 04 01 05", "7E8 21 01 03 01 04 01 05"],  # repeat: P0106 lost
+                      [ff, "7E8 22 01 03 01 04 01 05", "7E8 23 01 06 00 00 00 00"],  # gap
+                      ["7E8 21 01 03 01 04 01 05"]):                              # no first frame
+            with self.subTest(lines=lines):
+                self.assertTrue(sd.dtc_undecoded(lines))
+        ok = [ff, "7E9 02 43 00", "7E8 21 01 03 01 04 01 05", "7E9 03 7F 03 11", "7E8 22 01 06 00 00 00 00"]
+        self.assertFalse(sd.dtc_undecoded(ok))
+        self.assertEqual(sd.decode_dtcs(ok)["7E8"], ["P0101", "P0102", "P0103", "P0104", "P0105", "P0106"])
+        # 16+ frames: the sequence wraps 2F -> 20
+        n = 2 + 2 * 50
+        data = [0x43, 50] + [b for i in range(50) for b in (0x01, i)]
+        frames = [f"7E8 1{n >> 8:X} {n & 0xFF:02X} " + " ".join(f"{b:02X}" for b in data[:6])]
+        rest, sn = data[6:], 1
+        while rest:
+            chunk, rest = rest[:7], rest[7:]
+            frames.append(f"7E8 2{sn:X} " + " ".join(f"{b:02X}" for b in chunk + [0] * (7 - len(chunk))))
+            sn = (sn + 1) & 0xF
+        self.assertFalse(sd.dtc_undecoded(frames))
+        self.assertEqual(len(sd.decode_dtcs(frames)["7E8"]), 50)
+
+
 class ReviewFixCheckPermanent(unittest.TestCase):
     """Review of #39: an undecoded permanent reply never reads as 'erased'."""
 
