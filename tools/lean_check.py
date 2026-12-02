@@ -34,7 +34,9 @@ spray   Carb-cleaner spray test at warm idle. Default log: the newest logs/*leak
         holds steady (no fan or idle-up cycle in the 3 s before). Bad λ readings (0, adapter dropouts) are
         skipped, and after a dropout, an STFT reset to 0 or a gap (and, without wideband, a fan cycle) the bank
         sits out until its λ and STFT are back at their earlier level. A λ dip while an unpinned STFT rises is
-        that recovery, not a hit. Each event belongs to one mark: a hit after the mark first, else an unclaimed
+        that recovery, not a hit. A drop longer than 12 s (λ) or 30 s (STFT) is the level moving: its window
+        reads MASKED. A second drop after the trim came back a full threshold is a separate event (repeat
+        spray). Each event belongs to one mark: a hit after the mark first, else an unclaimed
         hit up to 30 s before it. With marks (`HH:MM:SS label` per line, any order; default: logs/<log date>_*marks*.txt),
         each spray gets HIT / no response / MASKED (an airflow jump covered it: spray again).
 
@@ -81,7 +83,9 @@ BASE_S = 15.0         # s of clean rows behind each row form the baseline
 ONSET_S = 4.0         # a drop must start from near-normal within this many seconds
 MERGE_S = 4.0         # hit rows closer than this are one event
 RECOVER_S = 25.0      # s after a hit row kept out of the baseline (the trim overshoots lean while it recovers)
-MAX_HIT_S = 12.0      # a "drop" longer than this is the level moving, not a spray
+MAX_HIT_S = 12.0      # a λ "drop" longer than this is the level moving, not a spray
+MAX_HIT_STFT_S = 30.0 # same for a short-term trim: it pulls down and decays back over ~10–15 s, longer when
+                      # the spray is long or a second one follows
 GAP_S = 1.5           # s without a bank's STFT reading = a gap (obd_log reads it every ~0.5 s)
 RECOVER_MAX_S = 30.0  # s a bank may take to come back to its level after a dropout/reset before the baseline restarts
 MIN_BASE = 16       # rows needed to form a baseline
@@ -460,6 +464,8 @@ def detect(rows, banks, wide):
     # over ~10–15 s, which looks like a spray. The bank sits out until λ and STFT are back at (or cross) the
     # baseline they had before, or RECOVER_MAX_S passes (then the baseline starts over).
     rec = {b: None for b in banks}
+    peak = {b: None for b in banks}             # deepest drop of the current run and the shallowest since
+    long_drops = []                              # (t0, t1, bank) runs dropped as too long
     last_base = {b: {} for b in banks}
     seen = {b: None for b in banks}
 
@@ -547,41 +553,65 @@ def detect(rows, banks, wide):
                 is_hit = any(d < thr / 2 for _, d in rq)
             if drop is not None:
                 rq.append((t, drop))
-            if is_hit and run[b] and t - run[b][0]["t"] > MAX_HIT_S:
+            if is_hit and run[b] and t - run[b][0]["t"] > (MAX_HIT_S if wide[b] else MAX_HIT_STFT_S):
                 # too long for a spray: the level itself moved (λ wanders on some cars). Drop this "hit",
-                # restart the baseline from here.
+                # restart the baseline from here, and keep the window: a mark inside it reads MASKED, not
+                # "no response" (a real response may be in there)
                 for y in run[b]:
                     if b in y["hit"]:
                         y["hit"].remove(b)
+                long_drops.append((run[b][0]["t"], t, b))
                 for k in (f"lam{b}", f"stft{b}"):
                     base[k].clear()
                 run[b], is_hit, recover_until = [], False, t
+            # deepest drop of this bank's latest response and the shallowest since: it lives on a few seconds
+            # past the run, so a repeat spray that starts just after the trim crossed back is still told apart
+            pk = peak[b]
+            if pk and t - pk["t"] > MERGE_S + 4:
+                pk = peak[b] = None
             if is_hit:
+                if pk and drop >= pk["low"] + thr and pk["peak"] - pk["low"] >= thr:
+                    # recovered by a full threshold since its deepest point, then dropped again by as much:
+                    # a second spray (a repeat 8–10 s later), even while the trim is still below its baseline
+                    x["split"] = True
+                    run[b] = run[b][-1:]
+                    pk = None
+                if pk is None:
+                    pk = peak[b] = {"peak": drop, "low": drop, "t": t}
+                if drop > pk["peak"]:
+                    pk["peak"] = pk["low"] = drop
+                pk["low"], pk["t"] = min(pk["low"], drop), t
                 run[b].append(x)
                 if len(run[b]) >= 2:
                     x["hit"].append(b)
                 recover_until = t + RECOVER_S
             else:
                 run[b] = []
+                if pk and drop is not None:
+                    pk["low"] = min(pk["low"], drop)
             if not is_hit and t >= recover_until:
                 for k in (f"lam{b}", f"stft{b}"):
                     if x[k] is not None:
                         base[k].append((t, x[k]))
         if resting == len(banks):
             x["clean"] = False                       # every bank is recovering: nothing could show here
-    hit_rows = [x for x in rows if x["hit"]]
     # group hit rows into events
-    events, cur = [], None
-    for x in hit_rows:
-        if cur and x["t"] - cur["rows"][-1]["t"] <= MERGE_S:
+    events, cur, split_at, pending = [], None, None, False
+    for x in rows:
+        if x.get("split") and (split_at is None or x["t"] - split_at > MERGE_S):
+            split_at, pending = x["t"], True     # one new event per repeat spray, not one per bank
+        if not x["hit"]:
+            continue
+        if cur and x["t"] - cur["rows"][-1]["t"] <= MERGE_S and not pending:
             cur["rows"].append(x)
         else:
             cur = {"rows": [x]}
             events.append(cur)
+        pending = False
     out = [summarize(e["rows"], rows, banks, wide) for e in events]
     # a small λ dip that the short-term trim didn't answer is sensor noise, not cleaner being drawn in;
     # λ falling while an unpinned STFT rises is the trim recovering, not a spray
-    return [e for e in out if (e["grade"] != "small" or e["corroborated"]) and not e["contradicted"]]
+    return [e for e in out if (e["grade"] != "small" or e["corroborated"]) and not e["contradicted"]], long_drops
 
 
 def summarize(hits, rows, banks, wide):
@@ -662,7 +692,8 @@ def analyse_spray(path, mark_files=None):
         return r
     if rows[-1]["t"] - rows[0]["t"] > 0:
         r["rate_hz"] = round(len(rows) / (rows[-1]["t"] - rows[0]["t"]), 1)
-    events = detect(rows, banks, wide)
+    events, long_drops = detect(rows, banks, wide)
+    r["long_drops"] = [{"from_s": round(a, 1), "to_s": round(c, 1), "bank": b} for a, c, b in long_drops]
     clean = sum(1 for x in rows if x.get("clean"))
     r["clean_pct"] = round(100 * clean / len(rows))
     r["events"] = events
@@ -706,8 +737,11 @@ def analyse_spray(path, mark_files=None):
     for i, m in enumerate(inside):
         win = [x for x in rows if x.get("s") is not None and m["s"] <= x["s"] <= m["s"] + MARK_AFTER_S]
         used = sum(1 for x in win if x.get("clean"))
-        res_l.append({"wall": m["wall"], "label": m["label"], "_masked": not win or used < len(win) * MASK_OK,
-                      "_used": f"{used}/{len(win)}"})
+        # a drop too long to call a spray covers the window: can't say "no response" there
+        in_long = any(a <= x["t"] <= c for x in win for a, c, _ in long_drops)
+        res_l.append({"wall": m["wall"], "label": m["label"],
+                      "_masked": not win or used < len(win) * MASK_OK or in_long,
+                      "_used": f"{used}/{len(win)}", "_long": in_long})
         chosen[i] = pick([e for e in events if e.get("s") is not None
                           and m["s"] - 3 <= e["s"] <= m["s"] + MARK_AFTER_S + 5], i)
     for i, m in enumerate(inside):
@@ -717,13 +751,15 @@ def analyse_spray(path, mark_files=None):
     r["marks"] = []
     for i, m in enumerate(inside):
         res, ev = res_l[i], chosen[i]
-        masked, used = res.pop("_masked"), res.pop("_used")
+        masked, used, in_long = res.pop("_masked"), res.pop("_used"), res.pop("_long")
         if ev:
             ev["mark"] = m["label"]
             res.update(result="hit", grade=ev["grade"], event_wall=ev["wall"], lag_s=ev["s"] - m["s"])
         else:
             res["result"] = "masked" if masked else "no_response"
             res["usable_rows"] = used
+            if masked:
+                res["why"] = "long_drop" if in_long else "airflow"
         r["marks"].append(res)
     for e in events:
         e.pop("mark_i", None)
@@ -738,7 +774,9 @@ def analyse_spray(path, mark_files=None):
                 when = f"{lag:+d} s" + (" (mark written late?)" if lag < -5 else "")
                 L.append(f"  {m['wall']} {m['label']}: HIT ({m['grade']}) at {m['event_wall']}, {when}")
             elif m["result"] == "masked":
-                L.append(f"  {m['wall']} {m['label']}: MASKED (fan/idle-up cycle or throttle covered it): spray again")
+                why = ("the trim stayed low too long to judge: a level change, or sprays run together"
+                       if m.get("why") == "long_drop" else "fan/idle-up cycle or throttle covered it")
+                L.append(f"  {m['wall']} {m['label']}: MASKED ({why}): spray again")
             else:
                 L.append(f"  {m['wall']} {m['label']}: no response")
     if events:

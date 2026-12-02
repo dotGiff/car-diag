@@ -65,6 +65,33 @@ def spray_inline4():
         encoding="utf-8")
 
 
+def response(tau, peak, dur):
+    """STFT pull-down after a spray tau s ago: down to -peak in 2 s, then back linearly by dur s."""
+    if tau < 0 or tau >= dur:
+        return 0.0
+    return -peak * tau / 2 if tau < 2 else -peak * (dur - tau) / (dur - 2)
+
+
+def spray_slow_trim():
+    """One bank, no wideband, 2 rows/s, steady MAF, no fan cycles. Slow and repeated STFT responses:
+    10:01:00 one long response (≥ 8 points down for ~14 s, longer than the old 12 s limit);
+    10:02:30 a response and 10:02:40 a repeat spray 10 s later, while the trim is still a few points low;
+    10:03:30 a spray with no response; 10:04:20 the trim level steps down 15 points for 60 s (not a spray)."""
+    with (HERE / "2026-01-02_spray_hunt_slow.csv").open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["t_s", "wall", "rpm", "maf_gps", "stft1_pct", "ltft1_pct", "coolant_C"])
+        for i in range(2 * 400):
+            t = i / 2
+            stft = 12 + 1.5 * math.sin(t / 1.7)
+            stft += response(t - 61, 20, 24) + response(t - 151, 18, 12) + response(t - 161, 18, 12)
+            if 260 <= t < 320:
+                stft -= 15
+            w.writerow([f"{t:.1f}", wall(t), round(720 + 8 * math.sin(t), 1), 2.4, round(stft, 1), 4.7, 91])
+    (HERE / "2026-01-02_spray_marks.txt").write_text(
+        "10:01:00 PCV hose\n10:02:30 booster hose\n10:02:40 booster hose repeat\n10:03:30 throttle body\n"
+        "10:04:20 intake boot\n", encoding="utf-8")
+
+
 if __name__ == "__main__":
     test_b("fuel_or_maf.csv", idle=((10, 8), (9, 8)), hold=((14, 9), (13, 9)), lam_idle=(1.01, 1.01))
     test_b("bank1_leak.csv", idle=((18, 7), (2, 1)), hold=((1, 2), (0, 1)), lam_idle=(1.02, 1.0))
@@ -76,4 +103,5 @@ if __name__ == "__main__":
     test_b("cold_normal.csv", idle=((1, 0), (0, 0)), hold=((1, 0), (0, 0)), coolant=60)
     test_b("cold_lean.csv", idle=((1, 20), (0, 20)), hold=((1, 20), (0, 20)), coolant=60)    # LTFT +20, cold
     spray_inline4()
+    spray_slow_trim()
     print("fixtures written to", HERE)

@@ -282,6 +282,23 @@ class SprayFusion(unittest.TestCase):
 
 
 class SpraySynthetic(unittest.TestCase):
+    def test_slow_trim_long_response_and_repeat_spray(self):
+        """STFT-only: a response ≥ 8 points down for ~14 s (over the 12 s λ limit) and a repeat spray 10 s
+        after a hit must both be found; a 60 s level step is MASKED, never "no response"."""
+        r = lc.analyse_spray(FIX / "2026-01-02_spray_hunt_slow.csv")
+        self.assertEqual(r["mode"], "stft")
+        self.assertEqual(len(r["events"]), 3, walls(r))
+        long_ev = near(r["events"], "10:01:02")
+        self.assertTrue(long_ev, walls(r))
+        self.assertGreater(long_ev[0]["secs"], 12)
+        res = [(m["label"], m["result"]) for m in r["marks"]]
+        self.assertEqual(res, [("PCV hose", "hit"), ("booster hose", "hit"), ("booster hose repeat", "hit"),
+                               ("throttle body", "no_response"), ("intake boot", "masked")])
+        self.assertEqual(r["marks"][1]["event_wall"], "10:02:33")
+        self.assertEqual(r["marks"][2]["event_wall"], "10:02:42")
+        self.assertEqual(r["marks"][4]["why"], "long_drop")
+        self.assertTrue(r["long_drops"])
+
     def test_marks_hit_no_response_masked(self):
         r = lc.analyse_spray(FIX / "2026-01-01_spray_hunt_inline4.csv")   # marks file found by date
         self.assertEqual(r["banks"], ["1"])
