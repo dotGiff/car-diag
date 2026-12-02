@@ -282,16 +282,44 @@ def thermostat_check(curve, start_kind, run, has_speed):
 
 
 # ------------------------------------------------------------------------------------------- fan
+def _over(rows, th=FAN_SUSPECT):
+    return sum(b["t_s"] - a["t_s"] for a, b in zip(rows, rows[1:]) if b["coolant_C"] > th)
+
+
 def _judge_stop(seg, cycles):
-    """One parked-idle stop on its own: the heat after its last fan cycle (all of it if none). Dead = reached
-    FAN_DEAD, or HOT_IDLE_S over FAN_SUSPECT, with no fall afterwards inside this stop."""
+    """One parked-idle stop on its own: the heat after its last fan cycle (all of it if none).
+    No cycles in the stop: dead = reached FAN_DEAD, or HOT_IDLE_S over FAN_SUSPECT, with no fall.
+    Cycles seen: the tail is dead only if it clearly goes past them (peak 1 °C+ above the highest cycle peak,
+    or over FAN_SUSPECT more than twice as long as the longest earlier rise and HOT_IDLE_S+); a tail that just
+    repeats an earlier rise when the log ends is `end_unclear`, not dead."""
     last_t = cycles[-1]["t_s"] if cycles else float("-inf")
     tail = [x for x in seg if x["t_s"] > last_t]
     top = max((x["coolant_C"] for x in tail), default=None)
-    over = sum(b["t_s"] - a["t_s"] for a, b in zip(tail, tail[1:]) if b["coolant_C"] > FAN_SUSPECT)
-    dead = top is not None and (top >= FAN_DEAD or over >= HOT_IDLE_S)
-    return {"t0": seg[0]["t_s"], "t1": seg[-1]["t_s"], "cycles": len(cycles), "dead": dead,
-            "top_after_C": top, "over_105_after_last_cycle_s": round(over)}
+    over = _over(tail)
+    hot_tail = top is not None and (top >= FAN_DEAD or over >= HOT_IDLE_S)
+    st = {"t0": seg[0]["t_s"], "t1": seg[-1]["t_s"], "cycles": len(cycles), "dead": hot_tail, "end_unclear": False,
+          "top_after_C": top, "over_105_after_last_cycle_s": round(over)}
+    if cycles and hot_tail:
+        prev_peak = max(c["peak_C"] for c in cycles)
+        bounds = [seg[0]["t_s"]] + [c["t_s"] for c in cycles]
+        longest = max(_over([x for x in seg if a < x["t_s"] <= b]) for a, b in zip(bounds, bounds[1:]))
+        st["dead"] = top >= prev_peak + 1 or over >= max(HOT_IDLE_S, 2 * longest)
+        st["end_unclear"] = not st["dead"]
+    return st
+
+
+def _join_stops(segs, run, has_speed, gap=30.0):
+    """Join idle runs split by a short gap or a rev blip with no driving in between: one stop, judged once."""
+    out = []
+    for sg in segs:
+        if out:
+            a, b = out[-1][-1]["t_s"], sg[0]["t_s"]
+            moved = has_speed and any(a < x["t_s"] < b and (x.get("speed_kph") or 0) >= PARKED_KPH for x in run)
+            if b - a <= gap and not moved:
+                out[-1] = out[-1] + sg
+                continue
+        out.append(list(sg))
+    return out
 
 
 def fan_check(run, has_speed):
@@ -299,7 +327,7 @@ def fan_check(run, has_speed):
     f = {"verdict": "no_idle"}
     idle = [x for x in run if parked(x, has_speed) and RUNNING <= (x.get("rpm") or 0) < IDLE_RPM
             and (x.get("coolant_C") or -99) >= NORMAL]
-    segs = [s for s in segments(idle) if s[-1]["t_s"] - s[0]["t_s"] >= 20]
+    segs = [s for s in _join_stops(segments(idle), run, has_speed) if s[-1]["t_s"] - s[0]["t_s"] >= 20]
     secs = sum(s[-1]["t_s"] - s[0]["t_s"] for s in segs)
     f["warm_idle_s"] = round(secs)
     cycles, idle_ups, stops = [], 0, []
@@ -365,6 +393,10 @@ def fan_check(run, has_speed):
         f["verdict"] = "cycles"
         f["text"] = (f"Fan OK: parked at idle the coolant rose to {pk:.0f} °C and fell back to {lo:.0f} °C "
                      f"{len(cycles)}× in {secs / 60:.0f} min: the fan switching on and off." + ups)
+        if any(st["end_unclear"] for st in stops):
+            f["end_not_judged"] = True
+            f["text"] += (" The log ended partway up another rise, no higher than the earlier ones: "
+                          "not judged at the end.")
     elif top < FAN_ON_LOW and rise2 <= STEADY:
         f["verdict"] = "not_needed"
         f["text"] = (f"Fan not needed yet: parked idle held {top:.0f} °C, below where most fans switch on "
@@ -411,13 +443,28 @@ def load_check(run, has_speed, fan=None):
     def excused(x):
         return any(a <= x["t_s"] <= b for a, b in ok_stops)
 
-    # at speed, heat carried over from a stop and falling (1 °C+ below the last 30 s max) isn't "hot at speed"
-    recent = {}
-    for i, x in enumerate(cl):
-        recent[id(x)] = max(y["coolant_C"] for y in cl[max(0, i - 30):i + 1] if y["t_s"] >= x["t_s"] - 30)
+    # heat carried from a parked stop isn't "hot at speed": only the falling stretch right after a stop ends
+    # (rows since the stop where the coolant hasn't risen, below the stop's last reading) is exempt; any rise,
+    # or 30 s with no further drop (a plateau), ends it, and every other row counts
+    carry, prev, in_carry, low_t, stop_c = set(), None, False, None, None
+    for x in cl:
+        c = x["coolant_C"]
+        if parked(x, has_speed):
+            in_carry, low_t, stop_c = True, x["t_s"], c
+        elif in_carry and prev is not None and c <= prev:
+            if c < prev:
+                low_t = x["t_s"]
+            if x["t_s"] - low_t > 30:
+                in_carry = False            # plateau: no longer carried heat
+            elif c < stop_c:
+                carry.add(id(x))            # falling below the stop's last reading
+            # still at the stop's last reading: counts, but the carry stretch may yet begin
+        else:
+            in_carry = False
+        prev = c
 
     def hot_at_speed(x):
-        return (x.get("speed_kph") or 0) >= SPEED_KPH and x["coolant_C"] > recent[id(x)] - 1
+        return (x.get("speed_kph") or 0) >= SPEED_KPH and id(x) not in carry
     L["over_105_speed_s"] = secs_over(HOT, hot_at_speed) if has_speed else 0
     L["over_105_parked_s"] = secs_over(HOT, lambda x: parked(x, has_speed) and (x.get("rpm") or 0) < IDLE_RPM)
     # parked heat is excused only inside a stop where the fan was seen cycling (and that stop isn't dead)
@@ -439,7 +486,8 @@ def load_check(run, has_speed, fan=None):
         L["where"] = "speed"
     if pk > OVERHEAT:
         L["verdict"] = "overheating"
-        L["text"] = (f"OVERHEATING: coolant reached {pk:.0f} °C ({f_(pk)}) at {peak.get('wall') or ''}, over "
+        at = f" at {peak['wall']}" if peak.get("wall") else ""
+        L["text"] = (f"OVERHEATING: coolant reached {pk:.0f} °C ({f_(pk)}){at}, over "
                      f"{OVERHEAT} °C for {L['over_110_s']} s. Stop and let it cool; never open a hot cap. Check the "
                      "coolant level cold before driving again." + where)
     elif hot_speed or hot_idle:
@@ -458,11 +506,17 @@ def load_check(run, has_speed, fan=None):
             L["text"] += " It runs cool at speed, though: see the thermostat."
     if L["verdict"] in ("ok", "no_drive") and pk > HOT:
         L["brief_over_105"] = True
-        if (fan or {}).get("verdict") == "not_cycling":
-            L["text"] += f" It touched {pk:.0f} °C parked with no fan cycle after it: see the fan."
-        else:
-            L["text"] += (f" It touched {pk:.0f} °C parked" + (" while the fan cycled" if fan_cycles else " briefly")
-                          + f": normal on engines whose fan switches on at 105–108 °C (stop line {OVERHEAT} °C).")
+        if pk_speed is not None and pk_speed > HOT and L["over_105_speed_s"] > 0:
+            L["text"] += (f" At speed it went over {HOT} °C (peak {pk_speed:.0f} °C) for {L['over_105_speed_s']} s: "
+                          "brief, but not fan behaviour; watch it on the next drive.")
+        if pk_idle is not None and pk_idle > HOT:
+            if (fan or {}).get("verdict") == "not_cycling":
+                L["text"] += f" It touched {pk_idle:.0f} °C parked with no fan cycle after it: see the fan."
+            else:
+                L["text"] += (f" It touched {pk_idle:.0f} °C parked"
+                              + (" while the fan cycled" if fan_cycles else " briefly")
+                              + ": normal on engines whose fan switches on at 105–108 °C "
+                              + f"(stop line {OVERHEAT} °C).")
     return L
 
 

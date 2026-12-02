@@ -327,6 +327,84 @@ class StopsJudgedOnTheirOwn(Tmp):
         self.assertNotEqual(r["load"]["verdict"], "hot")
 
 
+class Round5(Tmp):
+    # fan switches on at 107 °C: rise 103 → 107 in 160 s, fan pulls it back to 103 in 30 s
+    RISE = [103 + i * 0.05 for i in range(81)]
+    CYCLE = RISE + [107 - i * 4 / 15 for i in range(1, 16)]
+    DRIVE = [95] * 150 + [95 + i * 0.2 for i in range(40)]
+
+    def test_oscillating_hot_at_speed_counts(self):
+        # whole-degree PID 0x05 readings bouncing 106–109 °C at 100 km/h for 5 min, then a healthy stop
+        osc = ([106, 107, 108, 109, 108, 107] * 30)[:150]
+        cyc = [101, 102, 103, 103.5, 103, 102, 101, 100.5] * 20
+        r = cc.analyse(self.log(stitched(("drive", [95] * 60 + [96 + i * 0.25 for i in range(40)]), ("drive", osc),
+                                         ("idle", [105 - i * 0.25 for i in range(20)] + [100] * 30 + cyc))))
+        self.assertGreater(r["load"]["over_105_speed_s"], 250)
+        self.assertEqual(r["load"]["verdict"], "hot")
+        self.assertEqual(r["load"].get("where"), "speed")
+        self.assertFalse(r["overall"].startswith("Cooling system looks healthy"))
+
+    def test_brief_peak_at_speed_is_not_called_parked(self):
+        drive = [95] * 100 + [106, 107, 107, 106] + [95] * 100                  # 8 s over 105 °C at speed
+        cyc = [101, 102, 103, 103.5, 103, 102, 101, 100.5] * 20
+        r = cc.analyse(self.log(stitched(("drive", drive), ("idle", [95 + i * 0.1 for i in range(60)] + cyc))))
+        self.assertEqual(r["load"]["verdict"], "ok")
+        self.assertNotIn("107 °C parked", r["load"]["text"])
+        self.assertIn("At speed it went over 105 °C (peak 107 °C)", r["load"]["text"])
+
+    def test_log_ends_mid_rise_after_clean_cycles(self):
+        r = cc.analyse(self.log(stitched(("drive", self.DRIVE), ("idle", self.CYCLE * 3 + self.RISE))))
+        self.assertEqual(r["fan"]["verdict"], "cycles")
+        self.assertTrue(r["fan"]["end_not_judged"])
+        self.assertIn("not judged at the end", r["fan"]["text"])
+        self.assertEqual(r["load"]["verdict"], "ok")
+
+    def test_healthy_fixture_cut_partway_up_a_rise(self):
+        with open(FIX / "healthy_cold_fan_synthetic.csv", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        full = cc.analyse(FIX / "healthy_cold_fan_synthetic.csv")
+        first_t = full["fan"]["cycles"][0]["t_s"]
+        after = [i for i, x in enumerate(rows) if float(x["t_s"]) > first_t]
+        trough = min(after, key=lambda i: float(rows[i]["coolant_C"]))
+        low = float(rows[trough]["coolant_C"])
+        cut = next(i for i in range(trough, len(rows)) if float(rows[i]["coolant_C"]) >= low + 2)   # partway up
+        p = self.d / "cut.csv"
+        with open(p, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows[:cut + 1])
+        r = cc.analyse(p)
+        self.assertNotEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertNotIn(r["load"]["verdict"], ("hot", "overheating"))
+
+    def test_rev_blip_does_not_split_the_stop(self):
+        rows = stitched(("drive", self.DRIVE), ("idle", self.CYCLE * 3 + self.RISE))
+        n0 = len(rows) - len(self.RISE) - 40
+        for k in range(n0, n0 + 3):
+            rows[k]["rpm"] = 1500
+        r = cc.analyse(self.log(rows))
+        self.assertEqual(len(r["fan"]["stops"]), 1)
+        self.assertEqual(r["fan"]["verdict"], "cycles")
+        self.assertNotIn("intermittent", r["fan"])
+
+    def test_adapter_gap_does_not_split_the_stop(self):
+        rows = stitched(("drive", self.DRIVE), ("idle", self.CYCLE * 3 + self.RISE))
+        for x in rows[len(rows) - len(self.RISE) - 40:]:
+            x["t_s"] += 8
+        r = cc.analyse(self.log(rows))
+        self.assertEqual(len(r["fan"]["stops"]), 1)
+        self.assertEqual(r["fan"]["verdict"], "cycles")
+
+    def test_overheating_text_without_wall_column(self):
+        rows = series([95 + i * 0.1 for i in range(200)], rpm=2500, kph=100)
+        for x in rows:
+            x.pop("wall", None)
+        r = cc.analyse(self.log(rows))
+        self.assertEqual(r["load"]["verdict"], "overheating")
+        self.assertNotIn("at ,", r["load"]["text"])
+        self.assertIn("115 °C (239 °F), over 110 °C", r["load"]["text"])
+
+
 class OverallWhere(Tmp):
     def test_dead_fan_and_hot_at_speed_is_more_than_the_fan(self):
         drive = series([95 + i * 0.05 for i in range(300)] + [110] * 60, rpm=2200, kph=100)
