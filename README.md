@@ -42,6 +42,8 @@ One runner, `diag`, for everything (`diag.py`; `./diag` on macOS/Linux/Git Bash,
 
 It uses the venv's Python, and keeps the computer awake while `obd_log` and `leak_hunt` run.
 
+**Speech on/off:** `./diag voice off` silences every spoken cue and alert (they're still printed); `./diag voice on` turns it back on, `./diag voice test` checks the speaker. `CAR_DIAG_VOICE=0` or `1` overrides it for one shell.
+
 | Tool | What it does |
 |---|---|
 | `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report. Raw read-only commands. Guarded code clear. |
@@ -53,6 +55,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
 | `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
+| `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`) |
 | `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG |
 
 `CLAUDE.md` is the playbook Claude follows: ground rules, analysis rules (fuel trims, λ, catalyst, misfire, evap) and hard-won tooling lessons. It's worth reading even if you don't use Claude. `docs/purchase-check-spec.md` is the scorecard and grading contract.

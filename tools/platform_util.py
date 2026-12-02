@@ -5,15 +5,19 @@
   port_table()          every serial port with VID:PID and description, for `obd_tool ports`
   no_port_help()        what to check when no port shows up, per OS
   take_port_arg(argv)   strip `--port X` / `--port=X` from argv into OBD_PORT
-  speak(msg)            say something out loud without blocking; print + bell if there's no voice
+  speak(msg, wait=False) say something out loud (non-blocking unless wait); print + bell if there's no voice.
+                         Prints only (no sound) when voice is off: `diag voice off`, or CAR_DIAG_VOICE=0
+  voice_enabled()       the on/off setting: CAR_DIAG_VOICE env (1/0, on/off) > .car-diag.json > on
   keep_awake(pid)       stop the computer sleeping while a long run is going (see diag.py)
 
 Nothing here opens a serial port.
 """
+import json
 import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
@@ -144,9 +148,38 @@ def _pick_voice():
     return False
 
 
-def speak(msg):
-    """Say msg out loud without blocking. Falls back to printing it with a terminal bell."""
+CONFIG = Path(__file__).resolve().parent.parent / ".car-diag.json"  # local settings, git-ignored
+
+
+def load_config():
+    try:
+        return json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(**kv):
+    cfg = load_config()
+    cfg.update(kv)
+    CONFIG.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+
+def voice_enabled():
+    env = os.environ.get("CAR_DIAG_VOICE", "").strip().lower()
+    if env in ("0", "off", "false", "no"):
+        return False
+    if env in ("1", "on", "true", "yes"):
+        return True
+    return bool(load_config().get("voice", True))
+
+
+def speak(msg, wait=False):
+    """Say msg out loud (returns at once unless wait=True). Falls back to printing it with a terminal bell.
+    With voice turned off it only prints, silently."""
     global _voice
+    if not voice_enabled():
+        print(f">> {msg}", flush=True)
+        return False
     if _voice is None:
         _voice = _pick_voice()
     if _voice:
@@ -157,7 +190,9 @@ def speak(msg):
         flags = [0x08000000 | 0x01000000, 0x08000000] if IS_WIN else [0]
         for i, fl in enumerate(flags):
             try:
-                subprocess.Popen(_voice(msg), env=env, creationflags=fl, **io)
+                proc = subprocess.Popen(_voice(msg), env=env, creationflags=fl, **io)
+                if wait:
+                    proc.wait()
                 return True
             except OSError:
                 if i == len(flags) - 1:

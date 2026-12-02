@@ -13,6 +13,8 @@
                                              or words ge le gt lt eq ne: t_s:ge:120, needed in Windows cmd/
                                              PowerShell, where > and < are redirection); print its path
   diag <vehicle> tail <glob> [-n N]          header + last N rows (default 5) of the newest match
+  diag voice [on|off|test]                   spoken cues/alerts on or off (saved in .car-diag.json;
+                                             env CAR_DIAG_VOICE=0/1 overrides); off = printed only
 
 How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\diag.cmd ...`   any OS `python diag.py ...`
 <vehicle> is a name under vehicles/ (2012-ford-fusion, prospects/<dir>), or a path such as examples/2012-ford-fusion.
@@ -282,6 +284,21 @@ def main(argv):
         if argv and argv[0] != "list":
             print(__doc__)
         list_all()
+        return
+    if argv[0] == "voice":  # diag voice [on|off|test]: speech for cues, leak_hunt, drive alerts
+        sys.path.insert(0, str(TOOLS))
+        import platform_util as pu
+        arg = argv[1].lower() if len(argv) > 1 else ""
+        if arg in ("on", "off"):
+            pu.save_config(voice=arg == "on")
+        elif arg == "test":
+            pu.speak("Voice check. Car diag can talk.", wait=True)
+            return
+        elif arg:
+            die("usage: diag voice [on|off|test]")
+        env = os.environ.get("CAR_DIAG_VOICE")
+        print(f"voice {'on' if pu.voice_enabled() else 'off'}"
+              + (f" (CAR_DIAG_VOICE={env} overrides the saved setting)" if env else ""))
         return
     if argv[0] == "run":
         if len(argv) < 2:

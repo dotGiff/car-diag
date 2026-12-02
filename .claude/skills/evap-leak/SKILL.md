@@ -13,6 +13,7 @@ Reference case (unresolved, still useful): `examples/2012-ford-fusion/`, details
 - **No parts until the data and a physical check point to one part.** Check stock and fitment first. Evap fittings are often **dealer-only or discontinued**: say so plainly before anyone drives to a store.
 - `leak_hunt` and carb cleaner find **intake** vacuum leaks, not evap leaks. Don't use them to clear an evap suspect.
 - Messages: phone-readable, one next action, then one "after that" line. Pressures in Pa and inH₂O (249 Pa ≈ 1 inH₂O).
+- Hands-on steps (spray a joint, pinch a hose, cap on/off): speak the cue with `./diag $V cue "Spray the purge hose now"` as well as writing it. Wait on the log first when timing matters (`--when 'logs/*.csv' --until 'event!=fan-cycle' --delay 3`). Speech follows `./diag voice on|off`.
 
 ## 1. What the code means
 | Code | Meaning | Mode 06 MID |

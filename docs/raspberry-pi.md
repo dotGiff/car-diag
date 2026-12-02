@@ -23,7 +23,7 @@ Run car-diag on a Raspberry Pi 4 tucked in the footwell instead of a laptop on y
 | ☐ | **12 V car charger, USB-C, steady 5 V / 3 A (15 W+)** + short USB-C cable | Weak chargers cause under-voltage and flaky USB. See the "Check power" step below. |
 | ☐ | **USB microphone** (clip-on lapel mic is best) | For drive narration |
 | ☐ | Recommended: **safe-shutdown UPS HAT for Pi 4** | Lets the Pi shut down cleanly when the key turns off. Without one, always shut down before turning the car off. |
-| ☐ | Optional: small USB/Bluetooth speaker | Spoken alerts and `leak_hunt` callouts |
+| ☐ | Optional: small USB/Bluetooth speaker | Spoken alerts, `cue` and `leak_hunt` callouts. `./diag voice off` mutes them all |
 
 ## 1. Flash the card (at home, on your computer)
 1. Install **Raspberry Pi Imager** (raspberrypi.com/software) and insert the card with the reader.
@@ -125,7 +125,7 @@ Claude can still watch live: the spoken-alert watcher also writes `logs/<date>_t
 | USB drops out, random resets | Under-voltage (`vcgencmd get_throttled` ≠ 0x0). Get a stronger charger and a shorter, thicker cable. |
 | Can't find the Pi on the hotspot | iPhone: Maximize Compatibility on, hotspot screen open. Try the IP instead of `car-diag.local`. |
 | Report times are wrong | The clock wasn't synced at boot (`drive start` warns). Voice notes still line up. Boot with the hotspot on and check `timedatectl`. |
-| No speech | `sudo apt install espeak-ng`; check the speaker with `espeak-ng hello`. Without a voice, alerts print with a bell. |
+| No speech | `./diag voice` must say `on` (`./diag voice test`). Then `sudo apt install espeak-ng`; check the speaker with `espeak-ng hello`. Without a voice, alerts print with a bell. |
 | `drive start --mic` says mic failed | `./diag run drive mics`, then use the `plughw:<card>,0` it lists. |
 | Transcription is very slow | `drive stop --model tiny.en`, or `--no-notes` and copy the `.mka` recording to a faster computer and run `drive_notes` there. |
 

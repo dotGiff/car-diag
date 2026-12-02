@@ -35,6 +35,7 @@ car-diag/
 | `obd_log <test> [secs]` | Fast multi-PID Mode 01 logger (~2 Hz): trims, MAF, λ, O2, etc. → `logs/YYYY-MM-DD_<test>.csv` (adds `_HHMM` if that exists); also logs evap 0x53/0x54 when supported. `--watch` for a quick look (holds the port until killed) |
 | `drive start [--mic [DEV]] / status / stop [--apply] / mics` | One-command drive: logger + spoken alerts (`drive_watch --speak`) + cabin-mic recording in the background; `stop` stops all three and transcribes the recording against the log (no `--start` needed). For no-screen drives (Pi, passenger seat) |
 | `leak_hunt [min]` | Spoken vacuum-leak detector: says "Hit, bank N" when STFT or wideband λ drops while MAF is steady. Ignores idle-up/fan cycles. **Needs two banks with wideband λ (PIDs 06/08/34/38)**; on other cars run `obd_log` and read STFT around each spray |
+| `cue "TEXT" [--when GLOB --until COND] [--delay S] [--for S --then TEXT] [--confirm COND]` | Spoken cue for a hands-on step ("Spray the purge hose now", "Hold 2,500" with a countdown, then "Let go"). Waits on a log condition first if asked; prints `CUE HH:MM:SS text`. Works as `./diag <vehicle> cue` or `./diag run cue` |
 | `obd_tool clear --yes` | Clears codes (Mode 04). Refuses unless key on, engine off (RPM 0, < 13.0 V); re-reads codes after. **Only with the owner's explicit approval this session, never on a car they don't own.** `raw` refuses write modes |
 
 Tools that take paths instead of a vehicle: run from the repo root with `./diag run <tool> ...`:
@@ -76,7 +77,8 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 - **Don't recommend buying parts until the data supports it.** Check local availability and fitment before sending the owner to a store. Say plainly when a part is likely dealer-only.
 - Convert values into real units and explain them in plain language. Look up specs yourself instead of saying "find a diagram."
 - If a step needs special tools, a helper, or a shop, say so up front and offer the simplest alternative.
-- For timed steps (e.g. "hold 2,500 RPM"), use background wait commands so you can message **PRESS** and **LET GO** at the right moment.
+- For hands-on and timed steps (spray, press, "hold 2,500 RPM", let go), **speak the cue** with `./diag <vehicle> cue` (run it in the background when it waits on a log) and also write it in chat. Spoken text: a few words; details stay in chat. Don't speak routine progress.
+- **Voice is a switch:** `./diag voice on|off` (saved in `.car-diag.json`, git-ignored; `CAR_DIAG_VOICE=0/1` overrides). It covers cues, `leak_hunt` and drive alerts. When it's off everything is printed only, so keep the chat cue. Respect the owner's setting; don't turn it back on yourself.
 
 ## Standard procedure
 1. **Connect:** `obd_tool probe` (expect ~12.4–12.7 V engine off, 13.5–14.5 V running).
