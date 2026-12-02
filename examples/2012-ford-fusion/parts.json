@@ -157,11 +157,12 @@
     "part": "bank 2 manifold catalytic converter",
     "reasons": [
      "lean running not ruled out (test B: vacuum_leak, lean true): fix that first, a lean engine kills converters",
-     "catalyst (bank 2) fails in 1 scan(s) since the test B log (2026-11-28T11:46); need 2 after the root causes are fixed"
+     "MID 0x22 (bank 2 catalyst) fails in 1 separate run(s) since the test B log (2026-11-28T11:46); need 2 after the root causes are fixed (a scan counts once per monitor run: another day, more warm-ups or a new value)"
     ],
     "evidence": [
      "lean_check trims 2026-11-28_warm_idle_2500.csv: vacuum_leak (both_banks), confidence high",
-     "scan_2026-12-01_1714: no misfire codes, Mode 06 misfires 0 on all cylinders"
+     "scan_2026-12-01_1714: no misfire codes, Mode 06 misfires 0 on all cylinders",
+     "MID 0x22 (bank 2 catalyst) FAIL: scan_2026-12-01_1714 0.547 (max 0.449)"
     ]
    },
    "status": "research_only"

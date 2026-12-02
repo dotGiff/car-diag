@@ -27,40 +27,132 @@ def load(p):
     return json.loads(Path(p).read_text(encoding="utf-8"))
 
 
-def scan(file, taken, cat_b2="FAIL", misfire=0.0, codes=()):
+def scan(file, taken, cat_b2="FAIL", misfire=0.0, codes=(), cat_b1="PASS", b2_value=0.55, warmups=None):
     """Synthetic scan record (scan_data schema, only the fields the gate reads)."""
-    rows = [{"mid": 0x21, "status": "PASS", "value": 0.12},
-            {"mid": 0x22, "status": cat_b2, "value": 0.55 if cat_b2 == "FAIL" else 0.2}]
+    rows = [{"mid": 0x21, "status": cat_b1, "value": 0.6 if cat_b1 == "FAIL" else 0.12, "max": 0.449},
+            {"mid": 0x22, "status": cat_b2, "value": b2_value if cat_b2 == "FAIL" else 0.2, "max": 0.449}]
     rows += [{"mid": 0xA1 + c, "cylinder": c, "value": misfire, "status": "PASS"} for c in range(1, 7)]
     return {"file": file, "taken_at": taken, "codes": {"stored": list(codes), "pending": [], "permanent": []},
-            "mode06": rows}
+            "since_clear": {"distance_km": None, "warmups": warmups, "minutes": None}, "mode06": rows}
+
+
+# The category contract: realistic part names (catalog names, owner words, every review repro) -> kind.
+# intake_leak = test B vacuum_leak + a confirmed hit opens it; catalyst = the converter rules; other = a skill's
+# verdict + evidence file + a confirmed check.
+CATEGORY_TABLE = [
+    # intake / vacuum leak parts
+    ("upper intake manifold gasket", "intake_leak"),
+    ("intake manifold gasket set", "intake_leak"),
+    ("lower intake manifold gasket", "intake_leak"),
+    ("upper intake plenum", "intake_leak"),
+    ("fuel injection plenum gasket set", "intake_leak"),
+    ("intake tube", "intake_leak"),
+    ("air intake boot", "intake_leak"),
+    ("throttle body gasket", "intake_leak"),
+    ("throttle body coupler", "intake_leak"),
+    ("vacuum hose", "intake_leak"),
+    ("vacuum check valve", "intake_leak"),
+    ("vacuum reservoir", "intake_leak"),
+    ("PCV valve", "intake_leak"),
+    ("PCV hose", "intake_leak"),
+    ("positive crankcase ventilation valve", "intake_leak"),
+    ("crankcase breather hose", "intake_leak"),
+    ("breather hose", "intake_leak"),
+    ("vent hose", "intake_leak"),
+    ("oil separator", "intake_leak"),
+    ("brake booster", "intake_leak"),
+    ("brake booster port grommet", "intake_leak"),
+    ("brake booster check valve", "intake_leak"),
+    ("fuel injector o-rings", "intake_leak"),
+    ("injector seal kit", "intake_leak"),
+    ("MAP sensor seal", "intake_leak"),
+    ("intake manifold bolt", "intake_leak"),
+    # catalyst
+    ("bank 2 manifold catalytic converter", "catalyst"),
+    ("catalytic converter", "catalyst"),
+    ("front exhaust manifold", "catalyst"),
+    ("Exhaust Manifold And Catalyst Assy", "catalyst"),
+    ("exhaust manifold with catalyst", "catalyst"),
+    ("pre-cat", "catalyst"),
+    ("precat", "catalyst"),
+    ("passenger side catalytic converter", "catalyst"),
+    ("downstream catalytic converter", "catalyst"),
+    # other: sensors, controls, and things that only sound gated
+    ("intake camshaft position sensor", "other"),
+    ("intake air temperature sensor", "other"),
+    ("IAT sensor", "other"),
+    ("intake cam solenoid", "other"),
+    ("MAP sensor", "other"),
+    ("intake manifold runner control actuator", "other"),
+    ("intake manifold runner control valve", "other"),
+    ("intake manifold tuning valve", "other"),
+    ("EGR valve", "other"),
+    ("idle air control valve", "other"),
+    ("catalyst monitor sensor", "other"),
+    ("downstream O2 sensor", "other"),
+    ("catalytic converter heat shield", "other"),
+    ("cat-back exhaust", "other"),
+    ("cat back exhaust system", "other"),
+    ("torque converter", "other"),
+    ("exhaust manifold gasket", "other"),
+    ("exhaust manifold studs", "other"),
+    ("evap canister vent valve", "other"),
+    ("purge valve", "other"),
+    ("thermostat", "other"),
+    ("ignition coil", "other"),
+    ("spark plugs", "other"),
+    ("battery", "other"),
+    ("alternator", "other"),
+    ("wiper blade", "other"),
+]
+
+STUB_NORMAL = {"pattern": "normal", "scope": None, "lean": False, "confidence": "high"}
+STUB_LEAK = {"pattern": "vacuum_leak", "scope": "both_banks", "lean": True, "confidence": "high"}
+EVID = {"supported_by": ["cooling_check: thermostat stuck_open"], "evidence": ["logs/2026-12-01_test_drive.csv"]}
+TWO_DAYS = [scan("s1", "2026-12-05T08:00", warmups=70), scan("s2", "2026-12-09T08:00", warmups=78)]
+# (name, part, gate kwargs, test B verdict stub, scans or None for the real Fusion scans, expected open)
+GATE_TABLE = [
+    # stated categories never loosen
+    ("thermostat stated intake_leak", "thermostat", {"stated": "intake_leak", "confirmed": ["x"]}, STUB_LEAK, None, False),
+    ("EGR valve stated intake_leak", "EGR valve", {"stated": "intake_leak", "confirmed": ["x"]}, STUB_LEAK, None, False),
+    ("thermostat stated intake_leak + other's proof", "thermostat",
+     {"stated": "intake_leak", "confirmed": ["x"], **EVID}, STUB_LEAK, None, True),
+    ("thermostat stated intake_leak, no leak", "thermostat",
+     {"stated": "intake_leak", "confirmed": ["x"], **EVID}, STUB_NORMAL, None, False),
+    ("converter stated other", "bank 2 catalytic converter",
+     {"stated": "other", "confirmed": ["x"], **EVID}, STUB_NORMAL, TWO_DAYS, False),
+    ("gasket stated other", "upper intake gasket", {"stated": "other", "confirmed": ["x"], **EVID}, STUB_LEAK, None, False),
+    # catalyst counting
+    ("two days", "bank 2 catalytic converter", {}, STUB_NORMAL, TWO_DAYS, True),
+    ("same session key-on + hot", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T09:10", warmups=70)], False),
+    ("same day, monitor re-ran (more warm-ups)", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T18:10", warmups=71)], True),
+    ("same day, new value", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("k", "2026-12-05T08:00", b2_value=0.55), scan("h", "2026-12-05T18:10", b2_value=0.58)], True),
+    ("no bank in the text", "passenger side catalytic converter", {}, STUB_NORMAL,
+     [scan("s1", "2026-12-05T08:00", cat_b1="FAIL"), scan("s2", "2026-12-09T08:00", cat_b1="FAIL")], False),
+    ("downstream converter, bank 1 failing", "downstream catalytic converter", {}, STUB_NORMAL,
+     [scan("s1", "2026-12-05T08:00", cat_b1="FAIL"), scan("s2", "2026-12-09T08:00", cat_b1="FAIL")], False),
+    ("front = bank 2 by the profile", "front exhaust manifold", {}, STUB_NORMAL, TWO_DAYS, True),
+    ("rear = bank 1 by the profile, bank 1 passes", "rear catalytic converter", {}, STUB_NORMAL, TWO_DAYS, False),
+    ("lean blocks the converter", "bank 2 catalytic converter", {}, STUB_LEAK, TWO_DAYS, False),
+]
 
 
 class Category(unittest.TestCase):
-    def test_categories(self):
-        self.assertEqual(parts.category("upper intake manifold gasket"), "intake_leak")
-        self.assertEqual(parts.category("PCV hose"), "intake_leak")
-        self.assertEqual(parts.category("bank 2 manifold catalytic converter"), "catalyst")
-        self.assertEqual(parts.category("exhaust manifold with catalyst"), "catalyst")
-        self.assertEqual(parts.category("thermostat"), "other")
-
-    def test_review_repros(self):
-        for part, want in [("intake camshaft position sensor", "other"), ("intake air temperature sensor", "other"),
-                           ("intake cam solenoid", "other"), ("IAT sensor", "other"),
-                           ("intake manifold runner control actuator", "other"),
-                           ("front exhaust manifold", "catalyst"), ("Exhaust Manifold And Catalyst Assy", "catalyst"),
-                           ("pre-cat", "catalyst"), ("precat", "catalyst"), ("exhaust manifold gasket", "other"),
-                           ("MAP sensor seal", "intake_leak"), ("MAP sensor", "other"), ("vacuum hose", "intake_leak"),
-                           ("brake booster port grommet", "intake_leak"), ("intake tube", "intake_leak"),
-                           ("throttle body gasket", "intake_leak")]:
+    def test_category_table(self):
+        self.assertGreaterEqual(len(CATEGORY_TABLE), 50)
+        for part, want in CATEGORY_TABLE:
             self.assertEqual(parts.category(part), want, part)
 
     def test_stated_category(self):
-        self.assertEqual(parts.pick_category("front exhaust manifold", "other")[0], "catalyst")
-        self.assertIsNotNone(parts.pick_category("front exhaust manifold", "other")[1])
+        cat, problem, _ = parts.pick_category("front exhaust manifold", "other")
+        self.assertEqual(cat, "catalyst")
+        self.assertIsNotNone(problem)
         self.assertIsNotNone(parts.pick_category("upper intake gasket", "catalyst")[1])
-        # stricter is allowed: an "other" part can be gated as a catalyst or intake part
-        self.assertEqual(parts.pick_category("downpipe assembly", "catalyst"), ("catalyst", None))
+        # stricter is allowed, but then other's checks run too
+        self.assertEqual(parts.pick_category("downpipe assembly", "catalyst"), ("catalyst", None, True))
         self.assertIsNotNone(parts.pick_category("thermostat", "nonsense")[1])
 
     def test_log_start(self):
@@ -71,6 +163,36 @@ class Category(unittest.TestCase):
         self.assertEqual(parts.bank_of("bank 2 manifold catalytic converter"), 2)
         self.assertEqual(parts.bank_of("B1 converter"), 1)
         self.assertIsNone(parts.bank_of("catalytic converter"))
+        # the Fusion profile: bank 1 = rear (firewall side), bank 2 = front (radiator side)
+        self.assertEqual(parts.bank_layout(FUSION)["front"], 2)
+        self.assertEqual(parts.bank_of("front exhaust manifold", FUSION), 2)
+        self.assertEqual(parts.bank_of("firewall side converter", FUSION), 1)
+        self.assertIsNone(parts.bank_of("passenger side catalytic converter", FUSION))
+
+
+class GateTable(unittest.TestCase):
+    def setUp(self):
+        self._orig = parts.lean_check.analyse_trims
+
+    def tearDown(self):
+        parts.lean_check.analyse_trims = self._orig
+
+    def test_gate_table(self):
+        for name, part, kw, stub, scans, want in GATE_TABLE:
+            parts.lean_check.analyse_trims = lambda p, s=stub: {"verdict": dict(s)}
+            g = parts.gate(FUSION, part, scans=scans, **kw)
+            self.assertEqual(g["open"], want, f"{name}: {g['reasons']}")
+
+    def test_no_bank_message_and_mid_reported(self):
+        parts.lean_check.analyse_trims = lambda p: {"verdict": dict(STUB_NORMAL)}
+        g = parts.gate(FUSION, "downstream catalytic converter", scans=TWO_DAYS)
+        self.assertTrue(any("say which bank" in r for r in g["reasons"]))
+        g = parts.gate(FUSION, "bank 2 catalytic converter", scans=TWO_DAYS)
+        self.assertTrue(any("MID 0x22" in e and "0.550" in e for e in g["evidence"]), g["evidence"])
+
+    def test_same_session_counted_once(self):
+        same = [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T09:10", warmups=70)]
+        self.assertEqual([f["file"] for f in parts.catalyst_fails(same, 0x22)], ["k"])
 
 
 class GateFusion(unittest.TestCase):
@@ -93,7 +215,7 @@ class GateFusion(unittest.TestCase):
         # no misfires on the real data; B2 fails, but only the 12-01 scan is after test B (11-28 11:46):
         # the 11-28 11:27 key-on scan came before it, so it doesn't count
         self.assertTrue(any("misfires 0" in e for e in g["evidence"]))
-        self.assertTrue(any("fails in 1 scan(s)" in r for r in g["reasons"]))
+        self.assertTrue(any("fails in 1 separate run(s)" in r for r in g["reasons"]))
 
     def test_front_exhaust_manifold_gets_catalyst_rules(self):
         g = parts.gate(FUSION, "front exhaust manifold", confirmed=["x"], supported_by=["y"],
@@ -130,14 +252,13 @@ class GateCatalystRules(unittest.TestCase):
 
     def setUp(self):
         self._orig = parts.lean_check.analyse_trims
-        parts.lean_check.analyse_trims = lambda p: {"verdict": {"pattern": "normal", "scope": None, "lean": False,
-                                                                "confidence": "high"}}
+        parts.lean_check.analyse_trims = lambda p: {"verdict": dict(STUB_NORMAL)}
 
     def tearDown(self):
         parts.lean_check.analyse_trims = self._orig
 
     def g(self, scans):
-        # the Fusion's test B log is dated 2026-11-28: only scans on or after that day count
+        # the Fusion's test B log started 2026-11-28 11:46: only scans at or after that count
         return parts.gate(FUSION, "bank 2 manifold catalytic converter", scans=scans)
 
     def test_open_after_two_fails(self):
@@ -159,12 +280,12 @@ class GateCatalystRules(unittest.TestCase):
         self.assertFalse(r["open"])
 
     def test_same_day_scan_counts_only_after_test_b_time(self):
-        # test B log started 2026-11-28 11:46
         self.assertFalse(self.g([scan("s0", "2026-11-28T11:27"), scan("s1", "2026-12-05T08:00")])["open"])
         self.assertTrue(self.g([scan("s0", "2026-11-28T12:30"), scan("s1", "2026-12-05T08:00")])["open"])
 
     def test_bank_1_failing_doesnt_open_bank_2(self):
-        r = self.g([scan("s1", "2026-12-05T08:00", cat_b2="PASS"), scan("s2", "2026-12-09T08:00", cat_b2="PASS")])
+        r = self.g([scan("s1", "2026-12-05T08:00", cat_b2="PASS", cat_b1="FAIL"),
+                    scan("s2", "2026-12-09T08:00", cat_b2="PASS", cat_b1="FAIL")])
         self.assertFalse(r["open"])
 
 

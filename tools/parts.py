@@ -13,8 +13,9 @@ The web lookups (OEM number, aftermarket, dealer-only, prices, stock near the ow
 run time with WebSearch/WebFetch (the /parts skill). This tool only gates, validates and records them.
 
 Gate (the no-premature-parts rule): a part is OPEN only when a diagnosis verdict supports it. The kind comes from
-the part text (category()); --category may make a part stricter, never looser, and `add` always gates the
-lookup's own part (a different --part is refused).
+the part text (category(); tests/test_parts.py CATEGORY_TABLE is the contract). --category may make a part
+stricter, never looser: a gated kind stated on `other` text must pass that kind's checks AND other's. `add`
+always gates the lookup's own part (a different --part is refused).
   intake_leak  (intake/plenum gasket, intake manifold or tube, vacuum hose, booster port, PCV; not sensors or
                solenoids that sit on the intake): lean_check trims on a test B log says
                pattern vacuum_leak with confidence not low, AND at least one --confirmed physical check
@@ -23,8 +24,10 @@ lookup's own part (a different --part is refused).
   catalyst     (catalytic converter, pre-cat, exhaust manifold other than its gasket/studs): lean_check says no lean running (lean false, pattern
                normal or rich, confidence not low); the newest scan has no misfire codes (P0300-P0312, P0316)
                and every Mode 06 misfire row reads 0; and the catalyst Mode 06 test for that bank (0x21 bank 1,
-               0x22 bank 2) FAILS in at least CAT_FAILS scans taken at or after the test B log's start (date + time), i.e. it
-               still fails over several drive cycles once the mixture is right.
+               0x22 bank 2; the text must name the bank, or a side the profile's "Bank N = ..." line maps) FAILS
+               in at least CAT_FAILS separate monitor runs at or after the test B log's start (date + time): a
+               scan counts only on another day, after more warm-ups, or with a new value (Mode 06 keeps the last
+               result, so a key-on and a hot scan of one session are one run).
   other        any other part: at least one --supported-by (the diagnosis skill's verdict in words, e.g.
                "cooling_check: thermostat stuck_open, confirmed at cruise") with an --evidence file that exists
                in the vehicle dir (the log, scan or report it came from), AND at least one --confirmed check.
@@ -61,17 +64,28 @@ PRICE_LABEL = "approximate"
 CAT_MID = {1: 0x21, 2: 0x22}
 MISFIRE_CODE = re.compile(r"^P03(0\d|1[0-2]|16)$")
 
-# Category from the part text. Order matters: catalyst first (an exhaust manifold with a built-in converter is a
-# converter part), then electrical parts that merely sit on the intake (IAT/MAP/cam sensors, solenoids) are
-# "other", then the narrow list of parts a vacuum leak can name.
-CATALYST_RX = re.compile(r"catalyst|catalytic|converter|\bcat\b|pre-?cat|exhaust manifold(?!\s*(gasket|stud|bolt|nut))",
-                         re.I)
-ELECTRICAL_RX = re.compile(r"\b(sensor|solenoid|actuator|switch|motor|module|camshaft|cam)\b", re.I)
-SEAL_RX = re.compile(r"\b(seal|o-?ring|grommet|gasket)\b", re.I)
+# Category from the part text, checked in this order (tests/test_parts.py CATEGORY_TABLE is the contract):
+#  1. NOT_GATED_RX: parts that only sound like a gated kind: Ford's "catalyst monitor sensor" (downstream O2), a
+#     converter heat shield, cat-back exhaust, a torque converter, evap parts (/evap-leak's job) -> other
+#  2. CONTROL_RX: sensors, solenoids, actuators, runner/tuning/EGR valves that sit on the intake -> other,
+#     unless it's the part's seal (MAP sensor seal) and the leak pattern matches
+#  3. CATALYST_RX: converter, pre-cat, exhaust manifold (a built-in converter on many V6s), not its gasket/studs
+#  4. INTAKE_LEAK_RX: the narrow list of parts a vacuum leak can name (PCV valve and check valves stay here)
+NOT_GATED_RX = re.compile(
+    r"catalyst monitor sensor|heat shield|\bcat[- ]?back\b|torque converter|\b(o2|oxygen|a/?f|air[- ]fuel)\s+sensor\b"
+    r"|\bevap\b|canister|\bpurge\b|fuel (filler|cap)|gas cap", re.I)
+CONTROL_RX = re.compile(
+    r"\b(sensor|solenoid|actuator|switch|motor|module|camshaft|cam)\b|\begr\b|runner control|\bimrc\b|\bimtv?\b"
+    r"|tuning valve|control valve|idle air", re.I)
+SEAL_RX = re.compile(r"\b(seal|o-?rings?|grommet|gasket)\b", re.I)
+CATALYST_RX = re.compile(
+    r"catalyst|catalytic|converter|\bcat\b|\bpre-?cat|precat|exhaust manifold(?!\s*(gasket|stud|bolt|nut))", re.I)
 INTAKE_LEAK_RX = re.compile(
     r"\bintake\b.*\b(gasket|manifold|plenum|runner|boot|tube|hose|coupler|bolt)\b|\bplenum\b"
-    r"|\bvacuum\s+(hose|line|cap|port|tee|leak)\b|\bbooster\s+(port|hose|grommet|check valve)\b|\bpcv\b"
-    r"|throttle body gasket|\bmap sensor\s+(seal|o-?ring|grommet)\b", re.I)
+    r"|\bvacuum\s+(hose|line|cap|port|tee|leak|check valve|reservoir|canister|pump)\b|\bbooster\b|\bpcv\b"
+    r"|positive crankcase ventilation|crankcase (breather|vent)|\bbreather (hose|tube|pipe)\b|\bvent hose\b"
+    r"|oil separator|throttle body (gasket|coupler|boot|seal)|\bair (intake )?(boot|coupler|duct)\b"
+    r"|injector (o-?rings?|seals?)|\bmap sensor\s+(seal|o-?ring|grommet)\b", re.I)
 GATED = ("intake_leak", "catalyst")
 CATEGORIES = GATED + ("other",)
 LOCATION_KEYS = {"zip", "zipcode", "zip_code", "postal", "postal_code", "postcode", "city", "town", "address",
@@ -92,31 +106,59 @@ def resolve_dir(p):
 
 def category(part):
     t = part or ""
+    if NOT_GATED_RX.search(t):
+        return "other"
+    if CONTROL_RX.search(t) and not (SEAL_RX.search(t) and INTAKE_LEAK_RX.search(t)):
+        return "other"
     if CATALYST_RX.search(t):
         return "catalyst"
-    if ELECTRICAL_RX.search(t) and not SEAL_RX.search(t):
-        return "other"          # IAT sensor, intake cam solenoid, MAP sensor itself: not a leak part
     if INTAKE_LEAK_RX.search(t):
         return "intake_leak"
     return "other"
 
 
 def pick_category(part, stated=None):
-    """(category, problem). A stated category may make an ungated part stricter (other -> intake_leak/catalyst),
-    never looser: it must match when the text implies a gated kind."""
+    """(category, problem, also_other). A stated category can only make a part stricter. Text that reads as a
+    gated kind must keep it. Text that reads as `other` may be stated as intake_leak/catalyst, but then it must
+    pass that kind's checks AND other's (verdict + evidence + confirmed): also_other is True."""
     implied = category(part)
-    if not stated:
-        return implied, None
+    if not stated or stated == implied:
+        return implied, None, False
     if stated not in CATEGORIES:
-        return implied, f"unknown category {stated!r} (use {', '.join(CATEGORIES)})"
-    if implied in GATED and stated != implied:
-        return implied, f"--category {stated} doesn't match the part text, which reads as {implied}"
-    return stated, None
+        return implied, f"unknown category {stated!r} (use {', '.join(CATEGORIES)})", False
+    if implied in GATED:
+        return implied, f"--category {stated} doesn't match the part text, which reads as {implied}", False
+    return stated, None, True
 
 
-def bank_of(part):
+SIDE_WORDS = ("front", "rear", "firewall", "radiator", "driver", "passenger", "left", "right")
+
+
+def bank_layout(d):
+    """{side word: bank} from profile.md lines like 'Bank 1 = rear bank (cylinders 1-3, firewall side)'. A word
+    that describes both banks is dropped."""
+    prof = Path(d) / "profile.md"
+    if not prof.exists():
+        return {}
+    words = {}
+    for m in re.finditer(r"Bank ([12])\s*=\s*([^.\n]*)", prof.read_text(encoding="utf-8"), re.I):
+        for w in SIDE_WORDS:
+            if re.search(rf"\b{w}\b", m.group(2), re.I):
+                words.setdefault(w, set()).add(int(m.group(1)))
+    return {w: next(iter(b)) for w, b in words.items() if len(b) == 1}
+
+
+def bank_of(part, d=None):
+    """Bank 1/2 from the text ('bank 2', 'B1'), else from a side word the profile's bank layout names; else None."""
     m = re.search(r"\b(?:bank\s*|b)([12])\b", part or "", re.I)
-    return int(m.group(1)) if m else None
+    if m:
+        return int(m.group(1))
+    if d is not None:
+        layout = bank_layout(d)
+        hits = {b for w, b in layout.items() if re.search(rf"\b{w}\b", part or "", re.I)}
+        if len(hits) == 1:
+            return hits.pop()
+    return None
 
 
 def identity(d):
@@ -168,84 +210,127 @@ def log_start(path):
     return m.group(1)
 
 
+def _mid_row(s, mid):
+    return next((r for r in s.get("mode06") or [] if r.get("mid") == mid), None)
+
+
+def catalyst_fails(scans, mid, since=""):
+    """Scans (at or after `since`) where catalyst MID `mid` FAILS, counting a result once: Mode 06 keeps the last
+    result until the monitor re-runs, so a scan counts only on a different day, after more warm-ups, or with a
+    changed value than the last counted one."""
+    out, last = [], None
+    for s in scans:
+        if (s.get("taken_at") or "") < since:
+            continue
+        r = _mid_row(s, mid)
+        if not r or r.get("status") != "FAIL":
+            continue
+        wu = (s.get("since_clear") or {}).get("warmups")
+        cur = {"file": s["file"], "day": (s.get("taken_at") or "")[:10], "warmups": wu, "value": r.get("value"),
+               "max": r.get("max")}
+        if last is not None:
+            reran = (cur["day"] != last["day"]
+                     or (wu is not None and last["warmups"] is not None and wu > last["warmups"])
+                     or cur["value"] != last["value"])
+            if not reran:
+                continue
+        out.append(cur)
+        last = cur
+    return out
+
+
+def _check_intake(tv, confirmed, reasons, ev):
+    if tv is not None and not (tv["pattern"] == "vacuum_leak" and tv["confidence"] != "low"):
+        reasons.append(f"test B says {tv['pattern']} (confidence {tv['confidence']}), not a vacuum leak")
+    if not confirmed:
+        reasons.append("no confirmed physical check: a spray hit that passed the drift checks, a crack "
+                       "or a broken part (/lean-vacuum §4)")
+    ev += [f"confirmed: {c}" for c in confirmed]
+
+
+def _check_catalyst(d, part, tv, tlog, scans, reasons, ev):
+    if tv is not None and not (tv["lean"] is False and tv["pattern"] in ("normal", "rich")
+                               and tv["confidence"] != "low"):
+        reasons.append(f"lean running not ruled out (test B: {tv['pattern']}, lean {json.dumps(tv['lean'])}): "
+                       "fix that first, a lean engine kills converters")
+    if not scans:
+        reasons.append("no scans: run obd_tool scan")
+        return
+    last = scans[-1]
+    codes = last.get("codes") or {}
+    mis = sorted({c for k in ("stored", "pending") for c in codes.get(k, []) if MISFIRE_CODE.match(c)})
+    rows = [r for r in last.get("mode06") or [] if r.get("cylinder")]
+    if mis:
+        reasons.append(f"misfire codes in {last['file']}: {', '.join(mis)}")
+    if not rows:
+        reasons.append(f"no Mode 06 misfire data in {last['file']}: can't rule out misfires")
+    elif any((r.get("value") or 0) > 0 for r in rows):
+        cyl = sorted({r["cylinder"] for r in rows if (r.get("value") or 0) > 0})
+        reasons.append(f"Mode 06 misfire counts above 0 on cylinder {', '.join(map(str, cyl))}")
+    else:
+        ev.append(f"{last['file']}: no misfire codes, Mode 06 misfires 0 on all cylinders")
+    b = bank_of(part, d)
+    if b is None:
+        reasons.append("say which bank (bank 1 = the cylinder 1 side; see the profile's Engine facts), e.g. "
+                       "'bank 2 catalytic converter': each bank's converter has its own Mode 06 test")
+        return
+    mid = CAT_MID[b]
+    since = log_start(tlog) if tlog else ""
+    fails = catalyst_fails(scans, mid, since)
+    tag = f"MID 0x{mid:02X} (bank {b} catalyst)"
+    if fails:
+        ev.append(f"{tag} FAIL: " + ", ".join(
+            f"{f['file']} {f['value']:.3f} (max {f['max']:.3f})" if f["value"] is not None and f["max"] is not None
+            else f["file"] for f in fails))
+    if len(fails) < CAT_FAILS:
+        reasons.append(f"{tag} fails in {len(fails)} separate run(s) since the test B log"
+                       f"{' (' + since + ')' if since else ''}; need {CAT_FAILS} after the root causes are fixed "
+                       "(a scan counts once per monitor run: another day, more warm-ups or a new value)")
+
+
+def _check_other(d, supported_by, evidence, confirmed, reasons, ev):
+    sup = [s for s in supported_by if s and s.strip()]
+    files = []
+    for e in evidence:
+        p = Path(e).expanduser()
+        p = p if p.is_absolute() else d / e
+        if p.exists():
+            files.append(e)
+        else:
+            reasons.append(f"evidence file not found: {e}")
+    if not sup:
+        reasons.append("no diagnosis verdict (--supported-by): which skill or tool said the data points here?")
+    if not files:
+        reasons.append("no --evidence file (the log, scan or report the verdict came from)")
+    if not confirmed:
+        reasons.append("no confirmed physical check (--confirmed)")
+    ev += [f"verdict: {s}" for s in sup] + [f"file: {f}" for f in files]
+    ev += [f"confirmed: {c}" for c in confirmed if f"confirmed: {c}" not in ev]
+
+
 def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=None, stated=None):
     """{open, category, reasons[], evidence[]} for this part on this vehicle. `scans` overrides load_scans(d).
     `stated`: the caller's category (see pick_category)."""
-    cat, problem = pick_category(part, stated)
+    d = Path(d)
+    cat, problem, also_other = pick_category(part, stated)
     reasons, ev = ([problem] if problem else []), []
     confirmed = [c for c in confirmed if c and c.strip()]
-    if cat in ("intake_leak", "catalyst"):
-        log = trims_log(d, trims)
-        tv = None
-        if log is None:
+    tv = tlog = None
+    if cat in GATED:
+        tlog = trims_log(d, trims)
+        if tlog is None:
             reasons.append("no test B log (warm idle → 2,500 → idle): run /lean-vacuum §3 first")
         else:
-            tv = lean_check.analyse_trims(log)["verdict"]
-            ev.append(f"lean_check trims {log.name}: {tv['pattern']} ({tv['scope'] or '-'}), "
+            tv = lean_check.analyse_trims(tlog)["verdict"]
+            ev.append(f"lean_check trims {tlog.name}: {tv['pattern']} ({tv['scope'] or '-'}), "
                       f"confidence {tv['confidence']}")
     if cat == "intake_leak":
-        if tv is not None and not (tv["pattern"] == "vacuum_leak" and tv["confidence"] != "low"):
-            reasons.append(f"test B says {tv['pattern']} (confidence {tv['confidence']}), not a vacuum leak")
-        if not confirmed:
-            reasons.append("no confirmed physical check: a spray hit that passed the drift checks, a crack "
-                           "or a broken part (/lean-vacuum §4)")
-        ev += [f"confirmed: {c}" for c in confirmed]
+        _check_intake(tv, confirmed, reasons, ev)
     elif cat == "catalyst":
-        if tv is not None and not (tv["lean"] is False and tv["pattern"] in ("normal", "rich")
-                                   and tv["confidence"] != "low"):
-            reasons.append(f"lean running not ruled out (test B: {tv['pattern']}, lean {json.dumps(tv['lean'])}): "
-                           "fix that first, a lean engine kills converters")
-        scans = load_scans(d) if scans is None else scans
-        if not scans:
-            reasons.append("no scans: run obd_tool scan")
-        else:
-            last = scans[-1]
-            codes = last.get("codes") or {}
-            mis = sorted({c for k in ("stored", "pending") for c in codes.get(k, []) if MISFIRE_CODE.match(c)})
-            rows = [r for r in last.get("mode06") or [] if r.get("cylinder")]
-            if mis:
-                reasons.append(f"misfire codes in {last['file']}: {', '.join(mis)}")
-            if not rows:
-                reasons.append(f"no Mode 06 misfire data in {last['file']}: can't rule out misfires")
-            elif any((r.get("value") or 0) > 0 for r in rows):
-                cyl = sorted({r["cylinder"] for r in rows if (r.get("value") or 0) > 0})
-                reasons.append(f"Mode 06 misfire counts above 0 on cylinder {', '.join(map(str, cyl))}")
-            else:
-                ev.append(f"{last['file']}: no misfire codes, Mode 06 misfires 0 on all cylinders")
-            b = bank_of(part)
-            mids = [CAT_MID[b]] if b else list(CAT_MID.values())
-            tl = trims_log(d, trims)
-            since = log_start(tl) if tl else ""
-            fails = []
-            for s in scans:
-                if (s.get("taken_at") or "") < since:
-                    continue
-                if any(r.get("mid") in mids and r.get("status") == "FAIL" for r in s.get("mode06") or []):
-                    fails.append(s["file"])
-            where = f"bank {b}" if b else "either bank"
-            if len(fails) < CAT_FAILS:
-                reasons.append(f"catalyst ({where}) fails in {len(fails)} scan(s) since the test B log"
-                               f"{' (' + since + ')' if since else ''}; need {CAT_FAILS} after the root causes "
-                               "are fixed")
-            else:
-                ev.append(f"catalyst {where} FAIL in {', '.join(fails)}")
-    else:
-        sup = [s for s in supported_by if s and s.strip()]
-        files = []
-        for e in evidence:
-            p = Path(e).expanduser()
-            p = p if p.is_absolute() else d / e
-            if p.exists():
-                files.append(e)
-            else:
-                reasons.append(f"evidence file not found: {e}")
-        if not sup:
-            reasons.append("no diagnosis verdict (--supported-by): which skill or tool said the data points here?")
-        if not files:
-            reasons.append("no --evidence file (the log, scan or report the verdict came from)")
-        if not confirmed:
-            reasons.append("no confirmed physical check (--confirmed)")
-        ev += [f"verdict: {s}" for s in sup] + [f"file: {f}" for f in files] + [f"confirmed: {c}" for c in confirmed]
+        _check_catalyst(d, part, tv, tlog, load_scans(d) if scans is None else scans, reasons, ev)
+    if cat == "other" or also_other:
+        _check_other(d, supported_by, evidence, confirmed, reasons, ev)
+    reasons = list(dict.fromkeys(reasons))
     return {"open": not reasons, "category": cat, "part": part, "reasons": reasons, "evidence": ev}
 
 
