@@ -28,7 +28,9 @@ Measure ids (stable; skills match on them):
   charging_volts         median module volts with the engine running (> 500 RPM) normal 13.2..15.0
 
 Flag rule. Headroom = distance from the value to the nearest active limit (negative = outside). Mode 06
-limits are the scan's min/max, with min = 0 treated as "no lower limit" (lower is better). Log measures
+limits are the scan's min/max. A min of 0 is "no lower limit" (lower is better) only when the unit can't go
+negative (ratio, count, ms, A, V, %, degree...) and no reading is below 0; for signed units (pascal, mV/s)
+or unknown ones, 0 is a real lower limit (limit.zero_floor in the JSON). Log measures
 use the normal ranges above. Verdict, first reading vs latest:
   worse   headroom fell by ≥ the step, or the value crossed a limit  → flagged. For Mode 06 the latest
           value must also sit in the half of the range nearest the limit
@@ -38,13 +40,16 @@ use the normal ranges above. Verdict, first reading vs latest:
   steady  otherwise;  "one reading" with a single date;  "no limit" when there is nothing to measure against;
   context Mode 06 temperatures (test conditions such as catalyst temperature, not health): never flagged
 Step: Mode 06 = 10% of the range; trims 5 points; λ 0.02; volts 0.3 V. The Mode 06 range is min..max when
-both ends are real (a 0 floor counts), else the size of the one real limit. A Mode 06 limit at the end of
+both ends are real (a 0 floor counts), else the size of the one real limit (if that limit is 0: the
+largest reading's size). A Mode 06 limit at the end of
 the 16-bit encoding (65535 counts, ±8192 Pa, 7995 mV: 65535, 32767 or −32768 × a J1979 scaling factor) is a
 placeholder, i.e. no limit on that side. Mode 06 counts with no real limit (misfire counters) are judged by
 the value itself: a rise of 10 counts or more is "worse".
 The same verdict is also worked out for the last step (previous reading vs latest, with 3+ dates). A measure
 is flagged when either one is "worse", so a recent turn for the worse is caught even when an old reading
-makes the whole span look steady.
+makes the whole span look steady. A measure whose latest reading is a scan result marked FAIL is always
+flagged and always shown (flag_reason "scan_fail" when nothing else flagged it): the scan is never
+contradicted.
 
 --json (schema 1; add fields freely, bump SCHEMA on any change a reader must know about):
   {"schema": 1, "vehicle": dir name, "generated_at": "YYYY-MM-DDTHH:MM:SS",
@@ -57,9 +62,13 @@ makes the whole span look steady.
                                                         may be placeholders such as 65535 or ±8192)
                "kind": "fail" | "normal",
                "active": {"min": float|null, "max": float|null},   the limits the verdict uses: placeholder
-                                                        ends and a Mode 06 min of 0 are null (0 is the floor
-                                                        of a lower-is-better test, not a limit to approach);
-                                                        for log measures, the normal range
+                                                        ends are null, and so is a Mode 06 min of 0 when
+                                                        zero_floor; for log measures, the normal range
+               "zero_floor": bool,                      Mode 06 min 0 is the floor of a lower-is-better test
+                                                        (unit can't go negative, e.g. ratio/count/ms, and no
+                                                        reading below 0). False for signed units (pascal,
+                                                        mV/s...), unknown units, any reading below 0, and
+                                                        log measures: then 0 is a real lower limit
                "rule": "headroom" | "count_rise" | "none"},   how the verdict was judged: distance to the
                                                         active limits; a rise in a Mode 06 count with no real
                                                         limit; or nothing to judge against ("no limit")
@@ -71,8 +80,10 @@ makes the whole span look steady.
      "change": {"first": float, "latest": float, "delta": float, "headroom_delta": float|null,
                 "verdict": "worse"|"moving"|"better"|"steady"|"one reading"|"no limit"|"context",
                 "crossed": bool, "last_step": same verdict words | null},
-     "flag": bool,                              verdict or last_step is "worse"
-     "flag_reason": "overall" | "last_step" | null}]}   overall = first vs latest; last_step = only the last step
+     "flag": bool,                              verdict or last_step is "worse", or the latest scan says FAIL
+     "flag_reason": "overall" | "last_step" | "scan_fail" | null}]}   overall = first vs latest; last_step =
+                                                        only the last step; scan_fail = the latest reading is a
+                                                        scan result marked FAIL (never contradicted)
 --chart writes an SVG (or an HTML page holding it) for a report or an artifact: catalyst, every flagged
 Mode 06 test, idle and cruise trims, cruise λ and charging volts, with limits and normal ranges drawn.
 """
@@ -143,33 +154,48 @@ def is_placeholder(b):
     return any(abs(b / s - e) <= 2e-4 * abs(e) for s in SCALES for e in EXTREMES)
 
 
-def active_limits(kind, lo, hi):
-    """Mode 06 limits worth approaching. min = 0 is the floor of most tests (lower is better), and a limit at
-    the end of the 16-bit encoding (65535 counts, ±8192 Pa, 7995 mV...) is a placeholder: neither counts."""
+# Units (python-OBD names) whose readings can't go below 0: for these a Mode 06 min of 0 is the floor of a
+# lower-is-better test, not a limit. Signed units (pascal, mV/s, ...) and unknown ones keep 0 as a real limit.
+NONNEG_UNITS = {"ratio", "count", "millisecond", "second", "minute", "ampere", "milliampere", "volt", "millivolt",
+                "ohm", "kiloohm", "milliohm", "hertz", "kilohertz", "millihertz", "kilometer", "gram",
+                "gram / second", "percent", "degree", "kilogram / hour", "liter", "inch"}
+
+
+def zero_floor_for(units, values):
+    """True when a Mode 06 min of 0 is a floor: an unsigned unit and no reading below 0."""
+    return (units or "").strip().lower() in NONNEG_UNITS and all(v >= 0 for v in values if v is not None)
+
+
+def active_limits(kind, lo, hi, zero_floor=True):
+    """Mode 06 limits worth approaching. A limit at the end of the 16-bit encoding (65535 counts, ±8192 Pa,
+    7995 mV...) is a placeholder, and min = 0 is the floor of a lower-is-better test when zero_floor (an
+    unsigned unit, no reading below 0): neither counts."""
     if kind == "fail":
-        if lo == 0 or is_placeholder(lo):
+        if (lo == 0 and zero_floor) or is_placeholder(lo):
             lo = None
         if is_placeholder(hi):
             hi = None
     return lo, hi
 
 
-def span(kind, lo, hi):
+def span(kind, lo, hi, values=()):
     """Scale for steps and "near the limit": the min..max range when both ends are real (a 0 floor counts),
-    else the size of the one real limit."""
+    else the size of the one real limit (when that limit is 0: the largest reading's size)."""
     if kind == "fail":
         lo = None if is_placeholder(lo) else lo
         hi = None if is_placeholder(hi) else hi
     if lo is not None and hi is not None:
         return hi - lo if hi > lo else None
     one = hi if hi is not None else lo
+    if one == 0:
+        one = max((abs(v) for v in values if v is not None), default=0)
     return abs(one) if one else None
 
 
-def headroom(value, kind, lo, hi):
+def headroom(value, kind, lo, hi, zero_floor=True):
     if value is None:
         return None
-    lo, hi = active_limits(kind, lo, hi)
+    lo, hi = active_limits(kind, lo, hi, zero_floor)
     d = [x for x in ((value - lo) if lo is not None else None, (hi - value) if hi is not None else None)
          if x is not None]
     return min(d) if d else None
@@ -178,7 +204,7 @@ def headroom(value, kind, lo, hi):
 def step_for(m):
     if m["kind"] == "log":
         return LOG_MEASURES[m["id"]][4]
-    sp = span("fail", m["limit"]["min"], m["limit"]["max"])
+    sp = span("fail", m["limit"]["min"], m["limit"]["max"], [p["value"] for p in m["points"]])
     return M06_STEP * sp if sp else None
 
 
@@ -201,12 +227,18 @@ def is_context(m):
 
 def near_limit(m, h):
     """Mode 06: latest headroom inside the half of the range (see span) nearest the limit."""
-    sp = span("fail", m["limit"]["min"], m["limit"]["max"])
+    sp = span("fail", m["limit"]["min"], m["limit"]["max"], [p["value"] for p in m["points"]])
     return h is None or not sp or h < NEAR * sp
 
 
+def lims(m):
+    """A measure's active limits (see active_limits), with its own zero-floor decision."""
+    return active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"],
+                         m["limit"].get("zero_floor", True))
+
+
 def is_count_without_limit(m):
-    lo, hi = active_limits("fail", m["limit"]["min"], m["limit"]["max"])
+    lo, hi = lims(m)
     return m["kind"] == "mode06" and lo is None and hi is None and (m["units"] or "").lower() == "count"
 
 
@@ -220,7 +252,7 @@ def count_verdict(v0, v1):
 
 
 def better_word(m):
-    lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+    lo, hi = lims(m)
     if lo is None and hi is not None:
         return "lower"
     if hi is None and lo is not None:
@@ -403,12 +435,14 @@ def finish(m):
                 p["min"], p["max"] = m["limit"]["min"], m["limit"]["max"]
     lo_hi = lambda p: (p["min"], p["max"]) if m["kind"] == "mode06" else (m["limit"]["min"], m["limit"]["max"])
     kind = m["limit"]["kind"]
+    zf = zero_floor_for(m["units"], [p["value"] for p in m["points"]]) if m["kind"] == "mode06" else False
+    m["limit"]["zero_floor"] = zf
     for p in m["points"]:
-        h = headroom(p["value"], kind, *lo_hi(p))
+        h = headroom(p["value"], kind, *lo_hi(p), zf)
         p["headroom"] = round(h, 6) if h is not None else None
         if p["status"] is None and h is not None:
             p["status"] = ("pass" if h >= 0 else "fail") if kind == "fail" else ("inside" if h >= 0 else "outside")
-    a_lo, a_hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+    a_lo, a_hi = lims(m)
     m["limit"]["active"] = {"min": a_lo, "max": a_hi}
     m["limit"]["rule"] = ("count_rise" if is_count_without_limit(m) else
                           "headroom" if a_lo is not None or a_hi is not None else "none")
@@ -435,8 +469,10 @@ def finish(m):
     m["change"] = {"first": first["value"], "latest": last["value"], "delta": round(last["value"] - first["value"], 6),
                    "headroom_delta": round(hd, 6) if hd is not None else None, "verdict": v, "crossed": crossed,
                    "last_step": last_step}
-    m["flag"] = v == "worse" or last_step == "worse"
-    m["flag_reason"] = "overall" if v == "worse" else ("last_step" if last_step == "worse" else None)
+    scan_fail = last["source"] == "scan" and last["status"] == "fail"
+    m["flag"] = v == "worse" or last_step == "worse" or scan_fail
+    m["flag_reason"] = ("overall" if v == "worse" else "last_step" if last_step == "worse" else
+                        "scan_fail" if scan_fail else None)
     return m
 
 
@@ -477,7 +513,7 @@ def fmt(v, units=None):
 
 
 def limit_text(m):
-    lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+    lo, hi = lims(m)
     u = m["units"] if m["kind"] == "log" else None
     if m["limit"]["kind"] == "normal":
         return f"normal {fmt(lo, u)} to {fmt(hi, u)}"
@@ -495,6 +531,7 @@ def limit_text(m):
 def interesting(m):
     """Mode 06 tests shown without --all: flagged, improved, or failing on the latest reading."""
     return m["kind"] == "log" or m["flag"] or m["change"]["verdict"] in ("better", "moving") or \
+        m["points"][-1]["status"] == "fail" or \
         (m["points"][-1]["headroom"] is not None and m["points"][-1]["headroom"] < 0)
 
 
@@ -532,11 +569,15 @@ def render_text(res, show_all=False):
                "context": "   test condition, not a health score",
                "moving": "   moving toward the limit (still in the safe half)"}[c["verdict"]]
         line = f"{tag}: {fmt(c['first'], u)} → {fmt(c['latest'], u)}"
-        lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+        lo, hi = lims(m)
         if c["verdict"] == "worse" and hi is not None and m["better"] == "lower":
             line += f" (limit {fmt(hi, u)})"
         if m["points"][-1]["headroom"] is not None and m["points"][-1]["headroom"] < 0:
             line += ", now outside the limit" if m["limit"]["kind"] == "fail" else ", now outside the normal range"
+        elif m["points"][-1]["status"] == "fail":
+            line += ", and the scan marks it FAIL"
+        if m.get("flag_reason") == "scan_fail":
+            line = ">> FAIL (scan), " + line.strip()
         if c["last_step"] and c["last_step"] != c["verdict"]:
             prev = m["points"][-2]
             step_txt = f"{fmt(prev['value'], u)} → {fmt(c['latest'], u)}"
@@ -548,7 +589,7 @@ def render_text(res, show_all=False):
     if hidden:
         out += ["", f"{hidden} more Mode 06 results steady and inside their limits (--all shows them)."]
     flags = [m for m in res["measures"] if m["flag"]]
-    out += ["", "Flagged (getting worse): " + (", ".join(m["name"] + (f" [{m['index']}]" if m["kind"] == "mode06"
+    out += ["", "Flagged (getting worse or failing): " + (", ".join(m["name"] + (f" [{m['index']}]" if m["kind"] == "mode06"
                                                                                and m["index"] else "")
                                                              for m in flags) if flags else "none")]
     return "\n".join(out)
@@ -627,11 +668,11 @@ def render_svg(res):
         top = 40 + i * PH + T
         bot = 40 + (i + 1) * PH - 24
         vals = [p["value"] for m in ms for p in m["points"] if math.isfinite(p["value"])]
-        lims = []
+        limit_vals = []
         for m in ms:
-            lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
-            lims += [v for v in (lo, hi) if v is not None]
-        near = [v for v in lims if not vals or abs(v - statistics.fmean(vals)) <= 3 * (max(vals) - min(vals) + 1e-9) + abs(statistics.fmean(vals))]
+            lo, hi = lims(m)
+            limit_vals += [v for v in (lo, hi) if v is not None]
+        near = [v for v in limit_vals if not vals or abs(v - statistics.fmean(vals)) <= 3 * (max(vals) - min(vals) + 1e-9) + abs(statistics.fmean(vals))]
         lo_v, hi_v = min(vals + near), max(vals + near)
         pad = (hi_v - lo_v) * 0.15 or abs(hi_v) * 0.1 or 1
         ticks = nice_ticks(lo_v - pad, hi_v + pad)
@@ -642,7 +683,7 @@ def render_svg(res):
             s.append(f'<line x1="{L}" x2="{W - R}" y1="{y(g):.1f}" y2="{y(g):.1f}" stroke="var(--grid)" stroke-width="1"/>'
                      f'<text x="{L - 6}" y="{y(g) + 4:.1f}" text-anchor="end" class="sub">{esc(fmt(g))}</text>')
         m0 = ms[0]
-        lo, hi = active_limits(m0["limit"]["kind"], m0["limit"]["min"], m0["limit"]["max"])
+        lo, hi = lims(m0)
         if m0["limit"]["kind"] == "normal" and lo is not None and hi is not None:
             a, b = max(min(hi, hi_v), lo_v), min(max(lo, lo_v), hi_v)
             s.append(f'<rect x="{L}" width="{W - L - R}" y="{y(a):.1f}" height="{max(y(b) - y(a), 0):.1f}" fill="var(--band)">'

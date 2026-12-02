@@ -55,8 +55,10 @@ class FusionAcceptance(unittest.TestCase):
 
     def test_flags_catalyst_overall_and_idle_trim_last_step(self):
         # bank 1 idle trim: hand-entered +44% (Oct) → +25.7 (Nov 28) → +40.7 (Dec 1): steady overall, worse lately
-        self.assertEqual(self.res["flags"], ["mode06:0x22:0", "idle_trim_b1"])
+        self.assertEqual(self.res["flags"], ["mode06:0x22:0", "mode06:0x3A:2", "idle_trim_b1"])
         self.assertEqual(self.m["mode06:0x22:0"]["flag_reason"], "overall")
+        # evap 0.090" test: steady at about -520 Pa, but the scan marks it FAIL both times
+        self.assertEqual(self.m["mode06:0x3A:2"]["flag_reason"], "scan_fail")
         idle = self.m["idle_trim_b1"]
         self.assertEqual((idle["change"]["verdict"], idle["change"]["last_step"], idle["flag_reason"]),
                          ("steady", "worse", "last_step"))
@@ -64,7 +66,9 @@ class FusionAcceptance(unittest.TestCase):
     def test_text_output(self):
         out = trend.render_text(self.res)
         self.assertIn(">> WORSE: 0.379 → 0.547 (limit 0.449)", out)
-        self.assertIn("Flagged (getting worse): Catalyst Monitor Bank 2, Warm-idle fuel trim, bank 1", out)
+        self.assertIn("Flagged (getting worse or failing): Catalyst Monitor Bank 2, EVAP Monitor (0.090\") [2], "
+                      "Warm-idle fuel trim, bank 1", out)
+        self.assertIn(">> FAIL (scan), steady: -522 → -519", out)
         self.assertIn(">> WORSE since the last reading: +25.7% → +40.7%", out)
 
     def test_log_measures_match_scorecard(self):
@@ -137,12 +141,61 @@ class Mode06AndHistory(unittest.TestCase):
         self.assertEqual(trend.verdict(0.3, 0.25, 0.1), ("steady", False))
 
 
-def measure(mid, index, units, lo, hi, values, name=None):
+def measure(mid, index, units, lo, hi, values, name=None, statuses=None):
     m = trend.new_measure(mid, index, name, units)
     for i, v in enumerate(values):
         m["points"].append({"date": f"2026-0{i + 1}-01", "value": v, "min": lo, "max": hi, "source": "scan",
-                            "file": None, "samples": None, "note": None, "status": None})
+                            "file": None, "samples": None, "note": None,
+                            "status": statuses[i] if statuses else None})
     return trend.finish(m)
+
+
+class ReviewRound3(unittest.TestCase):
+    """A Mode 06 min of 0 is a real limit for signed units; a scan FAIL is never hidden or contradicted."""
+
+    def text(self, m):
+        return trend.render_text({"vehicle": "x", "sources": {"scans": [], "logs": [], "history": []},
+                                  "measures": [m]})
+
+    def test_signed_pressure_crossing_zero_with_placeholder_max(self):
+        m = measure(0x3B, 0, "pascal", 0.0, 8191.75, [120, -40], statuses=["pass", "fail"])
+        self.assertFalse(m["limit"]["zero_floor"])
+        self.assertEqual(m["limit"]["active"], {"min": 0.0, "max": None})
+        self.assertEqual((m["better"], m["change"]["verdict"], m["change"]["crossed"], m["flag"]),
+                         ("higher", "worse", True, True))
+        out = self.text(m)
+        self.assertIn(">> WORSE: 120 → -40.0, now outside the limit", out)
+        self.assertNotIn("steady and inside", out)
+
+    def test_signed_pressure_real_max(self):
+        m = measure(0x3B, 0, "pascal", 0.0, 500.0, [100, -20], statuses=["pass", "fail"])
+        self.assertEqual((m["better"], m["change"]["verdict"], m["flag"]), ("inside", "worse", True))
+        self.assertNotIn("better:", self.text(m))
+
+    def test_signed_mv_per_s(self):
+        m = measure(0x02, 2, "millivolt / second", 0.0, 20000.0, [300, -50], statuses=["pass", "fail"])
+        self.assertEqual((m["change"]["verdict"], m["flag"]), ("worse", True))
+
+    def test_reading_below_zero_makes_zero_real_even_for_unsigned_unit(self):
+        m = measure(0x30, 0, "percent", 0.0, 10.0, [2, -1], statuses=["pass", "fail"])
+        self.assertFalse(m["limit"]["zero_floor"])
+        self.assertEqual(m["limit"]["active"]["min"], 0.0)
+
+    def test_unsigned_min_zero_still_a_floor(self):
+        m = measure(0x22, 0, "ratio", 0.0, 0.44921875, [0.30, 0.10])
+        self.assertTrue(m["limit"]["zero_floor"])
+        self.assertEqual((m["limit"]["active"], m["better"], m["change"]["verdict"]),
+                         ({"min": None, "max": 0.44921875}, "lower", "better"))
+
+    def test_scan_fail_always_flagged_and_shown(self):
+        # no limit to judge against (signed min placeholder, max placeholder), but the scan says FAIL
+        m = measure(0x3D, 0, "pascal", -8192.0, 8191.75, [10, 12], statuses=["pass", "fail"])
+        self.assertEqual((m["change"]["verdict"], m["flag"], m["flag_reason"]), ("no limit", True, "scan_fail"))
+        self.assertTrue(trend.interesting(m))
+        out = self.text(m)
+        self.assertIn(">> FAIL (scan)", out)
+        self.assertIn("the scan marks it FAIL", out)
+        self.assertNotIn("more Mode 06 results", out)
 
 
 class ReviewRound1(unittest.TestCase):
