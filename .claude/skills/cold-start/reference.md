@@ -57,7 +57,7 @@ Not measurable: the cranking-voltage dip (volts come ~every 2 s) and individual 
 | Lean only cold, normal warm | A leak that seals when warm (intake gasket, PCV grommet, cracked hose), or cold fueling | Repeat on the next soak; then `leak_hunt` on a cold engine (short bursts, away from the exhaust) |
 | One bank leaner | That bank: intake runner/gasket, injector, exhaust leak ahead of its upstream sensor | Test B, then `leak_hunt` on that side |
 | Rich cold (λ < 0.97 closed loop or trims under −10%) | Leaking injector, coolant sensor reading cold, purge stuck open | Coolant vs intake air at key-on (sensor sane?); purge column; `/evap-leak` if purge is wrong |
-| Coolant level-off in the 70s °C, or drop at cruise | Thermostat stuck open | Confirm on a 10+ min drive with `drive_watch`; then the part |
+| Coolant level-off in the 70s °C, or drop at cruise | Thermostat stuck open | `/cooling`: confirm on a 10+ min drive; then the part |
 | Coolant still rising at the end | Too short to judge | Longer idle, or a short drive |
 | Closed loop late or never | O2 heater (P0135/P0155), coolant sensor | Re-scan codes; Mode 06 O2 heater rows |
 | P0316 / P030x after the start | Cold misfire | `/check-engine` misfire path |
