@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import cat_check as cc  # noqa: E402
+import parts  # noqa: E402
 
 FUSION = ROOT / "examples" / "2012-ford-fusion"
 LEAN_FIX = ROOT / "tests" / "fixtures" / "lean_check"
@@ -193,6 +194,39 @@ class GateLambdaLean(unittest.TestCase):
         self.assertFalse(r["converter"]["recommend"])
         self.assertEqual(r["gate"]["lean"]["pattern"], "lambda_only_lean")
         self.assertIn("exhaust leak ahead of the sensor", r["converter"]["text"])
+
+    def test_commanded_enrichment_blind_lambda_blocks_converter_and_parts(self):
+        # review r2: every λ row filtered (commanded λ 0.95) must not read as a clean normal
+        tb = self.edited_extra(lambda row: row.update(fuel_sys=2, cmd_lambda=0.95, b2s1_lambda=1.09))
+        d, tbd = fusion_copy(self.tmp / "car", test_b=tb)
+        r = cc.analyse(d)
+        self.assertFalse(r["gate"]["clear"])
+        self.assertEqual(r["gate"]["fix_first"], "/lean-vacuum")
+        self.assertFalse(parts.gate(d, "bank 2 catalytic converter", trims=str(tbd))["open"])
+
+    def test_open_loop_inconclusive_blocks_converter_and_parts(self):
+        tb = self.edited_extra(lambda row: row.update(fuel_sys=4))
+        d, tbd = fusion_copy(self.tmp / "car", test_b=tb)
+        r = cc.analyse(d)
+        self.assertEqual(r["gate"]["lean"]["pattern"], "inconclusive")
+        self.assertFalse(r["gate"]["clear"])
+        self.assertFalse(r["converter"]["recommend"])
+        self.assertFalse(parts.gate(d, "bank 2 catalytic converter", trims=str(tbd))["open"])
+        g = parts.gate(d, "intake manifold gasket", confirmed=["spray hit at the intake gasket, repeat and taped"],
+                       trims=str(tbd))
+        self.assertFalse(g["open"])
+        self.assertTrue([x for x in g["reasons"] if "inconclusive" in x], g["reasons"])
+
+    def edited_extra(self, fn):
+        out = self.tmp / "edited_extra.csv"
+        with open(LEAN_FIX / "normal.csv", newline="") as f, out.open("w", newline="") as g:
+            rd = csv.DictReader(f)
+            w = csv.DictWriter(g, list(rd.fieldnames) + ["fuel_sys", "cmd_lambda"])
+            w.writeheader()
+            for row in rd:
+                fn(row)
+                w.writerow(row)
+        return out
 
     def test_bank2_dead_wideband_whole_hold_blocks_converter(self):
         tb = self.edited(lambda row: row.update(b2s1_lambda=0.0) if 120 <= float(row["t_s"]) < 180 else None)

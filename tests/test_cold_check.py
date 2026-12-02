@@ -18,7 +18,7 @@ COLS = ["t_s", "wall", "rpm", "maf_gps", "coolant_C", "iat_C", "stft1_pct", "ltf
         "b1s1_lambda", "b2s1_lambda", "fuel_sys", "speed_kph"]
 
 
-def cold_start(path, s1, l1, s2, l2, lam1, lam2):
+def cold_start(path, s1, l1, s2, l2, lam1, lam2, closed_code=2, every=1):
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(COLS)
@@ -30,7 +30,8 @@ def cold_start(path, s1, l1, s2, l2, lam1, lam2):
             w.writerow([t, f"07:{int(t // 60):02d}:{int(t % 60):02d}", 750 if running else 0,
                         3.0 if running else 0, round(15 + max(since, 0) * 0.1, 1), 14,
                         s1 if closed else 0, l1, s2 if closed else 0, l2,
-                        lam1 if closed else 0.9, lam2 if closed else 0.9, 2 if closed else (1 if running else 0), 0])
+                        lam1 if closed else 0.9, lam2 if closed else 0.9,
+                        "" if i % every else (closed_code if closed else (1 if running else 0)), 0])
     return path
 
 
@@ -81,6 +82,17 @@ class ColdTrims(unittest.TestCase):
         line = self.trims_line(-10, -5, 6, 7, 1.0, 1.0)
         self.assertIn("RICH on B1", line)
         self.assertIn("B2 is BORDERLINE lean", line)
+
+    def test_fuel_sys_16_counts_as_closed_loop(self):
+        # review r2: PID 0x03 = 16 (closed loop, O2 sensor fault) was read as open loop: no trims line at all
+        for every in (1, 4):
+            with self.subTest(every=every):
+                r = cold_check.analyse(cold_start(self.tmp / "2026-01-01_cold_start.csv", 2, 3, 2, 3, 1.0, 1.09,
+                                                  closed_code=16, every=every))
+                line = next((x for x in r["verdict"] if x.startswith("Trims at")), "")
+                self.assertIn("LEAN on B2", line, r["verdict"])
+        self.assertTrue(cold_check.is_closed({"fuel_sys": 16}))
+        self.assertFalse(cold_check.is_closed({"fuel_sys": 4}))
 
     def test_phases_output_is_rounded(self):
         r = cold_check.analyse(cold_start(self.tmp / "2026-01-01_cold_start.csv", 2, 3, 2, 3, 1.0, 1.034))

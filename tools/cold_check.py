@@ -228,7 +228,7 @@ def coolant_message(c):
 
 def is_closed(r):
     v = r.get("fuel_sys")
-    return v is not None and int(v) & 2 == 2
+    return v is not None and bool(int(v) & (2 | 16))   # 16 = closed loop with an O2 sensor fault
 
 
 def analyse(path, warm_path=None):

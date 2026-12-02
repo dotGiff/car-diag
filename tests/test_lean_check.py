@@ -346,6 +346,40 @@ class TrimsLambda(unittest.TestCase):
         v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
         self.assertEqual((v["pattern"], v["lean"]), ("lambda_only_lean", True))
 
+    def test_fuel_sys_16_is_closed_loop(self):
+        # review r2: 16 = closed loop with an O2 sensor fault; it was read as open loop, dropping all λ
+        for every in (1, 4):
+            with self.subTest(every=every):
+                def fn(row, t):
+                    row.update(b2s1_lambda=1.09, fuel_sys=16 if int(t / 2) % every == 0 else "")
+                v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+                self.assertEqual((v["pattern"], v["lean"], v["scope"]), ("lambda_only_lean", True, "bank_2"))
+
+    def test_commanded_enrichment_throughout_is_blind_not_normal(self):
+        def fn(row, t):
+            row.update(fuel_sys=2, cmd_lambda=0.95, b2s1_lambda=1.09)
+        r = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys", "cmd_lambda")))
+        v = r["verdict"]
+        self.assertIsNone(v["lean"])
+        self.assertEqual(v["confidence"], "low")
+        self.assertIn("no closed-loop λ", v["summary"])
+        self.assertTrue([n for n in r["notes"] if "B2 wideband λ was logged" in n and "commanded λ" in n], r["notes"])
+
+    def test_open_loop_throughout_is_inconclusive(self):
+        def fn(row, t):
+            row.update(fuel_sys=4, b2s1_lambda=1.09)
+        v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("inconclusive", "low"))
+        self.assertIsNone(v["lean"])
+        self.assertIn("No closed-loop rows", v["summary"])
+
+    def test_open_loop_whole_hold_is_inconclusive(self):
+        def fn(row, t):
+            row["fuel_sys"] = 4 if 110 <= t < 190 else 2
+        v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+        self.assertEqual(v["pattern"], "inconclusive")
+        self.assertIn("No closed-loop rows at 2,500", v["summary"])
+
     def test_normal_lambda_stays_normal(self):
         v = lc.analyse_trims(lambda_copy(self.tmp, 1.0, b1_lambda=1.0))["verdict"]
         self.assertEqual((v["pattern"], v["confidence"]), ("normal", "high"))

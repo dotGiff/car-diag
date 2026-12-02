@@ -20,12 +20,15 @@ trims   Test B (warm idle → ~2,500 RPM → idle, from `obd_log warm_idle_2500`
                          λ 0.05+ apart (low confidence, lean = null)
           normal         within ±10% and λ ≤ 1.03 at idle and at 2,500 (a bank with no usable trim at idle or
                          2,500: low confidence, lean = null)
-          inconclusive   coolant below 80 °C, no warm idle, or neither a 2,500 hold nor a steady cruise
+          inconclusive   coolant below 80 °C, no warm idle, neither a 2,500 hold nor a steady cruise, or (fuel_sys
+                         logged) no closed-loop row at idle or in the load phase
         A log with no parked hold but 30+ rows of steady driving (≥ 60 km/h, a test C cruise or test drive)
         uses the cruise as the load phase (verdict.load_phase = "cruise").
         scope: both_banks / bank_1 / bank_2 (one bank ≥ 10 points leaner, or the only lean bank) / one_bank_engine.
-        λ counts only on closed-loop rows when the log has fuel_sys (PID 0x03), and not on rows whose commanded
-        λ (cmd_lambda, PID 0x44) is off 1.00 by more than 0.03. Thresholds compare unrounded medians.
+        λ counts only on closed-loop rows when the log has fuel_sys (PID 0x03: 2, or 16 = closed loop with an O2
+        sensor fault), and not on rows whose commanded λ (cmd_lambda, PID 0x44) is off 1.00 by more than 0.03.
+        A bank whose logged λ is all filtered out in a phase is blind there: lean null, confidence low.
+        Thresholds compare unrounded medians.
         Idle rows below 80 °C coolant are left out when a side (before/after the hold) has 20+ warm rows;
         each side needs 20+ rows to be pooled or compared. No side warm → cold → inconclusive.
         `verdict.warm`: true / false / null (no coolant reading). `verdict.lean`: true (a warm log lean at idle
@@ -127,6 +130,7 @@ ALIASES = {"stft1": ("stft1_pct", "stft1"), "stft2": ("stft2_pct", "stft2"),
            "maf": ("maf_gps",), "rpm": ("rpm",), "coolant": ("coolant_C",), "map": ("map_kPa",),
            "baro": ("baro_kPa",), "speed": ("speed_kph",), "t": ("t_s",),
            "fuel_sys": ("fuel_sys",), "cmd_lam": ("cmd_lambda",)}
+CLOSED_BITS = 2 | 16  # PID 0x03: 2 = closed loop, 16 = closed loop with a fault in at least one O2 sensor
 CMD_LAM_TOL = 0.03    # commanded λ (PID 0x44) this far from 1.00 = enrichment or decel: its λ isn't closed loop
 
 
@@ -144,11 +148,14 @@ def normalize(cols, rows):
             x["s"] += day
             prev = x["s"]
         x["event"] = r.get("event")
-        # open loop (PID 0x03 without the closed-loop bit: cold, load/decel fuel cut, fault) or a commanded λ away
-        # from 1.00 (PID 0x44: enrichment, decel): λ there isn't the closed-loop mixture, so trims analysis skips
-        # it. Logs without these PIDs (fuel_sys/cmd_lambda forward-filled by load_rows) are judged as before.
+        # open loop (PID 0x03 with neither closed-loop bit: cold, load/decel fuel cut, system fault; 16 = closed
+        # loop with an O2 sensor fault still counts as closed) or a commanded λ away from 1.00 (PID 0x44:
+        # enrichment, decel): λ there isn't the closed-loop mixture, so trims analysis skips it. Logs without
+        # these PIDs (fuel_sys/cmd_lambda forward-filled by load_rows) are judged as before.
         fs, cl = x["fuel_sys"], x["cmd_lam"]
-        x["open_loop"] = bool((fs is not None and not int(fs) & 2) or (cl is not None and abs(cl - 1.0) > CMD_LAM_TOL))
+        x["closed"] = None if fs is None else bool(int(fs) & CLOSED_BITS)
+        x["cmd_off"] = cl is not None and abs(cl - 1.0) > CMD_LAM_TOL
+        x["open_loop"] = x["closed"] is False or x["cmd_off"]
         for b in "12":
             lam = x[f"lam{b}"]
             if lam is not None and not lam_ok(lam):
@@ -213,12 +220,16 @@ def bank(rows, b):
     s = [r[f"stft{b}"] for r in rows]
     lt = [r[f"ltft{b}"] for r in rows]
     tot = [a + c for a, c in zip(s, lt) if a is not None and c is not None]
-    lam = [r[f"lam{b}"] for r in rows if lam_ok(r[f"lam{b}"]) and not r.get("open_loop")]
+    logged = [r for r in rows if lam_ok(r[f"lam{b}"])]
+    lam = [r[f"lam{b}"] for r in logged if not r.get("open_loop")]
+    # λ was read but every reading was open loop / off-target commanded λ: that bank's λ is blind here
+    blind = None if lam or not logged else ("commanded λ away from 1.00 (enrichment or decel, PID 0x44)"
+                                            if any(r.get("cmd_off") for r in logged) else "open loop (PID 0x03)")
     has = any(v is not None for v in s)
     # unrounded medians: thresholds compare these (λ 1.034 is over 1.03); analyse_trims rounds its output
     return {"total_pct": med(tot, None) if tot else (med(s, None) if has else None), "stft_pct": med(s, None),
             "ltft_pct": med(lt, None), "stft_max": max((v for v in s if v is not None), default=None),
-            "lambda": med(lam, None)} if has else None
+            "lambda": med(lam, None), "lambda_blind": blind} if has else None
 
 
 def phase_stats(rows):
@@ -253,7 +264,8 @@ def _analyse_trims(path):
     r = {"kind": "lean_check.trims", "version": 1, "log": str(path), "rows": len(rows), "lines": [], "notes": []}
     L = r["lines"]
     v = r["verdict"] = {"pattern": "inconclusive", "scope": None, "lean": None, "lean_at_idle": None,
-                        "lean_at_load": None, "load_phase": None, "warm": None, "confidence": "low", "summary": ""}
+                        "lean_at_load": None, "load_phase": None, "warm": None, "confidence": "low", "summary": "",
+                        "idle_total_pct": None, "load_total_pct": None, "idle_lambda": None}
     stationary = [x for x in rows if (x["speed"] or 0) < 2]
     idle = [x for x in stationary if x["rpm"] is not None and IDLE_RPM[0] <= x["rpm"] < IDLE_RPM[1]]
     hold = [x for x in stationary if x["rpm"] is not None and HOLD_RPM[0] <= x["rpm"] < HOLD_RPM[1]]
@@ -308,6 +320,16 @@ def _analyse_trims(path):
         v["summary"] = f"Not enough warm idle in this log ({len(idle_all)} rows at {IDLE_RPM[0]}–{IDLE_RPM[1]} RPM)."
         L.append(v["summary"])
         return r
+    if any(x["closed"] is not None for x in rows):
+        # PID 0x03 logged: a phase with no closed-loop row has frozen trims and open-loop λ, nothing to judge
+        no_cl = [w for w, s in (("idle", idle_all), (load_name, hold if len(hold) >= 10 else []))
+                 if s and not any(x["closed"] for x in s)]
+        if no_cl:
+            v["summary"] = (f"No closed-loop rows at {' or '.join(no_cl)} (PID 0x03 says open loop the whole time): "
+                            "the trims are frozen there, so no verdict. Re-run test B fully warm, steady idle and a "
+                            "steady 2,500 hold.")
+            L.append(v["summary"])
+            return r
     idle_b = {b: ph["idle"][f"B{b}"] or {} for b in banks}   # {} = no STFT at idle (every row a dropout)
     for b in banks:
         if not idle_b[b]:
@@ -451,6 +473,20 @@ def _analyse_trims(path):
             v["lean"], v["confidence"] = None, "low"
             v["summary"] += " But " + "; ".join(f"B{b} has no usable trim at {' or '.join(w)}" for b, w in
                                                  blind.items()) + ", so lean isn't ruled out there."
+    lam_blind = {}
+    for b in banks:
+        for w, st in (("idle", idle_b[b]), (load_name, (lp[f"B{b}"] or {}) if has_load else {})):
+            if st.get("lambda_blind"):
+                lam_blind.setdefault(b, []).append((w, st["lambda_blind"]))
+    for b, ws in lam_blind.items():
+        r["notes"].append(f"B{b} wideband λ was logged but none of it is usable at " + " and ".join(
+            f"{w} ({why})" for w, why in ws) + ": that bank's mixture isn't judged by λ there.")
+    if lam_blind and v["lean"] is not True and v["pattern"] != "inconclusive":
+        # λ can't rule lean out for that bank: never a confident "not lean"
+        v["lean"], v["confidence"] = None, "low"
+        v["summary"] += (" But " + " and ".join(f"B{b}" for b in lam_blind)
+                         + (" have" if len(lam_blind) > 1 else " has") + " no closed-loop λ to check, so lean isn't "
+                         "ruled out.")
     if v["pattern"] in ("vacuum_leak", "fuel_or_maf"):
         if v["scope"] == "both_banks" and len(banks) == 2:
             v["summary"] += " Both banks alike: a shared cause (plenum/intake gasket, PCV, brake booster, MAP seal)."
