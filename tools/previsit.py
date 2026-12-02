@@ -128,7 +128,7 @@ def worsen(sc, cid, status, value, detail):
     """Set a check only if `status` is worse than what it has (seller or report can't improve a check this way)."""
     c = S.check_map(sc)[cid]
     if RANK[status] > RANK.get(c["status"], 0):
-        S.setc(c, status, value, detail)
+        S.setc(c, status, value, detail, by="previsit")
         return True
     return False
 
@@ -274,7 +274,7 @@ def fact_title(sc, val, origin, quote):
         C = S.check_map(sc)
         if C["title_clean"]["status"] == "pending":
             S.setc(C["title_clean"], "pass", "clean", ("No brand in the history report" if origin == "report"
-                                                        else "Seller says clean") + ". Confirm on the paper title")
+                                                        else "Seller says clean") + ". Confirm on the paper title", by="previsit")
         if origin == "report":
             return report_ok(sc, "title_brand", quote or "report: no title brand")
         return "seller says clean title (title_clean pass only if it was pending; confirm on paper)"
@@ -439,7 +439,7 @@ def fact_odometer(sc, val, origin, quote):
         eff = report_ok(sc, "odometer", quote or "report: readings consistent")
         c = S.check_map(sc)["mileage_consistent"]
         if c["status"] == "pending" and eff.endswith("→ ok (report)"):
-            S.setc(c, "pass", "consistent", "History report readings consistent")
+            S.setc(c, "pass", "consistent", "History report readings consistent", by="previsit")
         return eff
     return "recorded: seller says the mileage is right (needs a history report)"
 
