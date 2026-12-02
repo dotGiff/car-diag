@@ -199,7 +199,7 @@ Claude reads each photo; the tool records typed results and never judges a photo
   Weak-spot steps are always `covers: partial` (any `covers` in `inspect` is ignored); so are the standard `brake_rotor` and `dash_lights` steps. The rest are full.
   **Re-plan never drops an answered step.** A step with history that is no longer planned (`inspect: false`, area renamed) or now planned for another check stays as `orphaned: true` and still counts toward the check it was answered for; `plan` prints "Kept from earlier: …". A new step that would take its id gets a suffix. Each planned step takes over the old step with the same (issue, check), keeping that step's id and answers, so a suffixed step (`issue_x_2`) keeps its id on later plans, and switching a weak spot's check back re-plans the original step instead of adding a blank one (#66).
 - `next <dir> [--json]` → the first unanswered step (ask, look for, record command).
-- `record <dir> <step> --result pass|concern|fail|not-checked --reason "one line" [--photo X.jpg | --by-eye]` → a pass needs a photo or `--by-eye` (buyer's word). The photo must be a JPEG (`photo` converts); it is copied to `<dir>/inspection/<step>[_N].jpg` with EXIF/GPS, XMP, comments and trailing data removed (orientation kept).
+- `record <dir> <step> --result pass|concern|fail|not-checked --reason "one line" [--photo X.jpg | --by-eye] [--supersede "why"]` → the reason is one line, 200 characters max (longer is refused). A pass needs a photo or `--by-eye` (buyer's word). The photo must be a JPEG (`photo` converts); it is copied to `<dir>/inspection/<step>[_N].jpg` with EXIF/GPS, XMP, comments and trailing data removed (orientation kept).
   Each answer is appended to the step's `history`; the step's result is the worst entry since the last `supersede`. A milder answer is refused unless `--supersede "why"` is given, and a photo-backed concern/fail can't be superseded without a new photo. Superseded concern/fail entries stay listed in the check detail.
   Each superseded concern/fail is labeled with the reason of the first supersede after it. `--supersede` on a `not-checked` answer (or an empty one) is ignored: it can't open a window for a later by-eye pass.
   **Walkthrough verdict** per check (orphans included): any fail → `fail`; any concern → `warn`; all steps pass, some step full, and the check isn't `brakes` or `electrics_ac` → `pass`; else `pending`.
@@ -227,7 +227,7 @@ Forward-fills slow PIDs (speed, coolant, etc.) before analysis.
 ### tools/obd_tool.py changes
 - `scan` adds TIME_SINCE_DTC_CLEARED to the python-obd list (prints `Time since trouble codes cleared <N> minute`), and a raw Mode 09 block printed after the VIN line:
   `Calibration ID: PCM: <ascii>[, <ascii>]` and `CVN: PCM: <8 hex>[, ...]` (or `n/a`).
-- `raw` refuses write/actuator modes (`04`, `08`, `14`, `2E`, `2F`, `31`, `3B`, `10`, `11`, `27`, `28`, `34`–`37`, `3D`) with a message pointing to `clear`.
+- `raw` is an allow-list: read-only modes (`01`, `02`, `03`, `05`, `06`, `07`, `09`, `0A`) and informational AT/ST commands; everything else (write/actuator modes, Mode 22/UDS, `ATCAF0`, `STPX`) is refused with a message pointing to `clear`.
 - new `clear --yes`: requires `--yes`; checks RPM = 0 and voltage < 13.0 V (key on, engine off) else refuses; sends `04` with ATH1, accepts `7F 04 78` pending then `44`; re-reads 03/07/0A/0101 and prints MIL and codes. Never called by a skill without the owner's explicit approval in that session.
 
 ### tools/obd_log.py change

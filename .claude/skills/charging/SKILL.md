@@ -47,7 +47,7 @@ The whole test takes about 5 minutes. No tools needed. **The optional drain chec
 
 ## 4. Read it
 `./diag run charging check $D` (newest `logs/*charging*.csv` and its marks; `--json` for numbers). It prints one line each:
-- **Battery:** resting volts (key off) and the cranking dip.
+- **Battery:** resting volts (key off) and the cranking dip. BAD on the dip with fine resting volts adds "clean and tighten both battery terminals" (on this line, since Wiring isn't printed when only port volts were logged).
 - **Alternator:** idle, loaded idle, 2,000 RPM with loads; "NOT CHARGING" when running volts are no higher than resting.
 - **Overcharging:** any running step over 15.0 V.
 - **Wiring:** OBD-port volts vs computer volts, when both were read.

@@ -9,7 +9,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. Read `$D/profile.md` first 
 Thresholds, the switching method and the worked Fusion case are in `reference.md` beside this file. The tool is `tools/cat_check.py`: it reads saved scans and logs only, never the port, so it's safe while a logger runs.
 
 ## Rules for this whole skill
-- **Read-only.** Modes 01/02/03/06/07/09/0A only. No clears, actuator tests or Mode 22 unless the owner asks this session.
+- **Read-only.** Modes 01/02/03/05/06/07/09/0A only. No clears, actuator tests or Mode 22 unless the owner asks this session.
 - **The converter is the last suspect, not the first.** Misfires dump raw fuel into it, and a leak or bad fuel mixture makes a good one fail its test. **No converter recommendation until `cat_check` says the gate is clear.** No exceptions for "it's obviously the cat".
 - **No parts until the data supports it.** A failing bank plus a clear gate plus a fail on 2+ scans after the fixes. Then the part lookup goes through `/parts`, with fitment, stock near the owner and dealer-only said plainly.
 - **One process owns the serial port.** While `obd_log` runs: no probe, scan or raw.
@@ -37,7 +37,7 @@ Bank 1 is the side with cylinder 1. The profile's "Bank N = ..." line says which
 2. No cruise log with downstream O2 yet? Run test C. Send what to bring first: `./diag run brief cruise`.
    Then, parked: `./diag $V obd_log cruise_drive 1500` in the background, plus the Monitor tool on `./diag run drive_watch <csv>` (alerts only). 10+ min with 5+ min steady at 45–65 mph. Stop the logger after parking.
 3. `./diag run cat_check $D` (newest scan, newest cruise log; `--json` for the numbers). Relay:
-   - **Mode 06 per bank:** latest value vs its limit, % of the limit, and the trend (`worse` / `steady` ...) with the first and latest dates. From `trend --json`.
+   - **Mode 06 per bank:** one line per bank: latest value vs its limit, % of the limit, the newest scan's value with PASS/FAIL, and the trend (`worse` / `steady` ...) with the first and latest dates (from `trend --json`). A bank with no trend row gets a plain Mode 06 line.
    - **O2 switching per bank:** upstream and downstream crossings at steady cruise and the ratio. `ok` (under 0.40) = storing oxygen; `weak` (0.40–0.75); `not_storing` (0.75+) = the downstream sensor copies the upstream one. `stuck_low` = sensor or an exhaust leak ahead of it, not the converter. Which bank switches more.
    - **Verdict per bank:** `failing` / `weak` / `ok` / `unknown`.
 

@@ -63,7 +63,7 @@ Leave OBD and inspection checks pending; `/test-drive` fills them.
 - `seller_questions`: 5–8, highest value first. Always include: "Has the check engine light been on, or any codes cleared recently?", "Any accidents? Title in your name?", "Service records (oil, timing belt, transmission fluid)?", plus model-specific ones ("Has the water pump been replaced?").
 - **Seller message + history checklist:** `./diag run previsit draft $D`. It writes `seller_message` and `history_checks` and prints both. Send the owner the message as printed (it already asks when codes were last cleared, records, known issues, title, and not to start the car). Never add the owner's name, number or address to it.
 - `watchlist`: the `watch_on_drive` items as short lines for use at the car.
-- `before_you_pay`: title in seller's name and matches the VIN, no lien, open recalls, a history report (Carfax/AutoCheck) if the owner wants one, and a shop pre-purchase inspection if the grade lands B− or worse.
+- `before_you_pay`: title in seller's name and matches the VIN, no lien, open recalls, a history report (Carfax/AutoCheck) if the owner wants one, and a shop pre-purchase inspection if the grade lands B− or worse (`/car-grade` writes the mechanic's one-pager: `scorecard handoff`).
 
 ## 8. Pre-drive grade
 `$SC grade $D` → read the ladder. Report it as a price ladder, not a verdict: "At the asking $X it's a B−. Under $Y is a good deal; above $Z walk away or negotiate hard." Always say **provisional**: no OBD data yet, and the grade will move after the drive.
@@ -85,12 +85,12 @@ Don't recommend buying parts or paying for anything yet.
    - `--issue <id> yes` records "admitted, not priced yet". Add `--price-repair` only when the seller's words name the fault the repair fixes (compare with its `fixes`). A past repair ("water pump was replaced") is `--records`, not `--issue yes`. A different or vaguer symptom ("it slips" vs a seal leak) stays not priced: research a repair estimate, add it to `repairs[]` (label it approximate), then `$SC grade $D`.
    - Hedged or mixed ("no accidents but bumper replaced") → `--accidents minor`, or `unknown` with a note. Never `none`.
    - Unsure what a phrase means? Ask the owner or the seller; don't pick the kinder reading.
-   - Optional help: `./diag run previsit suggest $D "reply"` prints suggested lines per clause and writes nothing. Check every one.
+   - Optional help: `./diag run previsit suggest $D "reply"` prints suggested lines per clause and writes nothing (a negated clause such as "never been in a flood" gets no title flag; "the light came on" suggests `--mil on`). Check every one.
 2. Show the owner what you'll record (one line per fact, with their words), then run it:
    `./diag run previsit answer $D --from seller --quote "their words" --cleared-days 1 --title clean`
 3. Read the grade before → after.
    - Salvage / rebuilt / flood / lemon / missing title or TMU mileage → F. Say so plainly.
-   - Codes cleared recently → "can't judge yet": a red flag that weighs heavily (provisional, every price held back), not an F. The key-on scan settles it. The detail says how many more days of driving make the scan meaningful: offer that, or walk away.
+   - Codes cleared recently → "can't judge yet": a red flag that weighs heavily (provisional, every ladder rung holds back 25% of the good-condition value), not an F. The key-on scan settles it. The detail says how many more days of driving make the scan meaningful: offer that, or walk away.
 4. History report (NMVTIS, Carfax, AutoCheck): same flags with `--from report`. Only a report turns a history check ok, and only from pending: a clean report never clears a problem the seller admitted. A seller's word never ticks a history check.
 
 ## 10. Decision log

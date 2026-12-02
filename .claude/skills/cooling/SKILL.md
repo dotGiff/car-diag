@@ -9,7 +9,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. Read `$D/profile.md` first.
 
 ## Rules for this whole skill
 - **Safety first.** Never open a hot radiator or reservoir cap. Coolant over 110 °C (230 °F), steam, or the gauge in the red → engine off. Hands, hair and sleeves away from the fan: an electric fan can start with the key off.
-- **Read-only.** Modes 01/02/03/06/07/09/0A only. Commanding the fan or a thermostat test is a FORScan/OEM-tool step, only if the owner asks this session.
+- **Read-only.** Modes 01/02/03/05/06/07/09/0A only. Commanding the fan or a thermostat test is a FORScan/OEM-tool step, only if the owner asks this session.
 - **One process owns the serial port.** Order: probe → key-on scan → logger. While the logger runs, read the CSV (`cooling_check`, `./diag $V tail`), never probe/scan/raw.
 - **Trust the sensor before the verdict.** If `cooling_check` says the coolant reading isn't believable, fix that first. Don't sell a thermostat on a bad sensor's numbers.
 - **No parts until the data and a physical check agree.** A stuck-open thermostat seen only at idle gets confirmed on a drive first.
@@ -67,7 +67,7 @@ Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, ap
 
 ## 6. Confirm the fix
 - Re-run the **same** log (§3) and `cooling_check`. Thermostat: held 85–105 °C at cruise. Fan: cycles at parked idle. Sensor: plausible key-on reading after the next soak.
-- Clear codes only after a repair and with the owner's OK this session (`./diag $V obd_tool clear --yes`). P0128 needs a cold start and a drive to re-check; confirm no pending code after 2–3 drives.
+- Clear codes only after a repair and with the owner's OK this session (`./diag $V obd_tool clear --yes`). P0128 needs a cold start and a drive to re-check; confirm no pending code after 2–3 drives. **`/fix-check`** tracks it across scans.
 
 ## 7. Write-up
 - `$D/reports/YYYY-MM-DD_report.md`: codes, the `cooling_check` lines, the likely cause with confidence, one next action.

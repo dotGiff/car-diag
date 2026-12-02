@@ -117,6 +117,19 @@ class Permanent(unittest.TestCase):
 
 
 class Judging(Temp):
+    def test_undecoded_codes_never_held(self):
+        """#39: a scan whose code replies couldn't be decoded has no code list; it can't prove a fix held."""
+        d = self.copy("held")
+        stem = sorted(p.stem for p in (d / "scans").glob("scan_*.json"))[-1]
+        rec = self.scan(d, stem)
+        rec["dtc_undecoded"] = ["03", "07"]
+        self.put_scan(d, rec)
+        res = evaluate(d)
+        self.assertEqual(res["verdict"], "waiting")
+        for code in ("P0455", "P0457"):
+            self.assertEqual((by_code(res)[code]["verdict"], by_code(res)[code]["reason"]),
+                             ("waiting", "codes_unreadable"))
+
     def test_mode06_fail_after_clear_is_not_held(self):
         d = self.copy("held")
         self.set_fix(d, codes=["P0430"])

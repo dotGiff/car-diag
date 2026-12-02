@@ -27,6 +27,8 @@ check   verdict  "none"      no misfire codes, counts under the floor, monitor c
                  "unknown"   no codes, but Mode 06 empty or the misfire monitor missing / not_supported
                                                                              -> not ruled out
                  "clearing"  only a permanent misfire code, counts clean     -> not ruled out until it erases
+                 "codes_unreadable"  no misfire code or counts seen, but the scan couldn't decode a code reply
+                             (scan_data dtc_undecoded)                       -> not ruled out
                  "code_only" stored/pending misfire code, counts zero (cleared, or not this drive)
                  "single"    one cylinder carries the misfires               -> swap test on it
                  "few"       two cylinders carry them (shared coil pack? side by side = head gasket?)
@@ -76,7 +78,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, scan_files  # noqa: E402
+from scan_data import load_scan, scan_files, unreadable, unreadable_text  # noqa: E402
 import clear_check  # noqa: E402  (the one set of recently-cleared thresholds)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -191,6 +193,13 @@ def analyse(rec):
                  next="It erases itself once the misfire monitor passes on later drives. Re-scan after a few "
                       "drives; if counts or a pending code come back, run the swap test.",
                  ruled_out_basis="permanent misfire code not yet erased")
+    elif unreadable(rec):  # code lists unknown: "no misfire codes" can't be said (#39)
+        why = unreadable_text(unreadable(rec))
+        r.update(verdict="codes_unreadable", confidence="low",
+                 summary=f"No misfire counts flagged, but {why}, so misfires can't be ruled out.",
+                 next="Re-scan (key on, engine off); if the code reply still won't decode, read codes with another "
+                      "scan tool.",
+                 ruled_out_basis=why)
     elif recently_cleared:
         sc = rec.get("since_clear") or {}
         since = clear_check._since(sc["distance_km"] * clear_check.MI_PER_KM if sc.get("distance_km") is not None
@@ -321,7 +330,7 @@ def profile_coil_type(d):
         return "cop"
     if re.search(r"waste[- ]spark|coil pack|coil cassette|coil rail", t):
         return "waste"
-    if "distributor" in t:
+    if re.search(r"\bdistributor\b(?![- ]?less)", t):   # not "distributorless": that's DIS, coil type still unknown (#61)
         return "distributor"
     return "unknown"
 
@@ -443,7 +452,9 @@ def swap_verdict(plan, rec):
       old cylinder HELD   not quiet and after >= HELD x before (kept half or more)
       destination HIT     after >= floor + its before count, and at least twice its before count
     Hits below SHARE x the strongest hit are dropped (analyse's share rule). A hit is STRONG at >= SHARE x the old
-    cylinder's before count; 2+ hits with none strong are noise and count as 0 hits.
+    cylinder's before count, never when the plan was built on the 10-drive average or the old cylinder's before
+    count is under the floor (then any hit asks for a confirming drive); 2+ hits with none strong are noise and
+    count as 0 hits.
     Ladder: 2+ hits -> both_moved; quiet + 1 hit -> that part (confirm: true when the hit isn't strong: drive
     once more before buying); quiet + 0 hits -> gone (other when a cylinder outside the swap newly misfires);
     not quiet + 1 hit -> mixed (held) or partly; not quiet + 0 hits -> stayed.
@@ -471,9 +482,12 @@ def swap_verdict(plan, rec):
     if hits:   # analyse's share rule: a destination far below the strongest one is noise, not a moved fault
         top = after(moves[hits[0]])
         hits = [p for p in hits if after(moves[p]) >= SHARE * top]
-    strong = [p for p in hits if after(moves[p]) >= SHARE * was]   # carries the old cylinder's misfire
+    # A hit is strong only against a real last-drive count on the old cylinder: a plan built on the 10-drive
+    # average (last-drive counts all 0) or a before count under the floor can't show the misfire moved (#60).
+    weak_before = plan.get("basis") != "current" or was < floor
+    strong = [] if weak_before else [p for p in hits if after(moves[p]) >= SHARE * was]
     noise = []
-    if len(hits) >= 2 and not strong:   # small counts on several destinations, none carrying the misfire
+    if len(hits) >= 2 and not strong and not weak_before:   # small counts on several destinations, none carrying it
         noise, hits = hits, []
     elsewhere = [n for n in a["worst_cylinders"] if n not in in_swap and n not in pre] \
         if a["basis"] == "current" else []
@@ -504,9 +518,16 @@ def swap_verdict(plan, rec):
         if part in strong:
             v.update(verdict=part, confirm=False, text=f"The misfire followed the {part} to {at(part)}; cylinder "
                      f"{cyl} is now {now:g} (was {was:g}). The {part} is bad.", next=NEXT[part])
-        else:   # moved, but a small count next to the old one: no parts on one weak drive
+        else:   # moved, but a small count next to the old one (or no last-drive count to compare): confirm first
+            if plan.get("basis") != "current":
+                why = "the swap was planned from the 10-drive average, so there's no last-drive count to compare"
+            elif was < floor:
+                why = (f"cylinder {cyl} had only {was:g} misfires before the swap, under the floor of {floor:g}, "
+                       "so there's nothing to compare")
+            else:
+                why = "that's a small count for one drive"
             v.update(verdict=part, confirm=True, text=f"It looks like the {part}: the misfire moved to {at(part)} "
-                     f"and cylinder {cyl} is now {now:g} (was {was:g}), but that's a small count for one drive.",
+                     f"and cylinder {cyl} is now {now:g} (was {was:g}), but {why}.",
                      next=f"Drive the same route once more and re-scan to confirm before buying it. If cylinder "
                           f"{moves[part]} still misfires: {NEXT[part]}")
     elif quiet and elsewhere:

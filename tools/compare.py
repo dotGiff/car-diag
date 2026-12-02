@@ -201,6 +201,8 @@ def car(d, sc, offer=None, label=None):
            + ["codes cleared recently" + (f" ({x['value']})" if x.get("value") else "") + ": can't judge until the "
               "key-on scan" + (f" (up to {S.money(reserve)} held back)" if reserve else "") for x in g.get("cant_judge") or []]
            + code_why
+           + [c["label"] + ": code list incomplete (couldn't decode the rest of the scan's reply)"
+              for c in sc.get("checks", []) if c.get("incomplete") and c["status"] in ("fail", "warn")]
            + [c["label"] + ": no repair priced" for c in unpriced_flags(sc, g)]
            + list(dict.fromkeys(admitted_reason(mi, n) for mi, n in admitted_unpriced(sc)))
            + ["shop price unknown for " + mask(str(r.get("item") or "a repair")).lower() for r in dly]

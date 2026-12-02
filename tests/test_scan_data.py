@@ -154,7 +154,9 @@ class Loader(unittest.TestCase):
 VIN = "1TESTVIN00X123456"  # synthetic
 ELM = {  # ELM/STN command -> reply lines, as the adapter returns them
     "ATRV": ["14.4V"], "0100": ["41 00 BE 3F A8 13"], "ATDP": ["AUTO, ISO 15765-4 (CAN 11/500)"],
-    "0902": ["49 02 01 " + " ".join(f"{ord(c):02X}" for c in VIN)],
+    "0902": ["7E8 10 14 49 02 01 " + " ".join(f"{ord(c):02X}" for c in VIN[:3]),  # ATH1, ISO-TP
+             "7E8 21 " + " ".join(f"{ord(c):02X}" for c in VIN[3:10]),
+             "7E8 22 " + " ".join(f"{ord(c):02X}" for c in VIN[10:])],
     "0904": ["7E8 10 13 49 04 01 54 45 53", "7E8 21 54 43 41 4C 2D 50 43", "7E8 22 4D 2D 30 30 30 31 00"],
     "0906": ["7E8 07 49 06 01 1A 2B 3C 4D"],
     "03": ["7E8 06 43 02 04 30 04 57", "7E9 10 08 43 03 07 00 07 31", "7E9 21 07 41 00 00 00 00 00"],

@@ -401,6 +401,37 @@ class Swap(unittest.TestCase):
             else:
                 self.assertEqual(v["next"], misfire.NEXT["coil"])
 
+    def test_avg10_plan_hit_asks_to_confirm(self):
+        # #60: a plan built on the 10-drive average has last-drive counts of 0, so "was" is 0 and every hit used
+        # to count as strong (confirm False, "The coil is bad"). No part on that: drive once more first.
+        p = self.plan()
+        p["basis"] = "avg10"
+        for c in p["before_counts"].values():
+            c["current"] = 0
+        p["before_counts"]["2"]["avg10"] = 4
+        v = misfire.swap_verdict(p, self.after({1: 5}))
+        self.assertEqual((v["verdict"], v["confirm"]), ("coil", True))
+        self.assertIn("10-drive average", v["text"])
+        self.assertIn("re-scan to confirm before buying", v["next"])
+        v = misfire.swap_verdict(p, self.after({1: 40}))   # even a big count: no last-drive count to compare
+        self.assertEqual((v["verdict"], v["confirm"]), ("coil", True))
+        # a last-drive plan whose old cylinder was under the floor (e.g. --cyl on a quiet cylinder) is weak too
+        v = misfire.swap_verdict(self.plan(before=3), self.after({1: 40}))
+        self.assertEqual((v["verdict"], v["confirm"]), ("coil", True))
+        self.assertNotIn("10-drive average", v["text"])
+        self.assertIn("under the floor", v["text"])
+
+    def test_distributorless_is_not_a_distributor(self):
+        # #61: "distributorless ignition (DIS)" said nothing about the coils: unknown, not distributor
+        d = self.copy("one_cylinder")
+        base = (d / "profile.md").read_text()
+        for words, want in (("- Ignition: distributorless ignition (DIS).\n", "unknown"),
+                            ("- Ignition: distributor-less.\n", "unknown"),
+                            ("- Ignition: distributor with plug wires.\n", "distributor"),
+                            ("- Ignition: distributorless, waste spark coil pack.\n", "waste")):
+            (d / "profile.md").write_text(base + words)
+            self.assertEqual(misfire.profile_coil_type(d), want, words)
+
     def test_repro_table_few(self):
         self.run_table("few", "scan_2026-12-07_0900.json", "scan_2026-12-07_1130.json", self.FEW_TABLE)
 
