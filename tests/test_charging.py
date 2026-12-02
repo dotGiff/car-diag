@@ -409,6 +409,46 @@ class ReviewRound4(unittest.TestCase):
         self.assertIn("engine was running", b["text"])
         self.assertNotIn("surface charge", b["text"])
 
+    @staticmethod
+    def segs(*parts, dt=0.2):
+        """SYNTHETIC volts-only rows from (volts, reads) parts, 5 reads a second."""
+        rows, t = [], 0.0
+        for v, n in parts:
+            for _ in range(n):
+                rows.append((round(t, 1), v, None, None))
+                t += dt
+        return rows
+
+    def test_running_key_off_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, self.segs((14.2, 300), (12.7, 150), (10.3, 10), (12.0, 5), (14.2, 400))))
+        st = r["steps"]
+        self.assertAlmostEqual(st["rest"]["median"], 12.7, delta=0.05)  # the key-off stretch, not the 14.2 V run
+        self.assertAlmostEqual(st["crank"]["dip"], 10.3, delta=0.05)  # the restart, not the key-off step down
+        self.assertTrue(st["crank"]["started"])
+        self.assertAlmostEqual(st["running"]["median"], 14.2, delta=0.05)
+        self.assertEqual(r["verdicts"]["alternator"]["status"], "ok")
+        self.assertEqual(r["verdicts"]["overcharging"]["status"], "ok")
+        self.assertNotIn("never", r["verdicts"]["alternator"]["text"] + r["verdicts"]["overcharging"]["text"])
+
+    def test_running_then_key_off_is_not_a_crank(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = charging.analyse(write_log(d, self.segs((14.2, 300), (12.7, 300))))
+        self.assertNotIn("crank", r["steps"])
+        self.assertNotIn("cranking", r["verdicts"]["battery"]["text"])
+        self.assertAlmostEqual(r["steps"]["rest"]["median"], 12.7, delta=0.05)
+        self.assertEqual(r["verdicts"]["alternator"]["status"], "ok")
+
+    def test_crank_then_steady_13v_hedges_overcharging(self):
+        with tempfile.TemporaryDirectory() as d:  # coordinator's vonly_weakalt_13
+            r = charging.analyse(write_log(d, self.segs((12.6, 150), (10.2, 10), (12.0, 5), (13.0, 400))))
+        self.assertAlmostEqual(r["steps"]["rest"]["median"], 12.6, delta=0.05)  # not the 13.0 V after the crank
+        self.assertIsNone(r["steps"]["crank"]["started"])
+        self.assertEqual(r["verdicts"]["alternator"]["status"], "warn")
+        o = r["verdicts"]["overcharging"]["text"]
+        self.assertIn("may not have been running", o)
+        self.assertNotIn("never ran", o)
+
     def test_flat_volts_only_log_is_still_a_rest(self):
         with tempfile.TemporaryDirectory() as d:
             r = charging.analyse(write_log(d, key_off(60, 12.6)))

@@ -26,8 +26,9 @@ check  Offline verdicts from a saved log (never opens the port). Uses the marks 
        never answered), crank (cranking RPM, or a 1 V+ sag after key-on; says so when it didn't start), idle
        and ~2,000 RPM from the data (loads can't be inferred). Also reads plain obd_log CSVs (module_V, ~1 read in 4 rows): running volts
        and overcharging only, since the crank dip falls between reads. Battery-volts-only logs (no RPM, no
-       module volts): hand marks are trusted as written; without marks, rest = the start, a 1 V+ sag = crank,
-       13.2 V+ held = running (volts that never rise after a crank give CHECK: not started or not charging).
+       module volts): hand marks are trusted as written; without marks each read is labelled running (13.2 V+
+       held), crank (a dip of 1 V+ below the rest before it, 6 s or less) or rest, and the rest before the last
+       crank that led to running is the rest (volts that never rise after a crank give CHECK).
 
 Thresholds (plain, 12 V lead-acid, about 20 °C; tools apply the numbers in THRESHOLDS below):
   resting    ≥ 12.4 V OK · 12.2–12.4 V low (half charged: charge, retest) · < 12.2 V weak or flat
@@ -396,30 +397,98 @@ RUN_V = 13.2      # V held for RUN_READS reads in a row = engine running (volts-
 RUN_READS = 5
 
 
-def volts_steps(rows, volts):
-    """Steps for a log with battery volts only (older car, or the computer never answered): rest = the start,
-    crank = a sag of 1 V+ below the starting volts, running = from the first RUN_READS reads in a row at RUN_V+.
-    A log at RUN_V+ from its first reads with no sag = running from the start (no rest, no crank).
-    None when the volts never sag or rise (then the whole log is a key-off rest)."""
+CRANK_MAX_S = 6.0  # a 1 V+ dip longer than this isn't a crank (volts-only logs)
+
+
+def volts_segments(rows, volts):
+    """Battery-volts-only reads split into states, in log order, as [(state, t_start, t_end, [(t, v)])]:
+    running = part of RUN_READS+ reads in a row at RUN_V+; crank = a dip of 1 V+ below the rest just before it,
+    CRANK_MAX_S or shorter; after = reads after a crank until running or the end (unknown: didn't start, or running
+    without charging); rest = everything else. A key-off step from running down to rest is rest, not a crank."""
     rv = [(r["t_s"], volts(r)) for r in rows if volts(r) is not None]
-    if len(rv) < 3:
+    n = len(rv)
+    run = [False] * n
+    i = 0
+    while i < n:
+        j = i
+        while j < n and rv[j][1] >= RUN_V:
+            j += 1
+        if j - i >= RUN_READS:
+            run[i:j] = [True] * (j - i)
+        i = max(j, i + 1)
+    groups = []
+    for i in range(n):
+        if groups and groups[-1][0] == run[i]:
+            groups[-1][1].append(i)
+        else:
+            groups.append((run[i], [i]))
+    end_t = lambda k: rv[k + 1][0] if k + 1 < n else rows[-1]["t_s"] + 1  # noqa: E731
+    segs = []
+
+    def emit(state, idx):
+        if idx:
+            segs.append((state, rv[idx[0]][0], end_t(idx[-1]), [rv[k] for k in idx]))
+
+    for is_run, idx in groups:
+        if is_run:
+            emit("running", idx)
+            continue
+        quiet, state, k = [], "rest", 0
+        while k < len(idx):
+            base = statistics.median(rv[m][1] for m in quiet[-10:]) if len(quiet) >= 3 else None
+            if base is not None and rv[idx[k]][1] < base - 1.0:
+                j = k
+                while j < len(idx) and rv[idx[j]][1] < base - 1.0:
+                    j += 1
+                if end_t(idx[j - 1]) - rv[idx[k]][0] <= CRANK_MAX_S:
+                    emit(state, quiet)
+                    emit("crank", idx[k:j])
+                    quiet, state, k = [], "after", j
+                    continue
+                quiet += idx[k:j]  # a long sag (a load, a drain) is not a crank
+                k = j
+                continue
+            quiet.append(idx[k])
+            k += 1
+        emit(state, quiet)
+    return segs
+
+
+def volts_steps(rows, volts):
+    """Steps for a log with battery volts only (older car, or the computer never answered), from volts_segments:
+    crank = the last crank followed by running (else the last crank); rest = the last rest segment before it (no
+    crank: the longest rest); running = the running segment after that crank (else the first one).
+    None when the log is all rest (then the whole log is a key-off rest)."""
+    segs = volts_segments(rows, volts)
+    if not segs or all(sg[0] == "rest" for sg in segs):
         return None
-    base = statistics.median(v for _, v in rv[:10])
-    i_up = next((i for i in range(len(rv) - RUN_READS + 1)
-                 if all(v >= RUN_V for _, v in rv[i:i + RUN_READS])), None)
-    if i_up == 0 and not any(v < base - 1.0 for _, v in rv):
-        return {"running": (rv[0][0], rows[-1]["t_s"] + 1)}  # already running: no battery rests at RUN_V+
-    if i_up is not None and rv[i_up][1] < base + 0.5:
-        i_up = None  # high from the start, then a sag: the start isn't clear
-    sag = [i for i in range(i_up if i_up is not None else len(rv)) if rv[i][1] < base - 1.0]
-    if i_up is None and not sag:
-        return None
-    first = sag[0] if sag else i_up
-    w = {"rest": (rv[0][0], rv[first][0])}
-    if sag:
-        w["crank"] = (rv[sag[0]][0] - 0.5, (rv[i_up][0] if i_up is not None else rv[sag[-1]][0]) + 0.5)
-    if i_up is not None:
-        w["running"] = (rv[i_up][0], rows[-1]["t_s"] + 1)
+
+    def next_step(i):  # the segment a crank leads to, skipping the after-crank reads
+        j = i + 1
+        while j < len(segs) and segs[j][0] == "after":
+            j += 1
+        return j if j < len(segs) else None
+
+    cranks = [i for i, sg in enumerate(segs) if sg[0] == "crank"]
+    started = [i for i in cranks if next_step(i) is not None and segs[next_step(i)][0] == "running"]
+    ci = started[-1] if started else cranks[-1] if cranks else None
+    rests = [i for i, sg in enumerate(segs) if sg[0] == "rest" and (ci is None or i < ci)]
+    if ci is not None:
+        rest_i = rests[-1] if rests else None
+    else:
+        rest_i = max(rests, key=lambda i: segs[i][2] - segs[i][1]) if rests else None
+    w = {}
+    if rest_i is not None:
+        w["rest"] = (segs[rest_i][1], segs[rest_i][2])
+    run_i = None
+    if ci is not None:
+        j = next_step(ci)
+        run_i = j if started and ci == started[-1] else None
+        w["crank"] = (segs[ci][1] - 0.5, (segs[j][1] if run_i is not None else segs[ci][2]) + 0.5)
+    if run_i is None:
+        run_i = next((i for i, sg in enumerate(segs) if sg[0] == "running"), None)
+    if run_i is not None:
+        w["running"] = (segs[run_i][1], segs[run_i][2])
     return w
 
 
@@ -504,7 +573,11 @@ def analyse(path, marks=None):
                 if S[name] and rpms:
                     S[name]["rpm"] = round(statistics.median(rpms))
     elif "running" in win and no_rpm:
-        S["running"] = stats(V(x) for x in in_win("running", 10))
+        # every running stretch counts for alternator and overcharging (10 s settle after a start)
+        t0 = rows[0]["t_s"]
+        run_w = [(a + (0 if a <= t0 else 10), b) for st, a, b, _ in volts_segments(rows, V) if st == "running"]
+        vonly_run = [x for x in rows if any(a <= x["t_s"] < b for a, b in run_w)]
+        S["running"] = stats(V(x) for x in vonly_run)
     elif "running" in win:
         run = [x for x in in_win("running", 10) if (x["rpm"] or 0) >= RUNNING]
         parked = [x for x in run if not x["speed_kph"]]
@@ -521,7 +594,7 @@ def analyse(path, marks=None):
     if no_rpm and source == "marks":
         running_rows = [x for n in run_steps for x in in_win(n, SETTLE[n])]
     elif no_rpm and "running" in win:
-        running_rows = in_win("running", 10)
+        running_rows = vonly_run
 
     verdicts = r["verdicts"]
     # ------------------------------------------------ battery
@@ -686,6 +759,8 @@ def analyse(path, marks=None):
             rng = stats(V(x) for x in running_rows)
             o_status.append("ok")
             o_txt.append(f"running {rng['min']:.1f}–{rng['max']:.1f} V" if rng else "running volts normal")
+    if crank and crank.get("started") is None:
+        never = "not judged: the engine may not have been running (battery volts only, they never rose after the crank)"
     verdicts["overcharging"] = worst(o_status, o_txt, never)
 
     # ------------------------------------------------ wiring
