@@ -22,8 +22,9 @@ always gates the lookup's own part (a different --part is refused).
                (a spray hit that survived the drift checks, a crack, a snapped bolt). Pattern + physical = two
                independent pieces of evidence, as /lean-vacuum requires.
   catalyst     (catalytic converter, pre-cat, exhaust manifold other than its gasket/studs): lean_check says no lean running (lean false, pattern
-               normal or rich, confidence not low); the newest scan has no misfire codes (P0300-P0312, P0316)
-               and every Mode 06 misfire row reads 0; and the catalyst Mode 06 test for that bank (0x21 bank 1,
+               normal or rich, confidence not low); misfire.analyse() on the newest scan says
+               misfires_ruled_out (so no recent clear, no permanent misfire code, misfire monitor complete),
+               and every Mode 06 misfire count reads 0 (a clear_check "warn" clear is a caution, not a block); and the catalyst Mode 06 test for that bank (0x21 bank 1,
                0x22 bank 2; the text must name the bank, or a side the profile's "Bank N = ..." line maps) FAILS
                in at least CAT_FAILS separate monitor runs at or after the test B log's start (date + time): a
                scan counts only on another day, after more warm-ups, or with a new value (Mode 06 keeps the last
@@ -54,7 +55,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clear_check  # noqa: E402
 import lean_check  # noqa: E402
+import misfire  # noqa: E402
 from scan_data import load_scans  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,7 +65,6 @@ PARTS_SCHEMA = 1
 CAT_FAILS = 2              # catalyst must fail in this many scans after the mixture is proven right
 PRICE_LABEL = "approximate"
 CAT_MID = {1: 0x21, 2: 0x22}
-MISFIRE_CODE = re.compile(r"^P03(0\d|1[0-2]|16)$")
 
 # Category from the part text, checked in this order (tests/test_parts.py CATEGORY_TABLE is the contract):
 #  1. NOT_GATED_RX: parts that only sound like a gated kind: Ford's "catalyst monitor sensor" (downstream O2), a
@@ -248,7 +250,7 @@ def _check_intake(tv, confirmed, reasons, ev):
     ev += [f"confirmed: {c}" for c in confirmed]
 
 
-def _check_catalyst(d, part, tv, tlog, scans, reasons, ev):
+def _check_catalyst(d, part, tv, tlog, scans, reasons, ev, cautions):
     if tv is not None and not (tv["lean"] is False and tv["pattern"] in ("normal", "rich")
                                and tv["confidence"] != "low"):
         reasons.append(f"lean running not ruled out (test B: {tv['pattern']}, lean {json.dumps(tv['lean'])}): "
@@ -257,18 +259,23 @@ def _check_catalyst(d, part, tv, tlog, scans, reasons, ev):
         reasons.append("no scans: run obd_tool scan")
         return
     last = scans[-1]
-    codes = last.get("codes") or {}
-    mis = sorted({c for k in ("stored", "pending") for c in codes.get(k, []) if MISFIRE_CODE.match(c)})
-    rows = [r for r in last.get("mode06") or [] if r.get("cylinder")]
-    if mis:
-        reasons.append(f"misfire codes in {last['file']}: {', '.join(mis)}")
-    if not rows:
-        reasons.append(f"no Mode 06 misfire data in {last['file']}: can't rule out misfires")
-    elif any((r.get("value") or 0) > 0 for r in rows):
-        cyl = sorted({r["cylinder"] for r in rows if (r.get("value") or 0) > 0})
-        reasons.append(f"Mode 06 misfire counts above 0 on cylinder {', '.join(map(str, cyl))}")
+    # Misfires: /misfire's verdict decides (recent clears, permanent codes, monitor incomplete...), so the gate
+    # and /misfire never disagree. On top, stricter: any count above 0 on any cylinder blocks too.
+    m = misfire.analyse(last)
+    if not m["misfires_ruled_out"]:
+        reasons.append(f"misfires not ruled out ({last['file']}: misfire verdict {m['verdict']}; "
+                       f"{m.get('ruled_out_basis') or m.get('summary') or ''}): /misfire first")
     else:
-        ev.append(f"{last['file']}: no misfire codes, Mode 06 misfires 0 on all cylinders")
+        ev.append(f"{last['file']}: misfire verdict {m['verdict']} ({m.get('ruled_out_basis') or ''}), "
+                  f"confidence {m.get('confidence')}")
+    cyls = misfire.cylinder_counts(last)
+    busy = sorted(c for c, x in cyls.items() if (x["current"] or 0) > 0 or (x["avg10"] or 0) > 0)
+    if busy:
+        reasons.append(f"Mode 06 misfire counts above 0 on cylinder {', '.join(map(str, busy))}")
+    cl = clear_check.verdict(last)
+    if cl.get("verdict") == "recent" and cl.get("level") == "warn":
+        cautions.append(f"codes cleared fairly recently ({clear_check._since(cl.get('miles'), cl.get('warmups'))}"
+                        "): the misfire and catalyst monitors have had few runs; re-scan after more driving")
     b = bank_of(part, d)
     if b is None:
         reasons.append("say which bank (bank 1 = the cylinder 1 side; see the profile's Engine facts), e.g. "
@@ -313,7 +320,7 @@ def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=
     `stated`: the caller's category (see pick_category)."""
     d = Path(d)
     cat, problem, also_other = pick_category(part, stated)
-    reasons, ev = ([problem] if problem else []), []
+    reasons, ev, cautions = ([problem] if problem else []), [], []
     confirmed = [c for c in confirmed if c and c.strip()]
     tv = tlog = None
     if cat in GATED:
@@ -327,11 +334,12 @@ def gate(d, part, confirmed=(), supported_by=(), evidence=(), trims=None, scans=
     if cat == "intake_leak":
         _check_intake(tv, confirmed, reasons, ev)
     elif cat == "catalyst":
-        _check_catalyst(d, part, tv, tlog, load_scans(d) if scans is None else scans, reasons, ev)
+        _check_catalyst(d, part, tv, tlog, load_scans(d) if scans is None else scans, reasons, ev, cautions)
     if cat == "other" or also_other:
         _check_other(d, supported_by, evidence, confirmed, reasons, ev)
     reasons = list(dict.fromkeys(reasons))
-    return {"open": not reasons, "category": cat, "part": part, "reasons": reasons, "evidence": ev}
+    return {"open": not reasons, "category": cat, "part": part, "reasons": reasons, "evidence": ev,
+            "cautions": cautions}
 
 
 # ------------------------------------------------------------------------------------- record format
@@ -451,6 +459,8 @@ def print_gate(g):
     print(f"{'OPEN' if g['open'] else 'BLOCKED'}: {g['part']} ({g['category']})")
     for r in g["reasons"]:
         print(f"  - not yet: {r}")
+    for c in g.get("cautions") or []:
+        print(f"  ! caution: {c}")
     for e in g["evidence"]:
         print(f"  + {e}")
     if not g["open"]:

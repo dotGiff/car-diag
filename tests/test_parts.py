@@ -27,13 +27,25 @@ def load(p):
     return json.loads(Path(p).read_text(encoding="utf-8"))
 
 
-def scan(file, taken, cat_b2="FAIL", misfire=0.0, codes=(), cat_b1="PASS", b2_value=0.55, warmups=None):
-    """Synthetic scan record (scan_data schema, only the fields the gate reads)."""
+def scan(file, taken, cat_b2="FAIL", misfire=0.0, codes=(), cat_b1="PASS", b2_value=0.55, warmups=None,
+         km=2000.0, permanent=(), monitor="complete", tagged=True):
+    """Synthetic scan record (scan_data schema: the fields the gate and misfire.analyse read). Defaults: a car long
+    past its last clear, misfire monitor complete, 0 misfires. tagged=False drops the `cylinder` key so the rows are
+    found by MID 0xA2+ alone, as misfire.cylinder_counts does."""
     rows = [{"mid": 0x21, "status": cat_b1, "value": 0.6 if cat_b1 == "FAIL" else 0.12, "max": 0.449},
             {"mid": 0x22, "status": cat_b2, "value": b2_value if cat_b2 == "FAIL" else 0.2, "max": 0.449}]
-    rows += [{"mid": 0xA1 + c, "cylinder": c, "value": misfire, "status": "PASS"} for c in range(1, 7)]
-    return {"file": file, "taken_at": taken, "codes": {"stored": list(codes), "pending": [], "permanent": []},
-            "since_clear": {"distance_km": None, "warmups": warmups, "minutes": None}, "mode06": rows}
+    for c in range(1, 7):
+        for tid in (0x0B, 0x0C):
+            r = {"mid": 0xA1 + c, "tid": tid, "value": misfire, "status": "PASS", "units": "count"}
+            if tagged:
+                r["cylinder"] = c
+            rows.append(r)
+    wu = 70 if warmups is None and km and km > 1000 else warmups
+    return {"file": file, "taken_at": taken,
+            "codes": {"stored": list(codes), "pending": [], "permanent": list(permanent)},
+            "since_clear": {"distance_km": km, "warmups": wu, "minutes": None}, "mode06": rows,
+            "readiness": {"MISFIRE_MONITORING": monitor, "FUEL_SYSTEM_MONITORING": "complete",
+                          "COMPONENT_MONITORING": "complete", "CATALYST_MONITORING": "complete"}}
 
 
 # The category contract: realistic part names (catalog names, owner words, every review repro) -> kind.
@@ -137,6 +149,18 @@ GATE_TABLE = [
     ("front = bank 2 by the profile", "front exhaust manifold", {}, STUB_NORMAL, TWO_DAYS, True),
     ("rear = bank 1 by the profile, bank 1 passes", "rear catalytic converter", {}, STUB_NORMAL, TWO_DAYS, False),
     ("lean blocks the converter", "bank 2 catalytic converter", {}, STUB_LEAK, TWO_DAYS, False),
+    # misfires: /misfire's verdict decides (round 3 repros: all had 0 counts and no stored/pending code)
+    ("codes recently cleared (misfire: recently_cleared)", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("a", "2026-12-20T08:00", warmups=3, km=30), scan("b", "2026-12-21T08:00", warmups=5, km=50)], False),
+    ("permanent P0302 after a coil fix (misfire: clearing)", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("a", "2026-12-20T08:00", warmups=60, km=1450, permanent=["P0302"]),
+      scan("b", "2026-12-22T08:00", warmups=64, km=1530, permanent=["P0302"])], False),
+    ("misfire monitor incomplete", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("a", "2026-12-20T08:00", monitor="incomplete"), scan("b", "2026-12-22T08:00", monitor="incomplete")], False),
+    ("misfire counts found by MID alone (no cylinder key)", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False, misfire=2.0)], False),
+    ("clean car, rows by MID alone", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False)], True),
 ]
 
 
@@ -190,6 +214,27 @@ class GateTable(unittest.TestCase):
         g = parts.gate(FUSION, "bank 2 catalytic converter", scans=TWO_DAYS)
         self.assertTrue(any("MID 0x22" in e and "0.550" in e for e in g["evidence"]), g["evidence"])
 
+    def test_gate_agrees_with_misfire(self):
+        """For every catalyst row: when /misfire says not ruled out, the gate is blocked with its verdict."""
+        import misfire
+        for name, part, kw, stub, scans, want in GATE_TABLE:
+            if scans is None or parts.category(part) != "catalyst":
+                continue
+            parts.lean_check.analyse_trims = lambda p, s=stub: {"verdict": dict(s)}
+            m = misfire.analyse(scans[-1])
+            g = parts.gate(FUSION, part, scans=scans, **kw)
+            if not m["misfires_ruled_out"]:
+                self.assertFalse(g["open"], name)
+                self.assertTrue(any(m["verdict"] in r for r in g["reasons"]), (name, g["reasons"]))
+
+    def test_warn_clear_is_a_caution_not_a_block(self):
+        parts.lean_check.analyse_trims = lambda p: {"verdict": dict(STUB_NORMAL)}
+        # 300 mi / 30 warm-ups since the clear: clear_check "warn", misfire still "none"
+        sc = [scan("a", "2026-12-20T08:00", warmups=28, km=450), scan("b", "2026-12-22T08:00", warmups=30, km=480)]
+        g = parts.gate(FUSION, "bank 2 catalytic converter", scans=sc)
+        self.assertTrue(g["open"], g["reasons"])
+        self.assertTrue(any("fairly recently" in c for c in g["cautions"]), g)
+
     def test_same_session_counted_once(self):
         same = [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T09:10", warmups=70)]
         self.assertEqual([f["file"] for f in parts.catalyst_fails(same, 0x22)], ["k"])
@@ -214,7 +259,7 @@ class GateFusion(unittest.TestCase):
         self.assertTrue(any("lean running not ruled out" in r for r in g["reasons"]))
         # no misfires on the real data; B2 fails, but only the 12-01 scan is after test B (11-28 11:46):
         # the 11-28 11:27 key-on scan came before it, so it doesn't count
-        self.assertTrue(any("misfires 0" in e for e in g["evidence"]))
+        self.assertTrue(any("misfire verdict none" in e for e in g["evidence"]))
         self.assertTrue(any("fails in 1 separate run(s)" in r for r in g["reasons"]))
 
     def test_front_exhaust_manifold_gets_catalyst_rules(self):

@@ -23,7 +23,7 @@ Worked Fusion case (upper intake gasket offered, bank 2 converter blocked), sear
 | Part kind | Opens when |
 |---|---|
 | Intake gasket, plenum, intake tube, vacuum hose, booster port, PCV (`intake_leak`; not sensors or solenoids) | `lean_check trims` on the newest test B log says `vacuum_leak` (confidence not low) **and** one `--confirmed` hit that passed the drift checks (or a crack, a snapped bolt) |
-| Catalytic converter, pre-cat, exhaust manifold with a built-in converter (`catalyst`); name the bank ("bank 2", or a side the profile maps) | Test B shows no lean running, the newest scan has no misfire codes and Mode 06 misfires are 0, **and** that bank's catalyst test fails in 2+ separate monitor runs after that test B (another day, more warm-ups or a new value; a key-on and a hot scan of one session count once) |
+| Catalytic converter, pre-cat, exhaust manifold with a built-in converter (`catalyst`); name the bank ("bank 2", or a side the profile maps) | Test B shows no lean running, `/misfire` says misfires are ruled out on the newest scan (not just "no codes": a recent clear, a permanent misfire code or an incomplete misfire monitor all block) and every Mode 06 count is 0, **and** that bank's catalyst test fails in 2+ separate monitor runs after that test B (another day, more warm-ups or a new value; a key-on and a hot scan of one session count once) |
 | Anything else (`other`) | `--supported-by` the diagnosis skill's verdict, `--evidence` the file it came from, and one `--confirmed` physical check |
 `--category` only makes a part stricter. Sensors, solenoids, EGR and runner valves are `other` even on the intake. Exit 0 = OPEN, 2 = BLOCKED. Show the owner the first line and the "not yet" lines.
 
