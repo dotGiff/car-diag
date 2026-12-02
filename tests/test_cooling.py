@@ -274,10 +274,10 @@ class FanAndLoad(Tmp):
 
 
 def stitched(*parts):
-    """Drive/idle parts back to back: ("drive" | "idle", [coolant °C per 2 s row])."""
+    """Parts back to back: ("drive" | "idle" | (rpm, kph), [coolant °C per 2 s row])."""
     out, t = [], 1.0
     for kind, temps in parts:
-        rpm, kph = (2200, 100) if kind == "drive" else (700, 0)
+        rpm, kph = (2200, 100) if kind == "drive" else (700, 0) if kind == "idle" else kind
         s = series(temps, rpm=rpm, kph=kph, t0=t)
         out, t = out + s, s[-1]["t_s"] + 2
     return out
@@ -303,7 +303,7 @@ class StopsJudgedOnTheirOwn(Tmp):
                                          ("drive", [109 - i * 0.1 for i in range(140)] + [95] * 100),
                                          ("idle", [95 + i * 0.1 for i in range(60)] + self.CYC))))
         self.check_intermittent_dead(r)
-        self.assertIn("came back down from 109", r["load"]["text"])     # carried heat isn't "hot at speed"
+        self.assertIn("once the stop's heat cleared", r["load"]["text"])     # carried heat isn't "hot at speed"
 
     def test_early_dead_stop_then_good_stop_quick_cool(self):
         r = cc.analyse(self.log(stitched(("drive", [95] * 300), self.DEAD_STOP,
@@ -403,6 +403,48 @@ class Round5(Tmp):
         self.assertEqual(r["load"]["verdict"], "overheating")
         self.assertNotIn("at ,", r["load"]["text"])
         self.assertIn("115 °C (239 °F), over 110 °C", r["load"]["text"])
+
+
+class PullAway(Tmp):
+    """Leaving a stop near the top of a healthy fan cycle: the pull-away bump is carried heat, not hot at speed."""
+    RISE = [103 + i * 0.05 for i in range(81)]
+    CYCLE = RISE + [107 - i * 4 / 15 for i in range(1, 16)]
+    DRIVE = [95] * 150 + [95 + i * 0.2 for i in range(40)]
+
+    def assert_healthy(self, r):
+        self.assertEqual(r["fan"]["verdict"], "cycles")
+        self.assertEqual(r["load"]["verdict"], "ok")
+        self.assertIsNone(r["load"].get("where"))
+        self.assertTrue(r["overall"].startswith("Cooling system looks healthy"), r["overall"])
+
+    def test_integer_pullaway_bump_to_107(self):
+        icyc = [103] * 8 + [104] * 8 + [105] * 8 + [106] * 8 + [107] * 6 + [106, 105, 104, 103]
+        r = cc.analyse(self.log(stitched(
+            ("drive", self.DRIVE), ("idle", icyc * 4 + [103] * 8 + [104] * 8 + [105] * 4),
+            ((1500, 25), [105, 106]),
+            ("drive", [106] * 8 + [107] * 6 + [106] * 8 + [105] * 10 + [104] * 10 + [102] * 10 + [99] * 100))))
+        self.assert_healthy(r)
+        self.assertEqual(r["load"]["over_105_speed_s"], 0)
+
+    def test_flat_pullaway_for_40s(self):
+        r = cc.analyse(self.log(stitched(("drive", self.DRIVE), ("idle", self.CYCLE * 3 + self.RISE[:50]),
+                                         ("drive", [106] * 20 + [105.5, 105, 104, 103] + [100] * 100))))
+        self.assert_healthy(r)
+
+    def test_no_speed_where_when_at_speed_peak_matches_idle_peak(self):
+        # hot both parked and at speed at the same 107 °C (no fan cycles): not "hot only at speed"
+        drive = series([95] * 60 + [107] * 120, rpm=2200, kph=100)
+        r = cc.analyse(self.log(drive + series([107] * 10, t0=drive[-1]["t_s"] + 2)))   # 20 s parked
+        self.assertEqual(r["load"]["verdict"], "hot")
+        self.assertNotEqual(r["load"].get("where"), "speed")
+
+
+class SensorImplausible(Tmp):
+    def test_open_circuit_sensor_does_not_judge_thermostat(self):
+        r = cc.analyse(self.log(series([-40] * 400, key_on=-40)))
+        self.assertEqual(r["sensor"]["verdict"], "implausible")
+        self.assertEqual(r["thermostat"]["verdict"], "not_judged")
+        self.assertNotIn("STUCK OPEN", r["thermostat"]["text"])
 
 
 class OverallWhere(Tmp):

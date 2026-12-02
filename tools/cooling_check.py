@@ -48,6 +48,7 @@ SPEED_KPH = 48        # 30 mph: "at speed"
 CRUISE_KPH = 64       # 40 mph: cruise (ram air through the radiator)
 MIN_CRUISE_S = 120
 LOAD_PCT = 40         # calculated load: "under load"
+PULL_AWAY_S = 90      # s after leaving a stop when heat up to the stop's peak is carry-over
 IDLE_UP = 1.25        # MAF over 1.25 × the idle median = idle-up (fan, A/C), as leak_hunt
 SENSOR_MIN = -39      # °C: -40 is the lowest PID 0x05 value = open circuit
 SENSOR_MAX = 130      # °C: a running engine at 130 °C+ would be boiling over: shorted circuit
@@ -443,24 +444,32 @@ def load_check(run, has_speed, fan=None):
     def excused(x):
         return any(a <= x["t_s"] <= b for a, b in ok_stops)
 
-    # heat carried from a parked stop isn't "hot at speed": only the falling stretch right after a stop ends
-    # (rows since the stop where the coolant hasn't risen, below the stop's last reading) is exempt; any rise,
-    # or 30 s with no further drop (a plateau), ends it, and every other row counts
-    carry, prev, in_carry, low_t, stop_c = set(), None, False, None, None
+    # heat carried from a parked stop isn't "hot at speed". Exempt at speed: (a) for PULL_AWAY_S after leaving a
+    # stop, rows no hotter than that stop's peak (pull-away bump while the radiator catches up), and (b) after
+    # that, the falling stretch (no rise, below the stop's last reading; a 30 s plateau ends it). Every other
+    # row over 105 °C at speed counts.
+    carry, prev, in_carry, low_t, stop_c, stop_pk, left_t = set(), None, False, None, None, None, None
     for x in cl:
         c = x["coolant_C"]
         if parked(x, has_speed):
-            in_carry, low_t, stop_c = True, x["t_s"], c
-        elif in_carry and prev is not None and c <= prev:
-            if c < prev:
-                low_t = x["t_s"]
-            if x["t_s"] - low_t > 30:
-                in_carry = False            # plateau: no longer carried heat
-            elif c < stop_c:
-                carry.add(id(x))            # falling below the stop's last reading
-            # still at the stop's last reading: counts, but the carry stretch may yet begin
-        else:
-            in_carry = False
+            if not in_carry or left_t is not None:     # a new stop
+                stop_pk = c
+            in_carry, low_t, stop_c, left_t = True, x["t_s"], c, None
+            stop_pk = max(stop_pk, c)
+        elif in_carry:
+            left_t = x["t_s"] if left_t is None else left_t
+            if x["t_s"] - left_t <= PULL_AWAY_S and c <= stop_pk:
+                carry.add(id(x))
+                low_t = x["t_s"] if c < prev else low_t
+            elif c <= prev:
+                if c < prev:
+                    low_t = x["t_s"]
+                if x["t_s"] - low_t > 30:
+                    in_carry = False            # plateau: no longer carried heat
+                elif c < stop_c:
+                    carry.add(id(x))            # falling below the stop's last reading
+            else:
+                in_carry = False
         prev = c
 
     def hot_at_speed(x):
@@ -475,12 +484,27 @@ def load_check(run, has_speed, fan=None):
     where = ""
     if pk > OVERHEAT and pk_speed is not None and pk_idle is not None:
         hot_idle, hot_speed = pk_idle > OVERHEAT or hot_idle, pk_speed > OVERHEAT or hot_speed
-    if hot_idle and not hot_speed and pk_speed is not None:
-        at_speed = (f"at speed it came back down from {pk_speed:.0f} °C" if pk_speed > HOT
+    # at-speed peak outside the carry-over stretches: "fine at speed" needs real driving beyond pull-aways
+    pk_own = max((x["coolant_C"] for x in moving if id(x) not in carry), default=None)
+    L["peak_at_speed_own_C"] = pk_own
+    # a drive stretch that was carry-over heat over 105 °C from start to end never showed the at-speed temperature
+    unresolved, stretch = False, []
+    for x in cl + [None]:
+        if x is None or parked(x, has_speed):
+            if any(id(y) in carry and y["coolant_C"] > HOT for y in stretch):
+                last_hot = max(i for i, y in enumerate(stretch) if id(y) in carry and y["coolant_C"] > HOT)
+                unresolved = unresolved or not any(
+                    id(y) not in carry and y["coolant_C"] <= HOT and (y.get("speed_kph") or 0) >= SPEED_KPH
+                    for y in stretch[last_hot + 1:])
+            stretch = []
+        else:
+            stretch.append(x)
+    if hot_idle and not hot_speed and pk_own is not None and pk_own <= HOT and not unresolved:
+        at_speed = (f"at speed it held {pk_own:.0f} °C or less once the stop's heat cleared" if pk_speed > HOT
                     else f"at speed it peaked {pk_speed:.0f} °C")
         where = (f" Hot only parked at idle ({at_speed}): airflow is missing when stopped, so think fan first.")
         L["where"] = "idle"
-    elif hot_speed and not hot_idle and pk_idle is not None:
+    elif hot_speed and not hot_idle and pk_idle is not None and pk_speed > pk_idle:
         where = (f" Hot only at speed (idle peaked {pk_idle:.0f} °C): think low coolant, a clogged radiator "
                  "or a weak water pump.")
         L["where"] = "speed"
@@ -589,6 +613,9 @@ def analyse(path, soak_hours=None, ambient=None):
     r["running_s"] = round(run[-1]["t_s"] - run[0]["t_s"], 1)
     r["sensor"] = sensor_check(rows, run, soak_hours, ambient)
     r["thermostat"] = thermostat_check(base.get("coolant"), (base.get("start") or {}).get("kind"), run, has_speed)
+    if r["sensor"]["verdict"] == "implausible":
+        r["thermostat"] = {"verdict": "not_judged", "sensor_implausible": True,
+                           "text": "Thermostat not judged: the coolant sensor reading isn't believable (see sensor)."}
     r["fan"] = fan_check(run, has_speed)
     r["load"] = load_check(run, has_speed, r["fan"])
     r["overall"] = overall(r)
