@@ -577,7 +577,7 @@ footer ul { margin: 0; padding-left: 18px; }
   /* a check set by hand over a photo-backed walkthrough concern/fail says so, with its reason (every list) */
   function ovPill(c) {
     var ov = overrideInEffect(c);
-    return ov ? '<span class="pill">Photo overruled</span>' +
+    return ov ? '<span class="pill">' + (ov.by_eye ? "By-eye answer overruled" : "Photo overruled") + "</span>" +
       (ov.reason ? ' <span class="ovr">(' + esc(ov.reason) + ")</span>" : "") : "";
   }
   function item(c, cls, mark, title, pill) {

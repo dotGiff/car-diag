@@ -764,6 +764,40 @@ class TestReplanKeepsAnswers(Fresh):
                 if variant == "recheck":
                     self.assertEqual(self.step("issue_trans_seal_2")["check"], "rust")
 
+    def test_rechecked_step_keeps_its_id_on_the_next_plan(self):
+        # #66: once the re-checked step (_2) is answered, the next plan keeps it; no blank _3, no orphaned _2
+        self.plan()
+        self.rec("issue_trans_seal", "fail", reason="red drips at seal")
+        sc = self.sc()
+        sc["model_issues"][0]["inspect"]["check"] = "rust"
+        scorecard.save(self.d, sc)
+        self.plan()
+        self.rec("issue_trans_seal_2", "concern", reason="flaking seal flange")
+        for _ in range(2):
+            self.plan()
+            steps = self.sc()["inspection"]["steps"]
+            ids = [s["id"] for s in steps]
+            self.assertEqual(len(ids), len(set(ids)))
+            self.assertNotIn("issue_trans_seal_3", ids)
+            two = self.step("issue_trans_seal_2")
+            self.assertFalse(two.get("orphaned"))
+            self.assertEqual((two["check"], two["status"]), ("rust", "concern"))
+            self.assertTrue(self.step("issue_trans_seal")["orphaned"])
+            self.assertEqual(len([s for s in steps if s["issue"] == "Trans seal"]), 2)
+            self.assertEqual(self.check("rust")["status"], "warn")
+            self.assertEqual(self.check("leaks")["status"], "fail")
+        # back to leaks: the original answered step is planned again (not orphaned); _2 is kept as an orphan
+        sc = self.sc()
+        sc["model_issues"][0]["inspect"]["check"] = "leaks"
+        scorecard.save(self.d, sc)
+        out = self.plan()
+        steps = self.sc()["inspection"]["steps"]
+        self.assertEqual(len([s for s in steps if s["issue"] == "Trans seal"]), 2)
+        self.assertFalse(self.step("issue_trans_seal").get("orphaned"))
+        self.assertEqual(self.step("issue_trans_seal")["status"], "fail")
+        self.assertTrue(self.step("issue_trans_seal_2")["orphaned"])
+        self.assertIn("issue_trans_seal_2 → rust, concern] (now planned for leaks)", out)
+
     def test_unanswered_step_dropped_quietly(self):
         self.plan()
         self.set_issues([dict(self.issues[0], inspect=False)])
@@ -823,10 +857,72 @@ class TestSetOverrulesPhoto(Base):
         self.assertNotIn("overrides", ch)
 
     def test_by_eye_concern_is_not_photo_backed(self):
+        # no reason needed over a by-eye answer, but the overrule is recorded (#65) so the step stops voting
         run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "buyer saw a damp edge", "--by-eye"])
         scorecard_cli(["set", str(self.d), "leaks", "pass", "--detail", "Mechanic: dry on the lift"])
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "pass")
+        ov = ch["overrides"][-1]
+        self.assertEqual((ov["reason"], ov["by_eye"], ov["steps"], ov["to"]), (None, True, ["engine_top"], "pass"))
+        shown = scorecard.display_detail(ch)
+        self.assertTrue(shown.startswith("Override: by-eye walkthrough concern (engine from above) → pass by hand"), shown)
+        self.assertIn("Mechanic: dry on the lift", shown)
+
+    def test_by_eye_overrule_survives_the_next_record(self):
+        # #65: a hand pass over a by-eye concern isn't outvoted by the next record on another step of that check
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "buyer saw a damp edge", "--by-eye"])
+        self.assertEqual(self.check("leaks")["status"], "warn")
+        scorecard_cli(["set", str(self.d), "leaks", "pass", "--detail", "mechanic: dry, it was water"])
+        run(["record", str(self.d), "ground_spot", "--result", "pass", "--reason", "dry",
+             "--photo", str(PHOTOS / "towel.jpg")])
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "pass")
+        self.assertIn("Overruled by hand: ! Engine from above", ch["detail"])
+        run(["plan", str(self.d)])  # a re-plan adds no answer: still overruled
         self.assertEqual(self.check("leaks")["status"], "pass")
+        # only a newer answer on that step undoes it, and then it counts again
+        out = run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "still damp", "--by-eye"])
+        self.assertIn("override undone", out)
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "warn")
+        self.assertTrue(ch["overrides"][-1]["undone"])
+        # overruling it again still needs no reason
+        scorecard_cli(["set", str(self.d), "leaks", "pass"])
+        self.assertEqual(self.check("leaks")["status"], "pass")
+
+    def test_by_eye_concern_refuses_na(self):
+        # review: na over a by-eye concern would silence it with no reason and hide it from every list
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "damp", "--by-eye"])
+        with self.assertRaises(SystemExit) as cm:
+            scorecard_cli(["set", str(self.d), "leaks", "na"])
+        self.assertIn("by-eye answer saw something", str(cm.exception))
+        self.assertEqual(self.check("leaks")["status"], "warn")
         self.assertNotIn("overrides", self.check("leaks"))
+        # also after a by-hand pass overrule of that step
+        scorecard_cli(["set", str(self.d), "leaks", "pass"])
+        with self.assertRaises(SystemExit):
+            scorecard_cli(["set", str(self.d), "leaks", "na"])
+        self.assertEqual(self.check("leaks")["status"], "pass")
+        run(["record", str(self.d), "ground_spot", "--result", "pass", "--reason", "dry",
+             "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertEqual(self.check("leaks")["status"], "pass")
+
+    def test_by_eye_pill_says_by_eye(self):
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "damp", "--by-eye"])
+        scorecard_cli(["set", str(self.d), "leaks", "pass"])
+        tpl = inspection.scorecard.TEMPLATE.read_text(encoding="utf-8")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        import re
+        import subprocess
+        fns = [re.search(r"function " + n + r"\(.*?\) \{.*?\n  \}", tpl, re.S).group(0)
+               for n in ("inEffect", "overrideInEffect", "ovPill")]
+        js = ("function esc(s) { return String(s); }\n" + "\n".join(fns) +
+              "\nconsole.log(ovPill(" + json.dumps(self.check("leaks")) + "));")
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True)
+        self.assertIn("By-eye answer overruled", r.stdout)
+        self.assertNotIn("Photo overruled", r.stdout)
 
     def test_other_step_answer_keeps_the_override(self):
         # a new answer on another step counts on its own; the overruled dipstick photo stays overruled

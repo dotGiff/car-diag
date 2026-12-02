@@ -753,9 +753,21 @@ def photo_backed(sc, ch, status=None):
     return out
 
 
+def eye_backed(sc, ch, status):
+    """Walkthrough steps for this check whose concern/fail is the buyer's word only (`--by-eye`, no photo) and that
+    `status` would go below. Overruling them needs no reason, but it is recorded as an override all the same, so
+    the step stops voting until it gets a newer answer (#65)."""
+    photo = {st["id"] for st, _ in photo_backed(sc, ch)}
+    return [st for st in (sc.get("inspection") or {}).get("steps") or []
+            if st.get("check") == ch["id"] and st.get("status") in STEP_RANK and st["id"] not in photo
+            and SET_RANK.get(status, 0) < step_floor(ch, st)]
+
+
 def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
     """`scorecard set`. Making a check milder than a photo-backed walkthrough concern/fail needs `supersede` (why);
     the override is kept on the check (`overrides[]`) and shown ahead of its detail (display_detail). Making a check worse never needs one.
+    Making it milder than a by-eye concern/fail needs no reason but is recorded the same way (`by_eye: true`), so
+    the overruled step stops voting until it gets a newer answer.
     Returns (check, override or None). Raises SystemExit on refusal."""
     C = check_map(sc)
     if check_id not in C:
@@ -766,6 +778,13 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         shown = ", ".join(soft_lower(st.get("title") or st["id"]) for st, _ in photo_backed(sc, ch))
         sys.exit(f"{check_id}: a photo shows something ({shown}), so it can't be \"not applicable\". "
                  f"Use pending, warn or pass with --supersede \"why\".")
+    if status == "na":  # a by-eye concern/fail saw something too: na would drop it from every list, unshown
+        seen = [st for st in (sc.get("inspection") or {}).get("steps") or []
+                if st.get("check") == check_id and st.get("status") in STEP_RANK]
+        if seen:
+            shown = ", ".join(soft_lower(st.get("title") or st["id"]) for st in seen)
+            sys.exit(f"{check_id}: a by-eye answer saw something ({shown}), so it can't be \"not applicable\". "
+                     f"Answer that step again instead, or use pending, warn or pass.")
     steps = [st for st, _ in photo_backed(sc, ch, status)]
     names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in steps)
     if steps and not supersede:
@@ -783,16 +802,22 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         # restating write and a write leaving the override's status all keep only the base's own text (`plain`).
         from_ov = eff.get("override") is not None or bool(ch.get("override_write"))
         plain = {k: (None if is_assumed(pre) else pre.get(k)) for k in ("value", "detail")}
+    eye = eye_backed(sc, ch, status)
     ov = None
-    if steps:
+    if steps or eye:
         mine = [st for st in (sc.get("inspection") or {}).get("steps") or [] if st.get("check") == check_id]
         ov = {"id": len(ch.get("overrides") or []) + 1, "reason": supersede, "by": "manual",
               "at": dt.datetime.now().isoformat(timespec="seconds"),
               "to": status, "was": {k: ch.get(k) for k in ("status", "value", "set_by", "set_at")},
-              "steps": [st["id"] for st in steps], "seen": {st["id"]: len(st.get("history") or []) for st in mine},
+              "steps": [st["id"] for st in steps + eye], "seen": {st["id"]: len(st.get("history") or []) for st in mine},
               "undone": None, "wrote": {"value": value, "detail": detail}}
-        was = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
-        ov["line"] = f"Override: photo walkthrough {was} ({names}) → {status} by hand: {supersede}"
+        allst = steps + eye
+        was = "fail" if any(st["status"] == "fail" for st in allst) else "concern"
+        names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in allst)
+        if not steps:  # only by-eye answers overruled: no reason needed, and the line says so
+            ov["by_eye"] = True
+        ov["line"] = (f"Override: {'photo' if steps else 'by-eye'} walkthrough {was} ({names}) → {status} by hand"
+                      + (f": {supersede}" if supersede else ""))
         ch.setdefault("overrides", []).append(ov)
     hand = ov or next((o for o in reversed(standing_overrides(ch)) if o.get("to") == status), None)
     ch["status"] = status
