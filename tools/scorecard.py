@@ -10,6 +10,7 @@ Contract: docs/purchase-check-spec.md (schema 1, standard checks, fill-obd thres
     ./diag run scorecard grade   <dir>
     ./diag run scorecard render  <dir> [--out PATH]
     ./diag run scorecard sheet   <dir> [--out PATH]   (phone negotiation sheet)
+    ./diag run scorecard handoff <dir> [--out PATH]   (one-page mechanic handoff, tools/handoff.py)
 
 <dir> is a vehicle directory: a path (vehicles/prospects/2026-12-05-2014-honda-civic) or a name
 under vehicles/ (2012-ford-fusion, prospects/2026-12-05-2014-honda-civic). Stdlib only.
@@ -1112,6 +1113,24 @@ def cmd_sheet(a):
     print(out)
 
 
+# ----------------------------------------------------------------------------- mechanic handoff (tools/handoff.py)
+def cmd_handoff(a):
+    import handoff  # noqa: E402  (imports this module; loaded lazily to avoid a cycle)
+    d = resolve_dir(a.dir)
+    sc = load(d)
+    h = handoff.handoff_data(sc)
+    v = sc.get("vehicle", {})
+    title = " ".join(str(x) for x in (v.get("year"), v.get("model")) if x) + " Mechanic Handoff"
+    out = Path(a.out) if a.out else d / "reports" / f"{dt.date.today().isoformat()}_mechanic-handoff.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    text = handoff.handoff_text(h)
+    out.write_text(handoff.handoff_html(h, title), encoding="utf-8")
+    out.with_suffix(".txt").write_text(text + "\n", encoding="utf-8")
+    print(text)
+    print(out)
+    print(out.with_suffix(".txt"))
+
+
 # ----------------------------------------------------------------------------- CLI
 def main():
     ap = argparse.ArgumentParser(description="Used-car purchase scorecard (docs/purchase-check-spec.md)")
@@ -1154,6 +1173,10 @@ def main():
     p.add_argument("dir")
     p.add_argument("--out")
     p.set_defaults(fn=cmd_sheet)
+    p = sp.add_parser("handoff", help="one-page mechanic handoff: cleared by OBD, red flags to confirm, lift checks")
+    p.add_argument("dir")
+    p.add_argument("--out")
+    p.set_defaults(fn=cmd_handoff)
     a = ap.parse_args()
     a.fn(a)
 

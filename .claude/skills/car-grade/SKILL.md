@@ -35,6 +35,7 @@ Price: `asking_price`, else `assumed_price` with a `price_note` explaining why (
 2. Publish with the Artifact tool: that file path, `icon: "car"`, a one-sentence description ("2014 Civic LX at $8,900: B−, fair price for its condition"). Re-renders: publish the **same file path** so the URL stays the same.
 3. Offer sheet for the seller talk: `$SC sheet $D` → `$D/reports/<date>_offer-sheet.html` (one phone screen: top red flags with repair costs, opening offer, target, walk-away; same numbers as the report). Publish it the same way (`icon: "tag"`, same file path on re-renders) and paste the printed text lines too, for no-signal use.
 4. Only if the owner asks for an editable doc: also write a Claude Doc (verdict first, then passes, red flags, model problems vs this car, money, before-you-pay).
+5. Mechanic handoff for a pre-purchase inspection (when the owner books one, or asks "what should the mechanic check?"): `$SC handoff $D` → `$D/reports/<date>_mechanic-handoff.html` (one printed page: what OBD already cleared with evidence, red flags to confirm on a lift, lift-only checks incl. the model's weak spots; no price, so it's safe to hand over in front of the seller). Publish it (`icon: "wrench"`, same file path on re-renders) and paste the printed text for a text message.
 
 ## 5. Reply (phone-readable)
 ```
