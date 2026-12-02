@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run a diagnostic tool against one vehicle; outputs land in vehicles/<vehicle>/{scans,logs}.
+#   ./diag <vehicle> <tool> [args]     e.g.  ./diag 2012-ford-fusion obd_tool scan
+#   ./diag list                        show vehicles and tools
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+if [ "$1" = "list" ] || [ $# -lt 2 ]; then
+  echo "vehicles:"; ls "$ROOT/vehicles"; echo "tools:"; ls "$ROOT/tools" | sed -n 's/\.py$//p'; exit 0
+fi
+V="$1"; T="$2"; shift 2
+[ -d "$ROOT/vehicles/$V" ] || { echo "no vehicle dir: vehicles/$V"; exit 1; }
+cd "$ROOT/vehicles/$V" && exec "$ROOT/.venv/bin/python" "$ROOT/tools/$T.py" "$@"

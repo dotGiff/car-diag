@@ -1,0 +1,703 @@
+{
+  "schema": 1,
+  "vehicle": {
+    "year": 2012,
+    "make": "Ford",
+    "model": "Fusion",
+    "trim": "SE",
+    "engine": "3.0L V6 Duratec (flex fuel)",
+    "transmission": "6-speed automatic (6F35)",
+    "drivetrain": "FWD",
+    "vin": "3FAHP0HG5CR******",
+    "mileage": 162205,
+    "location": null,
+    "banks": 2
+  },
+  "listing": {
+    "source": "none",
+    "url": null,
+    "asking_price": null,
+    "assumed_price": 2860,
+    "price_note": "No listing; assumed KBB good-condition price",
+    "title_status": "unknown",
+    "seller_type": "unknown",
+    "claims": [],
+    "captured": "2026-12-01"
+  },
+  "market": {
+    "as_of": "2026-12-01",
+    "tiers": {
+      "rough": [
+        800,
+        1200
+      ],
+      "fair": [
+        2335,
+        2335
+      ],
+      "good": [
+        2860,
+        3260
+      ],
+      "retail": [
+        3995,
+        7495
+      ]
+    },
+    "tier_notes": {
+      "rough": "Dealer/CarMax offers at 157–168k mi",
+      "fair": "KBB private party, fair",
+      "good": "KBB private party, good–excellent",
+      "retail": "Local dealer asking, 75–135k mi"
+    },
+    "approximate": true,
+    "sources": [
+      {
+        "label": "Kelley Blue Book: 2012 Fusion SE sedan values",
+        "url": "https://www.kbb.com/ford/fusion/2012/se-sedan-4d/"
+      },
+      {
+        "label": "CarMax: 2012 Fusion offer history",
+        "url": "https://www.carmax.com/value/ford/fusion/2012"
+      },
+      {
+        "label": "iSeeCars: Fusion listings",
+        "url": "https://www.iseecars.com/used_cars-t10341-ford-fusion"
+      }
+    ]
+  },
+  "model_issues": [
+    {
+      "area": "Electronic throttle body",
+      "problem": "Erratic throttle and limp mode. Ford bulletin 13N03",
+      "signs": "Wrench light, sudden loss of power",
+      "this_car": "no_sign",
+      "watch_on_drive": "Wrench light, throttle hesitation",
+      "source": {
+        "label": "CarComplaints",
+        "url": "https://www.carcomplaints.com/Ford/Fusion/2012/engine/throttle_body_failure.shtml"
+      }
+    },
+    {
+      "area": "6F35 transmission",
+      "problem": "Fluid leak at the left halfshaft seal, TSB 16-0043 / 14-0056. Harsh shifts",
+      "signs": "Red drips at the driver-side axle, harsh 1–2 shift",
+      "this_car": "not_checked",
+      "watch_on_drive": "Shift feel 1–2 and 2–3",
+      "source": [
+        {
+          "label": "TrueDelta",
+          "url": "https://www.truedelta.com/Ford-Fusion-tsbs-98,2012&o=2"
+        },
+        {
+          "label": "CarComplaints",
+          "url": "https://carcomplaints.com/Ford/Fusion/2012/transmission"
+        }
+      ]
+    },
+    {
+      "area": "Water pump",
+      "problem": "External coolant leaks on the 3.0L. The pump that leaks into the oil is mainly a 3.5L problem",
+      "signs": "Low coolant, crust at the pump",
+      "this_car": "no_sign",
+      "this_car_note": "Cooling normal",
+      "watch_on_drive": "Coolant temperature steady",
+      "source": {
+        "label": "CarComplaints",
+        "url": "https://www.carcomplaints.com/Ford/Fusion/2012/cooling_system/leaking_coolant.shtml"
+      }
+    },
+    {
+      "area": "Timing chain and phasers",
+      "problem": "Tensioner wear and phaser failures, reported less often",
+      "signs": "Cold-start rattle, cam timing codes",
+      "this_car": "no_sign",
+      "this_car_note": "0.3–0.4° error",
+      "watch_on_drive": "Mode 06 VVT error",
+      "source": {
+        "label": "YouCanic",
+        "url": "https://www.youcanic.com/ford-30-v6-duratec-engine-overview-problems/"
+      }
+    },
+    {
+      "area": "Upper intake and PCV",
+      "problem": "Vacuum leaks from the plastic intake, its gasket and the PCV hose",
+      "signs": "High fuel trims at idle",
+      "this_car": "yes",
+      "watch_on_drive": "Idle fuel trims",
+      "source": null
+    },
+    {
+      "area": "Evap: purge valve and capless filler",
+      "problem": "The purge valve sticks open, and the capless filler gets dirty",
+      "signs": "P0455 / P0456 / P0457",
+      "this_car": "yes",
+      "watch_on_drive": "Evap codes, Mode 06 evap",
+      "source": null
+    },
+    {
+      "area": "Converters in the exhaust manifolds",
+      "problem": "Wear out, often after lean running or misfires",
+      "signs": "P0420 / P0430",
+      "this_car": "yes",
+      "this_car_note": "Bank 2",
+      "watch_on_drive": "Mode 06 catalyst, downstream O2",
+      "source": null
+    },
+    {
+      "area": "Electric power steering",
+      "problem": "Covered by Ford recall 15N01",
+      "signs": "Steering assist loss",
+      "this_car": "check_by_vin",
+      "watch_on_drive": "Steering assist",
+      "source": {
+        "label": "Consumer Reports",
+        "url": "https://www.consumerreports.org/cars/ford/fusion/2012/reliability/"
+      }
+    }
+  ],
+  "recalls": [],
+  "checks": [
+    {
+      "id": "title_clean",
+      "group": "paperwork",
+      "label": "Clean title",
+      "source": "listing",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pending",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "vin_match",
+      "group": "paperwork",
+      "label": "VIN matches listing/title",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": "3FAHP0HG5CR******",
+      "detail": "The car's computer reports the same VIN as the listing"
+    },
+    {
+      "id": "mileage_consistent",
+      "group": "paperwork",
+      "label": "Mileage consistent with history",
+      "source": "research",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pending",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "open_recalls",
+      "group": "paperwork",
+      "label": "No open safety recalls",
+      "source": "research",
+      "severity": "low",
+      "dealbreaker": false,
+      "status": "pending",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "codes_not_cleared",
+      "group": "obd",
+      "label": "Codes not recently cleared",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": "1,212 mi · 68 warm-ups",
+      "detail": "Codes were last cleared long enough ago that the monitors would have caught hidden faults"
+    },
+    {
+      "id": "readiness",
+      "group": "obd",
+      "label": "Readiness monitors complete",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": "7/8 complete",
+      "detail": "All monitors complete except evap, which is normal"
+    },
+    {
+      "id": "mil_off",
+      "group": "obd",
+      "label": "Check engine light off",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "fail",
+      "value": "ON",
+      "detail": "Check engine light is on"
+    },
+    {
+      "id": "stored_codes",
+      "group": "obd",
+      "label": "No stored/pending codes",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "fail",
+      "value": "P0430, P0457",
+      "detail": "Stored: P0430, P0457; pending: P0430, P0457"
+    },
+    {
+      "id": "permanent_codes",
+      "group": "obd",
+      "label": "No permanent codes",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "fail",
+      "value": "3 permanent",
+      "detail": "P0455, P0430, P0457 stay stored until the faults are fixed and the monitors pass. It fails an emissions inspection"
+    },
+    {
+      "id": "calibration_stock",
+      "group": "obd",
+      "label": "Stock engine calibration",
+      "source": "obd",
+      "severity": "low",
+      "dealbreaker": false,
+      "status": "pending",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "misfires",
+      "group": "engine",
+      "label": "No misfires (Mode 06)",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": "0 / 0 / 0 / 0 / 0 / 0",
+      "detail": "All 6 cylinders read 0 on the misfire counter"
+    },
+    {
+      "id": "idle_trims",
+      "group": "engine",
+      "label": "Fuel trims at warm idle",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "fail",
+      "value": "+40.7% / +26.2%",
+      "detail": "The computer adds 41% fuel at warm idle. Lean at idle only points to a vacuum leak"
+    },
+    {
+      "id": "cruise_trims",
+      "group": "engine",
+      "label": "Fuel trims at cruise",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": "+5.1% / -0.5%",
+      "detail": "Total trim (short + long term) within ±10% at 45–75 mph"
+    },
+    {
+      "id": "lambda_cruise",
+      "group": "engine",
+      "label": "Air-fuel ratio at cruise",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": "λ 1.010 / 1.007",
+      "detail": "Air-fuel ratio on target at cruise"
+    },
+    {
+      "id": "cam_timing",
+      "group": "engine",
+      "label": "Cam timing (VVT) on target",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": "0.3–0.4° error",
+      "detail": "Cam phasers on target"
+    },
+    {
+      "id": "under_load",
+      "group": "engine",
+      "label": "Pulls cleanly under load",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": "3,620 rpm · 76 mph",
+      "detail": "No stumble, misfire or lean running at full load"
+    },
+    {
+      "id": "cold_start",
+      "group": "engine",
+      "label": "Cold start (no rattle, smoke)",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "cooling",
+      "group": "cooling",
+      "label": "Warms up and holds temperature",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": "peak 103 °C",
+      "detail": "Warmed up and held steady"
+    },
+    {
+      "id": "charging",
+      "group": "charging",
+      "label": "Charging voltage",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": "14.3–14.7 V",
+      "detail": "Steady for the whole drive"
+    },
+    {
+      "id": "catalyst_b1",
+      "group": "emissions",
+      "label": "Catalytic converter, bank 1",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": "0.121 / 0.449",
+      "detail": "Mode 06 score inside the limit (lower is better). Downstream O2 crossed 0.45 V 221 times in 2,744 cruise samples"
+    },
+    {
+      "id": "catalyst_b2",
+      "group": "emissions",
+      "label": "Catalytic converter, bank 2",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "fail",
+      "value": "0.547 / 0.449",
+      "detail": "Mode 06 score over the fail limit (lower is better). Downstream O2 crossed 0.45 V 495 times in 2,744 cruise samples"
+    },
+    {
+      "id": "evap",
+      "group": "emissions",
+      "label": "Evap system",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "fail",
+      "value": "0.090\" fail",
+      "detail": "Failed: EVAP Monitor (0.090\"). Needs a smoke test to find the leak"
+    },
+    {
+      "id": "trans_shifts",
+      "group": "drivetrain",
+      "label": "Transmission shifts",
+      "source": "inspection",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "brakes",
+      "group": "drivetrain",
+      "label": "Brakes",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "steering_suspension",
+      "group": "drivetrain",
+      "label": "Steering and suspension",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "oil_condition",
+      "group": "inspection",
+      "label": "Oil (no milky residue)",
+      "source": "inspection",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "coolant_condition",
+      "group": "inspection",
+      "label": "Coolant level and condition",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "leaks",
+      "group": "inspection",
+      "label": "No fluid leaks",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "tires",
+      "group": "inspection",
+      "label": "Tires",
+      "source": "inspection",
+      "severity": "low",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "rust",
+      "group": "inspection",
+      "label": "Frame/subframe rust",
+      "source": "inspection",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "body_accident",
+      "group": "inspection",
+      "label": "No accident repair signs",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    },
+    {
+      "id": "electrics_ac",
+      "group": "inspection",
+      "label": "A/C, heat, windows, lights",
+      "source": "inspection",
+      "severity": "low",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": "Not inspected; owner said assume it passes"
+    }
+  ],
+  "repairs": [
+    {
+      "item": "Upper intake gasket and snapped bolt; check the booster port and PCV hose",
+      "fixes": "Idle vacuum leak",
+      "diy": [
+        50,
+        150
+      ],
+      "shop": [
+        300,
+        500
+      ],
+      "check_ids": [
+        "idle_trims"
+      ]
+    },
+    {
+      "item": "Evap smoke test, then repair (filler neck, seal or line)",
+      "fixes": "P0455, P0457",
+      "diy": [
+        150,
+        350
+      ],
+      "shop": [
+        150,
+        350
+      ],
+      "check_ids": [
+        "evap"
+      ]
+    },
+    {
+      "item": "Front exhaust manifold with built-in converter (bank 2)",
+      "fixes": "P0430",
+      "diy": [
+        200,
+        400
+      ],
+      "shop": [
+        600,
+        1200
+      ],
+      "check_ids": [
+        "catalyst_b2"
+      ]
+    }
+  ],
+  "drive": {
+    "log": "logs/2026-12-01_test_drive.csv",
+    "scan": "scans/scan_2026-12-01_1714.md",
+    "minutes": 40.5,
+    "samples": 4264,
+    "cruise_minutes": 25.9,
+    "max_mph": 76,
+    "max_rpm": 3620,
+    "trims": {
+      "idle": {
+        "b1": 40.7,
+        "b2": 26.2
+      },
+      "cruise": {
+        "b1": 5.1,
+        "b2": -0.5
+      }
+    },
+    "lambda_cruise": [
+      1.01,
+      1.007
+    ],
+    "coolant_max_C": 103,
+    "volts": [
+      14.3,
+      14.7
+    ],
+    "s2_crossings": {
+      "b1": 221,
+      "b2": 495,
+      "samples": 2744
+    }
+  },
+  "mode06_history": {
+    "catalyst_limit": 0.449,
+    "catalyst": [
+      {
+        "date": "2026-10-24",
+        "b1": null,
+        "b2": 0.379
+      },
+      {
+        "date": "2026-10-28",
+        "b1": null,
+        "b2": 0.453
+      },
+      {
+        "date": "2026-11-28",
+        "b1": 0.117,
+        "b2": 0.578
+      },
+      {
+        "date": "2026-12-01",
+        "b1": 0.121,
+        "b2": 0.547
+      }
+    ]
+  },
+  "seller_questions": [],
+  "watchlist": [],
+  "before_you_pay": [
+    "Run the VIN at [nhtsa.gov/recalls](https://www.nhtsa.gov/recalls) for open recalls",
+    "Pull a history report and compare its mileage to 162,205",
+    "Look for red fluid at the driver-side axle seal",
+    "Shift feel: smooth 1–2 and 2–3, and no delay into Drive or Reverse",
+    "Coolant full and clean, with no crust at the water pump",
+    "No milky residue under the oil cap",
+    "Read the ABS and transmission modules with FORScan",
+    "Cold start after a 6+ hour soak: no chain rattle",
+    "Check the subframe and rocker panels for rust"
+  ],
+  "grade": {
+    "letter": "C-",
+    "label": "Only if you do the repairs yourself",
+    "price": 2860,
+    "price_is_assumed": true,
+    "ladder": [
+      {
+        "grade": "B+",
+        "max": 1200,
+        "label": "Good deal"
+      },
+      {
+        "grade": "B-",
+        "max": 2200,
+        "label": "Fair price for its condition"
+      },
+      {
+        "grade": "C-",
+        "max": 2900,
+        "label": "Only if you do the repairs yourself"
+      },
+      {
+        "grade": "D",
+        "max": null,
+        "label": "Walk away or negotiate hard"
+      }
+    ],
+    "as_is": [
+      810,
+      2210
+    ],
+    "as_is_mid": 1510,
+    "repairs": {
+      "diy": [
+        400,
+        900
+      ],
+      "shop": [
+        1050,
+        2050
+      ]
+    },
+    "repair_share_pct": [
+      32,
+      72
+    ],
+    "provisional": true,
+    "red_flags": [
+      "mil_off",
+      "stored_codes",
+      "permanent_codes",
+      "catalyst_b2",
+      "idle_trims",
+      "evap"
+    ],
+    "pending_high": [
+      "title_clean",
+      "mileage_consistent"
+    ],
+    "dealbreakers": [],
+    "basis": "price",
+    "pre_drive": false,
+    "note": null,
+    "computed_at": "2026-12-01T18:35:36",
+    "headline": "Only if you do the repairs yourself. Fair price as-is: $810–2,210.",
+    "explanation": "The good news: no misfires, good charging, normal cooling, nobody cleared the codes before the sale and correct fuel trims at cruise. But it needs $1,050–2,050 of repairs at a shop ($400–900 if you do them yourself). That's 32–72% of what a good-condition example sells for. At $2,860 (assumed: no listing; assumed KBB good-condition price) it's a C−. It's a fair price at $2,200 or less, and a good deal at $1,200 or less. Provisional until these are checked: clean title, mileage consistent with history."
+  },
+  "notes": [
+    "Owner's own car, graded as if buying it. Owner said assume the inspection items the computer can't see pass.",
+    "Earlier scan (Nov 6) showed ABS code B1676, usually a battery-voltage history code. Check with FORScan."
+  ]
+}

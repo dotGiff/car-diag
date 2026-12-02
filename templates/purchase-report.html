@@ -1,0 +1,753 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<!--
+  Purchase-report template. Rendered by tools/scorecard.py render, which replaces the
+  SCORECARD_JSON placeholder below with the vehicle's scorecard.json (plus grade) and fills the title.
+  Everything on the page is drawn from that JSON; a section with no data stays hidden.
+-->
+<style>
+/* Layout: an inspection sheet. Verdict band, then evidence cards in a 12-col grid that stacks on phones. */
+:root {
+  --bg: #F2F4F5; --surface: #FFFFFF; --ink: #16202A; --muted: #5A6774; --line: #D5DBE0;
+  --accent: #1D5C8C; --accent-soft: #DCE8F2;
+  --good: #2C7A4B; --good-soft: #DFF0E5; --warn: #A86B12; --warn-soft: #F6EAD3; --bad: #B23A2E; --bad-soft: #F6DEDA;
+  --f-display: "Barlow Condensed", "Arial Narrow", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0E141A; --surface: #161F28; --ink: #E5EBF0; --muted: #94A2AF; --line: #2A3643;
+  --accent: #72AADA; --accent-soft: #1C3347;
+  --good: #5DC08B; --good-soft: #17301F; --warn: #E2A94B; --warn-soft: #3A2C12; --bad: #F07468; --bad-soft: #3B1C19;
+  color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --bg: #0E141A; --surface: #161F28; --ink: #E5EBF0; --muted: #94A2AF; --line: #2A3643;
+  --accent: #72AADA; --accent-soft: #1C3347;
+  --good: #5DC08B; --good-soft: #17301F; --warn: #E2A94B; --warn-soft: #3A2C12; --bad: #F07468; --bad-soft: #3B1C19;
+  color-scheme: dark; }
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 15px; line-height: 1.55; overflow-x: hidden; }
+.wrap { max-width: 1120px; margin: 0 auto; padding-block: 28px 56px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 20px; }
+.wrap > * { min-width: 0; }
+h1, h2, h3 { font-family: var(--f-display); font-weight: 700; letter-spacing: .01em; text-wrap: balance; margin: 0; line-height: 1.1; }
+h2 { font-size: 26px; }
+h3 { font-size: 19px; }
+p { margin: 0; }
+.eyebrow { font-family: var(--f-mono); font-size: 11.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.mono, .num { font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+a { color: var(--accent); overflow-wrap: anywhere; }
+a:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* header */
+.head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 12px; }
+.head h1 { font-size: clamp(32px, 5vw, 46px); }
+.vin { font-family: var(--f-mono); font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+
+/* verdict band */
+.verdict { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 24px;
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 24px; align-items: center; }
+.grade { width: 128px; min-height: 128px; border-radius: 10px; display: grid; place-items: center; text-align: center; padding: 8px;
+  background: var(--warn-soft); color: var(--warn); border: 2px solid var(--warn); }
+.grade.good { background: var(--good-soft); color: var(--good); border-color: var(--good); }
+.grade.bad { background: var(--bad-soft); color: var(--bad); border-color: var(--bad); }
+.grade b { font-family: var(--f-display); font-size: 68px; line-height: .9; display: block; }
+.grade span { font-family: var(--f-mono); font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; display: block; }
+.grade .prov { margin-top: 6px; font-weight: 500; }
+.verdict h2 { font-size: clamp(24px, 3.4vw, 32px); margin-bottom: 8px; }
+.verdict p { max-width: 68ch; }
+.verdict .note { margin-top: 10px; font-size: 13.5px; color: var(--muted); }
+
+/* stat tiles */
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.stat { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: grid; gap: 4px; align-content: start; min-width: 0; }
+.stat .v { font-family: var(--f-display); font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.stat .s { font-size: 13px; color: var(--muted); }
+
+/* grid of panels */
+.grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 20px; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px; display: grid; gap: 14px; align-content: start; min-width: 0; }
+.span-12 { grid-column: span 12; } .span-7 { grid-column: span 7; } .span-5 { grid-column: span 5; } .span-6 { grid-column: span 6; }
+.panel > header { display: grid; gap: 4px; }
+.lead { color: var(--muted); max-width: 70ch; }
+
+/* charts */
+svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
+svg text { fill: var(--muted); font-family: var(--f-mono); font-size: 11px; }
+svg .lbl { fill: var(--ink); font-family: var(--f-body); font-size: 12.5px; }
+svg .lbl-strong { fill: var(--ink); font-family: var(--f-body); font-size: 12.5px; font-weight: 600; }
+svg .sub { fill: var(--muted); font-family: var(--f-body); font-size: 11px; }
+svg .grid-l { stroke: var(--line); stroke-width: 1; }
+svg .axis { stroke: var(--muted); stroke-width: 1; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px; color: var(--muted); }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+
+/* price slider */
+.pricer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: center;
+  background: var(--accent-soft); border-radius: 8px; padding: 14px 16px; }
+.pricer label { font-size: 13px; color: var(--muted); display: block; margin-bottom: 4px; }
+.pricer input[type=range] { width: 100%; accent-color: var(--accent); }
+.pricer .out { text-align: right; min-width: 150px; }
+.pricer .out .p { font-family: var(--f-display); font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.pill { display: inline-block; font-family: var(--f-mono); font-size: 11.5px; font-weight: 500; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.pill.good { background: var(--good-soft); color: var(--good); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.info { background: var(--accent-soft); color: var(--accent); }
+.ladder-wrap { display: grid; gap: 8px; }
+.ladder { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.rung { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 2px; font-size: 13px; align-content: start; }
+.rung b { font-family: var(--f-display); font-size: 24px; }
+.rung.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.banner { border-radius: 8px; padding: 10px 14px; font-size: 14px; background: var(--bad-soft); color: var(--bad); font-weight: 500; }
+
+/* check lists */
+.checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.checks li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); align-items: baseline; }
+.checks li:first-child { border-top: 0; }
+.checks .mark { font-family: var(--f-mono); font-weight: 600; }
+.checks .ok .mark { color: var(--good); }
+.checks .no .mark { color: var(--bad); }
+.checks .wn .mark { color: var(--warn); }
+.checks .pd .mark { color: var(--muted); }
+.checks .t { font-weight: 600; }
+.checks .d { font-size: 13.5px; color: var(--muted); }
+.checks .val { font-family: var(--f-mono); font-size: 12.5px; text-align: right; white-space: nowrap; }
+details.assumed { font-size: 13.5px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 10px; }
+details.assumed summary { cursor: pointer; }
+details.assumed ul { margin: 8px 0 0; padding-left: 18px; }
+
+/* tables */
+.tbl { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 620px; }
+th, td { text-align: left; padding: 10px 10px; border-top: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--f-mono); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 500; border-top: 0; }
+td.n, th.n { text-align: right; font-family: var(--f-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr.total td { font-weight: 600; border-top: 2px solid var(--ink); }
+
+.todo { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 24px; }
+.todo li { display: flex; gap: 10px; align-items: baseline; font-size: 14px; min-width: 0; }
+.todo li::before { content: ""; flex: none; width: 12px; height: 12px; border: 1.5px solid var(--muted); border-radius: 3px; transform: translateY(1px); }
+.plain { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 14px; }
+
+footer { font-size: 12.5px; color: var(--muted); display: grid; gap: 6px; }
+footer ul { margin: 0; padding-left: 18px; }
+
+@media (max-width: 860px) {
+  .span-7, .span-5, .span-6 { grid-column: span 12; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ladder { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .todo { grid-template-columns: 1fr; }
+}
+@media (max-width: 520px) {
+  .verdict { grid-template-columns: 1fr; padding: 18px; }
+  .grade { width: 100%; min-height: 0; padding: 14px; grid-template-columns: auto auto; gap: 12px; justify-content: start; text-align: left; }
+  .pricer { grid-template-columns: 1fr; }
+  .pricer .out { text-align: left; min-width: 0; }
+  .panel { padding: 16px; }
+  .stat .v { font-size: 25px; }
+  .checks .val { white-space: normal; max-width: 38vw; overflow-wrap: anywhere; }
+}
+@media (prefers-reduced-motion: no-preference) { .rung { transition: border-color .15s, box-shadow .15s; } }
+</style>
+</head>
+<body>
+<script id="scorecard" type="application/json">/*SCORECARD_JSON*/</script>
+
+<div class="wrap">
+  <div class="head">
+    <div>
+      <div class="eyebrow" id="eyebrow"></div>
+      <h1 id="carName"></h1>
+    </div>
+    <div class="vin" id="vinLine"></div>
+  </div>
+
+  <section class="verdict" aria-label="Verdict" id="verdict">
+    <div class="grade" id="gradeBox"><div><b id="gradeLetter">–</b><span id="gradeTag"></span><span class="prov" id="gradeProv" hidden>Provisional</span></div></div>
+    <div>
+      <div class="eyebrow">Should I buy this?</div>
+      <h2 id="verdictHead"></h2>
+      <p id="verdictText"></p>
+      <p class="note" id="verdictNote" hidden></p>
+    </div>
+  </section>
+
+  <div class="stats" id="stats" hidden></div>
+
+  <div class="grid">
+    <section class="panel span-12" id="pricePanel" hidden>
+      <header>
+        <div class="eyebrow">Price vs. condition</div>
+        <h2 id="priceHead">Where this car's price sits in the market</h2>
+        <p class="lead" id="priceLead"></p>
+      </header>
+      <svg class="chart" id="valueChart" role="img" aria-label="Price ranges by condition compared with this car's as-is value"></svg>
+      <div class="banner" id="dealBanner" hidden></div>
+      <div class="pricer" id="pricer" hidden>
+        <div>
+          <label for="price">Try an asking price</label>
+          <input id="price" type="range" min="0" max="5000" step="50" value="0">
+        </div>
+        <div class="out"><div class="p" id="priceOut">$0</div><span class="pill" id="pricePill"></span></div>
+      </div>
+      <div class="ladder-wrap" id="ladderWrap" hidden>
+        <div class="eyebrow" id="ladderTitle">Price ladder</div>
+        <div class="ladder" id="ladder"></div>
+      </div>
+    </section>
+
+    <section class="panel span-6" id="passPanel" hidden>
+      <header>
+        <div class="eyebrow">Passed</div>
+        <h2>What checked out</h2>
+      </header>
+      <ul class="checks" id="passList"></ul>
+      <details class="assumed" id="assumedBox" hidden><summary id="assumedSum"></summary><ul id="assumedList"></ul></details>
+    </section>
+
+    <section class="panel span-6" id="flagPanel" hidden>
+      <header>
+        <div class="eyebrow">Red flags</div>
+        <h2>What it needs</h2>
+      </header>
+      <ul class="checks" id="flagList"></ul>
+    </section>
+
+    <section class="panel span-7" id="trimPanel" hidden>
+      <header>
+        <div class="eyebrow">Fuel trims · total STFT + LTFT</div>
+        <h3 id="trimHead"></h3>
+      </header>
+      <svg class="chart" id="trimChart" viewBox="0 0 520 260" role="img" aria-label="Fuel trims at idle and cruise per bank"></svg>
+      <div class="legend"><span><i style="background:var(--bad)"></i>Over ±15%</span><span><i style="background:var(--warn)"></i>±10–15%</span><span><i style="background:var(--good)"></i>Within ±10%</span><span><i style="background:var(--good-soft);border:1px solid var(--good)"></i>Normal band</span></div>
+    </section>
+
+    <section class="panel span-5" id="catPanel" hidden>
+      <header>
+        <div class="eyebrow">Mode 06 catalyst test · lower is better</div>
+        <h3 id="catHead"></h3>
+      </header>
+      <svg class="chart" id="catChart" viewBox="0 0 400 260" role="img" aria-label="Catalyst test results over time by bank"></svg>
+      <div class="legend" id="catLegend"></div>
+      <p class="muted" style="font-size:13px" id="catNote" hidden></p>
+    </section>
+
+    <section class="panel span-12" id="repairPanel" hidden>
+      <header>
+        <div class="eyebrow">Repair estimate</div>
+        <h2>What it costs to make it pass</h2>
+        <p class="lead" id="repairLead">Rough ranges, not checked against local shop rates.</p>
+      </header>
+      <div class="tbl"><table>
+        <thead><tr><th>Repair</th><th>Fixes</th><th class="n">DIY</th><th class="n">Shop</th></tr></thead>
+        <tbody id="repairBody"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel span-12" id="issuePanel" hidden>
+      <header>
+        <div class="eyebrow" id="issueEyebrow"></div>
+        <h2>Known problems for this model, and whether this car has them</h2>
+      </header>
+      <div class="tbl"><table>
+        <thead><tr><th>Area</th><th>Known problem</th><th>Signs</th><th>This car</th></tr></thead>
+        <tbody id="issueBody"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel span-12" id="recallPanel" hidden>
+      <header>
+        <div class="eyebrow">NHTSA</div>
+        <h2>Safety recalls</h2>
+      </header>
+      <div class="tbl"><table>
+        <thead><tr><th>Campaign</th><th>Component</th><th>Summary</th><th>Status</th></tr></thead>
+        <tbody id="recallBody"></tbody>
+      </table></div>
+    </section>
+
+    <section class="panel span-12" id="payPanel" hidden>
+      <header>
+        <div class="eyebrow">Before you pay</div>
+        <h2>What the computer can't see</h2>
+        <p class="lead">Any one of these failing can turn the grade into a walk-away.</p>
+      </header>
+      <ul class="todo" id="payList"></ul>
+      <div id="askBox" hidden>
+        <div class="eyebrow" style="margin-bottom:6px">Ask the seller</div>
+        <ul class="plain" id="askList"></ul>
+      </div>
+    </section>
+
+    <section class="panel span-12" id="pendPanel" hidden>
+      <header>
+        <div class="eyebrow">Not checked yet</div>
+        <h2>Still to check</h2>
+        <p class="lead" id="pendLead"></p>
+      </header>
+      <ul class="checks" id="pendList"></ul>
+    </section>
+  </div>
+
+  <footer id="foot"></footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var raw = document.getElementById("scorecard").textContent;
+  var S;
+  try { S = JSON.parse(raw); } catch (e) { document.getElementById("verdictHead").textContent = "No scorecard data"; return; }
+  var V = S.vehicle || {}, LST = S.listing || {}, M = S.market || {}, G = S.grade || {}, D = S.drive || {};
+  var TIERS = M.tiers || {}, NOTES = M.tier_notes || {};
+  var checks = S.checks || [];
+  var byId = {}; checks.forEach(function (c) { byId[c.id] = c; });
+  var NS = "http://www.w3.org/2000/svg";
+  var $ = function (id) { return document.getElementById(id); };
+  var show = function (id, on) { $(id).hidden = !on; };
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function safeUrl(u) { return /^https?:\/\//i.test(u || "") ? u : null; }
+  function link(label, url) { var u = safeUrl(url); return u ? '<a href="' + esc(u) + '">' + esc(label) + "</a>" : esc(label); }
+  /* minimal inline markup: [text](https://url) and bare https URLs; everything else escaped */
+  function rich(text) {
+    var out = "", re = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s)]+)/g, last = 0, m;
+    text = String(text == null ? "" : text);
+    while ((m = re.exec(text))) {
+      out += esc(text.slice(last, m.index));
+      out += m[1] ? link(m[1], m[2]) : link(m[3], m[3]);
+      last = re.lastIndex;
+    }
+    return out + esc(text.slice(last));
+  }
+  function el(tag, attrs, parent, text) {
+    var e = document.createElementNS(NS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function money(v) { return "$" + Math.round(v).toLocaleString("en-US"); }
+  function range(r) {
+    if (!r) return "";
+    return r[0] === r[1] ? money(r[0]) : money(r[0]) + "–" + Math.round(r[1]).toLocaleString("en-US");
+  }
+  function pretty(g) { return String(g || "").replace("-", "−"); }
+  function gradeClass(g) { g = String(g || ""); return /^[AB]/.test(g) ? "good" : /^C/.test(g) ? "warn" : "bad"; }
+  function sgn(v) { return (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(1) + "%"; }
+  var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  function shortDate(iso) { var p = String(iso || "").split("-"); return p.length === 3 ? MONTHS[+p[1] - 1] + " " + (+p[2]) : String(iso || ""); }
+  function longDate(iso) { var p = String(iso || "").split("-"); return p.length === 3 ? (+p[2]) + " " + MONTHS[+p[1] - 1] + " " + p[0] : String(iso || ""); }
+  var nonEmpty = function (a) { return Array.isArray(a) && a.length > 0; };
+  var SEV = { high: ["bad", "High"], medium: ["warn", "Medium"], low: ["info", "Low"] };
+  var sevRank = { high: 0, medium: 1, low: 2 };
+  var rank = function (c) { return c.severity in sevRank ? sevRank[c.severity] : 3; };
+  function sevPill(s) { var p = SEV[s] || ["info", s || "?"]; return '<span class="pill ' + p[0] + '">' + esc(p[1]) + "</span>"; }
+  var assumed = function (c) { return c.status === "pass" && /^not inspected/i.test(c.detail || ""); };
+
+  /* ---------- header ---------- */
+  var engineShort = String(V.engine || "").split(" (")[0];
+  var name = [V.year, V.make, V.model, V.trim].filter(Boolean).join(" ");
+  $("carName").textContent = name + (engineShort ? " · " + engineShort : "");
+  var logDate = (String(D.log || "").match(/\d{4}-\d{2}-\d{2}/) || [])[0];
+  var hasDrive = !!(D.samples && D.trims);
+  $("eyebrow").textContent = [hasDrive ? "Used-car test drive" : "Used-car purchase check", "OBD-II inspection",
+    longDate(logDate || (S._render && S._render.date) || "")].filter(Boolean).join(" · ");
+  $("vinLine").textContent = [V.vin ? "VIN " + V.vin : null, V.mileage ? Number(V.mileage).toLocaleString("en-US") + " mi" : null,
+    V.location || null].filter(Boolean).join(" · ");
+
+  /* ---------- verdict ---------- */
+  var letter = G.letter || "–";
+  $("gradeLetter").textContent = pretty(letter);
+  $("gradeBox").className = "grade " + gradeClass(letter);
+  var tag = "";
+  if (G.basis === "condition") tag = "condition only";
+  else if (G.price != null) tag = "at " + money(G.price) + (G.price_is_assumed ? " (assumed)" : "");
+  else tag = "no price yet";
+  $("gradeTag").textContent = tag;
+  show("gradeProv", !!G.provisional);
+  $("verdictHead").textContent = G.headline || G.label || "";
+  $("verdictText").textContent = G.explanation || "";
+  var notes = [];
+  if (G.note) notes.push(G.note);
+  if (G.pre_drive) notes.push("Before the drive: the price ladder assumes the drive and inspection come out clean.");
+  if (notes.length) { $("verdictNote").textContent = notes.join(" "); show("verdictNote", true); }
+
+  /* ---------- stat tiles ---------- */
+  var tiles = [];
+  var rep = G.repairs || {}, shop = rep.shop || [0, 0], diy = rep.diy || [0, 0];
+  if (LST.asking_price != null) tiles.push(["Asking price", money(LST.asking_price), [LST.source, LST.seller_type].filter(function (x) { return x && x !== "unknown" && x !== "none"; }).join(" · ") || "from the listing", ""]);
+  if (TIERS.good) tiles.push(["Good-condition value", range(TIERS.good), NOTES.good || "private party, good condition", ""]);
+  if (shop[1] > 0) tiles.push(["Repairs needed (shop)", range(shop), "DIY about " + range(diy), "var(--bad)"]);
+  if (G.as_is) tiles.push(["Fair price as-is", range(G.as_is), "good value minus shop repairs", "var(--accent)"]);
+  if (hasDrive && D.minutes) tiles.push(["Drive logged", Math.round(D.minutes) + " min",
+    (D.samples ? Number(D.samples).toLocaleString("en-US") + " samples" : "") + (D.cruise_minutes ? " · " + Math.round(D.cruise_minutes) + " min at 45–75 mph" : ""), ""]);
+  if (tiles.length) {
+    $("stats").innerHTML = tiles.map(function (t) {
+      return '<div class="stat"><span class="eyebrow">' + esc(t[0]) + '</span><span class="v"' + (t[3] ? ' style="color:' + t[3] + '"' : "") + ">" +
+        esc(t[1]) + '</span><span class="s">' + esc(t[2]) + "</span></div>";
+    }).join("");
+    show("stats", true);
+  }
+
+  /* ---------- price chart + slider + ladder ---------- */
+  var ladder = G.ladder || [];
+  var tierRows = [
+    ["rough", "Rough / trade-in", "var(--bad)"], ["fair", "Private party · Fair", "var(--warn)"],
+    ["good", "Private party · Good", "var(--good)"], ["retail", "Dealer retail", "var(--muted)"]
+  ];
+  var rows = [];
+  tierRows.forEach(function (t) {
+    var r = TIERS[t[0]];
+    if (r && r.length === 2) rows.push({ label: t[1], note: NOTES[t[0]] || "", lo: r[0], hi: r[1], c: t[2] });
+  });
+  if (G.as_is) {
+    var asIs = { label: "This car as-is", note: "good value minus shop repairs", lo: G.as_is[0], hi: G.as_is[1], c: "var(--accent)", strong: true };
+    var at = rows.findIndex(function (r) { return r.lo > asIs.lo; });
+    rows.splice(at < 0 ? rows.length : at, 0, asIs);
+  }
+  var startPrice = G.price != null ? G.price : (G.as_is_mid != null ? G.as_is_mid : (TIERS.good ? TIERS.good[0] : null));
+  var dealbreak = nonEmpty(G.dealbreakers);
+  var sliderMax = 5000;
+  if (rows.length || ladder.length) {
+    show("pricePanel", true);
+    var model = [V.year, V.model, V.trim].filter(Boolean).join(" ");
+    $("priceLead").textContent = "Each bar is a price range for a " + model + "." + (G.as_is ? " The highlighted bar is this car's value: a good-condition price minus the shop cost of the repairs it needs." : "") +
+      (M.approximate ? " Prices are approximate." : "");
+    if (G.as_is && TIERS.good) {
+      $("priceHead").textContent = G.as_is[1] < TIERS.good[0] ? "Its price as-is sits below a good-condition example" : "Its price as-is is close to a good-condition example";
+    }
+    var allHi = rows.map(function (r) { return r.hi; }).concat(ladder.map(function (r) { return r.max || 0; }), [startPrice || 0]);
+    var topVal = Math.max.apply(null, allHi);
+    var goodHi = TIERS.good ? TIERS.good[1] : topVal;
+    sliderMax = Math.max(1000, Math.ceil(Math.max(goodHi * 1.5, (startPrice || 0) * 1.3, ladder.length > 2 ? (ladder[2].max || 0) * 1.3 : 0) / 500) * 500);
+    var axisMax = Math.max(topVal, sliderMax);
+    var stepTick = axisMax <= 6000 ? 1000 : axisMax <= 16000 ? 2000 : axisMax <= 40000 ? 5000 : 10000;
+    axisMax = Math.ceil(axisMax * 1.08 / stepTick) * stepTick;
+    var markerPrice = startPrice;
+
+    var drawValue = function () {
+      var svg = $("valueChart");
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+      var W = Math.max(300, Math.round(svg.getBoundingClientRect().width || 720));
+      var narrow = W < 560;
+      var top = 30, step = narrow ? 58 : 50;
+      var L = narrow ? 4 : 230, R = W - (narrow ? 8 : 110);
+      var x = function (v) { return L + Math.max(0, Math.min(1, v / axisMax)) * (R - L); };
+      var H = top + rows.length * step + 16;
+      svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+      svg.setAttribute("height", H);
+      for (var v = 0; v <= axisMax; v += stepTick) {
+        if (narrow && v % (stepTick * 2) && v !== axisMax) continue;
+        el("line", { x1: x(v), x2: x(v), y1: top - 6, y2: top + rows.length * step - 14, class: "grid-l" }, svg);
+        el("text", { x: x(v), y: top + rows.length * step + 4, "text-anchor": v === 0 && narrow ? "start" : "middle" }, svg, money(v));
+      }
+      rows.forEach(function (r, i) {
+        var y = top + i * step + (narrow ? 28 : 12);
+        var txt = r.lo === r.hi ? money(r.lo) : money(r.lo) + "–" + Math.round(r.hi).toLocaleString("en-US");
+        if (r.strong) {
+          var bg = el("rect", { x: narrow ? 0 : 0, y: y - (narrow ? 30 : 19), width: W, height: narrow ? 46 : 38, rx: 6, fill: "var(--accent-soft)" });
+          svg.insertBefore(bg, svg.firstChild);
+        }
+        if (narrow) {
+          el("text", { x: L, y: y - 14, class: r.strong ? "lbl-strong" : "lbl" }, svg, r.label);
+          el("text", { x: R, y: y - 14, "text-anchor": "end", class: r.strong ? "lbl-strong" : "lbl" }, svg, txt);
+        } else {
+          el("text", { x: L - 12, y: r.note ? y : y + 4, "text-anchor": "end", class: r.strong ? "lbl-strong" : "lbl" }, svg, r.label);
+          if (r.note) el("text", { x: L - 12, y: y + 13, "text-anchor": "end", class: "sub" }, svg, r.note.length > 36 ? r.note.slice(0, 35) + "…" : r.note);
+          el("text", { x: x(r.hi) + 12, y: y + 4, class: r.strong ? "lbl-strong" : "" }, svg, txt);
+        }
+        if (r.lo === r.hi) el("circle", { cx: x(r.lo), cy: y, r: 7, fill: r.c }, svg);
+        else el("rect", { x: x(r.lo), y: y - 8, width: Math.max(2, x(r.hi) - x(r.lo)), height: 16, rx: 4, fill: r.c, opacity: r.strong ? 1 : 0.85 }, svg);
+      });
+      if (markerPrice != null) {
+        var mx = x(markerPrice);
+        el("line", { x1: mx, x2: mx, y1: top - 10, y2: top + rows.length * step - 14, stroke: "var(--ink)", "stroke-width": 2, "stroke-dasharray": "4 3" }, svg);
+        var anchor = mx < 70 ? "start" : mx > W - 70 ? "end" : "middle";
+        el("text", { x: mx, y: top - 14, "text-anchor": anchor, class: "lbl-strong" }, svg,
+          (LST.asking_price != null ? "Asking " : "Price ") + money(markerPrice));
+      }
+    };
+    if (rows.length) {
+      drawValue();
+      var rt;
+      window.addEventListener("resize", function () { clearTimeout(rt); rt = setTimeout(drawValue, 120); });
+    } else show("valueChart", false);
+
+    if (dealbreak) {
+      $("dealBanner").textContent = "Dealbreaker: " + G.dealbreakers.map(function (id) { return (byId[id] || { label: id }).label; }).join(", ") +
+        " failed. Walk away at any price.";
+      show("dealBanner", true);
+    }
+
+    if (ladder.length) {
+      show("ladderWrap", true);
+      show("pricer", true);
+      $("ladderTitle").textContent = G.pre_drive ? "Price ladder, if the drive and inspection are clean" : "Price ladder";
+      /* a rung whose ceiling equals the one below it (e.g. no repairs) can never be hit: hide it */
+      var prev = null;
+      $("ladder").innerHTML = ladder.map(function (r, i) {
+        if (r.max != null && prev != null && r.max <= prev) return '<div class="rung" data-i="' + i + '" hidden></div>';
+        var head = r.max == null ? "> " + money(prev) : prev == null ? "≤ " + money(r.max) : money(prev + 1) + "–" + Math.round(r.max).toLocaleString("en-US");
+        if (r.max != null) prev = r.max;
+        return '<div class="rung" data-i="' + i + '"><span class="eyebrow">' + esc(head) + '</span><b style="color:var(--' + gradeClass(r.grade) + ')">' +
+          esc(pretty(r.grade)) + "</b><span>" + esc(r.label) + "</span></div>";
+      }).join("");
+      var input = $("price"), out = $("priceOut"), pill = $("pricePill");
+      var rungs = Array.prototype.slice.call(document.querySelectorAll(".rung"));
+      var p0 = startPrice != null ? Math.round(startPrice) : 0;
+      var st = p0 % 50 === 0 ? 50 : p0 % 10 === 0 ? 10 : 1;
+      input.max = String(Math.max(sliderMax, p0));
+      input.step = String(st);
+      input.value = String(p0);
+      var update = function () {
+        var v = +input.value;
+        var gi = ladder.findIndex(function (r) { return r.max == null || v <= r.max; });
+        var g = ladder[gi];
+        out.textContent = money(v);
+        if (dealbreak) { pill.textContent = "F · Walk away"; pill.className = "pill bad"; }
+        else { pill.textContent = pretty(g.grade) + " · " + g.label; pill.className = "pill " + gradeClass(g.grade); }
+        rungs.forEach(function (rg) { rg.classList.toggle("on", !dealbreak && +rg.dataset.i === gi); });
+        markerPrice = v;
+        if (rows.length) drawValue();
+      };
+      input.addEventListener("input", update);
+      update();
+    }
+  }
+
+  /* ---------- passes / red flags ---------- */
+  var FLAG_TITLE = {
+    mil_off: "Check engine light is on", stored_codes: "Stored trouble codes", permanent_codes: "Permanent codes",
+    idle_trims: "Fuel trims off at idle", cruise_trims: "Fuel trims off at cruise", lambda_cruise: "Air-fuel ratio off at cruise",
+    catalyst_b1: "Bank 1 catalytic converter failing", catalyst_b2: "Bank 2 catalytic converter failing", evap: "Evap system leak",
+    misfires: "Misfires", codes_not_cleared: "Codes recently cleared", readiness: "Monitors not complete", cooling: "Cooling problem",
+    charging: "Charging voltage out of range", cam_timing: "Cam timing off target", title_clean: "Title problem",
+    vin_match: "VIN mismatch", mileage_consistent: "Mileage doesn't add up", open_recalls: "Open safety recalls"
+  };
+  function item(c, cls, mark, title, pill) {
+    return '<li class="' + cls + '"><span class="mark">' + mark + '</span><div><div class="t">' + esc(title) + (pill ? " " + pill : "") +
+      "</div>" + (c.detail ? '<div class="d">' + esc(c.detail) + "</div>" : "") + '</div><span class="val">' + esc(c.value || "") + "</span></li>";
+  }
+  var passes = checks.filter(function (c) { return c.status === "pass" && !assumed(c); })
+    .sort(function (a, b) { return rank(a) - rank(b); });
+  var assumedList = checks.filter(assumed);
+  if (passes.length || assumedList.length) {
+    show("passPanel", true);
+    $("passList").innerHTML = passes.map(function (c) { return item(c, "ok", "✓", c.label); }).join("");
+    if (assumedList.length) {
+      show("assumedBox", true);
+      $("assumedSum").textContent = assumedList.length + " inspection item" + (assumedList.length > 1 ? "s" : "") + " assumed to pass (not inspected)";
+      $("assumedList").innerHTML = assumedList.map(function (c) { return "<li>" + esc(c.label) + "</li>"; }).join("");
+    }
+  }
+  var flags = checks.filter(function (c) { return c.status === "fail" || c.status === "warn"; })
+    .sort(function (a, b) { return (a.status !== "fail") - (b.status !== "fail") || rank(a) - rank(b); });
+  if (flags.length) {
+    show("flagPanel", true);
+    $("flagList").innerHTML = flags.map(function (c) {
+      var t = FLAG_TITLE[c.id] || c.label;
+      var pill = sevPill(c.severity) + (c.dealbreaker && c.status === "fail" ? ' <span class="pill bad">Dealbreaker</span>' : "");
+      return item(c, c.status === "fail" ? "no" : "wn", c.status === "fail" ? "✕" : "!", t, pill);
+    }).join("");
+  }
+
+  /* ---------- fuel-trim chart ---------- */
+  var T = D.trims || {};
+  var groups = [["idle", "Warm idle"], ["cruise", "Cruise 45–75 mph"]].filter(function (g) { return T[g[0]] && T[g[0]].b1 != null; });
+  if (groups.length) {
+    show("trimPanel", true);
+    var data = [];
+    groups.forEach(function (g) {
+      ["b1", "b2"].forEach(function (b) { if (T[g[0]][b] != null) data.push({ g: g[1], gi: groups.indexOf(g), b: "Bank " + b.slice(1), v: T[g[0]][b] }); });
+    });
+    var bad = function (v) { return Math.abs(v) > 10; };
+    var idleBad = T.idle && [T.idle.b1, T.idle.b2].some(function (v) { return v != null && bad(v); });
+    var cruiseBad = T.cruise && [T.cruise.b1, T.cruise.b2].some(function (v) { return v != null && bad(v); });
+    var idleLean = T.idle && Math.max(T.idle.b1 || 0, T.idle.b2 || 0) > 10;
+    $("trimHead").textContent = idleBad && T.cruise && !cruiseBad && idleLean ? "Lean at idle, normal at speed: the pattern of a vacuum leak"
+      : idleBad && cruiseBad ? "Off at idle and at speed: think fuel delivery or the MAF sensor"
+      : cruiseBad ? "Off at cruise: think fuel delivery or the MAF sensor"
+      : idleBad ? "Off at warm idle"
+      : "Fuel trims within the normal ±10% band";
+    var svg = $("trimChart");
+    var vals = data.map(function (d) { return d.v; });
+    var lo = Math.min(-10, Math.floor((Math.min.apply(null, vals) - 5) / 10) * 10);
+    var hi = Math.max(20, Math.ceil((Math.max.apply(null, vals) + 5) / 10) * 10);
+    var L = 50, R = 500, Tp = 16, B = 220, y = function (v) { return B - ((v - lo) / (hi - lo)) * (B - Tp); };
+    el("rect", { x: L, y: y(10), width: R - L, height: y(-10) - y(10), fill: "var(--good-soft)" }, svg);
+    for (var v = lo; v <= hi; v += 10) {
+      el("line", { x1: L, x2: R, y1: y(v), y2: y(v), class: "grid-l" }, svg);
+      el("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, svg, (v > 0 ? "+" : "") + v + "%");
+    }
+    el("line", { x1: L, x2: R, y1: y(0), y2: y(0), class: "axis" }, svg);
+    var groupW = (R - L) / groups.length, barW = 58;
+    data.forEach(function (d) {
+      var inGroup = data.filter(function (e) { return e.gi === d.gi; });
+      var bi = inGroup.indexOf(d), n = inGroup.length;
+      var cx = L + groupW * d.gi + groupW / 2 + (n === 2 ? (bi ? 36 : -36) : 0);
+      var c = Math.abs(d.v) > 15 ? "var(--bad)" : Math.abs(d.v) > 10 ? "var(--warn)" : "var(--good)";
+      var y0 = y(0), y1 = y(d.v);
+      el("rect", { x: cx - barW / 2, y: Math.min(y0, y1), width: barW, height: Math.max(2, Math.abs(y1 - y0)), rx: 3, fill: c }, svg);
+      el("text", { x: cx, y: d.v >= 0 ? y1 - 6 : y1 + 14, "text-anchor": "middle", class: "lbl-strong" }, svg, sgn(d.v));
+      el("text", { x: cx, y: B + 16, "text-anchor": "middle" }, svg, d.b);
+    });
+    groups.forEach(function (g, gi) { el("text", { x: L + groupW * gi + groupW / 2, y: B + 34, "text-anchor": "middle", class: "lbl-strong" }, svg, g[1]); });
+  }
+
+  /* ---------- catalyst Mode 06 history ---------- */
+  var H = S.mode06_history || {}, hist = (H.catalyst || []).filter(function (e) { return e && (e.b1 != null || e.b2 != null); });
+  if (hist.length) {
+    show("catPanel", true);
+    var lim = H.catalyst_limit;
+    var svgc = $("catChart");
+    var allv = []; hist.forEach(function (e) { if (e.b1 != null) allv.push(e.b1); if (e.b2 != null) allv.push(e.b2); });
+    var chi = Math.max(0.7, Math.ceil((Math.max.apply(null, allv.concat([lim || 0])) + 0.1) * 10) / 10);
+    var Lc = 46, Rc = 380, Tc = 16, Bc = 214, yc = function (v) { return Bc - (v / chi) * (Bc - Tc); };
+    var n = hist.length, xc = function (i) { return n === 1 ? (Lc + Rc) / 2 : Lc + 24 + i * ((Rc - Lc - 48) / (n - 1)); };
+    for (var t = 0; t <= chi + 1e-9; t += 0.1) {
+      el("line", { x1: Lc, x2: Rc, y1: yc(t), y2: yc(t), class: "grid-l" }, svgc);
+      el("text", { x: Lc - 8, y: yc(t) + 4, "text-anchor": "end" }, svgc, t.toFixed(1));
+    }
+    if (lim != null) {
+      el("rect", { x: Lc, y: yc(chi), width: Rc - Lc, height: yc(lim) - yc(chi), fill: "var(--bad-soft)", opacity: 0.6 }, svgc);
+      el("line", { x1: Lc, x2: Rc, y1: yc(lim), y2: yc(lim), stroke: "var(--muted)", "stroke-width": 1.5, "stroke-dasharray": "5 4" }, svgc);
+      el("text", { x: Rc, y: yc(lim) - 6, "text-anchor": "end" }, svgc, "limit " + lim);
+    }
+    var step = Math.ceil(n / 6);
+    hist.forEach(function (e, i) { if (i % step === 0 || i === n - 1) el("text", { x: xc(i), y: Bc + 18, "text-anchor": "middle" }, svgc, shortDate(e.date)); });
+    var latest = function (b) { for (var i = n - 1; i >= 0; i--) if (hist[i][b] != null) return hist[i][b]; return null; };
+    var over = function (b) { var l = latest(b); return lim != null && l != null && l > lim; };
+    var colors = { b1: over("b1") ? "var(--bad)" : "var(--good)" };
+    colors.b2 = over("b2") ? "var(--bad)" : (colors.b1 === "var(--good)" ? "var(--accent)" : "var(--good)");
+    var legend = [];
+    var headBits = [];
+    ["b2", "b1"].forEach(function (b, k) {
+      var pts = []; hist.forEach(function (e, i) { if (e[b] != null) pts.push([i, e[b]]); });
+      if (!pts.length) return;
+      var c = colors[b], labelBelow = b === "b1" && over("b2") && !over("b1");
+      el("polyline", { points: pts.map(function (p) { return xc(p[0]) + "," + yc(p[1]); }).join(" "), fill: "none", stroke: c, "stroke-width": 2.5 }, svgc);
+      pts.forEach(function (p, j) {
+        var last = j === pts.length - 1;
+        el("circle", { cx: xc(p[0]), cy: yc(p[1]), r: last ? 6 : 4.5, fill: last ? c : "var(--surface)", stroke: c, "stroke-width": 2 }, svgc);
+        el("text", { x: xc(p[0]), y: labelBelow ? yc(p[1]) + 18 : yc(p[1]) - 11, "text-anchor": "middle", class: last ? "lbl-strong" : "" }, svgc, p[1].toFixed(3));
+      });
+      legend.push('<span><i style="background:' + c + '"></i>Bank ' + b.slice(1) + "</span>");
+      if (lim != null) {
+        var first = pts.find(function (p) { return p[1] > lim; });
+        if (over(b) && first) headBits.push("Bank " + b.slice(1) + " crossed the limit " + (first[0] === 0 ? "by " : "on ") + shortDate(hist[first[0]].date));
+      }
+    });
+    if (lim != null) legend.push('<span><i style="background:var(--muted)"></i>Fail limit ' + esc(lim) + "</span>");
+    $("catLegend").innerHTML = legend.join("");
+    $("catHead").textContent = headBits.length ? headBits.join("; ") : (lim != null ? (legend.length > 2 ? "Both converters inside the limit" : "Converter inside the limit") : "Catalyst test history");
+    var xs = D.s2_crossings;
+    if (xs && xs.b1 != null) {
+      var txt = "At cruise, the downstream O2 sensor crossed 0.45 V " + (xs.b2 != null ? "<b class=\"num\">" + esc(xs.b2.toLocaleString("en-US")) + "</b> times on bank 2 vs <b class=\"num\">" +
+        esc(xs.b1.toLocaleString("en-US")) + "</b> on bank 1" : "<b class=\"num\">" + esc(xs.b1.toLocaleString("en-US")) + "</b> times") +
+        " in " + esc((xs.samples || 0).toLocaleString("en-US")) + " samples. A healthy converter keeps that sensor steady.";
+      $("catNote").innerHTML = txt;
+      show("catNote", true);
+    }
+  }
+
+  /* ---------- repairs ---------- */
+  var repairs = S.repairs || [];
+  if (repairs.length) {
+    show("repairPanel", true);
+    if (byId.catalyst_b1 && byId.idle_trims && [byId.catalyst_b1, byId.catalyst_b2].some(function (c) { return c && c.status === "fail"; }) &&
+        ["idle_trims", "cruise_trims", "misfires"].some(function (id) { return byId[id] && byId[id].status === "fail"; })) {
+      $("repairLead").textContent = "Rough ranges, not checked against local shop rates. Fix lean running and misfires first: they are a common cause of converter failure, so a new converter fitted before that fix may not last.";
+    }
+    var r2 = function (r) { return r ? "$" + range(r).replace(/^\$/, "") : "–"; };
+    $("repairBody").innerHTML = repairs.map(function (r) {
+      return "<tr><td>" + esc(r.item) + "</td><td>" + esc(r.fixes || "") + '</td><td class="n">' + esc(r2(r.diy)) + '</td><td class="n">' + esc(r2(r.shop)) + "</td></tr>";
+    }).join("") + '<tr class="total"><td>Total</td><td></td><td class="n">' + esc(range(diy)) + '</td><td class="n">' + esc(range(shop)) + "</td></tr>";
+  }
+
+  /* ---------- model issues ---------- */
+  var issues = S.model_issues || [];
+  if (issues.length) {
+    show("issuePanel", true);
+    $("issueEyebrow").textContent = [V.year, V.make, V.model, engineShort, V.transmission].filter(Boolean).join(" · ");
+    var TC = { no_sign: ["good", "No sign"], yes: ["bad", "Yes"], not_checked: ["info", "Not checked"], check_by_vin: ["info", "Check by VIN"] };
+    $("issueBody").innerHTML = issues.map(function (m) {
+      var srcs = Array.isArray(m.source) ? m.source : (m.source ? [m.source] : []);
+      var links = srcs.filter(function (s) { return s && s.url; }).map(function (s) { return link(s.label || "source", s.url); });
+      var tc = TC[m.this_car] || ["info", m.this_car || "?"];
+      return "<tr><td>" + esc(m.area) + "</td><td>" + esc(m.problem) + (links.length ? " (" + links.join(", ") + ")" : "") + "</td><td>" +
+        esc(m.signs || "") + '</td><td><span class="pill ' + tc[0] + '">' + esc(m.this_car_note || tc[1]) + "</span></td></tr>";
+    }).join("");
+  }
+
+  /* ---------- recalls ---------- */
+  var recalls = S.recalls || [];
+  if (recalls.length) {
+    show("recallPanel", true);
+    var RC = { open: ["bad", "Open"], closed: ["good", "Closed"], check_by_vin: ["info", "Check by VIN"] };
+    $("recallBody").innerHTML = recalls.map(function (r) {
+      var rc = RC[r.status] || ["info", r.status || "?"];
+      return '<tr><td class="mono">' + esc(r.campaign) + "</td><td>" + esc(r.component || "") + "</td><td>" + esc(r.summary || "") +
+        '</td><td><span class="pill ' + rc[0] + '">' + esc(rc[1]) + "</span></td></tr>";
+    }).join("");
+  }
+
+  /* ---------- before you pay / ask the seller ---------- */
+  var pay = S.before_you_pay || [], ask = S.seller_questions || [];
+  if (pay.length || ask.length) {
+    show("payPanel", true);
+    $("payList").innerHTML = pay.map(function (t) { return "<li><span>" + rich(t) + "</span></li>"; }).join("");
+    if (!pay.length) show("payList", false);
+    if (ask.length) { show("askBox", true); $("askList").innerHTML = ask.map(function (t) { return "<li>" + rich(t) + "</li>"; }).join(""); }
+  }
+
+  /* ---------- pending checks ---------- */
+  var pend = checks.filter(function (c) { return c.status === "pending"; })
+    .sort(function (a, b) { return rank(a) - rank(b); });
+  if (pend.length) {
+    show("pendPanel", true);
+    var nh = pend.filter(function (c) { return c.severity === "high"; }).length;
+    $("pendLead").textContent = nh ? "The grade is provisional until the high-severity items are checked." : "None of these is high severity, so the grade stands.";
+    var SRC = { listing: "from the listing", research: "research", obd: "OBD scan or drive", inspection: "look or feel", owner: "ask the owner" };
+    $("pendList").innerHTML = pend.map(function (c) {
+      return '<li class="pd"><span class="mark">?</span><div><div class="t">' + esc(c.label) + " " + sevPill(c.severity) + "</div>" +
+        '<div class="d">' + esc(c.detail || ("How: " + (SRC[c.source] || c.source))) + '</div></div><span class="val">' + esc(c.value || "") + "</span></li>";
+    }).join("");
+  }
+
+  /* ---------- footer ---------- */
+  var f = [];
+  var data = [];
+  if (D.log) data.push("OBDLink EX log <span class=\"mono\">" + esc(String(D.log).split("/").pop()) + "</span>");
+  if (D.scan) data.push("scan <span class=\"mono\">" + esc(String(D.scan).split("/").pop()) + "</span>");
+  var line = data.length ? "Data: " + data.join(" and ") + "." : "";
+  if (TIERS.good) line += " Prices are " + (M.approximate ? "approximate, " : "") + "as of " + esc(longDate(M.as_of || "")) + ". Confirm on KBB or Edmunds with the exact mileage and options.";
+  if (G.price_is_assumed && LST.price_note) line += " Price used for the grade: " + esc(money(G.price)) + " (" + esc(LST.price_note) + ").";
+  if (LST.url && safeUrl(LST.url)) line += " Listing: " + link(LST.url, LST.url) + ".";
+  if (line.trim()) f.push("<div>" + line.trim() + "</div>");
+  if (nonEmpty(S.notes)) f.push("<ul>" + S.notes.map(function (n) { return "<li>" + rich(n) + "</li>"; }).join("") + "</ul>");
+  var srcs = (M.sources || []).filter(function (s) { return s && s.url; });
+  if (srcs.length) f.push("<ul>" + srcs.map(function (s) { return "<li>" + link(s.label || s.url, s.url) + "</li>"; }).join("") + "</ul>");
+  if (G.computed_at) f.push("<div>Graded " + esc(String(G.computed_at).replace("T", " ")) + " by tools/scorecard.py.</div>");
+  $("foot").innerHTML = f.join("");
+})();
+</script>
+</body>
+</html>

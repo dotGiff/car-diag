@@ -1,0 +1,6 @@
+# Core (OBD over serial)
+pyserial>=3.5
+obd>=0.7.3
+# Drive narration (tools/drive_notes.py) only; needs ffmpeg on PATH
+faster-whisper>=1.2
+numpy>=1.26

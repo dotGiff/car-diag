@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Fast Mode 01 logger for the runbook's live-data tests (multi-PID requests, raw serial).
+
+  ./diag <vehicle> obd_log <test_name> [seconds]     # e.g. warm_idle_2500 300
+  ./diag <vehicle> obd_log --watch                   # print coolant/RPM/trims once a second
+
+Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv. Read-only: only sends mode 01 requests.
+Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
+
+Priority PIDs (rpm, MAF, trims, wideband, downstream O2, coolant, MAP) are read every row (~2 Hz).
+Secondary PIDs (speed, load, volts, IAT, throttle, evap 0x32/0x53/0x54, cat temps, ...) are read every 4th row and
+forward-filled: rows in between carry the last value read, so every row has speed/volts/etc.
+Test names containing "drive" (e.g. test_drive) also read speed and throttle every row, so hard
+accelerations and stops (and spoken drive notes, tools/drive_notes.py) line up to ~0.5 s.
+(Logs written before 2026-12-02 leave those cells blank between reads.)
+"""
+import csv
+import datetime as dt
+import sys
+import time
+from pathlib import Path
+
+from obd_tool import open_adapter, isotp_payloads
+
+
+def u16(a, b):
+    return 256 * a + b
+
+
+def wr(d):  # wideband: lambda, current mA
+    return {"lambda": round(u16(d[0], d[1]) * 2 / 65536, 3), "mA": round(u16(d[2], d[3]) / 256 - 128, 2)}
+
+
+# pid: (name, nbytes, decoder -> value or dict)
+PIDS = {
+    0x04: ("load_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
+    0x05: ("coolant_C", 1, lambda d: d[0] - 40),
+    0x06: ("stft1_pct", 1, lambda d: round((d[0] - 128) * 100 / 128, 1)),
+    0x07: ("ltft1_pct", 1, lambda d: round((d[0] - 128) * 100 / 128, 1)),
+    0x08: ("stft2_pct", 1, lambda d: round((d[0] - 128) * 100 / 128, 1)),
+    0x09: ("ltft2_pct", 1, lambda d: round((d[0] - 128) * 100 / 128, 1)),
+    0x0B: ("map_kPa", 1, lambda d: d[0]),
+    0x0C: ("rpm", 2, lambda d: u16(*d) / 4),
+    0x0D: ("speed_kph", 1, lambda d: d[0]),
+    0x0E: ("timing_deg", 1, lambda d: d[0] / 2 - 64),
+    0x0F: ("iat_C", 1, lambda d: d[0] - 40),
+    0x10: ("maf_gps", 2, lambda d: u16(*d) / 100),
+    0x11: ("throttle_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
+    0x15: ("o2_b1s2_V", 2, lambda d: d[0] / 200),
+    0x19: ("o2_b2s2_V", 2, lambda d: d[0] / 200),
+    0x2E: ("purge_cmd_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
+    0x2F: ("fuel_level_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
+    0x32: ("evap_Pa", 2, lambda d: (u16(*d) - 65536 if d[0] & 0x80 else u16(*d)) / 4),
+    0x33: ("baro_kPa", 1, lambda d: d[0]),
+    0x34: ("b1s1", 4, wr),
+    0x38: ("b2s1", 4, wr),
+    0x3C: ("cat_b1_C", 2, lambda d: round(u16(*d) / 10 - 40, 1)),
+    0x3D: ("cat_b2_C", 2, lambda d: round(u16(*d) / 10 - 40, 1)),
+    0x42: ("module_V", 2, lambda d: u16(*d) / 1000),
+    0x44: ("cmd_lambda", 2, lambda d: round(u16(*d) * 2 / 65536, 3)),
+    # SAE J1979 / Wikipedia "OBD-II PIDs": 0x53 = (256A+B)/200 kPa absolute, 0 to 327.675;
+    # 0x54 = 256A+B as signed 16-bit, Pa, -32768 to 32767 (python-OBD's `- 32767` decode is wrong)
+    0x53: ("evap_abs_kPa", 2, lambda d: round(u16(*d) / 200, 3)),
+    0x54: ("evap_wide_Pa", 2, lambda d: u16(*d) - 65536 if d[0] & 0x80 else u16(*d)),
+}
+PRIORITY = [0x0C, 0x10, 0x06, 0x07, 0x08, 0x09, 0x34, 0x38, 0x15, 0x19, 0x05, 0x0B]
+SECONDARY = [0x04, 0x0D, 0x0E, 0x0F, 0x11, 0x2E, 0x2F, 0x32, 0x33, 0x3C, 0x3D, 0x42, 0x44, 0x53, 0x54]
+
+
+def supported(e):
+    sup = set()
+    for base in (0x00, 0x20, 0x40):
+        p = isotp_payloads(e.cmd(f"01{base:02X}")).get("7E8", [])
+        if len(p) >= 6:
+            bits = int.from_bytes(bytes(p[2:6]), "big")
+            sup |= {base + i + 1 for i in range(32) if bits >> (31 - i) & 1}
+    return sup
+
+
+def query(e, pids):
+    """One multi-PID request (max 6). Returns {pid: value}."""
+    p = isotp_payloads(e.cmd("01" + "".join(f"{x:02X}" for x in pids), wait=2)).get("7E8", [])
+    out, i = {}, 1 if p and p[0] == 0x41 else len(p)
+    while i < len(p):
+        pid = p[i]
+        if pid not in PIDS:
+            break
+        n = PIDS[pid][1]
+        if i + 1 + n > len(p):  # truncated reply (e.g. engine just shut off)
+            break
+        out[pid] = PIDS[pid][2](p[i + 1:i + 1 + n])
+        i += 1 + n
+    return out
+
+
+def flatten(vals):
+    row = {}
+    for pid, v in vals.items():
+        name = PIDS[pid][0]
+        if isinstance(v, dict):
+            row.update({f"{name}_{k}": x for k, x in v.items()})
+        else:
+            row[name] = v
+    return row
+
+
+def columns(pids):
+    cols = []
+    for p in pids:
+        name = PIDS[p][0]
+        cols += [f"{name}_lambda", f"{name}_mA"] if PIDS[p][1] == 4 else [name]
+    return cols
+
+
+def chunks(lst, n=6):
+    return [lst[i:i + n] for i in range(0, len(lst), n)]
+
+
+def main():
+    args = sys.argv[1:]
+    e = open_adapter(verbose=False)
+    e.cmd("ATH1")
+    e.cmd("0100", wait=10)  # first request triggers protocol search; absorb it here
+    sup = supported(e)
+    fast = [0x0D, 0x11] if args and "drive" in args[0] else []  # speed, throttle every row on drives
+    pri = [p for p in PRIORITY + fast if p in sup]
+    sec = [p for p in SECONDARY if p in sup and p not in fast]
+    missing = [f"{p:02X}" for p in PRIORITY + SECONDARY if p not in sup]
+    if missing:
+        print("ECU does not support PIDs:", " ".join(missing))
+
+    if args and args[0] == "--watch":
+        try:
+            while True:
+                r = flatten(query(e, [0x05, 0x0C, 0x06, 0x07, 0x08, 0x09]))
+                t1, t2 = r.get("stft1_pct", 0) + r.get("ltft1_pct", 0), r.get("stft2_pct", 0) + r.get("ltft2_pct", 0)
+                print(f"coolant {r.get('coolant_C')}°C  rpm {r.get('rpm')}  total trim B1 {t1:+.1f}%  B2 {t2:+.1f}%   ", end="\r")
+                time.sleep(1)
+        except KeyboardInterrupt:
+            print()
+        return
+
+    test = args[0] if args else "test"
+    secs = float(args[1]) if len(args) > 1 else 300
+    Path("logs").mkdir(exist_ok=True)
+    path = Path("logs") / f"{dt.date.today()}_{test}.csv"
+    if path.exists():  # never overwrite an earlier run
+        path = path.with_name(f"{dt.datetime.now():%Y-%m-%d_%H%M}_{test}.csv")
+    cols = ["t_s", "wall"] + columns(pri) + columns(sec)
+    print(f"Logging {len(pri) + len(sec)} PIDs to {path} for {secs:.0f}s (Ctrl-C stops)")
+    t0, n = time.time(), 0
+    sec_cols, last_sec = set(columns(sec)), {}
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        try:
+            while time.time() - t0 < secs:
+                vals = {}
+                for c in chunks(pri):
+                    vals.update(query(e, c))
+                if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
+                    for c in chunks(sec):
+                        vals.update(query(e, c))
+                row = flatten(vals)
+                last_sec.update({k: v for k, v in row.items() if k in sec_cols})
+                row = {**last_sec, **row}  # forward-fill secondary PIDs between reads
+                row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
+                w.writerow(row)
+                f.flush()
+                n += 1
+                t1 = row.get("stft1_pct", 0) + row.get("ltft1_pct", 0)
+                t2 = row.get("stft2_pct", 0) + row.get("ltft2_pct", 0)
+                print(f"  {row['t_s']:6.0f}s rpm {row.get('rpm', '?'):>6}  maf {row.get('maf_gps', '?'):>5}  "
+                      f"trim B1 {t1:+5.1f} B2 {t2:+5.1f}  λ {row.get('b1s1_lambda', '?')}/{row.get('b2s1_lambda', '?')}  "
+                      f"cool {row.get('coolant_C', '?')}°C   ", end="\r")
+        except KeyboardInterrupt:
+            pass
+    el = time.time() - t0
+    print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / el:.1f} Hz)")
+    e.close()
+
+
+if __name__ == "__main__":
+    main()

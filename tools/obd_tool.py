@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Read a car's OBD-II computer through an OBDLink EX (STN chip, ELM327-compatible) on macOS.
+
+  ./diag <vehicle> obd_tool probe          # adapter only: find port, firmware, battery voltage
+  ./diag <vehicle> obd_tool scan           # ignition ON: VIN, calibration ID/CVN, codes, monitors,
+                                           #   time/distance since codes cleared, freeze frame, Mode 6
+  ./diag <vehicle> obd_tool live [secs]    # engine running: log fuel trims/O2/etc to CSV
+  ./diag <vehicle> obd_tool raw 0100 ...   # send raw commands, print raw replies (read-only modes only)
+  ./diag <vehicle> obd_tool clear --yes    # WRITE: Mode 04 clear codes. Key ON, engine OFF.
+                                           #   Only with the owner's explicit approval this session.
+
+Read-only by default: `raw` refuses write/actuator/session modes (04, 08, 10, 11, 14, 27, 28, 2E, 2F,
+31, 34-37, 3B, 3D). Clearing codes resets readiness monitors and erases history; use `clear`, once,
+after a repair. Output files land in vehicles/<vehicle>/scans/ with a timestamp.
+"""
+import csv
+import datetime as dt
+import glob
+import sys
+import time
+from pathlib import Path
+
+import serial
+
+BAUDS = [115200, 38400, 9600, 230400, 500000, 57600]
+OUT = Path.cwd() / "scans"  # run from the vehicle directory (see ./diag)
+
+
+def find_ports():
+    pats = ["/dev/cu.usbserial*", "/dev/cu.usbmodem*", "/dev/cu.OBDLink*", "/dev/cu.SLAB*", "/dev/cu.wchusb*",
+            "/dev/ttyUSB*", "/dev/ttyACM*"]  # last two: Linux
+    return sorted({p for pat in pats for p in glob.glob(pat)})
+
+
+class Elm:
+    def __init__(self, port, baud):
+        self.s = serial.Serial(port, baud, timeout=0.2)
+        self.port, self.baud = port, baud
+
+    def cmd(self, c, wait=5.0):
+        self.s.reset_input_buffer()
+        self.s.write((c + "\r").encode())
+        buf, end = b"", time.time() + wait
+        while time.time() < end:
+            buf += self.s.read(256)
+            if buf.rstrip().endswith(b">"):
+                break
+        txt = buf.decode(errors="replace").replace("\r", "\n").replace(">", "")
+        lines = [l.strip() for l in txt.split("\n") if l.strip() and l.strip() != c]
+        return lines
+
+    def close(self):
+        self.s.close()
+
+
+def open_adapter(verbose=True):
+    ports = find_ports()
+    if not ports:
+        sys.exit("No USB serial port found. Is the OBDLink EX plugged in? (ls /dev/cu.*)")
+    for port in ports:
+        for baud in BAUDS:
+            try:
+                e = Elm(port, baud)
+            except serial.SerialException as ex:
+                print(f"  {port}: can't open ({ex})")
+                break
+            e.s.write(b"\r\r")
+            time.sleep(0.2)
+            r = e.cmd("ATI", wait=1.5)
+            if any("ELM" in l or "STN" in l for l in r):
+                if verbose:
+                    print(f"Adapter answered on {port} @ {baud}: {r}")
+                for c in ["ATZ", "ATE0", "ATL0", "ATS1", "ATH0", "ATSP0"]:
+                    e.cmd(c, wait=3)
+                return e
+            e.close()
+    sys.exit(f"Port(s) {ports} opened but nothing answered ATI at any baud rate.")
+
+
+def probe():
+    print("Serial ports:", find_ports() or "none")
+    e = open_adapter()
+    for c, label in [("ATI", "ELM id"), ("STI", "STN firmware"), ("STDI", "Device"),
+                     ("STSN", "Serial no."), ("ATRV", "Battery voltage at OBD port")]:
+        print(f"  {label:28s} {' | '.join(e.cmd(c))}")
+    print("\nAdapter OK. Turn ignition to ON (engine off is fine) and run: scan")
+    e.close()
+
+
+def hexbytes(lines):
+    """Join ELM reply lines into a list of bytes, skipping status text."""
+    out = []
+    for l in lines:
+        if any(w in l for w in ("SEARCHING", "NO DATA", "ERROR", "STOPPED", "UNABLE", "?")):
+            continue
+        l = l.split(":", 1)[-1] if ":" in l and len(l.split(":")[0]) <= 2 else l
+        try:
+            out += [int(x, 16) for x in l.split()]
+        except ValueError:
+            pass
+    return out
+
+
+def isotp_payloads(lines):
+    """Reassemble CAN ISO-TP frames (needs ATH1) into {ecu_header: payload_bytes}."""
+    msgs = {}
+    for l in lines:
+        parts = l.split()
+        if len(parts) < 2 or len(parts[0]) != 3:
+            continue
+        try:
+            hdr, b = parts[0], [int(x, 16) for x in parts[1:]]
+        except ValueError:
+            continue
+        pci = b[0] >> 4
+        if pci == 0:                      # single frame
+            msgs[hdr] = b[1:1 + (b[0] & 0xF)]
+        elif pci == 1:                    # first frame
+            msgs[hdr] = {"len": ((b[0] & 0xF) << 8) | b[1], "data": b[2:]}
+        elif pci == 2 and isinstance(msgs.get(hdr), dict):
+            msgs[hdr]["data"] += b[1:]
+    return {h: (m["data"][:m["len"]] if isinstance(m, dict) else m) for h, m in msgs.items()}
+
+
+def decode_dtcs(lines):
+    """Decode mode 03/07/0A replies per ECU: payload = [resp, count, a, b, a, b, ...]."""
+    out = {}
+    for hdr, data in isotp_payloads(lines).items():
+        codes = []
+        for i in range(2, len(data) - 1, 2):
+            a, b = data[i], data[i + 1]
+            if a or b:
+                codes.append("PCBU"[a >> 6] + str((a >> 4) & 3) + f"{a & 0xF:X}{b:02X}")
+        out[hdr] = codes
+    return out
+
+
+ECU_NAMES = {"7E8": "PCM", "7E9": "TCM", "7EA": "ECU#3", "7EB": "ECU#4"}
+
+
+def mode09_records(lines, infotype, size):
+    """Mode 09 reply (ATH1 lines) -> {ecu_header: [record bytes, ...]}.
+
+    CAN reply payload is 49 <infotype> NN then NN records of `size` bytes
+    (CALID: 16-byte ASCII, CVN: 4 bytes)."""
+    out = {}
+    for hdr, p in isotp_payloads(lines).items():
+        if len(p) < 3 or p[0] != 0x49 or p[1] != infotype:
+            continue
+        body = p[3:] if len(p) - 3 == p[2] * size else p[2:]  # tolerate a missing NN byte
+        out[hdr] = [body[i:i + size] for i in range(0, len(body) - size + 1, size)]
+    return out
+
+
+def calid_text(recs):
+    return [bytes(b for b in r if 32 <= b < 127).decode().strip() for r in recs]
+
+
+def cvn_text(recs):
+    return ["".join(f"{b:02X}" for b in r) for r in recs]
+
+
+def format_per_ecu(per_ecu):
+    """{hdr: [str]} -> 'PCM: a, b; TCM: c' (or 'n/a')."""
+    parts = [f"{ECU_NAMES.get(h, h)}: {', '.join(v)}" for h, v in sorted(per_ecu.items()) if any(v)]
+    return "; ".join(parts) or "n/a"
+
+
+def read_mode09(e):
+    """Calibration ID (0904) and CVN (0906) lines, read with headers on."""
+    e.cmd("ATH1")
+    try:
+        cal = {h: [t for t in calid_text(r) if t] for h, r in mode09_records(e.cmd("0904", wait=5), 0x04, 16).items()}
+        cvn = {h: cvn_text(r) for h, r in mode09_records(e.cmd("0906", wait=5), 0x06, 4).items()}
+    finally:
+        e.cmd("ATH0")
+    return f"Calibration ID: {format_per_ecu(cal)}", f"CVN: {format_per_ecu(cvn)}"
+
+
+EVAP_MIDS = {0x39: 'cap off / 0.150"', 0x3A: '0.090" leak', 0x3B: '0.040" leak', 0x3C: '0.020" leak',
+             0x3D: "purge flow"}  # SAE J1979 OBDMIDs; 0x31-0x38 are EGR/VVT
+PA_PER_INH2O = 249.089
+
+
+def _mag(x):
+    return float(getattr(x, "magnitude", x))
+
+
+def m6_status(test):
+    """PASS / FAIL / NOT RUN for one python-OBD MonitorTest. All-zero value and limits = not run
+    (python-OBD's own `passed` calls that a pass). Compares magnitudes so a unit quirk can't hide a FAIL."""
+    try:
+        v, lo, hi = _mag(test.value), _mag(test.min), _mag(test.max)
+    except (TypeError, ValueError):
+        return "PASS" if test.passed else "FAIL"
+    if v == lo == hi == 0:
+        return "NOT RUN"
+    return "PASS" if lo <= v <= hi else "FAIL"
+
+
+def scan():
+    import obd
+
+    e = open_adapter()
+    stamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M")
+    OUT.mkdir(exist_ok=True)
+    report = []
+
+    def say(s=""):
+        print(s)
+        report.append(s)
+
+    say(f"# Scan {stamp}")
+    say(f"Battery: {' '.join(e.cmd('ATRV'))}")
+    r = e.cmd("0100", wait=10)
+    if not hexbytes(r):
+        say(f"ECU did not answer 0100: {r}. Ignition ON? Key fully turned to RUN?")
+        e.close()
+        return
+    say(f"Protocol: {' '.join(e.cmd('ATDP'))}")
+    vin = bytes(b for b in hexbytes(e.cmd("0902"))[3:] if 32 < b < 127).decode()
+    say(f"VIN: {vin[-17:] if vin else 'n/a'}")
+    for line in read_mode09(e):
+        say(line)
+
+    raw = {}
+    e.cmd("ATH1")
+    for mode, name in [("03", "Stored (confirmed)"), ("07", "Pending"), ("0A", "Permanent")]:
+        lines = e.cmd(mode, wait=5)
+        raw[mode] = lines
+        per_ecu = decode_dtcs(lines)
+        txt = "; ".join(f"{ECU_NAMES.get(h, h)}: {', '.join(c) or 'none'}" for h, c in sorted(per_ecu.items()))
+        say(f"{name:20s} {txt or 'none'}")
+    e.cmd("ATH0")
+    e.close()
+
+    # python-obd for decoded PIDs, monitors, freeze frame, Mode 6
+    say("\n## Readiness monitors & live snapshot")
+    c = obd.OBD(e.port, baudrate=e.baud, fast=False, timeout=5)
+    if not c.is_connected():
+        say(f"python-obd could not connect ({c.status()}); raw results above still valid.")
+        return
+    C = obd.commands
+    st = c.query(C.STATUS)
+    if not st.is_null():
+        v = st.value
+        say(f"MIL (check engine light): {'ON' if v.MIL else 'off'}   DTC count: {v.DTC_count}")
+        for k, t in vars(v).items():
+            if getattr(t, "available", False):
+                say(f"  {k:32s} {'complete' if t.complete else 'INCOMPLETE'}")
+    for cmd in [C.DISTANCE_SINCE_DTC_CLEAR, C.WARMUPS_SINCE_DTC_CLEAR, C.TIME_SINCE_DTC_CLEARED, C.RUN_TIME_MIL,
+                C.DISTANCE_W_MIL, C.COOLANT_TEMP, C.RPM, C.SHORT_FUEL_TRIM_1, C.LONG_FUEL_TRIM_1,
+                C.SHORT_FUEL_TRIM_2, C.LONG_FUEL_TRIM_2, C.INTAKE_PRESSURE, C.MAF,
+                C.FUEL_STATUS, C.CONTROL_MODULE_VOLTAGE]:
+        if c.supports(cmd):
+            r = c.query(cmd)
+            say(f"  {cmd.desc:32s} {r.value}")
+
+    say("\n## Freeze frame (mode 02)")
+    ff = c.query(C.FREEZE_DTC, force=True)
+    say(f"  Freeze-frame DTC: {ff.value}")
+    for name in ["RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "SHORT_FUEL_TRIM_1", "LONG_FUEL_TRIM_1",
+                 "SHORT_FUEL_TRIM_2", "LONG_FUEL_TRIM_2", "INTAKE_PRESSURE", "FUEL_STATUS"]:
+        fc = getattr(C, "DTC_" + name, None)
+        if fc is not None:
+            r = c.query(fc, force=True)
+            if not r.is_null():
+                say(f"  {name:20s} {r.value}")
+
+    say("\n## Mode 6 (on-board test results) — FAIL = value outside limits, (not run) = all zeros")
+    evap = []
+    for cmd in C[6]:
+        if cmd is None or not c.supports(cmd):
+            continue
+        r = c.query(cmd)
+        if r.is_null():
+            continue
+        mid = int(cmd.command[2:4], 16)
+        for test in r.value.tests if hasattr(r.value, "tests") else []:
+            if test.value is None:
+                continue
+            st = m6_status(test)
+            flag = {"FAIL": "   <-- FAIL", "NOT RUN": "   (not run)"}.get(st, "")
+            say(f"  {cmd.desc[:38]:38s} {test.desc[:34]:34s} val={test.value} "
+                f"min={test.min} max={test.max} [MID {mid:02X} TID {test.tid:02X}]{flag}")
+            if mid in EVAP_MIDS:
+                evap.append((mid, test, st))
+    c.close()
+    if evap:  # no "val=" here, so scorecard.py's Mode 06 parser skips these lines
+        say("\n## EVAP tests (Mode 06) — leak tests want vacuum at or past the limit; 249 Pa ≈ 1 inH2O")
+        for mid, t, st in evap:
+            u = str(getattr(t.value, "units", ""))
+            v, lo, hi = (_mag(x) for x in (t.value, t.min, t.max))
+            inh2o = f" ({v / PA_PER_INH2O:+.2f} inH2O)" if u == "pascal" else ""
+            say(f"  MID {mid:02X} {EVAP_MIDS[mid]:16s} TID {t.tid:02X}  {v:g} {u}{inh2o}  "
+                f"limits {lo:g} to {hi:g}  {st}")
+
+    say("\n## Raw DTC replies")
+    for m, l in raw.items():
+        say(f"  {m}: {l}")
+    path = OUT / f"scan_{stamp}.md"
+    path.write_text("\n".join(report) + "\n")
+    print(f"\nSaved {path}")
+
+
+def live(seconds=120):
+    import obd
+
+    e = open_adapter(verbose=False)
+    port, baud = e.port, e.baud
+    e.close()
+    c = obd.OBD(port, baudrate=baud, fast=False, timeout=3)
+    if not c.is_connected():
+        sys.exit(f"Not connected to ECU: {c.status()}")
+    C = obd.commands
+    want = [C.RPM, C.SPEED, C.COOLANT_TEMP, C.ENGINE_LOAD, C.THROTTLE_POS, C.INTAKE_PRESSURE, C.MAF,
+            C.SHORT_FUEL_TRIM_1, C.LONG_FUEL_TRIM_1, C.SHORT_FUEL_TRIM_2, C.LONG_FUEL_TRIM_2,
+            C.O2_B1S1, C.O2_B1S2, C.O2_B2S1, C.O2_B2S2, C.TIMING_ADVANCE, C.INTAKE_TEMP,
+            C.COMMANDED_EQUIV_RATIO]
+    cmds = [x for x in want if c.supports(x)]
+    OUT.mkdir(exist_ok=True)
+    path = OUT / f"live_{dt.datetime.now():%Y-%m-%d_%H%M}.csv"
+    print(f"Logging {len(cmds)} PIDs for {seconds}s to {path}  (Ctrl-C to stop early)")
+    with path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["t_s"] + [x.name for x in cmds])
+        t0 = time.time()
+        try:
+            while time.time() - t0 < seconds:
+                row = [f"{time.time() - t0:.1f}"]
+                for x in cmds:
+                    v = c.query(x).value
+                    row.append(getattr(v, "magnitude", v) if v is not None else "")
+                w.writerow(row)
+                f.flush()
+                print("  " + "  ".join(f"{n.name[:10]}={r}" for n, r in zip(cmds[:7], row[1:8])), end="\r")
+        except KeyboardInterrupt:
+            pass
+    c.close()
+    print(f"\nSaved {path}")
+
+
+# Service IDs that write, actuate, reprogram or open non-default diagnostic sessions.
+BLOCKED_MODES = {"04": "clear DTCs (use `obd_tool clear --yes`)", "08": "on-board actuator test",
+                 "10": "diagnostic session control", "11": "ECU reset", "14": "clear diagnostic info",
+                 "27": "security access", "28": "communication control", "2E": "write data by ID",
+                 "2F": "I/O control (actuator)", "31": "routine control", "34": "request download",
+                 "35": "request upload", "36": "transfer data", "37": "transfer exit",
+                 "3B": "write data (KWP)", "3D": "write memory by address"}
+
+
+def blocked(cmd):
+    """Reason string if a raw command is a write/actuator mode, else None. AT/ST adapter commands pass."""
+    c = cmd.replace(" ", "").upper()
+    if c.startswith(("AT", "ST")) or len(c) < 2:
+        return None
+    return BLOCKED_MODES.get(c[:2])
+
+
+def raw(cmds):
+    bad = [(c, blocked(c)) for c in cmds if blocked(c)]
+    if bad:  # refuse before touching the adapter
+        for c, why in bad:
+            print(f"Refused {c}: mode {c.replace(' ', '')[:2].upper()} = {why}. `raw` is read-only.")
+        sys.exit("To clear codes (owner approval required): ./diag <vehicle> obd_tool clear --yes")
+    e = open_adapter()
+    for c in cmds:
+        print(f"{c}: {e.cmd(c, wait=10)}")
+    e.close()
+
+
+def parse_clear_reply(lines):
+    """Mode 04 reply lines (ATH1) -> {ecu_header: 'ok' | 'pending' | 'refused NRC xx'}.
+    Later frames override earlier ones, so '7F 04 78' followed by '44' ends as 'ok'."""
+    out = {}
+    for l in lines:
+        parts = l.split()
+        if len(parts) < 3 or len(parts[0]) != 3:
+            continue
+        try:
+            hdr, b = parts[0], [int(x, 16) for x in parts[1:]]
+        except ValueError:
+            continue
+        if b[0] >> 4 != 0:  # replies to 04 are single frames
+            continue
+        p = b[1:1 + (b[0] & 0xF)]
+        if p[:1] == [0x44]:
+            out[hdr] = "ok"
+        elif len(p) >= 3 and p[0] == 0x7F and p[1] == 0x04:
+            out[hdr] = "pending" if p[2] == 0x78 else f"refused NRC {p[2]:02X}"
+    return out
+
+
+def mil_status(lines):
+    """0101 reply (ATH1) -> (mil_on, dtc_count) from the PCM (or first ECU), or None."""
+    pl = isotp_payloads(lines)
+    for hdr in ["7E8"] + sorted(pl):
+        p = pl.get(hdr, [])
+        if len(p) >= 3 and p[0] == 0x41 and p[1] == 0x01:
+            return bool(p[2] & 0x80), p[2] & 0x7F
+    return None
+
+
+def parse_volts(lines):
+    for l in lines:
+        try:
+            return float(l.upper().rstrip("V"))
+        except ValueError:
+            continue
+    return None
+
+
+def clear(confirmed):
+    if not confirmed:
+        sys.exit("clear erases stored/pending codes, freeze frame and readiness monitors (a buyer or "
+                 "inspector will see 'monitors incomplete').\nOnly with the owner's explicit approval, "
+                 "key ON, engine OFF:  ./diag <vehicle> obd_tool clear --yes")
+    e = open_adapter()
+    try:
+        r = e.cmd("0100", wait=10)
+        if not hexbytes(r):
+            sys.exit(f"ECU did not answer 0100: {r}. Ignition ON?")
+        volts = parse_volts(e.cmd("ATRV"))
+        rpm_b = hexbytes(e.cmd("010C", wait=3))
+        rpm = (256 * rpm_b[2] + rpm_b[3]) / 4 if len(rpm_b) >= 4 and rpm_b[:2] == [0x41, 0x0C] else None
+        print(f"Key-on check: RPM {rpm}, battery {volts} V")
+        if rpm is None or volts is None:
+            sys.exit("Refused: couldn't read RPM or voltage, so can't confirm engine is off.")
+        if rpm != 0 or volts >= 13.0:
+            sys.exit("Refused: engine appears to be running (RPM > 0 or voltage >= 13.0 V). "
+                     "Turn the engine OFF, leave the key ON, and retry.")
+        e.cmd("ATH1")
+        lines = e.cmd("04", wait=15)
+        res = parse_clear_reply(lines)
+        if res and all(v == "pending" for v in res.values()):  # ECU said "busy, wait" (7F 04 78)
+            # ELM/STN normally keeps listening after a 78; this catches a late 44 if it didn't.
+            buf, end = b"", time.time() + 10
+            while time.time() < end and not buf.rstrip().endswith(b">"):
+                buf += e.s.read(256)
+            more = buf.decode(errors="replace").replace("\r", "\n").replace(">", "").split("\n")
+            lines += [l.strip() for l in more if l.strip()]
+            res = parse_clear_reply(lines)
+        print(f"Clear reply: {lines}")
+        print("Result: " + ("; ".join(f"{ECU_NAMES.get(h, h)}: {v}" for h, v in sorted(res.items())) or "no reply"))
+        time.sleep(1)
+        print("\nVerify:")
+        for mode, name in [("03", "Stored (confirmed)"), ("07", "Pending"), ("0A", "Permanent")]:
+            per_ecu = decode_dtcs(e.cmd(mode, wait=5))
+            txt = "; ".join(f"{ECU_NAMES.get(h, h)}: {', '.join(c) or 'none'}" for h, c in sorted(per_ecu.items()))
+            print(f"  {name:20s} {txt or 'none'}")
+        ms = mil_status(e.cmd("0101", wait=5))
+        print(f"  MIL (check engine light): {'n/a' if ms is None else ('ON' if ms[0] else 'off')}"
+              + ("" if ms is None else f"   DTC count: {ms[1]}"))
+        print("  Permanent codes stay until the monitor that set them passes on a later drive.")
+        e.cmd("ATH0")
+    finally:
+        e.close()
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:] or ["probe"]
+    {"probe": lambda: probe(), "scan": lambda: scan(),
+     "live": lambda: live(int(a[1]) if len(a) > 1 else 120),
+     "raw": lambda: raw(a[1:]),
+     "clear": lambda: clear("--yes" in a[1:])}.get(a[0], lambda: sys.exit(__doc__))()

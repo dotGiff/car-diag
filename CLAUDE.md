@@ -1,0 +1,118 @@
+# car-diag — vehicle diagnostics workspace
+
+Generic tools and process for reading cars over OBD-II with an **OBDLink EX** (USB, STN2232, ELM327-compatible) on macOS.
+Everything vehicle-specific lives in `vehicles/<slug>/`. **Start every session by reading that vehicle's `profile.md`.**
+
+```
+car-diag/
+  CLAUDE.md            ← this file: process, tools, analysis rules (vehicle-agnostic)
+  diag                 ← runner: ./diag <vehicle> <tool> [args]
+  tools/               ← generic Python tools (shared by all vehicles)
+  .venv/               ← Python env (pyserial, obd)
+  devlog/              ← decision log for the OBD AI product (see devlog/README.md)
+  vehicles/<slug>/     ← one dir per vehicle, slug = year-make-model, e.g. 2012-ford-fusion
+    profile.md         ← identity, history, baselines, engine facts, current status, open items
+    repair-log.csv     ← date, odometer, work_done, codes_before, codes_after, parts_cost, notes
+    scans/ logs/ reports/  ← tool output (tools write to the vehicle dir automatically)
+    docs/, *-photos/   ← runbooks, retros, photos the owner provides
+```
+
+## Adding a new vehicle
+1. `mkdir -p vehicles/<year-make-model>` and create `profile.md` (copy the section headings from an existing profile).
+2. Ask the owner: year/make/model/engine/transmission, odometer, known history, recent repairs, codes cleared recently.
+3. Run `./diag <slug> obd_tool scan`, record the VIN from the scan in the profile, and use the scan as the baseline.
+4. Look up engine facts yourself (bank layout, cylinder numbering, sensor types, protocol) and write them in the profile.
+
+## Tools (`./diag <vehicle> <tool> ...`)
+| Tool | Use |
+|---|---|
+| `obd_tool probe` | Adapter only (key off OK): port, firmware, battery voltage |
+| `obd_tool scan` | Key ON: VIN, stored/pending/permanent DTCs per ECU, readiness, freeze frame, Mode 06 → `scans/scan_*.md` |
+| `obd_tool raw <cmds…>` | Raw ELM/OBD commands (read-only modes only) |
+| `obd_log <test> [secs]` | Fast multi-PID Mode 01 logger (~2 Hz): trims, MAF, λ, O2, etc. → `logs/YYYY-MM-DD_<test>.csv` (adds `_HHMM` if that exists); also logs evap 0x53/0x54 when supported. `--watch` for a quick look (holds the port until killed) |
+| `leak_hunt [min]` | Spoken vacuum-leak detector: says "Hit, bank N" when STFT or wideband λ drops while MAF is steady. Ignores idle-up/fan cycles. **Needs two banks with wideband λ (PIDs 06/08/34/38)**; on other cars run `obd_log` and read STFT around each spray |
+| `obd_tool clear --yes` | Clears codes (Mode 04). Refuses unless key on, engine off (RPM 0, < 13.0 V); re-reads codes after. **Only with the owner's explicit approval this session, never on a car they don't own.** `raw` refuses write modes |
+
+Not run through `./diag` (run from the repo root with `.venv/bin/python tools/<tool>.py`):
+
+| Tool | Use |
+|---|---|
+| `scorecard.py init/fill-obd/set/status/grade/render <dir>` | Purchase-check scorecard (`<dir>/scorecard.json`): create, fill OBD checks from a scan + log, set manual checks, show status, grade by price, render the HTML report |
+| `nhtsa.py decode <VIN>` / `recalls <make> <model> <year>` / `complaints …` | NHTSA VIN decode, recalls, and complaint counts by component (JSON) |
+| `drive_watch.py <csv> [--every 300]` | Live drive watcher for the Monitor tool: `ALERT` lines (overheat, charging, lean at speed, data stopped) and a `SUMMARY` every 5 min. `--evap`: one WATCH line if fuel leaves 25–75% (evap monitor won't run) |
+| `evap_check.py scan/log/monitor <dir> [file] [--json]` | EVAP verdicts from saved data (no adapter): evap codes + Mode 06 evap tests in plain words; purge windows vs tank pressure with a pattern verdict; why the evap monitor is incomplete (clears, fuel ¼–¾, soak estimate) |
+| `drive_notes.py run <dir> <memo.m4a> --start HH:MM:SS [--apply]` | Driver narration: transcribes a voice memo locally (faster-whisper), aligns remarks to the drive log, checks idle/accel/brake/cruise/reverse against the data → `reports/<date>_drive-notes.md`, `<log>_annotated.csv`; `--apply` writes what the driver felt into scorecard.json |
+
+Wrap long background runs in `caffeinate -i` so the Mac doesn't sleep. **The laptop lid must stay open.**
+
+## Diagnosing a problem (owned car)
+Check engine light, a symptom, or "what's wrong with my car" → **`/check-engine`**. It triages broad → narrow (safety first, root causes before symptoms) and hands off to specialized skills: **`/evap-leak`** exists; lean/vacuum-leak, misfire, catalyst, cooling, charging and sensor-circuit are planned (template in `.claude/skills/check-engine/reference.md`).
+
+## Used-car purchase checks
+For a car the owner is thinking of buying, use the three project skills in order: **`/car-intake`** (listing → `vehicles/prospects/<date>-<year>-<make>-<model>/scorecard.json`, research, pre-drive price ladder) → **`/test-drive`** (key-on scan for cleared codes, cold start, watched drive, hot scan, inspection) → **`/car-grade`** (repairs, price-dependent grade, published HTML report). The contract (layout, schema, checks, grading, CLIs) is `docs/purchase-check-spec.md`. Reference case: `examples/2012-ford-fusion/` (C− at $2,860).
+
+## Decision log (always)
+This workspace is a prototype of an **OBD AI product for mechanics and DIYers**. During every session, keep `devlog/YYYY-MM-DD.md` up to date (format in `devlog/README.md`).
+- Record each meaningful decision: the situation, what you did, why, the outcome, a verdict (✅/⚠️/❌), and a product note.
+- Log mistakes honestly, including your own.
+- At the end of the session, update `devlog/product-insights.md`.
+
+## Ground rules
+1. **Read-only by default.** Modes 01, 02, 03, 06, 07, 09, 0A and informational `AT`/`ST` commands only. Never clear codes, run actuator tests, or send Mode 22/UDS/programming commands unless the owner explicitly asks in this session. Clearing codes resets the monitors and erases history. Clear once, after a repair, with approval.
+2. **Safety:** nobody operates the laptop while driving. Start the logger before driving and stop it after parking, or let a passenger run it. Run the engine only outdoors or with ventilation. When spraying carb cleaner on a hot engine: short bursts, away from exhaust manifolds and belts.
+3. **Verify the VIN** against the profile every session. Get the **odometer from the owner** (it isn't available over OBD), and never guess it.
+
+## Communication style (owner preference)
+- Ask **what has changed since last session** (parts, codes cleared, miles) before diagnosing.
+- **One clear next action**, then a short "after that" line. Keep it short enough to read on a phone at the car.
+- **Don't recommend buying parts until the data supports it.** Check local availability and fitment before sending the owner to a store. Say plainly when a part is likely dealer-only.
+- Convert values into real units and explain them in plain language. Look up specs yourself instead of saying "find a diagram."
+- If a step needs special tools, a helper, or a shop, say so up front and offer the simplest alternative.
+- For timed steps (e.g. "hold 2,500 RPM"), use background wait commands so you can message **PRESS** and **LET GO** at the right moment.
+
+## Standard procedure
+1. **Connect:** `obd_tool probe` (expect ~12.4–12.7 V engine off, 13.5–14.5 V running).
+2. **Snapshot:** `obd_tool scan`. Diff the codes against the last report: what's new, what's gone, what changed type.
+3. **Live tests** with `obd_log`, easiest first:
+   - **B. Warm idle → 2,500 → idle** (coolant ≥ 85 °C): 2 min idle, 60 s at ~2,500 RPM, 2 min idle.
+   - **C. Cruise:** 10+ min including 5+ min steady at 45–65 mph. Have a passenger mark the steady start and end times.
+   - **A. Cold start:** after a 6+ hour soak, start the logger before starting the engine, then 3 min at idle.
+4. **Pinpoint** (if a vacuum leak shows): `leak_hunt` at warm idle while spraying carb cleaner at one suspect spot at a time. Confirm any hit with a repeat spray.
+5. **Report:** write `reports/YYYY-MM-DD_report.md`, append to `repair-log.csv`, update the profile's **Current status**.
+
+## Analysis rules
+**Fuel trims**
+- Total = STFT + LTFT. Within ±10% is normal, and above +15% is a significant lean correction.
+- **High at idle, normal at 2,500/cruise → vacuum leak.** **High everywhere / worse under load → fuel delivery or MAF under-reading.**
+- Both banks equal → shared cause (plenum, MAF, fuel pressure). One bank leaner → bank-specific (injector, runner/port leak, exhaust leak ahead of the upstream sensor).
+- **If STFT is pinned at its max (+50% or so), it can't move.** Use wideband λ (PIDs 0x34/0x38) instead: λ > 1.05 with trims maxed means the engine really is lean.
+
+**Wideband λ:** closed loop should hover 0.97–1.03. λ high on only one bank → that bank has the problem.
+
+**Downstream O2 / catalytic converter:** at steady cruise a healthy converter holds the downstream sensor fairly steady at 0.6–0.8 V. Count how often it crosses 0.45 V: if the downstream sensor switches about as often as the upstream one, the converter isn't storing oxygen. Compare banks. Mode 06 catalyst MIDs 0x21/0x22 (lower is better). **Don't recommend a converter until misfires and lean running are fixed.**
+
+**Misfire:** Mode 06 MIDs 0xA2+ (per cylinder, TIDs 0x0B/0x0C). One cylinder → plug/coil swap test, then injector, then compression. Spread across cylinders → think lean mixture.
+
+**Evap:** standard OBD can't actively test it. Use the Mode 06 evap MIDs (0x3A 0.090", 0x3B 0.040", 0x3C 0.020", 0x3D purge) and PID 0x32 behavior during purge. The monitor usually needs an overnight cold soak with the tank between ¼ and ¾ full.
+- **Evap codes (P0455/P0456/P0442/P0457, gas smell, code after fueling):** use the `/evap-leak` skill (Fusion reference case in `.claude/skills/evap-leak/reference.md`).
+
+**Manufacturer-enhanced data** (ABS/BCM codes, Mode 22): recommend the OEM tool's PC software (e.g. FORScan for Ford, Windows-only) and read its exported report.
+
+## Lessons from past sessions (tooling quirks)
+- The FTDI device shows up as `/dev/cu.usbserial-<serial>`. macOS's built-in AppleUSBFTDI driver works, and the port may take a moment to appear after plugging in.
+- The **first OBD request each session returns `SEARCHING...`** while the protocol is detected. Send `0100` with a long wait before timed reads.
+- Use **`ATH1`** (headers) for DTC reads. Multi-frame (ISO-TP) replies must be reassembled per ECU, or the codes come out garbled.
+- **Idle-up cycles** (e.g. radiator fan load) show as MAF doubling and RPM rising for about 5 s every 30–45 s. They aren't leaks. Separate leak hits from these by checking that MAF stayed steady.
+- python-OBD's freeze-frame helpers returned nothing. Read Mode 02 raw (`02 <PID> 00`).
+- Log files are timestamped (`YYYY-MM-DD_HHMM_*.csv`) so restarting a tool never overwrites an earlier run. A same-day restart once wiped a 20-minute leak-hunt log.
+- **Spray drift:** carb cleaner reaches neighboring joints, so a hit at one spot can come from a nearby leak. Confirm the location with a repeat spray, a press/wiggle test, or by taping the joint and re-spraying.
+- Cue timers should look for the log file only after it exists. Better: cue by hand from the latest log row, which must show no `fan-cycle` event.
+- **One process owns the serial port.** While a logger runs, no `probe`/`scan`/`raw`: answer questions from the CSV tail. Run loggers in the background (`run_in_background`), wrapped in `caffeinate -i`. The harness blocks foreground `sleep`; wait with a background `until …; do sleep 1; done` or the Monitor tool.
+- **Monitor expires after 30 min max.** Re-arm it on expiry; the watcher must start at the current end of the file, not replay old rows.
+- **Live drives: alert-only messages.** A per-minute summary in chat was noisy (2026-12-01). Message on alerts and watchlist hits; stay silent on quiet ticks.
+- **Slow PIDs (speed, coolant, volts) are read about 1 row in 4.** Forward-fill them before windowing by speed, or idle/cruise windows come out wrong (the first idle analysis on 2026-12-01 was skewed this way).
+- **Do the key-on scan before the engine starts** on a car you're evaluating: miles/warm-ups since clear, readiness and permanent codes reveal a recent code clear. The 12-01 drive skipped it and scanned only hot.
+- **Clearing codes:** save a scan first, confirm key on / engine off from voltage and RPM (not "ready"), expect `7F 04 78` (pending) then `44`, re-read codes. Permanent codes stay until their monitor passes. Use `obd_tool clear --yes`, never `raw 04`.
+- **Grade a purchase by price**, not pass/fail: as-is value = good-condition value − shop repair cost. Market numbers from search snippets are approximate; label them, and open every page you cite.
+- **Drive narration:** `obd_log` test names containing "drive" read speed and throttle every row (otherwise ~1 in 4). faster-whisper's own audio decoder breaks on PyAV ≥ 15, so `drive_notes` decodes with ffmpeg. Transcribe each VAD speech chunk separately (whole-file VAD glues remarks minutes apart and smears their times), and prime whisper with drive words (else "Hard brake" → "Heartbreak").
+- **A one-sample throttle spike isn't a WOT test.** Judge full-throttle fueling only when commanded λ (PID 44) drops below 1.0, and compare measured to commanded.

@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Driver narration for test drives: transcribe a voice memo, line it up with the OBD log,
+check each spoken event against the data, and record what the driver felt.
+
+  .venv/bin/python tools/drive_notes.py transcribe <audio> --out <notes.csv> [--start HH:MM:SS] [--model small.en]
+  .venv/bin/python tools/drive_notes.py analyze <vehicle_dir> --notes <notes.csv> [--log <csv>] [--align auto|none] [--apply]
+  .venv/bin/python tools/drive_notes.py run <vehicle_dir> <audio> [--start HH:MM:SS] [--apply]     # both steps
+
+The driver starts an iPhone Voice Memo before pulling out and talks normally: "idle", "hard accelerate",
+"braking hard", "backing up", "cruising at 60", "clunk over that bump", "shifts feel smooth".
+
+Timing: the recording's wall-clock start comes from --start (Voice Memos shows it), else the file's
+creation_time metadata, else the file's birth time (warns: AirDrop can change it). With --align auto,
+events the log can see (idle, hard accelerate, hard brake) refine the offset by up to ±120 s.
+
+Outputs: notes CSV (transcribe); <vehicle>/reports/<date>_drive-notes.md, an annotated copy of the log
+(<log>_annotated.csv with a `note` column), and with --apply: scorecard.json drive.notes + inspection
+checks set from what the driver said (an issue → warn, an all-good remark on a pending check → pass).
+Read-only with respect to the car: this tool never talks to the adapter.
+"""
+import argparse
+import csv
+import datetime as dt
+import json
+import re
+import statistics as st
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MPH = 0.621371
+
+# ---------- classification ----------
+# Primes whisper toward drive words (otherwise short commands come out as "Heartbreak", "Heart accelerate")
+VOCAB = ("Test drive notes: Idle. Hard accelerate. Hard brake. Backing up. Reverse. Cruising at 60. "
+         "Turning. Clunk over a bump. Shifts feel smooth. Brakes pulsing. Pulls left. Burning smell.")
+EVENTS = [  # (label, regex) — first match wins
+    ("mark", r"\bmark\b"),
+    ("reverse", r"revers|back(ing)? (it )?up|backing out"),
+    ("hard_accel", r"(hard|heart) acc|floor(ed|ing)? it|\bfloor(ing)?\b|full throttle|wide open|\bgun(ning)? it|on-?ramp|accelerat|punch(ing)? it"),
+    ("hard_brake", r"brak|heart ?break|hard ?break|\bbreak(ing)?\b|panic stop|stopping hard|hard stop"),
+    ("idle", r"\bidl(e|ing)\b|\bstopped\b|at a ?(red )?light|at a stop|sitting (still|here)|in park"),
+    ("cruise", r"cruis|steady|highway|freeway|holding \d+|at \d+ (mph|miles)"),
+    ("turn", r"\bturn(ing)?\b|full lock|u-?turn|parking lot"),
+    ("start", r"cold start|start(ing|ed)? (it|the (engine|car))|engine on"),
+]
+OBS = [  # (check_id, regex for the topic)
+    ("trans_shifts", r"shift|slip|flare|transmission|\btrans\b|downshift|upshift|hesitat|shudder|lurch|delay"),
+    ("brakes", r"brak.*(pull|squeal|squeak|grind|puls|soft|spongy|vibrat)|(pull|squeal|squeak|grind|puls|soft|spongy).*brak|pedal|rotor"),
+    ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pulls? (to the )?(left|right)|vibrat|wobble|shimmy|steering|alignment|play in"),
+    ("leaks", r"smell|smoke|burning|steam|drip"),
+    ("electrics_ac", r"\ba/?c\b|air condition|heater|\bheat\b|window|radio|light(s)? (out|on)|warning light|dash light"),
+]
+NEG_WORDS = r"clunk|knock|rattle|slip|flare|harsh|hard shift|delay|hesitat|shudder|lurch|squeal|squeak|grind|puls|soft|spongy|wander|pulls?\b|vibrat|wobble|shimmy|whine|hum|noise|smell|smoke|burning|steam|drip|weird|strange|bad|rough|stall|miss|surg|bog|jerk|doesn't work|not work|broken|warning"
+POS_WORDS = r"smooth|fine|good|great|clean|solid|quiet|normal|no (problem|issue)s?|nothing|perfect|tight|crisp|works"
+
+
+def polarity(text):
+    t = text.lower()
+    t_wo_negated = re.sub(r"\b(no|not|without|zero|didn't hear|don't hear|didn't feel|don't feel)\s+(any\s+|a\s+)?\w+", " ", t)
+    if re.search(NEG_WORDS, t_wo_negated):
+        return "issue"
+    if re.search(POS_WORDS, t) or t_wo_negated != t:
+        return "ok"
+    return "neutral"
+
+
+def classify(text):
+    t = text.lower()
+    label = next((l for l, rx in EVENTS if re.search(rx, t)), None)
+    checks = [c for c, rx in OBS if re.search(rx, t)]
+    pol = polarity(t)
+    kind = "observation" if checks and pol != "neutral" else ("event" if label else ("observation" if checks else "note"))
+    return label or "", checks, pol, kind
+
+
+# ---------- time helpers ----------
+def hms_to_s(s):
+    h, m, sec = (s.split(":") + ["0"])[:3]
+    return int(h) * 3600 + int(m) * 60 + float(sec)
+
+
+def s_to_hms(s):
+    s = int(round(s)) % 86400
+    return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
+
+
+def audio_start(path, override):
+    """Wall-clock start (seconds since local midnight) + date + how we know it."""
+    if override:
+        return hms_to_s(override), None, "given with --start"
+    try:
+        import av
+        with av.open(str(path)) as c:
+            md = {k.lower(): v for k, v in (c.metadata or {}).items()}
+            for s in c.streams:
+                md.update({k.lower(): v for k, v in (s.metadata or {}).items() if k.lower() not in md})
+        for key in ("com.apple.quicktime.creationdate", "creation_time", "date"):
+            if key in md and len(md[key]) >= 16:
+                ts = dt.datetime.fromisoformat(md[key].replace("Z", "+00:00"))
+                if ts.tzinfo:
+                    ts = ts.astimezone()  # local time
+                return ts.hour * 3600 + ts.minute * 60 + ts.second, ts.date(), f"file metadata ({key})"
+    except Exception as ex:  # noqa: BLE001
+        print(f"  (couldn't read audio metadata: {ex})", file=sys.stderr)
+    st_ = Path(path).stat()
+    born = dt.datetime.fromtimestamp(getattr(st_, "st_birthtime", st_.st_mtime))
+    return born.hour * 3600 + born.minute * 60 + born.second, born.date(), "file birth time (unreliable after AirDrop: pass --start)"
+
+
+# ---------- transcribe ----------
+def transcribe(audio, out, start=None, model="small.en"):
+    from faster_whisper import WhisperModel
+
+    t0, day, how = audio_start(audio, start)
+    print(f"Recording start {s_to_hms(t0)} ({how}). Transcribing with {model}…", file=sys.stderr)
+    m = WhisperModel(model, device="cpu", compute_type="int8")
+    # decode ourselves: faster-whisper's own decoder breaks on PyAV ≥ 15 (metadata_errors kwarg)
+    import subprocess
+    import numpy as np
+    pcm = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(audio), "-f", "s16le",
+                          "-ac", "1", "-ar", "16000", "-"], capture_output=True, check=True).stdout
+    samples = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    # VAD first, then transcribe each speech chunk on its own: exact start times, no remarks glued
+    # together across long silences, and the minutes of road noise are skipped entirely.
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    SR = 16000
+    spans = get_speech_timestamps(samples, VadOptions(min_silence_duration_ms=1500, speech_pad_ms=300))
+    merged = []  # join chunks < 1.5 s apart into one remark
+    for sp in spans:
+        if merged and sp["start"] - merged[-1]["end"] < 1.5 * SR:
+            merged[-1]["end"] = sp["end"]
+        else:
+            merged.append(dict(sp))
+    remarks = []
+    for sp in merged:
+        segs, _ = m.transcribe(samples[sp["start"]:sp["end"]], vad_filter=False, condition_on_previous_text=False,
+                               language="en", beam_size=5, initial_prompt=VOCAB)
+        text = " ".join(x.text.strip() for x in segs).strip()
+        if text and not re.fullmatch(r"[\W_]*|(thank you|you|bye)\.?", text.lower()):  # whisper silence hallucinations
+            remarks.append((sp["start"] / SR, sp["end"] / SR, text))
+    duration = len(samples) / SR
+    rows = []
+    for a, b, text in remarks:
+        label, checks, pol, kind = classify(text)
+        rows.append({"wall": s_to_hms(t0 + a), "audio_s": round(a, 1), "end_s": round(b, 1),
+                     "text": text, "label": label, "checks": " ".join(checks), "polarity": pol, "kind": kind})
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["wall", "audio_s", "end_s", "text", "label", "checks", "polarity", "kind"])
+        w.writeheader()
+        w.writerows(rows)
+    print(f"Saved {out}: {len(rows)} remarks over {duration:.0f} s of audio", file=sys.stderr)
+    for r in rows:
+        print(f"  {r['wall']}  [{r['label'] or r['kind']}{'/' + r['polarity'] if r['polarity'] != 'neutral' else ''}]  {r['text']}")
+    return out
+
+
+# ---------- log ----------
+def load_log(path):
+    rows, last = [], {}
+    with open(path) as f:
+        for r in csv.DictReader(f):
+            d = {"wall": r["wall"], "w": hms_to_s(r["wall"])}
+            for k, v in r.items():
+                if k in ("wall",):
+                    continue
+                try:
+                    d[k] = float(v)
+                    last[k] = d[k]
+                except (TypeError, ValueError):
+                    d[k] = last.get(k)  # forward-fill slow PIDs (old logs)
+            d["mph"] = (d.get("speed_kph") or 0) * MPH
+            rows.append(d)
+    # sub-second time from t_s relative to first wall stamp
+    if rows and rows[0].get("t_s") is not None:
+        base = rows[0]["w"] - rows[0]["t_s"]
+        for d in rows:
+            d["w"] = base + d["t_s"]
+    return rows
+
+
+def window(rows, a, b):
+    return [r for r in rows if a <= r["w"] <= b]
+
+
+def vals(rows, k, lo=None, hi=None):
+    out = [r[k] for r in rows if r.get(k) is not None]
+    if lo is not None:
+        out = [v for v in out if lo <= v <= hi]
+    return out
+
+
+def total_trim(rows, b):
+    v = [r[f"stft{b}_pct"] + r[f"ltft{b}_pct"] for r in rows
+         if r.get(f"stft{b}_pct") is not None and r.get(f"ltft{b}_pct") is not None]
+    return round(st.mean(v), 1) if v else None
+
+
+def decel_max(rows, span=2.0):
+    best = 0.0
+    for i, r in enumerate(rows):
+        for q in rows[i + 1:]:
+            if q["w"] - r["w"] >= span:
+                best = max(best, (r["mph"] - q["mph"]) / (q["w"] - r["w"]))
+                break
+    return round(best, 1)
+
+
+# ---------- per-event checks ----------
+def check_event(label, rows, t):
+    f, flags = {}, []
+    if label == "idle":
+        w = [r for r in window(rows, t, t + 30) if r["mph"] < 1]
+        if len(w) < 5:
+            return {"note": "not stopped in the log here"}, ["no idle found within 30 s (check timing)"]
+        rpm = vals(w, "rpm")
+        f.update(rpm_avg=round(st.mean(rpm)), rpm_sd=round(st.pstdev(rpm)), trim_b1=total_trim(w, 1), trim_b2=total_trim(w, 2),
+                 maf=round(st.mean(vals(w, "maf_gps")), 2) if vals(w, "maf_gps") else None)
+        if f["rpm_sd"] > 60:
+            flags.append(f"idle unsteady (RPM varies ±{f['rpm_sd']})")
+        for b in (1, 2):
+            v = f.get(f"trim_b{b}")
+            if v is not None and abs(v) > 10:
+                flags.append(f"bank {b} fuel trim {v:+.0f}% at idle")
+    elif label == "hard_accel":
+        w = window(rows, t - 2, t + 12)
+        if not w:
+            return {}, ["no log data here"]
+        thr = vals(w, "throttle_pct")
+        f.update(throttle_max=max(thr) if thr else None, rpm=[round(min(vals(w, "rpm"))), round(max(vals(w, "rpm")))],
+                 mph=[round(w[0]["mph"]), round(max(r["mph"] for r in w))])
+        wot = [r for r in w if (r.get("throttle_pct") or 0) > 60]
+        cmd = vals(wot, "cmd_lambda", 0.5, 1.5)
+        meas = vals(wot, "b1s1_lambda", 0.5, 1.9) + vals(wot, "b2s1_lambda", 0.5, 1.9)
+        if cmd and meas and min(cmd) < 0.98:  # ECU asked for power enrichment: did it get it?
+            f.update(lambda_cmd=round(st.median(cmd), 3), lambda_meas=round(st.median(meas), 3))
+            if f["lambda_meas"] - f["lambda_cmd"] > 0.05:
+                flags.append(f"lean under full throttle (λ {f['lambda_meas']:.2f} vs {f['lambda_cmd']:.2f} commanded): fuel delivery or MAF")
+        elif wot:
+            f["note"] = "no power enrichment commanded (short or partial throttle); use a longer full-throttle pull to test fueling"
+        if f["throttle_max"] is not None and f["throttle_max"] < 40:
+            flags.append(f"throttle only reached {f['throttle_max']:.0f}% (not a hard acceleration in the data)")
+        # flare/slip: RPM jumps while speed barely moves, at throttle, once moving
+        for i, r in enumerate(w):
+            for q in w[i + 1:]:
+                dt_ = q["w"] - r["w"]
+                if dt_ > 1.6:
+                    break
+                if dt_ >= 0.7 and r["mph"] > 3 and (r.get("throttle_pct") or 0) > 35 \
+                        and (q["rpm"] or 0) - (r["rpm"] or 0) >= 450 and q["mph"] - r["mph"] < 1.5:
+                    flags.append(f"possible transmission flare/slip at {s_to_hms(r['w'])} "
+                                 f"(RPM +{q['rpm'] - r['rpm']:.0f} while speed +{q['mph'] - r['mph']:.1f} mph)")
+                    break
+            if any("flare" in x for x in flags):
+                break
+    elif label == "hard_brake":
+        w = window(rows, t - 3, t + 10)
+        if not w:
+            return {}, ["no log data here"]
+        f.update(decel_mph_s=decel_max(w), mph=[round(max(r["mph"] for r in w)), round(min(r["mph"] for r in w))],
+                 rpm_min=round(min(vals(w, "rpm"))))
+        if f["rpm_min"] < 400:
+            flags.append(f"RPM dropped to {f['rpm_min']} (near stall) while braking")
+        if f["decel_mph_s"] < 3:
+            flags.append(f"only {f['decel_mph_s']} mph/s of braking in the data (check timing)")
+    elif label == "reverse":
+        w = window(rows, t - 2, t + 15)
+        if w:
+            f.update(rpm=[round(min(vals(w, "rpm"))), round(max(vals(w, "rpm")))], mph_max=round(max(r["mph"] for r in w)))
+            if f["rpm"][0] < 450:
+                flags.append(f"RPM dipped to {f['rpm'][0]} engaging reverse")
+        f["note"] = "speed has no direction over OBD; engagement delay and clunk are judged by feel"
+    elif label == "cruise":
+        w = window(rows, t, t + 60)
+        w = [r for r in w if r["mph"] > 25]
+        if len(w) < 10:
+            return {}, ["not cruising in the log here"]
+        rpm = vals(w, "rpm")
+        f.update(mph=round(st.mean(r["mph"] for r in w)), rpm_avg=round(st.mean(rpm)), rpm_sd=round(st.pstdev(rpm)),
+                 trim_b1=total_trim(w, 1), trim_b2=total_trim(w, 2))
+        lam = [st.median(vals(w, k, 0.5, 1.9)) for k in ("b1s1_lambda", "b2s1_lambda") if vals(w, k, 0.5, 1.9)]
+        f["lambda"] = [round(x, 3) for x in lam]
+        sp = [r["mph"] for r in w]
+        if st.pstdev(sp) < 3 and f["rpm_sd"] > 60:
+            flags.append(f"RPM unsteady at steady speed (±{f['rpm_sd']}): possible torque-converter shudder")
+        for b in (1, 2):
+            v = f.get(f"trim_b{b}")
+            if v is not None and abs(v) > 10:
+                flags.append(f"bank {b} fuel trim {v:+.0f}% at cruise")
+    return f, flags
+
+
+ALIGNABLE = {"idle", "hard_accel", "hard_brake"}
+
+
+def align_score(label, rows, t):
+    if label == "idle":
+        w = window(rows, t, t + 6)
+        return sum(r["mph"] < 1 for r in w) / len(w) if w else 0
+    if label == "hard_accel":
+        w = window(rows, t - 2, t + 6)
+        thr = vals(w, "throttle_pct")
+        return min(1, max(thr) / 70) if thr else 0
+    if label == "hard_brake":
+        w = window(rows, t - 2, t + 6)
+        return min(1, decel_max(w) / 6) if w else 0
+    return 0
+
+
+def best_offset(notes, rows, span=120):
+    ev = [(n["label"], hms_to_s(n["wall"])) for n in notes if n["label"] in ALIGNABLE]
+    if len(ev) < 2:
+        return 0, None
+    score = lambda off: sum(align_score(l, rows, t + off) for l, t in ev)  # noqa: E731
+    base = score(0)
+    best = max(range(-span, span + 1), key=lambda o: (score(o), -abs(o)))
+    return (best if score(best) > base + 0.5 else 0), (round(base, 2), round(score(best), 2), len(ev))
+
+
+# ---------- analyze ----------
+def resolve_dir(p):
+    for c in (Path(p), ROOT / p, ROOT / "vehicles" / p):
+        if c.is_dir():
+            return c.resolve()
+    sys.exit(f"No vehicle dir: {p}")
+
+
+def newest(d, pattern):
+    files = sorted((x for x in d.glob(pattern) if not x.stem.endswith("_annotated")), key=lambda x: x.stat().st_mtime)
+    return files[-1] if files else None
+
+
+def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
+    vdir = resolve_dir(vdir)
+    log_path = Path(log_path) if log_path else newest(vdir / "logs", "*test_drive*.csv")
+    if not log_path or not log_path.exists():
+        sys.exit("No drive log found (pass --log).")
+    if not Path(log_path).is_absolute() and not log_path.exists():
+        log_path = vdir / log_path
+    rows = load_log(log_path)
+    with open(notes_path) as f:
+        notes = list(csv.DictReader(f))
+    if not notes:
+        sys.exit("No remarks in the notes file.")
+
+    off, info = (0, None)
+    if align == "auto":
+        off, info = best_offset(notes, rows)
+    log_a, log_b = rows[0]["w"], rows[-1]["w"]
+    results = []
+    for n in notes:
+        t = hms_to_s(n["wall"]) + off
+        r = {"wall": s_to_hms(t), "text": n["text"], "label": n["label"], "checks": n["checks"].split(),
+             "polarity": n["polarity"], "kind": n["kind"], "in_log": log_a <= t <= log_b}
+        if n["label"] in ("idle", "hard_accel", "hard_brake", "reverse", "cruise") and r["in_log"]:
+            r["data"], r["flags"] = check_event(n["label"], rows, t)
+        else:
+            r["data"], r["flags"] = {}, []
+        results.append(r)
+
+    # annotated log copy
+    ann = log_path.with_name(log_path.stem + "_annotated.csv")
+    with open(log_path) as f_in, open(ann, "w", newline="") as f_out:
+        rd = csv.DictReader(f_in)
+        w = csv.DictWriter(f_out, fieldnames=rd.fieldnames + ["note"])
+        w.writeheader()
+        pending = sorted(results, key=lambda r: hms_to_s(r["wall"]))
+        i = 0
+        prev = None
+        for raw in rd:
+            ws = hms_to_s(raw["wall"])
+            note = []
+            while i < len(pending) and hms_to_s(pending[i]["wall"]) <= ws:
+                note.append(pending[i]["text"])
+                i += 1
+            raw["note"] = " | ".join(note)
+            w.writerow(raw)
+            prev = ws
+
+    # report
+    day = log_path.name[:10] if re.match(r"\d{4}-\d{2}-\d{2}", log_path.name) else dt.date.today().isoformat()
+    out = vdir / "reports" / f"{day}_drive-notes.md"
+    out.parent.mkdir(exist_ok=True)
+    lines = [f"# Drive notes {day}", "",
+             f"Log `{log_path.relative_to(vdir) if log_path.is_relative_to(vdir) else log_path}` · notes `{Path(notes_path).name}`"]
+    if info:
+        lines.append(f"Alignment: {'shifted ' + format(off, '+d') + ' s' if off else 'no shift needed'} "
+                     f"(match score {info[0]} → {info[1]} over {info[2]} events)")
+    lines += ["", "| Time | You said | Data | Flags |", "|---|---|---|---|"]
+    for r in results:
+        data = ", ".join(f"{k} {v}" for k, v in r["data"].items() if v is not None and k != "note")
+        if r["data"].get("note"):
+            data = (data + "; " if data else "") + r["data"]["note"]
+        if not r["in_log"]:
+            data = "outside the log"
+        flags = "; ".join(r["flags"]) or ("✓" if r["label"] and r["in_log"] else "")
+        lines.append(f"| {r['wall']} | {r['text']} | {data} | {flags} |")
+    issues = [r for r in results if r["polarity"] == "issue" and r["checks"]]
+    if issues:
+        lines += ["", "**What you felt (goes to the inspection checks):**"]
+        lines += [f"- {r['wall']} {', '.join(r['checks'])}: “{r['text']}”" for r in issues]
+    out.write_text("\n".join(lines) + "\n")
+
+    # print phone-readable summary
+    print(f"Log {log_path.name}: {s_to_hms(log_a)}–{s_to_hms(log_b)}" + (f" · shifted notes {off:+d} s to match the data" if off else ""))
+    for r in results:
+        tag = r["label"] or r["kind"]
+        fl = ("  ⚠ " + "; ".join(r["flags"])) if r["flags"] else ""
+        print(f"  {r['wall']} [{tag}] {r['text']}{fl}")
+    print(f"Saved {out}\nSaved {ann}")
+
+    if apply:
+        sc_path = vdir / "scorecard.json"
+        if not sc_path.exists():
+            print("No scorecard.json; skipped --apply.")
+            return results
+        sc = json.loads(sc_path.read_text())
+        sc.setdefault("drive", {})["notes"] = [{k: r[k] for k in ("wall", "text", "label", "checks", "polarity", "flags", "data")} for r in results]
+        sc["drive"]["notes_file"] = str(Path(notes_path).name)
+        checks = {c["id"]: c for c in sc.get("checks", [])}
+        changed = []
+        for r in results:
+            quote = f"{r['wall']} “{r['text']}”"
+            for cid in r["checks"]:
+                c = checks.get(cid)
+                if not c:
+                    continue
+                if r["polarity"] == "issue" and c["status"] in ("pending", "pass", "na"):
+                    c["status"], c["value"] = "warn", "driver noticed"
+                    c["detail"] = (quote if not c.get("detail") or "assume" in c.get("detail", "") else c["detail"] + "; " + quote)
+                    changed.append(f"{cid} → warn")
+                elif r["polarity"] == "ok" and c["status"] == "pending":
+                    c["status"], c["value"], c["detail"] = "pass", "driver: OK", quote
+                    changed.append(f"{cid} → pass")
+            if "flare" in " ".join(r["flags"]):
+                c = checks.get("trans_shifts")
+                if c and c["status"] != "fail":
+                    c["status"], c["value"] = "warn", "possible flare in data"
+                    c["detail"] = "; ".join(x for x in [c.get("detail") if "assume" not in (c.get("detail") or "") else "", r["flags"][0]] if x)
+                    changed.append("trans_shifts → warn (data)")
+        sc_path.write_text(json.dumps(sc, indent=2, ensure_ascii=False) + "\n")
+        print("Scorecard: " + (", ".join(changed) if changed else "notes saved, no check changes"))
+    return results
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("transcribe")
+    t.add_argument("audio")
+    t.add_argument("--out", required=True)
+    t.add_argument("--start")
+    t.add_argument("--model", default="small.en")
+    a = sub.add_parser("analyze")
+    a.add_argument("vehicle_dir")
+    a.add_argument("--notes", required=True)
+    a.add_argument("--log")
+    a.add_argument("--align", default="auto", choices=["auto", "none"])
+    a.add_argument("--apply", action="store_true")
+    r = sub.add_parser("run")
+    r.add_argument("vehicle_dir")
+    r.add_argument("audio")
+    r.add_argument("--start")
+    r.add_argument("--log")
+    r.add_argument("--model", default="small.en")
+    r.add_argument("--align", default="auto", choices=["auto", "none"])
+    r.add_argument("--apply", action="store_true")
+    x = ap.parse_args()
+    if x.cmd == "transcribe":
+        transcribe(x.audio, x.out, x.start, x.model)
+    elif x.cmd == "analyze":
+        analyze(x.vehicle_dir, x.notes, x.log, x.align, x.apply)
+    else:
+        vdir = resolve_dir(x.vehicle_dir)
+        stem = Path(x.audio).stem.replace(" ", "_")
+        notes = vdir / "logs" / f"{dt.date.today()}_{stem}_notes.csv"
+        transcribe(x.audio, notes, x.start, x.model)
+        analyze(vdir, notes, x.log, x.align, x.apply)
+
+
+if __name__ == "__main__":
+    main()

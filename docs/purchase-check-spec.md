@@ -1,0 +1,171 @@
+# Used-car purchase check: shared spec (contract between tools and skills)
+
+Flow: listing → `/car-intake` → `scorecard.json` (partly filled) → `/test-drive` → `scorecard.json` (filled) → `/car-grade` → HTML report.
+Reference case: `examples/2012-ford-fusion/` (drive and grade done 2026-12-01). The grader must reproduce that grade (see "Acceptance").
+
+## Directory layout for a prospect car
+```
+vehicles/prospects/<YYYY-MM-DD>-<year>-<make>-<model>/     e.g. vehicles/prospects/2026-12-05-2014-honda-civic/
+  scorecard.json      single source of truth (schema below)
+  listing/            listing.md (pasted text + URL), screenshots
+  scans/ logs/ reports/
+```
+`./diag prospects/<dir> obd_tool scan` works because `diag` resolves `vehicles/<arg>`.
+An owned car (e.g. `examples/2012-ford-fusion/`) can also have a `scorecard.json`.
+
+## scorecard.json (schema 1)
+```jsonc
+{
+  "schema": 1,
+  "vehicle": { "year": 2012, "make": "Ford", "model": "Fusion", "trim": "SE",
+               "engine": "3.0L V6 Duratec (flex fuel)", "transmission": "6-speed automatic (6F35)",
+               "drivetrain": "FWD", "vin": "<17-char VIN>", "mileage": 162205, "location": "<state>" },
+  "listing": { "source": "facebook marketplace | craigslist | dealer | owner | none", "url": null,
+               "asking_price": null,          // number or null
+               "assumed_price": 2860,         // used when asking_price is null; say why in price_note
+               "price_note": "No listing; assumed KBB good-condition price",
+               "title_status": "clean | salvage | rebuilt | lien | unknown",
+               "seller_type": "private | dealer | unknown",
+               "claims": ["new tires 2025", "no check engine light"],   // seller statements to verify
+               "captured": "2026-12-01" },
+  "market": { "as_of": "2026-12-01",
+              "tiers": { "rough": [800, 1200], "fair": [2335, 2335], "good": [2860, 3260], "retail": [3995, 7495] },
+              "tier_notes": { "rough": "Dealer/CarMax offers at 157–168k mi", "fair": "KBB private party, fair",
+                              "good": "KBB private party, good–excellent", "retail": "Local dealer asking, 75–135k mi" },
+              "approximate": true,
+              "sources": [ { "label": "Kelley Blue Book: 2012 Fusion SE", "url": "https://..." } ] },
+  "model_issues": [ { "area": "Electronic throttle body", "problem": "...", "signs": "...",
+                      "this_car": "no_sign | yes | not_checked | check_by_vin",
+                      "watch_on_drive": "what to look for in the data or by feel", "source": { "label": "...", "url": "..." } } ],
+  "recalls": [ { "campaign": "15N01", "component": "Steering", "summary": "...", "status": "open | closed | check_by_vin" } ],
+  "checks": [ /* see Standard checks */ ],
+  "repairs": [ { "item": "Upper intake gasket + snapped bolt", "fixes": "Idle vacuum leak (fuel trims)",
+                 "diy": [50, 150], "shop": [300, 500], "check_ids": ["idle_trims"] } ],
+  "drive": { "log": "logs/2026-12-01_test_drive.csv", "scan": "scans/scan_2026-12-01_1714.md",
+             "minutes": 40.5, "samples": 4264, "cruise_minutes": 15.3, "max_mph": 76, "max_rpm": 3620,
+             "trims": { "idle": { "b1": 40.7, "b2": 26.2 }, "cruise": { "b1": 4.9, "b2": -1.3 } },
+             "lambda_cruise": [1.010, 1.007], "coolant_max_C": 103, "volts": [14.3, 14.7],
+             "s2_crossings": { "b1": 181, "b2": 456, "samples": 2388 } },
+  "mode06_history": { "catalyst_limit": 0.449,
+                      "catalyst": [ { "date": "2026-10-24", "b1": null, "b2": 0.379 }, { "date": "2026-12-01", "b1": 0.121, "b2": 0.547 } ] },
+  "seller_questions": ["..."],
+  "watchlist": ["model-specific things to watch during the drive"],
+  "before_you_pay": ["..."],
+  "grade": { /* written by `scorecard.py grade`; see Grading */ },
+  "notes": ["free text"]
+}
+```
+Bank count: single-bank engines (inline 4/6) have no bank 2; leave `b2` null and skip bank-2 checks (status `na`).
+
+## Standard checks (`scorecard.py init` creates all, status `pending`)
+Each check: `{ "id", "group", "label", "source", "severity", "dealbreaker", "status", "value", "detail" }`
+- `source`: `listing | research | obd | inspection | owner`
+- `status`: `pending | pass | warn | fail | na`
+- `severity`: `high | medium | low`. A `fail` with `dealbreaker: true` forces grade F.
+
+| id | group | label | source | severity | dealbreaker | auto-filled by |
+|---|---|---|---|---|---|---|
+| title_clean | paperwork | Clean title | listing | high | true | intake |
+| vin_match | paperwork | VIN matches listing/title | obd | high | true | fill-obd |
+| mileage_consistent | paperwork | Mileage consistent with history | research | high | true | intake / manual |
+| open_recalls | paperwork | No open safety recalls | research | low | false | intake (nhtsa.py) |
+| codes_not_cleared | obd | Codes not recently cleared | obd | high | true | fill-obd |
+| readiness | obd | Readiness monitors complete | obd | medium | false | fill-obd |
+| mil_off | obd | Check engine light off | obd | high | false | fill-obd |
+| stored_codes | obd | No stored/pending codes | obd | high | false | fill-obd |
+| permanent_codes | obd | No permanent codes | obd | high | false | fill-obd |
+| calibration_stock | obd | Stock engine calibration | obd | low | false | fill-obd (CALID/CVN shown; judge manually) |
+| misfires | engine | No misfires (Mode 06) | obd | high | false | fill-obd |
+| idle_trims | engine | Fuel trims at warm idle | obd | medium | false | fill-obd |
+| cruise_trims | engine | Fuel trims at cruise | obd | high | false | fill-obd |
+| lambda_cruise | engine | Air-fuel ratio at cruise | obd | medium | false | fill-obd |
+| cam_timing | engine | Cam timing (VVT) on target | obd | medium | false | fill-obd |
+| under_load | engine | Pulls cleanly under load | obd | medium | false | fill-obd |
+| cold_start | engine | Cold start (no rattle, smoke) | inspection | medium | false | manual |
+| cooling | cooling | Warms up and holds temperature | obd | high | true | fill-obd |
+| charging | charging | Charging voltage | obd | medium | false | fill-obd |
+| catalyst_b1 | emissions | Catalytic converter, bank 1 | obd | high | false | fill-obd |
+| catalyst_b2 | emissions | Catalytic converter, bank 2 | obd | high | false | fill-obd |
+| evap | emissions | Evap system | obd | medium | false | fill-obd |
+| trans_shifts | drivetrain | Transmission shifts | inspection | high | true | manual |
+| brakes | drivetrain | Brakes | inspection | medium | false | manual |
+| steering_suspension | drivetrain | Steering and suspension | inspection | medium | false | manual |
+| oil_condition | inspection | Oil (no milky residue) | inspection | high | true | manual |
+| coolant_condition | inspection | Coolant level and condition | inspection | medium | false | manual |
+| leaks | inspection | No fluid leaks | inspection | medium | false | manual |
+| tires | inspection | Tires | inspection | low | false | manual |
+| rust | inspection | Frame/subframe rust | inspection | high | true | manual |
+| body_accident | inspection | No accident repair signs | inspection | medium | false | manual |
+| electrics_ac | inspection | A/C, heat, windows, lights | inspection | low | false | manual |
+
+### fill-obd rules (thresholds)
+- **codes_not_cleared:** distance since clear < 200 mi or warm-ups < 20 → `fail`; < 500 mi or < 40 → `warn`; else `pass`. Value e.g. "1,212 mi · 68 warm-ups". Scan reports km; convert ×0.621371.
+- **readiness:** count INCOMPLETE monitors excluding EVAPORATIVE: 0 → pass, 1 → warn, ≥2 → fail. Evap incomplete alone is normal.
+- **mil_off:** MIL ON → fail.
+- **stored_codes:** any stored → fail; only pending → warn; none → pass. Value lists codes.
+- **permanent_codes:** any → fail.
+- **misfires:** max Mode 06 "Misfire counts for last/current drive cycle" per cylinder: all 0 → pass; max ≤ 10 → warn; > 10 → fail.
+- **idle_trims / cruise_trims:** worst bank |total trim| (STFT+LTFT, mean over the window): ≤ 10 → pass, ≤ 15 → warn, > 15 → fail. Idle window: speed < 1 mph, rpm < 1000, coolant ≥ 80 °C. Cruise window: 45–75 mph. Needs ≥ 30 samples, else `pending`.
+- **lambda_cruise:** median wideband λ (0.5–1.9 only) per bank in cruise window, both within 0.97–1.03 → pass; within 0.95–1.05 → warn; else fail. No wideband PIDs → `na`.
+- **cam_timing:** Mode 06 VVT values all < 3° → pass; < 6 → warn; else fail. Not present → `na`.
+- **under_load:** max rpm ≥ 3000 in the log and no misfire fail → pass; else `pending`.
+- **cooling:** max coolant ≤ 108 °C and reached ≥ 80 °C → pass; > 112 → fail; never reached 80 after ≥ 10 min → fail (thermostat stuck open); 108–112 → warn.
+- **charging:** module_V (engine running rows, rpm > 500): min ≥ 13.0 and max ≤ 15.0 → pass; else fail. 13.0–13.2 min → warn (some cars use smart charging).
+- **catalyst_b1/b2:** Mode 06 "Catalyst Monitor Bank N" FAIL flag → fail else pass; add downstream O2 0.45 V crossings in cruise window to `detail`. Bank missing → `na`.
+- **evap:** any EVAP Mode 06 line flagged FAIL → fail; evap monitor incomplete and no FAIL → `pending` with detail "monitor not complete"; else pass.
+- **vin_match:** compare scan VIN to `vehicle.vin`. If `vehicle.vin` is empty, write the scan VIN there and leave `pending` ("compare to title and dash").
+- **calibration_stock:** write CALID/CVN into value; leave `pending` unless listing claims a tune.
+
+## Grading (`scorecard.py grade`)
+Inputs: `market.tiers.good` = [good_lo, good_hi], good_mid = mean. Repairs summed: diy [lo, hi], shop [lo, hi], mids = means.
+- as_is_lo = good_lo − shop_hi; as_is_hi = good_hi − shop_lo; as_is_mid = good_mid − shop_mid (floor at 0).
+- Price ladder (each threshold rounded to nearest $50):
+  - **top** ≤ as_is_mid − 0.10 × good_mid → grade **A** if no `fail` with severity high, else **B+**. Label "Good deal".
+  - **B−** ≤ as_is_hi. Label "Fair price for its condition".
+  - **C−** ≤ good_hi − diy_lo (rounded UP to the next $50). Label "Only if you do the repairs yourself".
+  - **D** above that. Label "Walk away or negotiate hard".
+- price = `listing.asking_price` else `listing.assumed_price`; if neither, grade at price is null (report the ladder only).
+- Any dealbreaker check with status `fail` → **F** "Walk away" regardless of price.
+- `provisional: true` if any severity-high check is still `pending`.
+- No market tiers → condition-only grade: no fails → B, only medium/low fails → C, any high fail → D, dealbreaker → F.
+- Also: repair_share = [shop_lo / good_hi, shop_hi / good_lo] as percents.
+Writes `grade = { letter, label, price, price_is_assumed, ladder: [{grade,max,label}], as_is: [lo,hi], as_is_mid, repairs: {diy:[..], shop:[..]}, repair_share_pct: [..], provisional, red_flags: [ids], pending_high: [ids], computed_at }`.
+
+## Acceptance (Fusion reference)
+`examples/2012-ford-fusion/scorecard.json` with today's data must grade: price 2,860 (assumed) → **C−**; ladder top ≤ 1,200 (B+, since high-severity fails exist), B− ≤ 2,200, C− ≤ 2,900, D above; as_is 810–2,210; shop 1,050–2,050; diy 400–900; repair share 32–72%.
+Rounding: top and B− thresholds to the nearest $50; the C− threshold UP to the next $50 (2,860 → 2,900), so a car priced exactly at good_lo still lands in C−.
+
+## CLI contracts
+### tools/scorecard.py (run: `.venv/bin/python tools/scorecard.py <cmd> <vehicle_dir> ...`)
+- `init <dir> --year Y --make M --model M [--trim --engine --transmission --drivetrain --vin --mileage N --price N --url U --source S --title-status S --location L]` → creates dir + subdirs + scorecard.json with all standard checks pending. Refuses to overwrite an existing scorecard.
+- `fill-obd <dir> [--scan PATH] [--log PATH]` → defaults to newest `scans/scan_*.md` and newest `logs/*.csv` in dir. Fills `drive` and OBD checks per rules. Prints what changed.
+- `set <dir> <check_id> <status> [--value V] [--detail D]` → manual inspection results.
+- `status <dir>` → phone-readable list: filled / pending (high first), red flags.
+- `grade <dir>` → computes and writes `grade`, prints a short summary (letter, price, ladder, as-is, red flags, provisional).
+- `render <dir> [--out PATH]` → grades, then writes `reports/<YYYY-MM-DD>_purchase-report.html` from `templates/purchase-report.html` (injects scorecard JSON). Prints the path.
+
+### tools/nhtsa.py (no vehicle dir; `.venv/bin/python tools/nhtsa.py <cmd>`; stdlib urllib only; prints JSON)
+- `decode <VIN>` → vPIC DecodeVinValues: year, make, model, trim, engine (displacement, cylinders), transmission, drive, plant.
+- `recalls <make> <model> <year>` → api.nhtsa.gov/recalls/recallsByVehicle: campaign, component, summary, date.
+- `complaints <make> <model> <year> [--top N]` → api.nhtsa.gov/complaints/complaintsByVehicle, counted by component, top N with 1–2 example summaries each (shortened). Use as evidence for model_issues.
+
+### tools/drive_watch.py (`.venv/bin/python tools/drive_watch.py <csv> [--every 300] [--watch k=v...]`)
+Run under the Monitor tool. Starts at the current end of the file. Prints one line per event:
+- `ALERT ...` immediately: coolant > 108 °C, module_V < 12.8 or > 15.0 while running, wideband λ > 1.10 sustained 10 s at > 30 mph, no new rows for 60 s (then exits after 180 s with `ENDED ...`).
+- `SUMMARY ...` every `--every` seconds (default 300): time, speed min/avg/max, rpm avg/max, total trim B1/B2 by idle vs moving, λ medians, coolant, volts, downstream O2 crossings B1/B2.
+Forward-fills slow PIDs (speed, coolant, etc.) before analysis.
+
+### tools/drive_notes.py (`.venv/bin/python tools/drive_notes.py transcribe|analyze|run ...`)
+- `transcribe <audio> --out <csv> [--start HH:MM:SS] [--model small.en]`: wall-clock start from `--start`, else audio metadata, else file birth time (warns). Columns: wall, audio_s, end_s, text, label (idle/hard_accel/hard_brake/reverse/cruise/turn/start/mark), checks (trans_shifts/brakes/steering_suspension/leaks/electrics_ac), polarity (issue/ok/neutral), kind.
+- `analyze <dir> --notes <csv> [--log] [--align auto|none] [--apply]`: newest `*test_drive*.csv` (not `_annotated`), offset search ±120 s on idle/accel/brake events, per-event data checks, writes `reports/<date>_drive-notes.md` + `<log>_annotated.csv` (`note` column).
+- `--apply`: `drive.notes` (list) and `drive.notes_file`; an issue remark on a pass/pending/na check → `warn`, value "driver noticed", detail quotes time + words; an ok remark only fills a `pending` check → `pass`; a flare in the data → `trans_shifts` warn. Never overrides a `fail`.
+- Acceptance: synthetic memo on the Fusion log with `--start` 20 s early → shift +19/+20 s, 7/7 remarks, `steering_suspension` → warn from "clunk over that bump".
+
+### tools/obd_tool.py changes
+- `scan` adds TIME_SINCE_DTC_CLEARED to the python-obd list (prints `Time since trouble codes cleared <N> minute`), and a raw Mode 09 block printed after the VIN line:
+  `Calibration ID: PCM: <ascii>[, <ascii>]` and `CVN: PCM: <8 hex>[, ...]` (or `n/a`).
+- `raw` refuses write/actuator modes (`04`, `08`, `14`, `2E`, `2F`, `31`, `3B`, `10`, `11`, `27`, `28`, `34`–`37`, `3D`) with a message pointing to `clear`.
+- new `clear --yes`: requires `--yes`; checks RPM = 0 and voltage < 13.0 V (key on, engine off) else refuses; sends `04` with ATH1, accepts `7F 04 78` pending then `44`; re-reads 03/07/0A/0101 and prints MIL and codes. Never called by a skill without the owner's explicit approval in that session.
+
+### tools/obd_log.py change
+Forward-fill secondary PIDs (read every 4th row) into the rows between reads, so every row has speed/coolant/volts. Note it in the docstring.

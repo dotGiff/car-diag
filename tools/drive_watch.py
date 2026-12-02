@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Watch a growing obd_log CSV during a test drive and print one line per event (for Claude Code's Monitor).
+
+  .venv/bin/python tools/drive_watch.py <log.csv> [--every 300] [--watch key=value ...] [--evap]
+
+Each stdout line is one notification, so output is sparse and flushed per line:
+  WATCHING ...  once at start
+  ALERT ...     immediately: coolant hot, charging voltage out of range while running, sustained lean
+                at speed, log stalled (no new rows for 60 s)
+  SUMMARY ...   every --every seconds: speed, rpm, total fuel trim (idle vs moving), wideband λ medians,
+                coolant, volts, downstream O2 0.45 V crossings, for the rows since the last summary
+  WATCH ...     (--evap only) once, when fuel level leaves 25–75%: the evap monitor won't run this drive
+  RESUMED ...   rows started arriving again after a stall alert
+  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals, then exit 0
+
+Starts at the current end of the file (only rows written after start are analysed); waits for the
+file to appear if it doesn't exist yet. Slow PIDs (speed, volts, ...) are forward-filled, so it works
+on older logs that left them blank between reads.
+
+Thresholds (override with --watch key=value):
+  coolant_max=108 °C    volts_min=12.8  volts_max=15.0 (rpm > 500 for 5 s, sustained 3 s)
+  lambda_max=1.10  lambda_secs=10  lambda_mph=30   (wideband 0.5–1.9 only, commanded λ ≈ 1, so decel
+                                                    fuel cut, which reads λ 2.0, doesn't trigger it)
+  stall=60  end=180  (seconds without new rows)     poll=1 (seconds between file checks)
+"""
+import argparse
+import csv
+import os
+import statistics
+import sys
+import time
+
+KPH_MPH = 0.621371
+DEFAULTS = {"coolant_max": 108.0, "volts_min": 12.8, "volts_max": 15.0, "lambda_max": 1.10,
+            "lambda_secs": 10.0, "lambda_mph": 30.0, "stall": 60.0, "end": 180.0, "poll": 1.0}
+BANKS = (("B1", "stft1_pct", "ltft1_pct", "b1s1_lambda", "o2_b1s2_V"),
+         ("B2", "stft2_pct", "ltft2_pct", "b2s1_lambda", "o2_b2s2_V"))
+
+
+def emit(s):
+    print(s, flush=True)
+
+
+def num(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+class Episode:
+    """Fires once when a condition has held for `hold` seconds; re-arms after it has been clear for `clear` s."""
+
+    def __init__(self, hold, clear=30.0):
+        self.hold, self.clear = hold, clear
+        self.since = self.ok_since = None
+        self.fired = False
+
+    def update(self, cond, t):
+        if cond:
+            self.ok_since = None
+            if self.since is None:
+                self.since = t
+            if not self.fired and t - self.since >= self.hold:
+                self.fired = True
+                return True
+        else:
+            self.since = None
+            if self.fired:
+                self.ok_since = self.ok_since if self.ok_since is not None else t
+                if t - self.ok_since >= self.clear:
+                    self.fired = False
+        return False
+
+
+class Tail:
+    """Read complete new lines appended to a CSV. Starts at the current end if the file already exists,
+    else at the first data row once it appears."""
+
+    def __init__(self, path):
+        self.path, self.header, self.pos, self.frag = path, None, None, b""
+        self.from_end = os.path.exists(path)
+
+    def ready(self):
+        if self.header is not None:
+            return True
+        if not os.path.exists(self.path):
+            return False
+        with open(self.path, "rb") as f:
+            first = f.readline()
+            if not first.endswith(b"\n"):
+                return False
+            self.header = next(csv.reader([first.decode(errors="replace").strip()]))
+            self.pos = f.seek(0, os.SEEK_END) if self.from_end else f.tell()
+        return True
+
+    def rows(self):
+        if not self.ready():
+            return []
+        size = os.path.getsize(self.path)
+        if size < self.pos:  # file replaced/truncated: start over after its header
+            self.header, self.frag, self.from_end = None, b"", False
+            if not self.ready():
+                return []
+        if size == self.pos:
+            return []
+        with open(self.path, "rb") as f:
+            f.seek(self.pos)
+            data = f.read()
+            self.pos = f.tell()
+        lines = (self.frag + data).split(b"\n")
+        self.frag = lines.pop()  # incomplete last line (logger mid-write)
+        text = [l.decode(errors="replace").strip() for l in lines]
+        return [dict(zip(self.header, r)) for r in csv.reader(l for l in text if l)]
+
+
+def fmt_trim(vals):
+    return f"{statistics.mean(vals):+.1f}" if vals else "-"
+
+
+class Watch:
+    def __init__(self, th, evap=False):
+        self.th, self.evap, self.evap_warned = th, evap, False
+        self.last = {}            # forward-fill state
+        self.win = []             # rows since last summary (numeric, filled)
+        self.n_all, self.first_wall, self.last_wall = 0, None, None
+        self.tot = {"mph": 0.0, "rpm": 0.0, "cool": None, "vmin": None, "vmax": None}
+        self.alerts = 0
+        self.running_since = None
+        self.ep = {"hot": Episode(2), "vlow": Episode(3), "vhigh": Episode(3),
+                   "leanB1": Episode(th["lambda_secs"]), "leanB2": Episode(th["lambda_secs"])}
+
+    def alert(self, msg):
+        self.alerts += 1
+        emit(f"ALERT {msg}")
+
+    def add(self, raw):
+        for k, v in raw.items():
+            if v not in ("", None):
+                self.last[k] = v
+        r = {k: num(v) for k, v in self.last.items() if k != "wall"}
+        r["wall"] = self.last.get("wall", "")
+        r["mph"] = r["speed_kph"] * KPH_MPH if r.get("speed_kph") is not None else None
+        self.win.append(r)
+        self.n_all += 1
+        self.first_wall = self.first_wall or r["wall"]
+        self.last_wall = r["wall"]
+        self.check(r)
+        self.totals(r)
+
+    def totals(self, r):
+        T = self.tot
+        if r["mph"] is not None:
+            T["mph"] = max(T["mph"], r["mph"])
+        if r.get("rpm") is not None:
+            T["rpm"] = max(T["rpm"], r["rpm"])
+        if r.get("coolant_C") is not None:
+            T["cool"] = max(T["cool"] or -99, r["coolant_C"])
+        v = r.get("module_V")
+        if v is not None and (r.get("rpm") or 0) > 500:
+            T["vmin"] = v if T["vmin"] is None else min(T["vmin"], v)
+            T["vmax"] = v if T["vmax"] is None else max(T["vmax"], v)
+
+    def check(self, r):
+        th, t = self.th, r.get("t_s")
+        if t is None:
+            return
+        rpm = r.get("rpm") or 0
+        if rpm > 500:
+            self.running_since = self.running_since if self.running_since is not None else t
+        else:
+            self.running_since = None
+        running = self.running_since is not None and t - self.running_since >= 5
+
+        c = r.get("coolant_C")
+        if self.ep["hot"].update(c is not None and c > th["coolant_max"], t):
+            self.alert(f"{r['wall']} coolant {c:.0f} °C (> {th['coolant_max']:.0f}). Overheating: "
+                       f"pull over safely, idle 1 min with heater on full, then shut off")
+        v = r.get("module_V")
+        if self.ep["vlow"].update(running and v is not None and v < th["volts_min"], t):
+            self.alert(f"{r['wall']} charging voltage {v:.2f} V while running (< {th['volts_min']}): "
+                       f"alternator not charging")
+        if self.ep["vhigh"].update(running and v is not None and v > th["volts_max"], t):
+            self.alert(f"{r['wall']} charging voltage {v:.2f} V while running (> {th['volts_max']}): "
+                       f"overcharging (regulator)")
+        fuel = r.get("fuel_level_pct")
+        if self.evap and not self.evap_warned and fuel is not None and not 25 <= fuel <= 75:
+            self.evap_warned = True
+            emit(f"WATCH {r['wall']} fuel level {fuel:.0f}% is outside 25–75%: the evap monitor won't run "
+                 f"this drive, so it can't pass or confirm a fix")
+        cmd = r.get("cmd_lambda")
+        stoich = cmd is None or 0.97 <= cmd <= 1.03
+        fast = r["mph"] is not None and r["mph"] > th["lambda_mph"]
+        for bank, _, _, lam_k, _ in BANKS:
+            lam = r.get(lam_k)
+            lean = fast and stoich and lam is not None and th["lambda_max"] < lam < 1.9
+            if self.ep["lean" + bank].update(lean, t):
+                self.alert(f"{r['wall']} {bank} lean: wideband λ {lam:.2f} for {th['lambda_secs']:.0f}s at "
+                           f"{r['mph']:.0f} mph (closed loop wants 0.97–1.03)")
+
+    def summary(self, period):
+        w, self.win = self.win, []
+        if not w:
+            return
+        col = lambda k, rows=w: [r[k] for r in rows if r.get(k) is not None]
+        mph, rpm = col("mph"), col("rpm")
+        idle = [r for r in w if r["mph"] is not None and r["mph"] < 1 and (r.get("rpm") or 0) > 400]
+        moving = [r for r in w if r["mph"] is not None and r["mph"] >= 1]
+
+        def trims(rows):
+            out = []
+            for bank, s, l, _, _ in BANKS:
+                vals = [r[s] + r[l] for r in rows if r.get(s) is not None and r.get(l) is not None]
+                if vals:
+                    out.append(f"{bank} {fmt_trim(vals)}")
+            return " ".join(out) + f" ({len(rows)})" if out else "-"
+
+        lams, xs = [], []
+        for bank, _, _, lk, sk in BANKS:
+            lv = [x for x in col(lk) if 0.5 <= x <= 1.9]
+            if lv:
+                lams.append(f"{statistics.median(lv):.3f}")
+            sv = col(sk)
+            if sv:
+                xs.append(f"{bank} {sum(1 for a, b in zip(sv, sv[1:]) if (a - 0.45) * (b - 0.45) < 0)}")
+        cool, volts = col("coolant_C"), [r["module_V"] for r in w
+                                          if r.get("module_V") is not None and (r.get("rpm") or 0) > 500]
+        span = f"{period / 60:.0f}min" if period >= 120 else f"{period:.0f}s"
+        parts = [f"SUMMARY {w[-1]['wall']} last {span} n={len(w)}",
+                 f"mph {min(mph):.0f}/{statistics.mean(mph):.0f}/{max(mph):.0f}" if mph else "mph -",
+                 f"rpm avg {statistics.mean(rpm):.0f} max {max(rpm):.0f}" if rpm else "rpm -",
+                 f"trim idle {trims(idle)} moving {trims(moving)}",
+                 f"λ med {'/'.join(lams) or '-'}",
+                 f"coolant {min(cool):.0f}-{max(cool):.0f}C" if cool else "coolant -",
+                 f"V {min(volts):.1f}-{max(volts):.1f}" if volts else "V -",
+                 f"S2 x0.45 {' '.join(xs) or '-'}"]
+        emit(" | ".join(parts))
+
+    def ended(self, quiet):
+        T = self.tot
+        if not self.n_all:
+            return f"ENDED no rows arrived in {quiet:.0f}s (logger never started?)"
+        v = f"{T['vmin']:.1f}-{T['vmax']:.1f} V" if T["vmin"] is not None else "V -"
+        cool = f"{T['cool']:.0f}" if T["cool"] is not None else "-"
+        return (f"ENDED no new rows for {quiet:.0f}s; watched {self.first_wall}-{self.last_wall}, "
+                f"{self.n_all} rows, max {T['mph']:.0f} mph, max {T['rpm']:.0f} rpm, "
+                f"coolant max {cool}C, {v}, {self.alerts} alerts")
+
+
+def parse_overrides(items):
+    th = dict(DEFAULTS)
+    for it in items or []:
+        k, _, v = it.partition("=")
+        if k not in th or num(v) is None:
+            sys.exit(f"--watch {it}: expected key=number, keys: {', '.join(th)}")
+        th[k] = float(v)
+    return th
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("csv")
+    ap.add_argument("--every", type=float, default=300, help="seconds between SUMMARY lines (default 300)")
+    ap.add_argument("--watch", nargs="*", metavar="KEY=VALUE", help="threshold overrides (see above)")
+    ap.add_argument("--evap", action="store_true", help="WATCH line once if fuel level leaves 25–75%%")
+    a = ap.parse_args()
+    th = parse_overrides(a.watch)
+    tail, w = Tail(a.csv), Watch(th, evap=a.evap)
+    tail.ready()
+    emit(f"WATCHING {a.csv} ({'from current end' if tail.header else 'waiting for file'}); "
+         f"SUMMARY every {a.every:.0f}s, ENDED after {th['end']:.0f}s without rows")
+    now = time.time()
+    last_row = last_sum = now
+    stalled = False
+    while True:
+        time.sleep(th["poll"])
+        now = time.time()
+        new = tail.rows()
+        if new:
+            if stalled:
+                emit(f"RESUMED rows arriving again after {now - last_row:.0f}s")
+                stalled = False
+            last_row = now
+            for r in new:
+                w.add(r)
+        quiet = now - last_row
+        if quiet >= th["end"]:
+            w.summary(now - last_sum)
+            emit(w.ended(quiet))
+            return 0
+        if quiet >= th["stall"] and not stalled:
+            stalled = True
+            w.alert(f"{time.strftime('%H:%M:%S')} no new log rows for {quiet:.0f}s (logger stopped, engine off, or adapter unplugged); "
+                    f"will end after {th['end']:.0f}s")
+        if now - last_sum >= a.every:
+            w.summary(now - last_sum)
+            last_sum = now
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass
