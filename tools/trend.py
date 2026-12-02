@@ -7,7 +7,8 @@
 One row per date for each tracked measure, with its limit, and a flag on any measure that moved toward
 its limit by a meaningful amount (first reading vs latest). Sources, all already saved for the vehicle:
 
-  scans/scan_*.json|md   Mode 06 test results (via scan_data.load_scans; the last scan of a day wins)
+  scans/scan_*.json|md   Mode 06 test results (via scan_data.load_scans and scan_data.mode06_tests, one per
+                         real test; the last scan of a day wins)
   logs/*.csv             warm-idle fuel trims, cruise trims, cruise λ, charging volts (obd_log CSVs; slow
                          PIDs forward-filled before windowing; warm idle and cruise are found with the same
                          rules as scorecard fill-obd: idle < 1 mph, < 1,000 RPM, coolant ≥ 80 °C; cruise
@@ -21,7 +22,13 @@ its limit by a meaningful amount (first reading vs latest). Sources, all already
 
 Measure ids (stable; skills match on them):
   mode06:0xMM:I          Mode 06 MID 0xMM, result I within that MID (scan_data "index"; ":I" may be left
-                         off in history.csv for 0). E.g. mode06:0x22:0 = catalyst bank 2.
+                         off in history.csv for 0). E.g. mode06:0x22:0 = catalyst bank 2. One measure per
+                         real test (scan_data.mode06_tests): an evap split-limit pair (same value, limits
+                         that meet at one boundary, e.g. the Fusion's 0.090" test as rows 0 and 2) is one
+                         test with the id of its first row (mode06:0x3A:0) and its passing range as limits.
+                         Changed 2026-12-02: such a pair used to give two ids (mode06:0x3A:0 always PASS,
+                         mode06:0x3A:2 always FAIL); the second id (mode06:0x3A:2) is no longer produced.
+                         A history.csv row that still names it stays a separate measure.
   idle_trim_b1/_b2       mean total trim (STFT + LTFT, %) at warm idle          normal −10..+10
   cruise_trim_b1/_b2     mean total trim at cruise                               normal −10..+10
   cruise_lambda_b1/_b2   median wideband λ (bank sensor 1) at cruise              normal 0.97..1.03
@@ -62,6 +69,8 @@ contradicted.
    "measures": [{
      "id", "name", "kind": "mode06" | "log", "units",
      "mid": int | null, "index": int | null, "tid": int | null, "bank": int | null,
+     "indexes": [int] | null, "split": bool,            Mode 06: the scan rows behind this test (two for an
+                                                        evap split-limit pair, then "split" is true)
      "uas": int | null, "signed": bool | null,           Mode 06 unit/scaling ID and signedness from the latest
                                                         scan that recorded them; null when none did
      "limit": {"min": float|null, "max": float|null,     raw, from the latest reading (scan min/max, which
@@ -106,7 +115,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import MID_NAMES, load_scans  # noqa: E402
+from scan_data import MID_NAMES, load_scans, mode06_tests  # noqa: E402
 from scorecard import is_cruise, is_warm_idle, load_log  # noqa: E402
 
 SCHEMA = 1
@@ -287,11 +296,11 @@ def new_measure(mid_=None, index=None, name=None, units=None, tid=None, log_id=N
     if log_id:
         n, u, lo, hi, _ = LOG_MEASURES[log_id]
         return {"id": log_id, "name": n, "kind": "log", "units": u, "mid": None, "index": None, "tid": None,
-                "bank": int(log_id[-1]) if log_id[-1].isdigit() else None,
+                "bank": int(log_id[-1]) if log_id[-1].isdigit() else None, "indexes": None, "split": False,
                 "limit": {"min": lo, "max": hi, "kind": "normal"}, "points": []}
     name = name or MID_NAMES.get(mid_, f"MID 0x{mid_:02X}")
     return {"id": m06_id(mid_, index), "name": name, "kind": "mode06", "units": units, "mid": mid_,
-            "index": index, "tid": tid, "bank": bank_of(name),
+            "index": index, "tid": tid, "bank": bank_of(name), "indexes": [index], "split": False,
             "limit": {"min": None, "max": None, "kind": "fail"}, "points": []}
 
 
@@ -314,14 +323,21 @@ def collect_scans(vdir, measures, sources):
         last_of_day[rec["taken_at"][:10]] = rec
     for date, rec in sorted(last_of_day.items()):
         sources["scans"].append(rec.get("file"))
-        for r in rec.get("mode06") or []:
-            if r.get("mid") is None or r.get("status") == "NOT RUN" or fnum(r.get("value")) is None:
+        rows = {(r.get("mid"), r.get("index", 0)): r for r in rec.get("mode06") or []}
+        # one result per real test: an evap split-limit pair is one test, judged on its passing range
+        for t in mode06_tests(rec):
+            if t.get("mid") is None or t.get("status") == "NOT RUN" or fnum(t.get("value")) is None:
                 continue
-            m = new_measure(r["mid"], r.get("index", 0), r.get("mid_name"), r.get("units"), r.get("tid"))
-            add_point(measures, m, {"date": date, "value": r["value"], "min": r.get("min"), "max": r.get("max"),
+            idx = [0 if i is None else i for i in t["indexes"]]
+            r = rows.get((t["mid"], idx[0]), {})
+            m = new_measure(t["mid"], idx[0], t.get("mid_name"), t.get("units"), t.get("tid"))
+            m["indexes"], m["split"] = idx, bool(t.get("split"))
+            add_point(measures, m, {"date": date, "value": t["value"], "min": t.get("min"), "max": t.get("max"),
                                     "source": "scan", "file": rec.get("file"), "samples": None, "note": None,
-                                    "status": (r.get("status") or "").lower() or None,
+                                    "status": (t.get("status") or "").lower() or None,
                                     "_uas": r.get("uas"), "_signed": r.get("signed")})
+            if t.get("split"):  # the measure may already exist (history.csv): mark it as the merged test
+                measures[m["id"]]["indexes"], measures[m["id"]]["split"] = idx, True
 
 
 def log_files(vdir):
@@ -569,7 +585,9 @@ def interesting(m):
 
 def label(m):
     if m["kind"] == "mode06":
-        return f"{m['name']} (Mode 06 MID 0x{m['mid']:02X}, result {m['index']}{', ' + m['units'] if m['units'] else ''})"
+        res = ("results " + "+".join(str(i) for i in m["indexes"]) + ", one test" if m.get("split")
+               else f"result {m['index']}")
+        return f"{m['name']} (Mode 06 MID 0x{m['mid']:02X}, {res}{', ' + m['units'] if m['units'] else ''})"
     return m["name"]
 
 
