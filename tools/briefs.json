@@ -25,7 +25,7 @@
       "helper": "a passenger helps (marks the steady part, handles the laptop); none is fine",
       "optional": [],
       "safety": "Nobody touches the laptop while driving: start the logger parked.",
-      "skills": ["check-engine"],
+      "skills": ["check-engine", "catalyst"],
       "planned": [],
       "source": "check-engine reference §Tests C, CLAUDE.md test C"
     },
