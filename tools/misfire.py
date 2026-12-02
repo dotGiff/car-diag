@@ -45,8 +45,10 @@ verdict Reads the newest scan taken after the plan's before-scan (last-drive cou
         "spread" is a whole-engine call: check's verdict on the after scan is spread. Otherwise each cylinder in
         the swap is judged only against its own before count: the old cylinder is QUIET under the floor or at
         <= 20% of its before count, HELD when it keeps >= 50%; a destination is HIT at >= floor + its before
-        count and >= twice it. Ladder: 2+ hits "both_moved" (both parts, or a shared cause); quiet + 1 hit =
-        that part ("coil" | "plug" | "wire" | "injector"); quiet + 0 hits "gone" (or "other" when a cylinder
+        count and >= twice it; hits under half the strongest hit are dropped, and 2+ hits none of which reach
+        half the old cylinder's before count are noise (0 hits). Ladder: 2+ hits "both_moved" (both parts, or a
+        shared cause); quiet + 1 hit = that part ("coil" | "plug" | "wire" | "injector"; "confirm": true when
+        the hit is under half the old count: drive once more before buying); quiet + 0 hits "gone" (or "other" when a cylinder
         outside the swap newly misfires); not quiet + 1 hit "mixed" (held) or "partly" (re-drive to confirm);
         not quiet + 0 hits "stayed" (next: injector, then compression). Cylinders flagged before the swap and
         not part of it take no part in this and are listed in "still_misfiring" (they need their own swap
@@ -435,8 +437,11 @@ def swap_verdict(plan, rec):
       old cylinder QUIET  after < floor, or after <= QUIET x before (dropped by 80%+)
       old cylinder HELD   not quiet and after >= HELD x before (kept half or more)
       destination HIT     after >= floor + its before count, and at least twice its before count
-    Ladder: 2+ hits -> both_moved; quiet + 1 hit -> that part; quiet + 0 hits -> gone (other when a cylinder
-    outside the swap newly misfires); not quiet + 1 hit -> mixed (held) or partly; not quiet + 0 hits -> stayed.
+    Hits below SHARE x the strongest hit are dropped (analyse's share rule). A hit is STRONG at >= SHARE x the old
+    cylinder's before count; 2+ hits with none strong are noise and count as 0 hits.
+    Ladder: 2+ hits -> both_moved; quiet + 1 hit -> that part (confirm: true when the hit isn't strong: drive
+    once more before buying); quiet + 0 hits -> gone (other when a cylinder outside the swap newly misfires);
+    not quiet + 1 hit -> mixed (held) or partly; not quiet + 0 hits -> stayed.
     Cylinders flagged before the swap and not part of it only fill still_misfiring; they take no part in any
     of the above."""
     a = analyse(rec)
@@ -458,6 +463,13 @@ def swap_verdict(plan, rec):
     held = not quiet and now >= HELD * was
     hits = [p for p, d in moves.items() if after(d) >= floor + before(d) and after(d) >= 2 * before(d)]
     hits.sort(key=lambda p: -after(moves[p]))
+    if hits:   # analyse's share rule: a destination far below the strongest one is noise, not a moved fault
+        top = after(moves[hits[0]])
+        hits = [p for p in hits if after(moves[p]) >= SHARE * top]
+    strong = [p for p in hits if after(moves[p]) >= SHARE * was]   # carries the old cylinder's misfire
+    noise = []
+    if len(hits) >= 2 and not strong:   # small counts on several destinations, none carrying the misfire
+        noise, hits = hits, []
     elsewhere = [n for n in a["worst_cylinders"] if n not in in_swap and n not in pre] \
         if a["basis"] == "current" else []
 
@@ -484,24 +496,33 @@ def swap_verdict(plan, rec):
                       "misfires names the part. Check that bank's trims (test B) too.")
     elif quiet and hits:
         part = hits[0]
-        v.update(verdict=part, text=f"The misfire followed the {part} to {at(part)}; cylinder {cyl} is now "
-                 f"{now:g} (was {was:g}). The {part} is bad.", next=NEXT[part])
+        if part in strong:
+            v.update(verdict=part, confirm=False, text=f"The misfire followed the {part} to {at(part)}; cylinder "
+                     f"{cyl} is now {now:g} (was {was:g}). The {part} is bad.", next=NEXT[part])
+        else:   # moved, but a small count next to the old one: no parts on one weak drive
+            v.update(verdict=part, confirm=True, text=f"It looks like the {part}: the misfire moved to {at(part)} "
+                     f"and cylinder {cyl} is now {now:g} (was {was:g}), but that's a small count for one drive.",
+                     next=f"Drive the same route once more and re-scan to confirm before buying it. If cylinder "
+                          f"{moves[part]} still misfires: {NEXT[part]}")
     elif quiet and elsewhere:
         v.update(verdict="other", text=f"Cylinder {cyl} is quiet ({now:g}, was {was:g}), but cylinder "
                  f"{', '.join(f'{n} ({after(n):g})' for n in elsewhere)} now misfires and no part went there. Recheck "
                  "every connector and boot you touched, then drive and re-scan.")
     elif quiet:
         lead = f"Cylinder {cyl} has no misfires" if unchanged else "No misfires"
+        if noise:
+            lead = (f"Only small counts ({', '.join(at(p) for p in noise)}, none near cylinder {cyl}'s {was:g}) "
+                    f"and cylinder {cyl} is quiet")
         v.update(verdict="gone", text=f"{lead} on the drive after the swap (cylinder {cyl}: {now:g}, was {was:g}). "
                  "Either reseating fixed a bad connection, or this drive didn't trigger it. Drive the same route once "
                  "more and re-scan; if it stays clean, it was the connection. Leave the parts where they are.")
     elif hits and held:
-        v.update(verdict="mixed", part=hits[0], text=f"Misfires on cylinder {cyl} ({now:g}, was {was:g}) and on "
+        v.update(verdict="mixed", confirm=True, part=hits[0], text=f"Misfires on cylinder {cyl} ({now:g}, was {was:g}) and on "
                  f"{at(hits[0])}, where the {hits[0]} went. Two faults, or the drive was too short. Drive once more "
                  "and re-scan before buying anything.")
     elif hits:
         part = hits[0]
-        v.update(verdict="partly", part=part, text=f"The misfire mostly followed the {part} to {at(part)}, but "
+        v.update(verdict="partly", part=part, confirm=True, text=f"The misfire mostly followed the {part} to {at(part)}, but "
                  f"cylinder {cyl} still has {now:g} (was {was:g}).",
                  next=f"Likely the {part}. Drive the same route once more and re-scan to confirm before buying it.")
     else:

@@ -309,7 +309,8 @@ class Swap(unittest.TestCase):
         ({4: 40, 1: 12}, "coil", [4]),
         ({4: 40, 1: 25}, "coil", [4]),
         ({4: 60, 2: 6, 1: 5}, "coil", [4]),          # was "spread" in round 4: 2 dropped 40 -> 6 = quiet
-        ({4: 60, 3: 5, 1: 6}, "both_moved", [4]),    # was "spread": both destinations now misfire
+        ({4: 60, 3: 5, 1: 6}, "gone", [4]),          # small counts on both destinations, none near 40: noise
+        ({4: 30, 1: 30, 3: 5}, "coil", [4]),         # 3 is under half of 1's count: dropped
         ({4: 60, 2: 6}, "gone", [4]),
         ({4: 60, 1: 6}, "coil", [4]),
         ({4: 3, 2: 30, 1: 30}, "mixed", None),       # 4 quiet now: not listed
@@ -320,6 +321,9 @@ class Swap(unittest.TestCase):
     ]
     ONE_TABLE = [  # plan on the one_cylinder fixture: cylinder 2 (before 48), coil 2 -> 1, plug 2 -> 3
         ({1: 41, 2: 1}, "coil"),
+        ({1: 41, 3: 5}, "coil"),                     # 3 at the floor is noise next to 41
+        ({3: 41, 1: 5}, "plug"),
+        ({1: 41, 3: 6, 2: 1}, "coil"),
         ({3: 41, 2: 1}, "plug"),
         ({2: 52, 1: 1}, "stayed"),
         ({}, "gone"),
@@ -347,6 +351,27 @@ class Swap(unittest.TestCase):
                 self.assertEqual(v.get("still_misfiring"), row[2], counts)
             if want != "spread":   # spread is the whole-engine call: same as check on that scan
                 self.assertNotEqual(misfire.analyse(rec)["verdict"], "spread", counts)
+
+    def after_scan(self, d, after_scan, counts):
+        rec = load_scan(d / "scans" / after_scan)
+        rec["file"] = "scan_2099-01-01_0000"
+        for r in rec["mode06"]:
+            if r.get("cylinder") and r["tid"] == 0x0C:
+                r["value"] = float(counts.get(r["cylinder"], 0))
+        return rec
+
+    def test_weak_single_hit_asks_to_confirm(self):
+        # cylinder 2 had 40; 6 counts on the coil's new cylinder is a lead, not a reason to buy a coil yet
+        d = self.copy("few")
+        plan = misfire.make_plan(d, d / "scans" / "scan_2026-12-07_0900.json", coil_type="cop")
+        for counts, confirm in (({4: 60, 1: 6}, True), ({4: 40, 1: 18}, True), ({4: 40, 1: 25}, False)):
+            v = misfire.swap_verdict(plan, self.after_scan(d, "scan_2026-12-07_1130.json", counts))
+            self.assertEqual((v["verdict"], v["confirm"]), ("coil", confirm), counts)
+            if confirm:
+                self.assertIn("looks like the coil", v["text"])
+                self.assertIn("re-scan to confirm before buying", v["next"])
+            else:
+                self.assertEqual(v["next"], misfire.NEXT["coil"])
 
     def test_repro_table_few(self):
         self.run_table("few", "scan_2026-12-07_0900.json", "scan_2026-12-07_1130.json", self.FEW_TABLE)

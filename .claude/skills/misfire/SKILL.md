@@ -50,7 +50,7 @@ Send what to bring: `./diag run brief misfire-swap`.
 ## 4. Verdict ladder
 | verdict | Means | Next |
 |---|---|---|
-| `coil` | the misfire moved to where the coil went | that coil. Match the part number; plugs too if they're old |
+| `coil` | the misfire moved to where the coil went | that coil. Match the part number; plugs too if they're old. With `confirm: true` (small count next to the old one): drive the same route once more and re-scan before buying |
 | `plug` | moved with the plug | plugs (all of them if old), gapped and torqued to spec |
 | `wire` | moved with the plug wire | plug wires, as a set if old |
 | `partly` | moved with one part, but the old cylinder still misfires some | likely that part: drive the same route again and re-scan before buying |
