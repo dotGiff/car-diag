@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clear_check  # noqa: E402  (codes_not_cleared verdict and its thresholds)
-from scan_data import load_scan  # noqa: E402
+from scan_data import load_scan, mode06_tests  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "templates" / "purchase-report.html"
@@ -473,6 +473,9 @@ def apply_scan(sc, scan, banks):
         hist[:] = [e for e in hist if e.get("date") != entry["date"]] + [entry]
         hist.sort(key=lambda e: e.get("date") or "")
     ev = [r for r in m6 if "EVAP" in r["name"].upper() or r["name"].startswith("Purge")]
+    if scan.get("record"):  # judge real tests, not rows: an evap split-limit pair is one test (scan_data)
+        ev = [{"name": t["mid_name"] or f"MID 0x{t['mid']:02X}", "fail": t["status"] == "FAIL"}
+              for t in mode06_tests(scan["record"]) if t.get("mid") is not None and 0x39 <= t["mid"] <= 0x3D]
     evap_mon = next((s for k, s in scan["monitors"].items() if k.startswith("EVAPORATIVE")), None)
     if any(r["fail"] for r in ev):
         names = sorted({r["name"] for r in ev if r["fail"]})
