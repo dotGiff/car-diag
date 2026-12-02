@@ -16,15 +16,21 @@ Three sections, so the paid inspection spends its time on what OBD can't see:
      buyer's own checks, so nothing pending is dropped silently.
 
 Personal data and prices: print only things that match a known shape; anything else is dropped, never filtered.
-  - Vehicle: year make model as they are; trim only as 1–3 plain words; engine reduced to displacement, cylinder
-    layout, turbo / hybrid / flex fuel; transmission and drivetrain mapped to a fixed vocabulary.
-  - Check values: only when every part is a known reading shape (VALUE_SHAPES).
-  - Model-issue text (written at intake): whole sentences only; a sentence with money, a phone-like number, an
-    email, an address, a person ("said", "seller", "call", a possessive name) or a VIN is dropped.
-  - Never: a check's `detail`, notes, listing claims, seller answers, this_car_note or repair items.
+  - Vehicle: year as 4 digits (1980 to next year); make (1-3 words), model (1-6) and trim (1-2 words of at most 12
+    characters) only in name shape (name_ok); engine reduced to displacement, cylinder layout, turbo / hybrid /
+    flex fuel; transmission and drivetrain mapped to a fixed vocabulary.
+  - Check values: only in the exact shape fill-obd writes for that check (CHECK_SHAPES). Custom check labels in name shape.
+  - Model issues: the area in name shape (else "Known weak spot (see intake notes)") plus the fixed lift text of
+    the check it maps to (inspect.check, else repair.check_ids, else "general"). Problem and signs prose never.
+  - Never: a check's `detail`, notes, listing claims, seller answers, this_car_note, repair items, or the photo
+    walkthrough (`inspection`: step reasons, photos, history; set_by / set_at stamps).
+A pass counts as cleared only when OBD set it (`set_by` obd, or missing on older scorecards) and its evidence is
+there; a drive-log pass also needs a present scan whose VIN matches the car. Red flags go by severity, then fail
+before warn; weak spots the car showed rank high. Joined lines hold at most ITEM_CAP whole items plus "+N more".
 Every line has the VIN replaced and is capped at LINE_MAX characters (PRINT_LINE on paper). Sections are capped
 (CAPS on screen, PRINT_CAPS on paper) with "+N more" so it fits one page. Stdlib only.
 """
+import datetime as dt
 import re
 from html import escape as html_escape
 from pathlib import Path
@@ -35,6 +41,8 @@ CAPS = {"cleared": 8, "flags": 5, "lift": 8}
 PRINT_CAPS = {"cleared": 6, "flags": 4, "lift": 6}
 LINE_MAX = 160
 PRINT_LINE = 110
+ITEM_CAP = 6   # items on a joined line (weak spots found, recall/TSB, buyer checks, not checked by OBD)
+ITEM_MAX = 40  # one item on a joined line
 
 # Which saved file decides each check (scorecard.apply_scan / apply_log) and how its evidence reads.
 FROM_SCAN = {"codes_not_cleared": "scan", "readiness": "scan", "mil_off": "scan", "stored_codes": "scan",
@@ -111,28 +119,31 @@ WEAK_SPOT_DONE = {"no_sign", "yes", "check_by_vin"}  # anything else (not_checke
 # ---- known shapes: a value or field prints only when all of it matches one; anything else is dropped, not filtered
 CODE_RE = re.compile(r"\b[PBCU][0-9A-F]{4}\b")
 VIN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{17}", re.I)  # anywhere: IMG_<vin>.jpg, VIN<vin>, <vin>_door
-_N = r"\d{1,4}(?:\.\d{1,4})?"                        # plain decimal (significant digits checked separately)
-_SN = r"[+\-−]?" + _N
-_UNIT = r"(?:V|°C|°F|mi|km|ms|%|g/s|RPM|rpm|psi|kPa|mph|°(?: error)?)"
-VALUE_SHAPES = [re.compile(x) for x in (
-    rf"{_SN}%(?: / {_SN}%)*",                         # signed percents: +5.1% / -0.5%
-    rf"(?:peak )?{_N}(?:–{_N})? ?{_UNIT}",            # numbers with units: 14.3–14.7 V, peak 103 °C, 0.3–0.4° error
-    rf"\d{{1,3}}(?:,\d{{3}})+ (?:mi|km|rpm|RPM)",     # comma thousands: 1,212 mi, 3,620 rpm
-    rf"λ {_N}(?: / {_N})*",                           # λ 1.010 / 1.007
-    rf"{_SN}(?: / {_SN})+",                           # slash lists: 0 / 0 / 0, 0.121 / 0.449
-    _SN,                                              # plain decimal
-    r"[PBCU][0-9A-F]{4}",                             # code token
-    r"ON|on|off|none|pass|fail|complete|incomplete",  # fixed status words
-    r"\d{1,2} permanent", r"\d{1,2}/\d{1,2} complete", r"\d{1,4} warm-ups", rf'{_N}" fail',
-)]
-
-# Model-issue sentences are dropped whole when they hold money, contact details, a person, or a VIN.
-MONEY_RE = re.compile(r"\$|\bdollars?\b|\bUSD\b|\d+(?:\.\d+)?\s?k\b|\bcosts?\b|\bpric(?:e|es|ed|ing)\b", re.I)
-PHONE_RE = re.compile(r"\d{3,}[\s.\-)(]+\d|\d[\s.\-)(]+\d{3,}[\s.\-)(]+\d|\(\d{3}\)")  # "/" lists TSBs, not phones
-EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+|\bwww\.|https?:", re.I)
-PERSON_RE = re.compile(r"\b(?:call|text|phone|email|contact|said|says|told|seller|owner)\b|\b[A-Z][a-z]+'s\b", re.I)
-ADDRESS_RE = re.compile(r"\b\d{2,5} [NSEW]\b|\b\d{2,5} \w+ (?:St|Ave|Rd|Blvd|Dr|Ln|Way)\b|\b\d{5}\b")
-
+# Each OBD check's value has the one shape fill-obd writes for it (tools/scorecard.py apply_scan / apply_log);
+# a value in any other shape, or on a check not listed, is dropped. A cooling value of "2,860 mi" never prints.
+_MI = r"\d{1,2}(?:,\d{3})?|\d{1,3}"                    # miles since the clear: 0x31 tops out at 65,535
+_WU = r"\d{1,3} warm-ups?"                              # warm-ups since the clear: 0x30 tops out at 255
+_DEC = r"\d\.\d{3}"                                     # Mode 06 / λ ratio: 0.121, 1.010
+_PCT = r"[+\-−]\d{1,2}\.\d%"                            # fmt_pct: +5.1%, -0.5%
+_CODES = r"[PBCU][0-9A-F]{4}(?:, [PBCU][0-9A-F]{4}){0,9}"
+CHECK_SHAPES = {cid: re.compile(x) for cid, x in {
+    "codes_not_cleared": rf"(?:{_MI}) mi(?: · {_WU})?|{_WU}",
+    "readiness": r"\d{1,2}/\d{1,2} complete",
+    "mil_off": r"ON|off",
+    "stored_codes": rf"{_CODES}|none",
+    "permanent_codes": r"\d{1,2} permanent|none",
+    "misfires": r"\d{1,3}(?: / \d{1,3}){0,11}",
+    "cam_timing": r"\d{1,2}\.\d–\d{1,2}\.\d° error",
+    "catalyst_b1": rf"{_DEC}(?: / {_DEC})?",
+    "catalyst_b2": rf"{_DEC}(?: / {_DEC})?",
+    "evap": r'(?:0\.\d{3}" / ){0,3}0\.\d{3}" fail|fail|pass|incomplete',
+    "idle_trims": rf"{_PCT}(?: / {_PCT})?",
+    "cruise_trims": rf"{_PCT}(?: / {_PCT})?",
+    "lambda_cruise": rf"λ {_DEC}(?: / {_DEC})?",
+    "under_load": r"\d{1,2},\d{3} rpm · \d{1,3} mph|(?:\d{1,2},)?\d{3} rpm max",
+    "cooling": r"peak -?\d{1,3}(?:\.\d)? °C",
+    "charging": r"\d{1,2}\.\d–\d{1,2}\.\d V",
+}.items()}
 
 def clip(s, n=LINE_MAX):
     s = re.sub(r"\s+", " ", str(s or "")).strip()
@@ -153,61 +164,79 @@ def vin_masker(sc):
     return mask
 
 
-def _sig_ok(part):
-    """Every number has at most 4 significant digits (555.0100 or 8015550100 never pass as a reading)."""
-    if re.fullmatch(r"\d{1,3}(?:,\d{3})+ (?:mi|km|rpm|RPM)", part):
-        return True
-    return all(len(n.replace(".", "").lstrip("0")) <= 4 for n in re.findall(r"\d+(?:\.\d+)?", part))
+def trusted_value(v, cid):
+    """The value only when it has the exact shape fill-obd writes for check `cid` (CHECK_SHAPES); else None."""
+    rx = CHECK_SHAPES.get(cid)
+    s = re.sub(r"\s+", " ", str(v)).strip() if v is not None else ""
+    return s if rx and s and len(s) <= 60 and rx.fullmatch(s) else None
 
 
-def trusted_value(v):
-    """The value only if every ' · ' / ', ' part of it is a known reading shape; else None."""
-    if v is None:
-        return None
-    s = re.sub(r"\s+", " ", str(v)).strip()
-    if not s or len(s) > 60:
-        return None
-    for part in re.split(r" · |, ", s):
-        if not any(rx.fullmatch(part) for rx in VALUE_SHAPES) or not _sig_ok(part):
-            return None
-    return s
+# Names (vehicle make/model/trim, model-issue areas, custom check labels) print only in a plain name shape:
+# 1–N words of letters, digits, hyphens, slashes and periods. No run of 3+ digits, except model codes that mix
+# letters and digits (6F35, 4T65E, F-150) and TSB ids (16-0043). Model-issue prose (problem, signs) never prints.
+WORD_RE = re.compile(r"[A-Za-z0-9./-]{1,24}")
+TSB_RE = re.compile(r"\d\d-\d{3,4}")
+MODEL_CODE_RE = re.compile(r"(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9-]{2,8}")
+NO_NAME = "Known weak spot (see intake notes)"
 
 
-SPACED_VIN_RE = re.compile(r"(?=([A-HJ-NPR-Z0-9](?:[\s-]?[A-HJ-NPR-Z0-9]){16}))", re.I)
+def name_ok(s, max_words=6, max_len=24):
+    """True when `s` is 1–max_words plain words (see above), each at most max_len characters."""
+    words = str(s or "").split()
+    if not 1 <= len(words) <= max_words:
+        return False
+    for w in words:
+        if len(w) > max_len or not WORD_RE.fullmatch(w):
+            return False
+        if re.search(r"\d{3,}", w) and not (TSB_RE.fullmatch(w) or MODEL_CODE_RE.fullmatch(w)):
+            return False
+    return True
 
 
-def vin_like(s):
-    """17 VIN characters in a row, maybe split by single spaces or hyphens, with at least 4 digits."""
-    return any(sum(ch.isdigit() for ch in m.group(1)) >= 4 for m in SPACED_VIN_RE.finditer(s))
+def area_of(mi):
+    """A model issue's area if it is a plain name, else a fixed stand-in (never its problem or signs text)."""
+    a = " ".join(str(mi.get("area") or "").split())
+    return a if name_ok(a) else NO_NAME
 
 
-def sentences(t):
-    """Model-issue text (written at intake) as whole sentences; a sentence with money, a phone-like number,
-    an email, an address, a person or a VIN is dropped whole, never cut."""
-    out = []
-    for s in re.split(r"(?<=[.!?;])\s+", re.sub(r"\s+", " ", str(t or "")).strip()):
-        if not s or MONEY_RE.search(s) or PHONE_RE.search(s) or EMAIL_RE.search(s) or PERSON_RE.search(s) \
-                or ADDRESS_RE.search(s) or vin_like(s) or re.search(r"\d{5,}", s) or "VIN" in s:
-            continue
-        out.append(s)
-    return out
+LABELS = {t[0]: t[2] for t in S.STANDARD_CHECKS}
 
 
-def issue_text(t):
-    return " ".join(sentences(t))
+def label_of(c):
+    """A check's label: the standard one by id, a custom one only in name shape."""
+    if c.get("id") in LABELS:
+        return LABELS[c["id"]]
+    lab = " ".join(str(c.get("label") or "").split())
+    return lab if name_ok(lab) else "Other check"
 
 
-def issue_area(mi):
-    """The issue's area if it passes the sentence filter, else its first clean problem sentence."""
-    area = issue_text(mi.get("area"))
-    if area:
-        return area.rstrip(".;")
-    first = sentences(mi.get("problem"))
-    return first[0].rstrip(".;") if first else "Unnamed weak spot"
+def issue_check(mi):
+    """The lift check a weak spot belongs to: inspect.check, else its repair's check_ids, else None (general)."""
+    ins = mi.get("inspect")
+    ids = [ins.get("check")] if isinstance(ins, dict) else []
+    ids += list((mi.get("repair") or {}).get("check_ids") or [])
+    return next((c for c in ids if c in LIFT), None)
 
 
-# Vehicle fields come from the listing: print only what matches a fixed vocabulary.
-TRIM_RE = re.compile(r"[A-Za-z0-9-]+(?: [A-Za-z0-9-]+){0,2}")
+def weak_spot_line(mi):
+    """'<area> · check: <check label>: <fixed lift text>' (or 'check: general')."""
+    cid = issue_check(mi)
+    return f"{area_of(mi)} · check: " + (f"{LABELS.get(cid, cid)}: {LIFT[cid]}" if cid else "general")
+
+
+def join_items(prefix, items, width=PRINT_LINE):
+    """prefix + up to ITEM_CAP items + ' +N more', fitted to `width` by dropping whole items (counted in +N),
+    never by cutting the line; only a single over-long item is cut."""
+    items = [clip(x, ITEM_MAX) for x in items]  # no dedupe: three unnamed weak spots are three, not one
+    n = len(items)
+    for k in range(min(n, ITEM_CAP), 0, -1):
+        line = prefix + ", ".join(items[:k]) + (f" +{n - k} more" if n > k else "")
+        if len(line) <= width:
+            return line
+    return prefix + items[0] + (f" +{n - 1} more" if n > 1 else "")
+
+
+# Vehicle fields come from the listing: print only what matches a name shape or a fixed vocabulary.
 TRANS = [(r"\bcvt\b|continuously variable", "CVT"), (r"\bdct\b|dual[- ]clutch", "DCT"),
          (r"\bmanual\b|\bstick\b", "manual"), (r"\bautomatic\b|\bauto\b", "automatic")]
 DRIVE = [(r"\b(?:4wd|4x4|four[- ]wheel)\b", "4WD"), (r"\b(?:awd|all[- ]wheel)\b", "AWD"),
@@ -215,11 +244,16 @@ DRIVE = [(r"\b(?:4wd|4x4|four[- ]wheel)\b", "4WD"), (r"\b(?:awd|all[- ]wheel)\b"
 
 
 def vehicle_lines(v):
-    """(name, spec): year make model [trim], and engine / transmission / drivetrain reduced to known words."""
-    trim = str(v.get("trim") or "").strip()
-    if not (TRIM_RE.fullmatch(trim) and not re.search(r"\d{3,}", trim)):
-        trim = ""
-    name = " ".join(str(x) for x in (v.get("year"), v.get("make"), v.get("model"), trim) if x)
+    """(name, spec): year make model [trim], each field only in its shape (else dropped), and engine /
+    transmission / drivetrain reduced to known words."""
+    year = str(v.get("year") or "").strip()
+    year = year if re.fullmatch(r"\d{4}", year) and 1980 <= int(year) <= dt.date.today().year + 1 else ""
+    make = " ".join(str(v.get("make") or "").split())
+    model = " ".join(str(v.get("model") or "").split())
+    trim = " ".join(str(v.get("trim") or "").split())
+    fields = [year, make if name_ok(make, 3) else "", model if name_ok(model) else "",
+              trim if name_ok(trim, 2, 12) else ""]
+    name = " ".join(x for x in fields if x)
     eng = str(v.get("engine") or "")
     parts = []
     m = re.search(r"\b(\d\.\d)\s?L\b", eng, re.I)
@@ -283,8 +317,11 @@ def data_files(sc, d):
 
 
 def evidence(cid, files):
-    """'Mode 06, 12-01 scan' / '12-01 drive log', or None when the deciding file isn't there."""
-    if cid in FROM_SCAN and "scan" in files:
+    """'Mode 06, 12-01 scan' / '12-01 drive log', or None when the deciding file isn't there. A drive log names
+    no car, so log evidence also needs a present scan whose VIN matches the car."""
+    if "scan" not in files or not files.get("scan_vin_ok"):
+        return None
+    if cid in FROM_SCAN:
         day = files["scan"][1]
         where = f"{day} scan" if day else "scan"
         return where if FROM_SCAN[cid] == "scan" else f"{FROM_SCAN[cid]}, {where}"
@@ -295,36 +332,40 @@ def evidence(cid, files):
 
 
 def title_of(c):
-    return TITLES.get(c["id"]) or f"Problem: {c['label']}"
+    return TITLES.get(c["id"]) or f"Problem: {label_of(c)}"
 
 
 def cleared(sc, files):
-    """(items, not_backed): OBD passes with evidence on disk, and OBD passes without it."""
+    """(items, not_backed, by_hand): OBD passes with evidence on disk; OBD passes without it; and OBD passes a
+    person set (`set_by` other than obd; a missing stamp is an older scorecard, where fill-obd wrote them)."""
     rows = [c for c in sc.get("checks", []) if c.get("status") == "pass" and c.get("source") == "obd"
             and not S.is_assumed(c) and c["id"] not in SKIP_CLEARED]
     rows.sort(key=lambda c: S.SEV_RANK.get(c.get("severity"), 3))
-    out, unbacked = [], []
+    out, unbacked, by_hand = [], [], []
     for c in rows:
+        if c.get("set_by") not in (None, "obd"):
+            by_hand.append(c)
+            continue
         ev = evidence(c["id"], files)
         if not ev:
             unbacked.append(c)
             continue
-        label = re.sub(r"\s*\(Mode 06\)$", "", c["label"])
-        val = trusted_value(c.get("value"))
+        label = re.sub(r"\s*\(Mode 06\)$", "", label_of(c))
+        val = trusted_value(c.get("value"), c["id"])
         out.append({"id": c["id"], "text": label + (f": {val}" if val else ""), "evidence": ev})
-    return out, unbacked
+    return out, unbacked, by_hand
 
 
-def vin_warning(sc, has_passes, files):
-    """One re-check line instead of the cleared list when the scan may belong to another car."""
+def vin_warning(sc, backed, any_passes, files):
+    """One re-check line instead of the cleared list when the scan may belong to another car: vin_match failed;
+    OBD passes exist but the saved scan's VIN doesn't match (or wasn't read); or passes are backed but vin_match
+    isn't pass. With no scan at all the passes are simply not backed ("Not checked by OBD")."""
     st = (S.check_map(sc).get("vin_match") or {}).get("status")
     if st == "fail":
         return "Scan VIN doesn't match the car: re-check everything"
-    if not has_passes:
-        return None
-    if "scan" in files and not files.get("scan_vin_ok"):
+    if any_passes and "scan" in files and not files.get("scan_vin_ok"):
         return "Scan VIN doesn't match the car (or wasn't read): re-check everything"
-    if st != "pass":
+    if backed and st != "pass":
         return "Scan VIN not yet matched to the car: re-check everything"
     return None
 
@@ -349,21 +390,23 @@ def codes_line(sc):
 
 
 def red_flags(sc, g):
-    """Check flags worst first (codes/MIL fold into the code line when other flags explain them), then model
-    issues the seller or a report admitted, then one line for weak spots the data already showed."""
+    """Red flags ordered by severity (high > medium > low), then fail before warn. Codes/MIL fold into the code
+    line when other flags explain them. Model issues the car showed (this_car "yes") rank as high: one flag each
+    when a seller or report admitted it, the rest on one "Known weak spots the data showed" line."""
     C = S.check_map(sc)
     ids = list(g.get("red_flags") or [])
     real = [i for i in ids if i not in S.SYMPTOMS]
     ids = real or ids[:1]
-    out = []
+    rows = []  # (severity rank, 0 fail / 1 warn, flag)
     for cid in ids:
         c = C.get(cid) or {"id": cid, "label": cid, "source": None}
-        look = LOOK.get(cid) or LIFT.get(cid) or f"Confirm: {c['label'].lower()}"
+        look = LOOK.get(cid) or LIFT.get(cid) or f"Confirm: {label_of(c).lower()}"
         title = title_of(c)
         if c.get("source") != "obd":
             title = f"{title}: {STATUS_WORD.get(c.get('status'), 'open')}"
-        out.append({"id": cid, "title": title, "value": trusted_value(c.get("value")) if c.get("source") == "obd" else None,
-                    "look": look, "fix": FIX.get(cid)})
+        rows.append((S.SEV_RANK.get(c.get("severity"), 3), 0 if c.get("status") == "fail" else 1,
+                     {"id": cid, "title": title, "value": trusted_value(c.get("value"), cid) if c.get("source") == "obd" else None,
+                      "look": look, "fix": FIX.get(cid)}))
     found = []
     for mi in sc.get("model_issues") or []:
         if mi.get("this_car") != "yes":
@@ -371,53 +414,50 @@ def red_flags(sc, g):
         note = str(mi.get("this_car_note") or "")
         who = "seller says yes" if note.startswith("Seller") else ("report says yes" if note.startswith("Report") else None)
         if who:
-            out.append({"id": None, "title": f"{issue_area(mi)} ({who})", "value": None,
-                        "look": issue_text(mi.get("signs")) or issue_text(mi.get("problem")) or "known weak spot",
-                        "fix": None})
+            cid = issue_check(mi)
+            rows.append((0, 1, {"id": None, "title": f"{area_of(mi)} ({who})", "value": None,
+                                "look": (f"{LABELS.get(cid, cid)}: {LIFT[cid]}" if cid else "Confirm this known weak spot on the lift"),
+                                "fix": None}))
         else:
-            found.append(issue_area(mi))
+            found.append(area_of(mi))
     if found:
-        out.append({"id": None, "title": "Known weak spots the data showed", "value": None,
-                    "look": ", ".join(found), "fix": None})
-    return out
+        rows.append((0, 1, {"id": None, "title": "Known weak spots the data showed", "value": None,
+                            "look": join_items("", found, PRINT_LINE - len("Look at: ")), "fix": None}))
+    rows.sort(key=lambda r: (r[0], r[1]))  # stable: grade order within a rank
+    return [r[2] for r in rows]
 
 
 def lift_checks(sc):
-    out = []
-    for mi in sc.get("model_issues") or []:
-        if mi.get("this_car") in WEAK_SPOT_DONE:
-            continue
-        area = issue_area(mi)
-        problem = sentences(mi.get("problem"))
-        if problem and area == problem[0].rstrip(".;"):
-            problem = problem[1:]
-        signs = issue_text(mi.get("signs"))
-        end = lambda x: x if x[-1:] in ".!?;" else x + "."
-        text = f"{area}: {end(' '.join(problem) or 'known weak spot')}" + (f" Look for: {end(signs)}" if signs else "")
-        out.append({"id": None, "weak_spot": True, "text": text})
+    """Open weak spots ('<area> · check: <label>: <lift text>'), then inspection checks pending or only assumed.
+    Only fixed text and plain-name areas: a model issue's problem/signs prose never prints."""
+    out = [{"id": None, "weak_spot": True, "text": weak_spot_line(mi)}
+           for mi in sc.get("model_issues") or [] if mi.get("this_car") not in WEAK_SPOT_DONE]
     rows = [c for c in sc.get("checks", [])
             if c.get("source") == "inspection" and c["id"] not in NOT_LIFT
             and (c["status"] == "pending" or S.is_assumed(c))]
     rows.sort(key=lambda c: S.SEV_RANK.get(c.get("severity"), 3))
     for c in rows:
-        out.append({"id": c["id"], "weak_spot": False, "text": LIFT.get(c["id"], c["label"])})
+        out.append({"id": c["id"], "weak_spot": False, "text": LIFT.get(c["id"], label_of(c))})
     return out
 
 
-def also_lines(sc, unbacked):
-    """Pending things outside the three sections, one line each, so nothing is dropped silently."""
+def also_lines(sc, unbacked, by_hand=()):
+    """Pending things outside the three sections, one line each, so nothing is dropped silently. Each line holds
+    at most ITEM_CAP whole items and says '+N more' for the rest."""
     checks = sc.get("checks", [])
     lines = []
-    obd = [c for c in checks if c.get("source") == "obd" and c["status"] == "pending"] + unbacked
+    obd = [c for c in checks if c.get("source") == "obd" and c["status"] == "pending"] + list(unbacked)
     if obd:
-        lines.append("Not checked by OBD: " + ", ".join(dict.fromkeys(c["label"] for c in obd)))
-    vin = [issue_area(mi) for mi in sc.get("model_issues") or [] if mi.get("this_car") == "check_by_vin"]
+        lines.append(join_items("Not checked by OBD: ", [label_of(c) for c in obd]))
+    if by_hand:
+        lines.append(join_items("Not checked by OBD (set by hand): ", [label_of(c) for c in by_hand]))
+    vin = [area_of(mi) for mi in sc.get("model_issues") or [] if mi.get("this_car") == "check_by_vin"]
     if vin:
-        lines.append("Recall/TSB check by VIN: " + ", ".join(vin))
-    buyer = [c["label"] for c in checks if c.get("source") not in ("obd", "inspection") and c["status"] == "pending"]
-    buyer += [c["label"] for c in checks if c["id"] in NOT_LIFT and (c["status"] == "pending" or S.is_assumed(c))]
+        lines.append(join_items("Recall/TSB check by VIN: ", vin))
+    buyer = [label_of(c) for c in checks if c.get("source") not in ("obd", "inspection") and c["status"] == "pending"]
+    buyer += [label_of(c) for c in checks if c["id"] in NOT_LIFT and (c["status"] == "pending" or S.is_assumed(c))]
     if buyer:
-        lines.append("Buyer checks, not for the lift: " + ", ".join(buyer))
+        lines.append(join_items("Buyer checks, not for the lift: ", buyer))
     return lines
 
 
@@ -437,8 +477,8 @@ def handoff_data(sc, d=None, g=None):
     sub = [x for x in (f"{mileage:,} mi" if isinstance(mileage, int) and not isinstance(mileage, bool) else None,
                        f"VIN …{vin6.upper()}" if vin6 else None) if x]
     files = data_files(sc, d)
-    c_all, unbacked = cleared(sc, files)
-    warn = vin_warning(sc, bool(c_all), files)
+    c_all, unbacked, by_hand = cleared(sc, files)
+    warn = vin_warning(sc, bool(c_all), bool(c_all or unbacked), files)
     if warn:
         c_all = []
     f_all, l_all = red_flags(sc, g), lift_checks(sc)
@@ -453,12 +493,12 @@ def handoff_data(sc, d=None, g=None):
             it[k] = m(it[k])
     for it in lft:
         it["text"] = m(it["text"])
-    return {"name": m(name), "sub": " · ".join(sub), "spec": m(spec),
+    return {"name": m(name) or "Vehicle", "sub": " · ".join(sub), "spec": m(spec),
             "source": m(source_line(files)), "codes": m(codes_line(sc)), "vin_warning": warn,
             "cleared": c, "cleared_more": c_more, "cleared_total": len(c_all),
             "flags": f, "flags_more": f_more, "flags_total": len(f_all),
             "lift": lft, "lift_more": l_more, "lift_total": len(l_all),
-            "also": [m(x) for x in also_lines(sc, unbacked)]}
+            "also": [m(x) for x in also_lines(sc, unbacked, by_hand)]}
 
 
 def source_line(files):
@@ -500,7 +540,8 @@ def handoff_text(h):
     if h["flags_more"]:
         lines.append(f"+ {h['flags_more']} more")
     lines += ["", "CHECKS ONLY A LIFT CAN DO"]
-    lines += [clip(f"- {'Known weak spot. ' if x['weak_spot'] else ''}{x['text']}") for x in h["lift"]] or ["- none left"]
+    tag = lambda x: "Known weak spot. " if x["weak_spot"] and not x["text"].startswith(NO_NAME) else ""
+    lines += [clip(f"- {tag(x)}{x['text']}") for x in h["lift"]] or ["- none left"]
     if h["lift_more"]:
         lines.append(f"+ {h['lift_more']} more")
     lines += [f"* {x}" for x in h["also"]]
@@ -572,7 +613,7 @@ def handoff_html(h, title):
     out.append('<section class="card flags"><h2>Red flags to confirm</h2>'
                + ((f"<ol>{items}</ol>" + more("flags")) if items else '<p class="muted">None found on the scan or drive.</p>')
                + "</section>")
-    items = "".join(f"<li{np('lift', i)}>" + ('<span class="tag">Known weak spot</span> ' if x["weak_spot"] else "")
+    items = "".join(f"<li{np('lift', i)}>" + ('<span class="tag">Known weak spot</span> ' if x["weak_spot"] and not x["text"].startswith(NO_NAME) else "")
                     + f"{t(x['text'])}</li>" for i, x in enumerate(h["lift"]))
     also = "".join(f'<p class="muted">{t(x)}</p>' for x in h["also"])
     out.append('<section class="card lift"><h2>Checks only a lift can do</h2>'

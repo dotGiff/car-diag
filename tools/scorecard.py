@@ -1192,8 +1192,7 @@ def cmd_handoff(a):
     d = resolve_dir(a.dir)
     sc = load(d)
     h = handoff.handoff_data(sc, d)
-    v = sc.get("vehicle", {})
-    title = " ".join(str(x) for x in (v.get("year"), v.get("model")) if x) + " Mechanic Handoff"
+    title = f"{h['name']} Mechanic Handoff"  # the filtered name: listing fields only in their known shapes
     out = Path(a.out) if a.out else d / "reports" / f"{dt.date.today().isoformat()}_mechanic-handoff.html"
     out.parent.mkdir(parents=True, exist_ok=True)
     text = handoff.handoff_text(h)
