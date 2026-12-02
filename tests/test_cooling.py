@@ -273,6 +273,87 @@ class FanAndLoad(Tmp):
         self.assertIn("No coolant column", r["verdict"][0])
 
 
+def stitched(*parts):
+    """Drive/idle parts back to back: ("drive" | "idle", [coolant °C per 2 s row])."""
+    out, t = [], 1.0
+    for kind, temps in parts:
+        rpm, kph = (2200, 100) if kind == "drive" else (700, 0)
+        s = series(temps, rpm=rpm, kph=kph, t0=t)
+        out, t = out + s, s[-1]["t_s"] + 2
+    return out
+
+
+class StopsJudgedOnTheirOwn(Tmp):
+    """Each parked stop is judged by itself: a later good stop never hides an earlier dead one."""
+    CYC = [101, 102, 103, 103.5, 103, 102, 101, 100.5] * 20
+    DEAD_STOP = ("idle", [95 + i * 0.1 for i in range(140)] + [109] * 90)      # 3 min at 109 °C, no fall
+
+    def check_intermittent_dead(self, r):
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertTrue(r["fan"]["intermittent"])
+        self.assertEqual([st["dead"] for st in r["fan"]["stops"]], [True, False])
+        self.assertIn("intermittent", r["fan"]["text"])
+        self.assertEqual(r["load"]["verdict"], "hot")
+        self.assertEqual(r["load"].get("where"), "idle")
+        self.assertNotIn("normal", r["load"]["text"])
+        self.assertTrue(r["overall"].startswith("Overheats parked, fine at speed, fan not cycling"))
+
+    def test_early_dead_stop_then_good_stop(self):
+        r = cc.analyse(self.log(stitched(("drive", [95] * 300), self.DEAD_STOP,
+                                         ("drive", [109 - i * 0.1 for i in range(140)] + [95] * 100),
+                                         ("idle", [95 + i * 0.1 for i in range(60)] + self.CYC))))
+        self.check_intermittent_dead(r)
+        self.assertIn("came back down from 109", r["load"]["text"])     # carried heat isn't "hot at speed"
+
+    def test_early_dead_stop_then_good_stop_quick_cool(self):
+        r = cc.analyse(self.log(stitched(("drive", [95] * 300), self.DEAD_STOP,
+                                         ("drive", [104, 101, 99, 97] + [95] * 200),
+                                         ("idle", [95 + i * 0.1 for i in range(60)] + self.CYC))))
+        self.check_intermittent_dead(r)
+        self.assertNotIn("Hot at speed", r["overall"])
+
+    def test_good_stop_then_dead_stop(self):
+        r = cc.analyse(self.log(stitched(("drive", [95] * 300), ("idle", [95 + i * 0.1 for i in range(60)] + self.CYC),
+                                         ("drive", [95] * 100), self.DEAD_STOP)))
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertTrue(r["fan"]["intermittent"])
+        self.assertEqual(r["load"]["verdict"], "hot")
+
+    def test_cycling_stop_excuses_its_own_heat_only(self):
+        cyc = [104, 104.5, 105, 105.5, 106, 106, 105, 104, 103.8] * 12               # fan switching at 106 °C
+        r = cc.analyse(self.log(stitched(("drive", [95] * 300), ("idle", [95 + i * 0.1 for i in range(90)] + cyc))))
+        self.assertEqual(r["fan"]["verdict"], "cycles")
+        self.assertEqual(r["load"]["over_105_parked_unexcused_s"], 0)
+        self.assertNotEqual(r["load"]["verdict"], "hot")
+
+
+class OverallWhere(Tmp):
+    def test_dead_fan_and_hot_at_speed_is_more_than_the_fan(self):
+        drive = series([95 + i * 0.05 for i in range(300)] + [110] * 60, rpm=2200, kph=100)
+        r = cc.analyse(self.log(drive + series([110 + i * 0.02 for i in range(200)], t0=drive[-1]["t_s"] + 2)))
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertNotIn("fine at speed", r["overall"])
+        self.assertIn("hot at speed too", r["overall"])
+        self.assertIn("radiator", r["overall"])
+        self.assertIn("pump", r["overall"])
+
+    def test_no_speed_column_says_speed_not_logged(self):
+        rows = series([95 + i * 0.1 for i in range(200)])
+        for x in rows:
+            x.pop("speed_kph")
+        r = cc.analyse(self.log(rows))
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertNotIn("fine at speed", r["overall"])
+        self.assertIn("Speed wasn't logged", r["overall"])
+
+    def test_parked_only_hot_keeps_fine_at_speed(self):
+        drive = series([95] * 300, rpm=2200, kph=100)
+        r = cc.analyse(self.log(drive + series([95 + i * 0.1 for i in range(120)] + [107] * 90,
+                                               t0=drive[-1]["t_s"] + 2)))
+        self.assertEqual(r["load"].get("where"), "idle")
+        self.assertTrue(r["overall"].startswith("Overheats parked, fine at speed"))
+
+
 class ThermostatText(Tmp):
     def test_already_running_below_80_is_not_started_warm(self):
         # like the 2026-12-01 Pi log: engine already running at 47 °C, 59 °C 2.3 min later

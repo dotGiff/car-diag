@@ -282,6 +282,18 @@ def thermostat_check(curve, start_kind, run, has_speed):
 
 
 # ------------------------------------------------------------------------------------------- fan
+def _judge_stop(seg, cycles):
+    """One parked-idle stop on its own: the heat after its last fan cycle (all of it if none). Dead = reached
+    FAN_DEAD, or HOT_IDLE_S over FAN_SUSPECT, with no fall afterwards inside this stop."""
+    last_t = cycles[-1]["t_s"] if cycles else float("-inf")
+    tail = [x for x in seg if x["t_s"] > last_t]
+    top = max((x["coolant_C"] for x in tail), default=None)
+    over = sum(b["t_s"] - a["t_s"] for a, b in zip(tail, tail[1:]) if b["coolant_C"] > FAN_SUSPECT)
+    dead = top is not None and (top >= FAN_DEAD or over >= HOT_IDLE_S)
+    return {"t0": seg[0]["t_s"], "t1": seg[-1]["t_s"], "cycles": len(cycles), "dead": dead,
+            "top_after_C": top, "over_105_after_last_cycle_s": round(over)}
+
+
 def fan_check(run, has_speed):
     """Fan verdict at parked warm idle: cycles / not_cycling / not_needed / not_judged / no_idle."""
     f = {"verdict": "no_idle"}
@@ -290,8 +302,9 @@ def fan_check(run, has_speed):
     segs = [s for s in segments(idle) if s[-1]["t_s"] - s[0]["t_s"] >= 20]
     secs = sum(s[-1]["t_s"] - s[0]["t_s"] for s in segs)
     f["warm_idle_s"] = round(secs)
-    cycles, idle_ups = [], 0
+    cycles, idle_ups, stops = [], 0, []
     for seg in segs:
+        first = len(cycles)
         state, peak, trough = "rising", seg[0]["coolant_C"], None
         for x in seg:
             c = x["coolant_C"]
@@ -313,15 +326,11 @@ def fan_check(run, has_speed):
                 run_len = run_len + 1 if v > IDLE_UP * m else 0
                 if run_len == 2:
                     idle_ups += 1
-    f["cycles"], f["idle_ups"] = cycles, idle_ups
-    # judge the heat AFTER the last fan cycle: earlier cycles don't excuse a later climb with no fall
-    last_t = cycles[-1]["t_s"] if cycles else float("-inf")
-    tail = [[x for x in sg if x["t_s"] > last_t] for sg in segs]
-    tail = [sg for sg in tail if sg]
-    top_after = max((x["coolant_C"] for sg in tail for x in sg), default=None)
-    over_after = sum(b["t_s"] - a["t_s"] for sg in tail for a, b in zip(sg, sg[1:]) if b["coolant_C"] > FAN_SUSPECT)
-    dead = top_after is not None and (top_after >= FAN_DEAD or over_after >= HOT_IDLE_S)
-    f["over_105_after_last_cycle_s"] = round(over_after)
+        stops.append(_judge_stop(seg, cycles[first:]))
+    f["cycles"], f["idle_ups"], f["stops"] = cycles, idle_ups, stops
+    # each parked stop is judged on its own: a dead stop is a fan fault whatever the other stops show
+    dead_stops = [st for st in stops if st["dead"]]
+    dead = bool(dead_stops)
     if not segs or (secs < MIN_IDLE_S and not dead):
         f["text"] = ("Fan not judged: " + (f"only {secs:.0f} s of" if secs else "no") + " parked idle at 85 °C+ "
                      "in this log. Idle parked "
@@ -337,10 +346,17 @@ def fan_check(run, has_speed):
     f.update({"max_C": top, "end_C": end, "rise_last_2min_C": rise2, "over_105_s": round(over)})
     ups = f" Idle-ups (MAF up {IDLE_UP * 100 - 100:.0f}%+ for a moment, fan or A/C load): {idle_ups}."
     if dead:
+        worst = max(dead_stops, key=lambda st: st["top_after_C"])
+        top_after = worst["top_after_C"]
         f["verdict"] = "not_cycling"
-        before = (f"after {len(cycles)} fan cycle{'s' if len(cycles) > 1 else ''} earlier, " if cycles else "")
-        f["text"] = (f"FAN NOT CYCLING: parked at idle, {before}the coolant climbed to {top_after:.0f} °C "
+        f["intermittent"] = any(st["cycles"] and not st["dead"] for st in stops)
+        where = f"at {len(dead_stops)} of {len(stops)} idle stops" if len(stops) > 1 else "parked at idle"
+        before = "after fan cycles earlier in that stop, " if worst["cycles"] else ""
+        inter = (" It cycled normally at another stop, so the fault is intermittent (relay, connector, "
+                 "temperature switch or a weak motor)." if f["intermittent"] else "")
+        f["text"] = (f"FAN NOT CYCLING: {where}, {before}the coolant climbed to {top_after:.0f} °C "
                      f"({f_(top_after)}) and never came back down. A working fan pulls it back by about 100–108 °C."
+                     + inter
                      + (" No idle-ups either (no fan load seen)." if idle_ups == 0 else ups)
                      + " Look and listen for the fan now; then its fuse, relay and connector.")
     elif cycles:
@@ -390,16 +406,32 @@ def load_check(run, has_speed, fan=None):
               "peak_parked_idle_C": pk_idle, "moving_s": round(len(moving) / max(len(cl), 1) *
                                                                 (cl[-1]["t_s"] - cl[0]["t_s"]))})
     fan_cycles = (fan or {}).get("verdict") == "cycles"
-    L["over_105_speed_s"] = secs_over(HOT, lambda x: (x.get("speed_kph") or 0) >= SPEED_KPH) if has_speed else 0
+    ok_stops = [(st["t0"], st["t1"]) for st in (fan or {}).get("stops", []) if st["cycles"] and not st["dead"]]
+
+    def excused(x):
+        return any(a <= x["t_s"] <= b for a, b in ok_stops)
+
+    # at speed, heat carried over from a stop and falling (1 °C+ below the last 30 s max) isn't "hot at speed"
+    recent = {}
+    for i, x in enumerate(cl):
+        recent[id(x)] = max(y["coolant_C"] for y in cl[max(0, i - 30):i + 1] if y["t_s"] >= x["t_s"] - 30)
+
+    def hot_at_speed(x):
+        return (x.get("speed_kph") or 0) >= SPEED_KPH and x["coolant_C"] > recent[id(x)] - 1
+    L["over_105_speed_s"] = secs_over(HOT, hot_at_speed) if has_speed else 0
     L["over_105_parked_s"] = secs_over(HOT, lambda x: parked(x, has_speed) and (x.get("rpm") or 0) < IDLE_RPM)
+    # parked heat is excused only inside a stop where the fan was seen cycling (and that stop isn't dead)
+    L["over_105_parked_unexcused_s"] = secs_over(
+        HOT, lambda x: parked(x, has_speed) and (x.get("rpm") or 0) < IDLE_RPM and not excused(x))
     hot_speed = L["over_105_speed_s"] >= HOT_SPEED_S
-    hot_idle = L["over_105_parked_s"] >= HOT_IDLE_S and not fan_cycles   # fan_check judges after the last cycle
+    hot_idle = L["over_105_parked_unexcused_s"] >= HOT_IDLE_S
     where = ""
     if pk > OVERHEAT and pk_speed is not None and pk_idle is not None:
         hot_idle, hot_speed = pk_idle > OVERHEAT or hot_idle, pk_speed > OVERHEAT or hot_speed
     if hot_idle and not hot_speed and pk_speed is not None:
-        where = (f" Hot only parked at idle (at speed it peaked {pk_speed:.0f} °C): airflow is missing when "
-                 "stopped, so think fan first.")
+        at_speed = (f"at speed it came back down from {pk_speed:.0f} °C" if pk_speed > HOT
+                    else f"at speed it peaked {pk_speed:.0f} °C")
+        where = (f" Hot only parked at idle ({at_speed}): airflow is missing when stopped, so think fan first.")
         L["where"] = "idle"
     elif hot_speed and not hot_idle and pk_idle is not None:
         where = (f" Hot only at speed (idle peaked {pk_idle:.0f} °C): think low coolant, a clogged radiator "
@@ -426,8 +458,11 @@ def load_check(run, has_speed, fan=None):
             L["text"] += " It runs cool at speed, though: see the thermostat."
     if L["verdict"] in ("ok", "no_drive") and pk > HOT:
         L["brief_over_105"] = True
-        L["text"] += (f" It touched {pk:.0f} °C parked" + (" while the fan cycled" if fan_cycles else " briefly")
-                      + f": normal on engines whose fan switches on at 105–108 °C (stop line {OVERHEAT} °C).")
+        if (fan or {}).get("verdict") == "not_cycling":
+            L["text"] += f" It touched {pk:.0f} °C parked with no fan cycle after it: see the fan."
+        else:
+            L["text"] += (f" It touched {pk:.0f} °C parked" + (" while the fan cycled" if fan_cycles else " briefly")
+                          + f": normal on engines whose fan switches on at 105–108 °C (stop line {OVERHEAT} °C).")
     return L
 
 
@@ -439,8 +474,20 @@ def overall(r):
                 "cold), compare with the dash gauge, then retest. Don't replace the thermostat on these numbers.")
     if L["verdict"] == "overheating" or L["verdict"] == "hot":
         if f["verdict"] == "not_cycling":
-            return ("Overheats parked, fine at speed, fan not cycling: the cooling fan (fuse, relay, connector, "
-                    "motor). Check coolant level cold first.")
+            if L.get("where") == "idle":
+                return ("Overheats parked, fine at speed, fan not cycling: the cooling fan (fuse, relay, connector, "
+                        "motor). Check coolant level cold first.")
+            if not r.get("has_speed", True):
+                return ("Running hot and the fan isn't cycling at idle. Speed wasn't logged, so it isn't known "
+                        "whether it also runs hot when driving. Check coolant level cold first, then the cooling fan "
+                        "(fuse, relay, connector, motor).")
+            if L.get("peak_at_speed_C") is None:
+                return ("Running hot and the fan isn't cycling at idle; no driving at 30+ mph in this log, so "
+                        "at-speed temperature isn't known. Check coolant level cold first, then the cooling fan "
+                        "(fuse, relay, connector, motor).")
+            return ("Fan not cycling at idle, and the engine runs hot at speed too, so it's more than the fan. Check "
+                    "the coolant level cold first (and for leaks), then the radiator (clogged or blocked) and the "
+                    "water pump, as well as the fan (fuse, relay, connector, motor).")
         if L.get("where") == "idle":
             return ("Hot only when parked: airflow is missing at a stop. Check coolant level cold, then watch the "
                     "fan at 100–108 °C (running? full speed?) and look for debris on the radiator.")
