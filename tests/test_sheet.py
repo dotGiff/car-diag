@@ -244,6 +244,29 @@ class EdgeCases(unittest.TestCase):
         self.assertNotIn('class="num', html)
         self.assertIn(scorecard.UPSIDE_DOWN, scorecard.sheet_text(s))
 
+    def test_top_rung_zero_is_not_upside_down(self):
+        self.sc["repairs"] = [{"item": "Engine work", "diy": [500, 700], "shop": [2600, 2900], "check_ids": ["idle_trims"]}]
+        g = scorecard.compute_grade(self.sc)
+        lad = {r["grade"]: r["max"] for r in g["ladder"]}
+        s = scorecard.sheet_data(self.sc, g)
+        n = s["negotiation"]
+        self.assertFalse(n["upside_down"])
+        self.assertEqual((n["opening"], n["target"], n["walk_away"]), (0, 650, 2800))
+        self.assertEqual((n["opening"], n["target"], n["walk_away"]), (lad["B+"], lad["B-"], lad["C-"]))  # = report
+        html = scorecard.sheet_html(s, "t")
+        self.assertNotIn(scorecard.UPSIDE_DOWN, html)
+        self.assertEqual(offer_errors(html, n), [])
+        self.assertIn("No good-deal price", html)
+        self.assertIn("Open $0 (no good-deal price) · Target $650 · Walk away above $2,800", scorecard.sheet_text(s))
+
+    def test_text_names_each_repair_on_a_shared_flag(self):
+        self.sc["repairs"].append({"item": "PCV valve and hose", "diy": [20, 60], "shop": [120, 220],
+                                   "check_ids": ["idle_trims"]})
+        text = scorecard.sheet_text(scorecard.sheet_data(self.sc))
+        self.assertIn("(Upper intake gasket", text)
+        self.assertIn("(PCV valve and hose)", text)
+        self.assertNotIn("(Evap smoke test", text)  # single-repair flags stay short
+
     def test_diy_only_repair_shows_its_cost(self):
         self.sc["repairs"][0]["shop"] = None
         s = scorecard.sheet_data(self.sc)

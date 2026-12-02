@@ -899,7 +899,8 @@ def negotiation(g):
 
     opening = the top rung (good deal), target = B− (fair for its condition), walk_away = C− (above it: D).
     None when there is no ladder (no market prices). A dealbreaker means walk away at any price.
-    upside_down: the opening is $0 or the shop repairs eat the whole good-condition value (as-is mid $0).
+    upside_down: the shop repairs eat the whole good-condition value (as-is mid or as-is hi is $0).
+    An opening of $0 alone isn't upside down: there's no good-deal price, but target and walk-away still stand.
     """
     if g.get("dealbreakers"):
         return {"walk_away_any_price": True, "upside_down": False, "opening": None, "target": None, "walk_away": None}
@@ -907,7 +908,8 @@ def negotiation(g):
     if not lad:
         return None
     by = {r["grade"]: r["max"] for r in lad}
-    upside_down = lad[0]["max"] <= 0 or not g.get("as_is_mid")
+    as_is = g.get("as_is") or [0, 0]
+    upside_down = not g.get("as_is_mid") or not as_is[1]  # shop repairs eat the whole good-condition value
     return {"walk_away_any_price": False, "upside_down": upside_down,
             "opening": lad[0]["max"], "target": by.get("B-"), "walk_away": by.get("C-")}
 
@@ -990,11 +992,16 @@ def sheet_text(s):
     elif n and n["upside_down"]:
         lines.append(UPSIDE_DOWN)
     elif n:
-        lines.append(f"Open {money(n['opening'])} · Target {money(n['target'])} · Walk away above {money(n['walk_away'])}")
+        lines.append(f"Open {money(n['opening'])}" + (" (no good-deal price)" if not n["opening"] else "") + f" · Target {money(n['target'])} · Walk away above {money(n['walk_away'])}")
     else:
         lines.append("No market prices yet: no offer numbers.")
+    multi = {}
+    for f in s["flags"]:
+        multi[f["id"]] = multi.get(f["id"], 0) + 1
     for i, f in enumerate(s["flags"], 1):
-        what = f" ({f['value']})" if f["value"] else (f" ({f['repair']})" if f["other"] else "")
+        what = f" ({f['value']})" if f["value"] else ""
+        if f["repair"] and (f["other"] or multi.get(f["id"], 0) > 1):
+            what += f" ({f['repair']})"
         lines.append(f"{i}. {f['title']}{what}: {cost_text(f)}")
     if s["hidden"]["count"]:
         lines.append(hidden_text(s["hidden"]))
@@ -1055,7 +1062,9 @@ def sheet_html(s, title):
                    f'<div class="num open"><span>Open at</span><b>{money(n["opening"])}</b></div>'
                    f'<div class="num target"><span>Target</span><b>{money(n["target"])}</b></div>'
                    f'<div class="num walk"><span>Walk away above</span><b>{money(n["walk_away"])}</b></div>'
-                   '<p class="muted">Between target and walk-away it only pays if you do the repairs yourself.</p></section>')
+                   + ('<p class="muted">No good-deal price at this repair cost: open low and work up to the target.</p>'
+                      if not n["opening"] else "")
+                   + '<p class="muted">Between target and walk-away it only pays if you do the repairs yourself.</p></section>')
     else:
         out.append('<div class="card">No market prices yet, so no offer numbers. Grade it with market prices first.</div>')
     if s["flags"]:
