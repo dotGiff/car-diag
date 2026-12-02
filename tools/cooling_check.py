@@ -482,10 +482,11 @@ def load_check(run, has_speed, fan=None):
     hot_speed = L["over_105_speed_s"] >= HOT_SPEED_S
     hot_idle = L["over_105_parked_unexcused_s"] >= HOT_IDLE_S
     where = ""
-    if pk > OVERHEAT and pk_speed is not None and pk_idle is not None:
-        hot_idle, hot_speed = pk_idle > OVERHEAT or hot_idle, pk_speed > OVERHEAT or hot_speed
     # at-speed peak outside the carry-over stretches: "fine at speed" needs real driving beyond pull-aways
     pk_own = max((x["coolant_C"] for x in moving if id(x) not in carry), default=None)
+    if pk > OVERHEAT and pk_speed is not None and pk_idle is not None:
+        hot_idle = pk_idle > OVERHEAT or hot_idle
+        hot_speed = (pk_own is not None and pk_own > OVERHEAT) or hot_speed
     L["peak_at_speed_own_C"] = pk_own
     # a drive stretch that was carry-over heat over 105 °C from start to end never showed the at-speed temperature
     unresolved, stretch = False, []

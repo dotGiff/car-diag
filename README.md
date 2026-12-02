@@ -39,7 +39,7 @@ More specialized diagnostic skills are planned: lean/vacuum leak, misfire, catal
 ## Tools (`tools/`)
 One runner, `diag`, for everything (`diag.py`; `./diag` on macOS/Linux/Git Bash, `.\diag.cmd` in Windows cmd/PowerShell, or `python diag.py` anywhere):
 - `./diag <vehicle> <tool> [args]`: car-facing tools, run inside `vehicles/<vehicle>/` so output lands there. `<vehicle>` can also be a path, e.g. `examples/2012-ford-fusion`.
-- `./diag run <tool> [args]`: tools that take paths (scorecard, evap_check, cold_check, cooling_check, nhtsa, drive_watch, drive_notes, photo), run from the repo root.
+- `./diag run <tool> [args]`: tools that take paths (scorecard, evap_check, cold_check, cooling_check, nhtsa, drive_watch, drive_notes, trend, photo), run from the repo root.
 - `./diag list`; and file helpers `./diag <vehicle> latest|wait|tail "<glob>"` (see `./diag help`).
 
 It uses the venv's Python, and keeps the computer awake while `obd_log` and `leak_hunt` run.

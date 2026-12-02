@@ -439,6 +439,26 @@ class PullAway(Tmp):
         self.assertNotEqual(r["load"].get("where"), "speed")
 
 
+class DeadFanThenPullAway(Tmp):
+    """Textbook dead fan: parked past 110 °C, then driving cools it in seconds: fan, not 'more than the fan'."""
+    CLIMB = [95 + i * 0.1 for i in range(181)]                                   # parked 95 → 113 °C
+
+    def check(self, r):
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+        self.assertEqual(r["load"]["verdict"], "overheating")
+        self.assertEqual(r["load"].get("where"), "idle")
+        self.assertTrue(r["overall"].startswith("Overheats parked, fine at speed, fan not cycling"), r["overall"])
+
+    def test_pullaway_cools(self):
+        pull = [113, 112.5, 112, 111.5, 111, 110, 109, 108, 106, 104, 102, 100, 98, 96] + [95] * 150
+        self.check(cc.analyse(self.log(stitched(("drive", [95] * 200), ("idle", self.CLIMB),
+                                                ((1500, 25), [113, 113]), ("drive", pull)))))
+
+    def test_single_row_at_112_5_at_speed(self):
+        self.check(cc.analyse(self.log(stitched(("drive", [95] * 200), ("idle", self.CLIMB),
+                                                ("drive", [112.5, 111, 109, 106, 102, 98] + [95] * 150)))))
+
+
 class SensorImplausible(Tmp):
     def test_open_circuit_sensor_does_not_judge_thermostat(self):
         r = cc.analyse(self.log(series([-40] * 400, key_on=-40)))
