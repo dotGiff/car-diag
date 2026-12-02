@@ -1,0 +1,211 @@
+{
+ "schema": 1,
+ "source": "synthetic",
+ "file": "scan_2026-12-03_0800",
+ "taken_at": "2026-12-03T08:00",
+ "battery_v": 14.4,
+ "protocol": "AUTO, ISO 15765-4 (CAN 11/500)",
+ "vin": "3FAHP0HG5CR******",
+ "vin_last6": null,
+ "calibration": {
+  "calid": {},
+  "cvn": {}
+ },
+ "ecus": {
+  "PCM": {
+   "header": "7E8",
+   "stored": [],
+   "pending": [],
+   "permanent": [
+    "P0455",
+    "P0430",
+    "P0457"
+   ]
+  }
+ },
+ "codes": {
+  "stored": [],
+  "pending": [],
+  "permanent": [
+   "P0455",
+   "P0430",
+   "P0457"
+  ]
+ },
+ "mil": false,
+ "dtc_count": 0,
+ "ignition": "spark",
+ "readiness": {
+  "MISFIRE_MONITORING": "complete",
+  "FUEL_SYSTEM_MONITORING": "complete",
+  "COMPONENT_MONITORING": "complete",
+  "CATALYST_MONITORING": "complete",
+  "EVAPORATIVE_SYSTEM_MONITORING": "incomplete",
+  "OXYGEN_SENSOR_MONITORING": "complete",
+  "OXYGEN_SENSOR_HEATER_MONITORING": "complete",
+  "EGR_VVT_SYSTEM_MONITORING": "complete",
+  "HEATED_CATALYST_MONITORING": "not_supported",
+  "SECONDARY_AIR_SYSTEM_MONITORING": "not_supported"
+ },
+ "since_clear": {
+  "distance_km": 15.0,
+  "warmups": 1,
+  "minutes": null
+ },
+ "mil_on": {
+  "distance_km": 0.0,
+  "minutes": null
+ },
+ "pids": {},
+ "freeze_frame": {
+  "dtc": null,
+  "pids": {}
+ },
+ "mode06": [
+  {
+   "mid": 33,
+   "mid_name": "Catalyst Monitor Bank 1",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.12109375,
+   "min": 0.0,
+   "max": 0.44921875,
+   "units": "ratio",
+   "status": "PASS"
+  },
+  {
+   "mid": 34,
+   "mid_name": "Catalyst Monitor Bank 2",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.546875,
+   "min": 0.0,
+   "max": 0.44921875,
+   "units": "ratio",
+   "status": "FAIL"
+  },
+  {
+   "mid": 58,
+   "mid_name": "EVAP Monitor (0.090\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 58,
+   "mid_name": "EVAP Monitor (0.090\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 1,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 58,
+   "mid_name": "EVAP Monitor (0.090\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 2,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 60,
+   "mid_name": "EVAP Monitor (0.020\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 60,
+   "mid_name": "EVAP Monitor (0.020\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 1,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 60,
+   "mid_name": "EVAP Monitor (0.020\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 2,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "count",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 61,
+   "mid_name": "Purge Flow Monitor",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal / second",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 61,
+   "mid_name": "Purge Flow Monitor",
+   "tid": null,
+   "tid_name": null,
+   "index": 1,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 61,
+   "mid_name": "Purge Flow Monitor",
+   "tid": null,
+   "tid_name": null,
+   "index": 2,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  },
+  {
+   "mid": 61,
+   "mid_name": "Purge Flow Monitor",
+   "tid": null,
+   "tid_name": null,
+   "index": 3,
+   "value": 0.0,
+   "min": 0.0,
+   "max": 0.0,
+   "units": "pascal",
+   "status": "NOT RUN"
+  }
+ ],
+ "raw_dtc": {}
+}
