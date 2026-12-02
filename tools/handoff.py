@@ -36,6 +36,7 @@ Every line has the VIN replaced and is capped at LINE_MAX characters (PRINT_LINE
 (CAPS on screen, PRINT_CAPS on paper) with "+N more" so it fits one page. Stdlib only.
 """
 import datetime as dt
+import math
 import re
 from html import escape as html_escape
 from pathlib import Path
@@ -582,7 +583,8 @@ def handoff_data(sc, d=None, g=None):
     vin6 = vin[-6:] if len(vin) == 17 and re.fullmatch(r"[A-HJ-NPR-Z0-9]{6}", vin[-6:], re.I) else None
     name, spec = vehicle_lines(v)
     mileage = v.get("mileage")
-    sub = [x for x in (f"{mileage:,} mi" if isinstance(mileage, int) and not isinstance(mileage, bool) else None,
+    real = isinstance(mileage, (int, float)) and not isinstance(mileage, bool) and math.isfinite(mileage) and mileage >= 0
+    sub = [x for x in (f"{int(round(mileage)):,} mi" if real else None,
                        f"VIN …{vin6.upper()}" if vin6 else None) if x]
     files = data_files(sc, d)
     c_all, unbacked, by_hand = cleared(sc, files)

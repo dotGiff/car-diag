@@ -157,6 +157,51 @@ class TestRecord(Base):
         m = next(m for m in self.sc()["model_issues"] if m["area"] == "6F35 transmission")
         self.assertEqual((m["this_car"], m["this_car_note"]), ("yes", "Red drips under the left axle seal"))
 
+    def trans(self):
+        return next(m for m in self.sc()["model_issues"] if m["area"] == "6F35 transmission")
+
+    def test_superseding_pass_resets_a_yes_the_walkthrough_set(self):
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "concern", "--reason", "seep at seal",
+             "--photo", str(PHOTOS / "dark.jpg")])
+        self.assertEqual((self.trans()["this_car"], self.trans()["this_car_by"]), ("yes", "walkthrough"))
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "pass", "--reason", "dry seal, clearer retake",
+             "--photo", str(PHOTOS / "tread.jpg"), "--supersede", "clearer retake"])
+        m = self.trans()
+        self.assertEqual((m["this_car"], m["this_car_note"]), ("no_sign", "dry seal, clearer retake"))
+        self.assertNotIn("this_car_by", m)
+
+    def test_superseding_pass_never_clears_a_seller_yes(self):
+        import previsit
+        sc = self.sc()
+        iid = next(k for k, m in previsit.issue_map(sc).items() if m["area"] == "6F35 transmission")
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "concern", "--reason", "seep at seal",
+             "--photo", str(PHOTOS / "dark.jpg")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            previsit.main(["answer", str(self.d), "--from", "seller", "--quote", "it drips a bit", "--issue", iid, "yes"])
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "pass", "--reason", "dry seal",
+             "--photo", str(PHOTOS / "tread.jpg"), "--supersede", "clearer retake"])
+        self.assertEqual(self.trans()["this_car"], "yes")
+
+    def test_pass_never_clears_a_yes_set_by_hand(self):
+        sc = self.sc()
+        m = next(m for m in sc["model_issues"] if m["area"] == "6F35 transmission")
+        m["this_car"], m["this_car_note"] = "yes", "Owner saw red drips"
+        scorecard.save(self.d, sc)
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "concern", "--reason", "seep at seal",
+             "--photo", str(PHOTOS / "dark.jpg")])
+        self.assertNotIn("this_car_by", self.trans())
+        run(["record", str(self.d), "issue_6f35_transmission", "--result", "pass", "--reason", "dry seal",
+             "--photo", str(PHOTOS / "tread.jpg"), "--supersede", "clearer retake"])
+        self.assertEqual(self.trans()["this_car"], "yes")
+
+    def test_reason_over_200_chars_refused(self):
+        with self.assertRaises(SystemExit) as cm:
+            run(["record", str(self.d), "oil_cap", "--result", "concern", "--reason", "x" * 250, "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertIn("over 200 characters", str(cm.exception))
+        self.assertIsNone(self.step("oil_cap")["recorded_at"])
+        run(["record", str(self.d), "oil_cap", "--result", "concern", "--reason", "y" * 200, "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertEqual(self.step("oil_cap")["reason"], "y" * 200)
+
     def test_all_steps_pass_makes_check_pass(self):
         for sid in ("rust_rockers", "rust_subframe"):
             run(["record", str(self.d), sid, "--result", "pass", "--reason", "surface rust only", "--photo", str(PHOTOS / "tread.jpg")])

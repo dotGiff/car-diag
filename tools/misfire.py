@@ -300,8 +300,7 @@ def pick_targets(cyl, layout, avoid, n):
     pos = own.index(cyl) if cyl in own else 0
     same = sorted((c for c in own if c != cyl), key=lambda c: (abs(own.index(c) - pos), c))
     other = sorted((c for b in banks if b is not own for c in b if c != cyl), key=lambda c: (abs(c - cyl), c))
-    pool = [c for c in same + other if c not in avoid] + [c for c in same + other if c in avoid]
-    return pool[:n]
+    return [c for c in same + other if c not in avoid][:n]
 
 
 COIL_TYPES = ("cop", "waste", "distributor", "unknown")
@@ -400,10 +399,16 @@ def make_plan(d, scan_path, cyl=None, parts=None, dest=None, banks=None, coil_ty
     layout = engine_layout(d, rec, banks)
     dest = {k: v for k, v in (dest or {}).items() if v and k in parts}
     want = [p for p in parts if p not in dest]
-    picks = iter(pick_targets(cyl, layout, set(a["worst_cylinders"]) | set(dest.values()) | {cyl}, len(want)))
+    if cyl in dest.values():
+        sys.exit(f"--{next(p for p, c in dest.items() if c == cyl)}-to {cyl} is the cylinder under test: "
+                 "a part has to move to a different cylinder")
+    avoid = set(a["worst_cylinders"]) | set(a["code_cylinders"]) | set(dest.values()) | {cyl}
+    picks = iter(pick_targets(cyl, layout, avoid, len(want)))
     moves = {p: dest.get(p) or next(picks, None) for p in parts}
     if None in moves.values():
-        sys.exit("not enough cylinders to move every part to a different one")
+        sys.exit(f"not enough cylinders without a misfire or misfire code to move every part to its own one "
+                 f"(avoiding {sorted(avoid - {cyl})}). Choose with --{'-to/--'.join(want)}-to, or swap fewer "
+                 "parts with --parts.")
     if len(set(moves.values())) < len(moves):
         sys.exit(f"each part needs its own destination cylinder: {moves}")
     cyls = {c["cylinder"]: c for c in a["cylinders"]}

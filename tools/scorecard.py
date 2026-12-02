@@ -1166,6 +1166,8 @@ def sheet_flags(sc, g, limit=SHEET_FLAGS):
         for cid in r.get("check_ids") or []:
             fixes.setdefault(cid, []).append(i)
     entries, used = [], set()
+    # symptoms fold into repairs only when some repair fixes a red flag behind them; else they'd vanish
+    folded = any(fixes.get(f) for f in g.get("red_flags") or [] if f not in SYMPTOMS)
     for cid in g.get("red_flags") or []:
         c = C.get(cid, {"id": cid, "label": cid, "value": None})
         title = FLAG_TITLES.get(cid, c["label"])
@@ -1177,7 +1179,7 @@ def sheet_flags(sc, g, limit=SHEET_FLAGS):
                     r = repairs[i]
                     entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": r.get("item"),
                                     "shop": range_of(r, "shop"), "diy": range_of(r, "diy"), "other": False})
-        elif not (cid in SYMPTOMS and repairs):
+        elif not (cid in SYMPTOMS and folded):
             entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": None,
                             "shop": None, "diy": None, "other": False,
                             "cant_judge": any(x["id"] == cid for x in g.get("cant_judge") or [])})

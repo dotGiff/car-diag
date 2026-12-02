@@ -396,6 +396,13 @@ class MissingOdometer(unittest.TestCase):
         self.assertEqual(a["status"], "ok")
         self.assertEqual(a["why"], "last record has no odometer: judged by date only")
 
+    def test_one_time_item_with_record_but_no_odometer_is_unknown(self):
+        # review 4773176232: a dated record with no odometer used to read as overdue with no reason
+        log = _log_with(self, "2024-01-01,,Inspected serpentine belt")
+        a = by_id(mt.due_list(FUSION, 125000, TODAY, schedule=SCHEDULE, log=log))["belt_inspect"]
+        self.assertEqual(a["status"], "unknown")
+        self.assertEqual(a["why"], "last record has no odometer: add it to repair-log.csv")
+
 
 class LogCommand(unittest.TestCase):
     def setUp(self):
