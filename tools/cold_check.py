@@ -69,9 +69,9 @@ def pct(v):
     return "n/a" if v is None else f"{v:+.0f}%"
 
 
-def load_rows(path):
+def load_rows(path, no_fill=()):
     """Rows as dicts of floats, slow PIDs forward-filled (read ~1 row in 4). A partly written last line
-    (log still running) is dropped."""
+    (log still running) is dropped. Columns in `no_fill` are not carried forward: a blank cell reads None."""
     with open(path, newline="", encoding="utf-8", errors="replace") as f:
         rdr = csv.reader(f)
         cols = next(rdr, [])
@@ -80,13 +80,15 @@ def load_rows(path):
         raw = raw[:-1]
     rows, last = [], {}
     for r in raw:
+        for c in no_fill:
+            last.pop(c, None)                    # a short row leaves these unread, not carried forward
         for c, v in zip(cols, r):
             if c == "wall":
                 if v:
                     last[c] = v
                 continue
             x = fnum(v)
-            if x is not None:
+            if x is not None or c in no_fill:
                 last[c] = x
         rows.append(dict(last))
     return cols, rows
