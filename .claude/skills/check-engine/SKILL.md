@@ -73,7 +73,7 @@ After every test, post `Found / Next / After that`, then run the next test this 
 Get the exact part for this VIN and engine, check fitment and stock near the owner, and say plainly if it's likely dealer-only or discontinued. State the price, the difficulty, and whether it needs special tools or a helper. Give the cheapest check that would prove the part wrong first.
 
 ## 7. After a repair
-Re-run **the same test** that found the fault and compare it with that baseline. Clear codes only with the owner's explicit OK this session: save a scan, then `./diag $V obd_tool clear --yes` (key on, engine off). Then verify that the relevant monitor completes on later drives (`scan`: readiness and Mode 06) and that no code returns, even as pending. Permanent codes erase themselves once their monitor passes.
+Re-run **the same test** that found the fault and compare it with that baseline. Clear codes only with the owner's explicit OK this session: save a scan, then `./diag $V obd_tool clear --yes` (key on, engine off). Then verify that the relevant monitor completes on later drives (`scan`: readiness and Mode 06) and that no code returns, even as pending. Permanent codes erase themselves once their monitor passes. **`/fix-check`** runs this loop: record the repair, drive recipe per monitor, per-code verdict on each later scan.
 
 ## 8. Write-up
 `$D/reports/YYYY-MM-DD_report.md` (what changed, codes, key findings, likely causes with confidence, one next action, after that, shop-only items). Add a row to `$D/repair-log.csv` with the odometer from the owner. Update the profile's **Current status**, **Open items** and **Baselines**. Finish the devlog entries and add any lessons to `devlog/product-insights.md`.
@@ -89,6 +89,7 @@ Re-run **the same test** that found the fault and compare it with that baseline.
 | `/catalyst` (catalyst and O2 performance) | planned | rows 8–9 |
 | `/cooling` (thermostat, fan, overheating, coolant sensor) | **exists** | rows 1 and 7: P0128/P0125/P0116/P0117/P0118/P0217, gauge high or dropping, no cabin heat |
 | `/charging` | **exists** | rows 1–2: P0560–P0563, P0620–P0626, P2503/P2504, battery light, slow crank, dead battery, volts under 13.2 or over 15 running |
+| `/fix-check` | **exists** | §7, after any repair or code clear: did the fix hold? |
 | `/sensor-circuit` (wiring and connectors) | planned | row 3 |
 Until a planned skill exists, stay in this one and use reference.md.
 **Template for a new diag skill** (follow `evap-leak`): frontmatter that names its codes and phrases; Rules; 1. what the codes mean; 2. ask first; 3. data from the existing tools; 4. pinpoint, cheapest first; 5. safety; 6. confirm the fix through the monitor; 7. write-up. Put the worked case in a `reference.md` beside it, and add the skill to this table.
