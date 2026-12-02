@@ -156,6 +156,10 @@ class Layout(unittest.TestCase):
         odd_even = {"banks": [[1, 3, 5], [2, 4, 6]]}
         self.assertEqual(misfire.pick_targets(3, odd_even, {3}, 2), [1, 5])
 
+    def test_targets_never_fall_back_to_a_misfiring_cylinder(self):
+        lay = {"banks": [[1, 2, 3, 4]]}
+        self.assertEqual(misfire.pick_targets(2, lay, {1, 2, 3}, 2), [4])
+
 
 class Swap(unittest.TestCase):
     def setUp(self):
@@ -178,6 +182,30 @@ class Swap(unittest.TestCase):
         self.assertIn("Swap coil 2 and 1.", [s["cue"] for s in plan["steps"]])
         self.assertIn("Drive", out)
         self.assertIn("obd_tool scan", plan["steps"][-1]["text"])
+
+    def test_destination_equal_to_cylinder_is_refused(self):
+        d = self.copy("one_cylinder")
+        for flag in ("--coil-to", "--plug-to"):
+            with self.assertRaises(SystemExit) as e:
+                run("swap", str(d), BEFORE, "--cyl", "2", flag, "2")
+            self.assertIn("cylinder under test", str(e.exception.code))
+        self.assertFalse((d / misfire.PLAN).exists())
+
+    def test_targets_skip_a_cylinder_with_its_own_code(self):
+        d = self.copy("one_cylinder")
+        f = d / "scans" / BEFORE
+        rec = json.loads(f.read_text())
+        rec["codes"]["pending"] = rec["codes"].get("pending", []) + ["P0301"]
+        f.write_text(json.dumps(rec))
+        p = misfire.make_plan(d, f, coil_type="cop")
+        self.assertEqual(p["cylinder"], 2)
+        self.assertNotIn(1, p["moves"].values())
+
+    def test_no_clean_destination_exits_instead_of_using_a_misfiring_one(self):
+        d = self.copy("few")   # 2 and 4 misfire; only 1 is clean on this layout
+        with self.assertRaises(SystemExit) as e:
+            misfire.make_plan(d, d / "scans" / "scan_2026-12-07_0900.json", coil_type="cop", banks="1-2/4")
+        self.assertIn("--coil-to", str(e.exception.code))
 
     def test_after_swap_coil_verdict(self):
         d = self.copy("one_cylinder")
