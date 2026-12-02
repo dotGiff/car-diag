@@ -46,6 +46,7 @@ Red flags:
 Report: <link>
 Offer sheet: <link>
 ```
+Weighing two or more cars? `$SC compare $D1 $D2 [...]` ranks them by true cost (price + shop repairs; `--offer DIR=PRICE` for an offer, `--out` for a phone page). Paste its table and last line; never call a provisional car the pick unless the tool does.
 Then one line: "The grade depends on price: at $X it's a B−. Want me to redo it with a different asking price, or DIY instead of shop costs?"
 Then one next action: what to do before paying (`before_you_pay`, first item), or "walk away" for an F, said plainly with the reason.
 Don't tell the owner to buy parts for a car they don't own yet. For a negotiation, give the number and the evidence to show the seller (the scan, Mode 06 result, repair quotes).

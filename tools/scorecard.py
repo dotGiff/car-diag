@@ -10,6 +10,7 @@ Contract: docs/purchase-check-spec.md (schema 1, standard checks, fill-obd thres
     ./diag run scorecard grade   <dir>
     ./diag run scorecard render  <dir> [--out PATH]
     ./diag run scorecard sheet   <dir> [--out PATH]   (phone negotiation sheet)
+    ./diag run scorecard compare <dir> <dir> [...] [--offer DIR=PRICE] [--json] [--out PATH]   (tools/compare.py)
 
 <dir> is a vehicle directory: a path (vehicles/prospects/2026-12-05-2014-honda-civic) or a name
 under vehicles/ (2012-ford-fusion, prospects/2026-12-05-2014-honda-civic). Stdlib only.
@@ -1154,6 +1155,9 @@ def main():
     p.add_argument("dir")
     p.add_argument("--out")
     p.set_defaults(fn=cmd_sheet)
+    p = sp.add_parser("compare", help="rank two or more prospects by true cost (price + shop repairs)")
+    import compare  # noqa: E402  (tools/compare.py imports this module, so import it late)
+    compare.add_args(p)
     a = ap.parse_args()
     a.fn(a)
 

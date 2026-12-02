@@ -1,0 +1,439 @@
+{
+  "schema": 1,
+  "_fixture": "Synthetic prospect for tests/test_compare.py. Not a real car; the VIN is a placeholder.",
+  "vehicle": {
+    "year": 2011,
+    "make": "Toyota",
+    "model": "Corolla",
+    "trim": "LE",
+    "engine": "1.8L I4 (2ZR-FE)",
+    "transmission": "4-speed automatic",
+    "drivetrain": "FWD",
+    "vin": "SYNTH0000000COR01",
+    "mileage": 148000,
+    "location": null
+  },
+  "listing": {
+    "source": "owner",
+    "url": null,
+    "asking_price": 3400,
+    "assumed_price": null,
+    "price_note": null,
+    "title_status": "clean",
+    "seller_type": "private",
+    "claims": [],
+    "captured": "2026-12-02"
+  },
+  "market": {
+    "as_of": "2026-12-02",
+    "tiers": {
+      "rough": [
+        1500,
+        2000
+      ],
+      "fair": [
+        3000,
+        3300
+      ],
+      "good": [
+        3600,
+        4200
+      ],
+      "retail": [
+        5000,
+        6500
+      ]
+    },
+    "approximate": true,
+    "sources": []
+  },
+  "model_issues": [],
+  "recalls": [],
+  "checks": [
+    {
+      "id": "title_clean",
+      "group": "paperwork",
+      "label": "Clean title",
+      "source": "listing",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "vin_match",
+      "group": "paperwork",
+      "label": "VIN matches listing/title",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "mileage_consistent",
+      "group": "paperwork",
+      "label": "Mileage consistent with history",
+      "source": "research",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "open_recalls",
+      "group": "paperwork",
+      "label": "No open safety recalls",
+      "source": "research",
+      "severity": "low",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "codes_not_cleared",
+      "group": "obd",
+      "label": "Codes not recently cleared",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "readiness",
+      "group": "obd",
+      "label": "Readiness monitors complete",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "mil_off",
+      "group": "obd",
+      "label": "Check engine light off",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "stored_codes",
+      "group": "obd",
+      "label": "No stored/pending codes",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "permanent_codes",
+      "group": "obd",
+      "label": "No permanent codes",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "calibration_stock",
+      "group": "obd",
+      "label": "Stock engine calibration",
+      "source": "obd",
+      "severity": "low",
+      "dealbreaker": false,
+      "status": "na",
+      "value": null,
+      "detail": "Synthetic fixture"
+    },
+    {
+      "id": "misfires",
+      "group": "engine",
+      "label": "No misfires (Mode 06)",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "idle_trims",
+      "group": "engine",
+      "label": "Fuel trims at warm idle",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "cruise_trims",
+      "group": "engine",
+      "label": "Fuel trims at cruise",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "lambda_cruise",
+      "group": "engine",
+      "label": "Air-fuel ratio at cruise",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "cam_timing",
+      "group": "engine",
+      "label": "Cam timing (VVT) on target",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "under_load",
+      "group": "engine",
+      "label": "Pulls cleanly under load",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "cold_start",
+      "group": "engine",
+      "label": "Cold start (no rattle, smoke)",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "cooling",
+      "group": "cooling",
+      "label": "Warms up and holds temperature",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "charging",
+      "group": "charging",
+      "label": "Charging voltage",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "catalyst_b1",
+      "group": "emissions",
+      "label": "Catalytic converter, bank 1",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "catalyst_b2",
+      "group": "emissions",
+      "label": "Catalytic converter, bank 2",
+      "source": "obd",
+      "severity": "high",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "evap",
+      "group": "emissions",
+      "label": "Evap system",
+      "source": "obd",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "trans_shifts",
+      "group": "drivetrain",
+      "label": "Transmission shifts",
+      "source": "inspection",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "brakes",
+      "group": "drivetrain",
+      "label": "Brakes",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "warn",
+      "value": "front pads ~2 mm, rotors grooved",
+      "detail": "Synthetic fixture"
+    },
+    {
+      "id": "steering_suspension",
+      "group": "drivetrain",
+      "label": "Steering and suspension",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "oil_condition",
+      "group": "inspection",
+      "label": "Oil (no milky residue)",
+      "source": "inspection",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "coolant_condition",
+      "group": "inspection",
+      "label": "Coolant level and condition",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "leaks",
+      "group": "inspection",
+      "label": "No fluid leaks",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "tires",
+      "group": "inspection",
+      "label": "Tires",
+      "source": "inspection",
+      "severity": "low",
+      "dealbreaker": false,
+      "status": "warn",
+      "value": "2 tires near the wear bars",
+      "detail": "Synthetic fixture"
+    },
+    {
+      "id": "rust",
+      "group": "inspection",
+      "label": "Frame/subframe rust",
+      "source": "inspection",
+      "severity": "high",
+      "dealbreaker": true,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "body_accident",
+      "group": "inspection",
+      "label": "No accident repair signs",
+      "source": "inspection",
+      "severity": "medium",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    },
+    {
+      "id": "electrics_ac",
+      "group": "inspection",
+      "label": "A/C, heat, windows, lights",
+      "source": "inspection",
+      "severity": "low",
+      "dealbreaker": false,
+      "status": "pass",
+      "value": null,
+      "detail": null
+    }
+  ],
+  "repairs": [
+    {
+      "item": "Front pads and rotors",
+      "fixes": "Worn front brakes",
+      "diy": [
+        80,
+        150
+      ],
+      "shop": [
+        250,
+        400
+      ],
+      "check_ids": [
+        "brakes"
+      ]
+    },
+    {
+      "item": "Two tires",
+      "fixes": "Worn tires",
+      "diy": [
+        300,
+        400
+      ],
+      "shop": [
+        400,
+        600
+      ],
+      "check_ids": [
+        "tires"
+      ]
+    }
+  ],
+  "notes": []
+}
