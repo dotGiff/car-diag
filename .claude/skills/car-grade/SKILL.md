@@ -33,7 +33,8 @@ Price: `asking_price`, else `assumed_price` with a `price_note` explaining why (
 ## 4. Render and publish
 1. `$SC render $D` → `$D/reports/<date>_purchase-report.html`.
 2. Publish with the Artifact tool: that file path, `icon: "car"`, a one-sentence description ("2014 Civic LX at $8,900: B−, fair price for its condition"). Re-renders: publish the **same file path** so the URL stays the same.
-3. Only if the owner asks for an editable doc: also write a Claude Doc (verdict first, then passes, red flags, model problems vs this car, money, before-you-pay).
+3. Offer sheet for the seller talk: `$SC sheet $D` → `$D/reports/<date>_offer-sheet.html` (one phone screen: top red flags with repair costs, opening offer, target, walk-away; same numbers as the report). Publish it the same way (`icon: "tag"`, same file path on re-renders) and paste the printed text lines too, for no-signal use.
+4. Only if the owner asks for an editable doc: also write a Claude Doc (verdict first, then passes, red flags, model problems vs this car, money, before-you-pay).
 
 ## 5. Reply (phone-readable)
 ```
@@ -43,13 +44,14 @@ Red flags:
 1. <plain words + approximate shop cost>
 2. ...
 Report: <link>
+Offer sheet: <link>
 ```
 Then one line: "The grade depends on price: at $X it's a B−. Want me to redo it with a different asking price, or DIY instead of shop costs?"
 Then one next action: what to do before paying (`before_you_pay`, first item), or "walk away" for an F, said plainly with the reason.
 Don't tell the owner to buy parts for a car they don't own yet. For a negotiation, give the number and the evidence to show the seller (the scan, Mode 06 result, repair quotes).
 
 ## 6. Adjustments
-Owner changes an assumption ("he'll take $7,500", "I'll do the gasket myself", "KBB says $X") → update `listing.asking_price`, `repairs`, or `market.tiers` (`approximate: false` for owner-typed KBB numbers), then grade, render and republish to the same path. Reply with the new letter in one line.
+Owner changes an assumption ("he'll take $7,500", "I'll do the gasket myself", "KBB says $X") → update `listing.asking_price`, `repairs`, or `market.tiers` (`approximate: false` for owner-typed KBB numbers), then grade, render (and `sheet`) and republish to the same paths. Reply with the new letter in one line.
 
 ## 7. Record keeping
 - Prospect: add a line to `$D/scorecard.json` `notes` with the outcome when known (bought, passed, price paid).
