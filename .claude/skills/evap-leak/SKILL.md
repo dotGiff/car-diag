@@ -64,6 +64,8 @@ Recommend a part only after one of steps 1–4 shows it.
 - Never pressurize the tank with shop air; evap systems are rated for a few inH₂O. Don't open fuel lines.
 - Liquid fuel dripping or a strong raw-fuel smell in the cabin: don't drive it; fix or tow first.
 
+Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, approximate prices and stock, each with its source.
+
 ## 6. Confirm the fix
 1. **Clear codes only after a repair** and only with the owner's explicit OK this session: save a scan, then `./diag $V obd_tool clear --yes` (key on, engine off). A clear without a repair just restarts the wait.
 2. Monitor enable (typical; varies by maker): **6–8 h cold soak**, tank **¼–¾**, mild ambient (≈ 4–35 °C / 40–95 °F), then a normal drive with some steady cruise. Some makers run it with the key off after parking.

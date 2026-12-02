@@ -63,6 +63,8 @@ Then send what to bring: `./diag run brief cooling`.
 - Coolant is toxic and sweet-tasting: wipe spills, keep pets and kids away. Carry used coolant to a recycler.
 - A fan that won't run at the test: don't leave the car idling unattended.
 
+Part named → **`/parts`**: `./diag $V parts gate` first, then part numbers, approximate prices and stock, each with its source.
+
 ## 6. Confirm the fix
 - Re-run the **same** log (§3) and `cooling_check`. Thermostat: held 85–105 °C at cruise. Fan: cycles at parked idle. Sensor: plausible key-on reading after the next soak.
 - Clear codes only after a repair and with the owner's OK this session (`./diag $V obd_tool clear --yes`). P0128 needs a cold start and a drive to re-check; confirm no pending code after 2–3 drives.
