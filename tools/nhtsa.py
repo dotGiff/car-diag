@@ -12,6 +12,7 @@ use the counts as evidence for common problems, not as proof. Stdlib only (urlli
 """
 import argparse
 import json
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -85,13 +86,19 @@ def recalls(make, model, year):
             "note": "Model-year recalls. Whether each is still open on a given car: check the VIN at nhtsa.gov/recalls."}
 
 
+def split_components(text):
+    """Component names from NHTSA's "components" field: split on a bare comma only."""
+    return re.split(r",(?!\s)", text or "UNKNOWN")
+
+
 def complaints(make, model, year, top=8):
     rows = get(COMPLAINTS + q(make, model, year)).get("results") or []
     by = Counter()
     examples = {}
     for r in rows:
-        # one complaint can name several components ("ENGINE,FUEL SYSTEM, GASOLINE"); count each once
-        comps = {c.strip() for c in (r.get("components") or "UNKNOWN").split(",") if c.strip()} or {"UNKNOWN"}
+        # one complaint can name several components ("ENGINE,FUEL SYSTEM, GASOLINE"); count each once.
+        # The API joins them with a bare ",", while names carry ", " ("SERVICE BRAKES, HYDRAULIC").
+        comps = {c.strip() for c in split_components(r.get("components")) if c.strip()} or {"UNKNOWN"}
         for c in comps:
             by[c] += 1
             ex = examples.setdefault(c, [])
