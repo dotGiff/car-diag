@@ -1,0 +1,9 @@
+date,odometer,work_done,codes_before,codes_after,parts_cost,notes
+2018-06-01,98000,"Coolant flush and fill (Motorcraft Orange)",,,0,"synthetic fixture row"
+2019-03-10,119000,"Inspected accessory drive belt, no cracks",,,0,"synthetic fixture row"
+2025-08-20,141800,"Replace cabin air filter",,,18,"synthetic fixture row"
+2026-01-15,152900,"Tire rotation",,,0,"synthetic fixture row"
+2026-10-05,,"Replace engine air filter",,,22,"synthetic fixture row: odometer not written down"
+2026-10-10,160400,"Oil change, 5W-20 and Motorcraft filter",,,40,"synthetic fixture row"
+2026-10-15,160500,"New spark plugs (Motorcraft SP-515)",,,60,"synthetic fixture row"
+2026-11-28,162017,"Diagnostic only: OBDLink EX scan, warm idle/2500 test, cruise log","P0430 P0457","not cleared",0,"diagnostic rows like the real log must not match any item"

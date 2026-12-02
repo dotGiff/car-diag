@@ -38,7 +38,7 @@ Then just talk to it: *"New car: 2015 Honda Civic, check engine light is on, ada
 | **`/fix-check`** | After a repair or a code clear; "did my fix work?", monitors not ready | Records the repair and a baseline scan, gives a plain drive recipe for each code's monitor, then on every later scan says per code: fix held, still waiting (and what's missing), or didn't hold. Tracks permanent codes until they erase. |
 | **`/car-intake`** | Before seeing a used car | Turns a marketplace listing into a scorecard: known problems for that model, NHTSA recalls and complaints, market value, questions for the seller, and a price ladder for the drive. |
 | **`/test-drive`** | At the seller's car | Key-on scan for recently cleared codes, cold start, a logged drive watched live (alerts only), optional voice narration, hot scan, and a guided inspection. |
-| **`/car-grade`** | After the drive | Repair estimates, a **price-dependent grade** (as-is value = good-condition value − repair cost), and a published HTML report. |
+| **`/car-grade`** | After the drive | Repair estimates, a **price-dependent grade** (as-is value = good-condition value − repair cost), and a published HTML report. Plus a one-screen phone offer sheet for the seller talk: top red flags with repair costs, opening offer, target, walk-away. |
 
 More specialized diagnostic skills are planned: sensor circuit. `check-engine/reference.md` has the template.
 
@@ -71,11 +71,12 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
 | `clear_check` | Were the codes cleared recently? Clean / recently cleared / can't tell from a key-on scan, with the evidence (miles and warm-ups since the clear, monitors not ready). `--for owner` wording, `--speak`, `--json` |
 | `parts gate / template / check / add / show` | Parts and fitment: gates a part on the diagnosis (no parts before the data supports them), then saves the cited lookup (OEM and aftermarket numbers, dealer-only, approximate prices, stock) to `parts.json`. The `/parts` skill does the web lookup |
-| `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
+| `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML, `sheet` (phone offer sheet: opening, target, walk-away, top red flags, same numbers as the report) |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
 | `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`) |
 | `brief` | What to bring before a hands-on test (tools, consumables, helper, time, one safety line), one shared definition per test in `tools/briefs.json`: `./diag run brief leak-hunt`. `check` validates the skills against it |
 | `cloud` | Keeps each car in a Google Drive folder (a "car file" Doc plus the raw logs) through Claude's Google Drive connector, so another Claude session can pick it up while the Pi is off |
+| `maintenance` | Maintenance due list: overdue / due / unknown / ok for the car's engine at the owner's odometer (`due --odometer N`), from a cited per-vehicle schedule (`maintenance.json`) and `repair-log.csv`. `--explain` shows which log row each item matched (log one done job per row, named plainly in `work_done`, e.g. "Oil change"). `log <item> --odometer N` appends a `[maint:<item>]` row that is read exactly. `show` prints the schedule and sources |
 | `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG |
 
 `CLAUDE.md` is the playbook Claude follows: ground rules, analysis rules (fuel trims, λ, catalyst, misfire, evap) and hard-won tooling lessons. It's worth reading even if you don't use Claude. `docs/purchase-check-spec.md` is the scorecard and grading contract.

@@ -66,3 +66,4 @@
 - `docs/fusion-obd-diagnostic-runbook.md`: original runbook (source for this profile)
 - `docs/fusion-repair-process-retro.md`: retro of the earlier phone-based sessions
 - `reports/`, `scans/`, `logs/`, `bolt-photos/`, `repair-log.csv`
+- `maintenance.json`: Ford's maintenance schedule for this engine, with a source page per interval. `./diag <v> maintenance due --odometer N`
