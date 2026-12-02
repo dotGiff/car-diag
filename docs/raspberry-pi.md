@@ -48,8 +48,13 @@ Pi (Claude Code + car-diag tools) ── Wi-Fi ── phone hotspot ── inter
    - A username and password
    - Wi-Fi: **your home network** (you'll add the phone hotspot in step 3)
    - Time zone. **This matters:** log times must match your voice-memo times.
-   - **Services → Enable SSH**, with a public key if you have one, or a password
-4. Write the card, put it in the Pi, and power it from the **wall supply**. Wait about 2 minutes.
+   - **Services → Enable SSH**, with a public key if you have one, or a password. On a Mac: `pbcopy < ~/.ssh/id_ed25519.pub`, then paste.
+   - **Raspberry Pi Connect: turn it on** (free Raspberry Pi ID; turn on two-factor). It gives you a terminal on the Pi from any phone browser at connect.raspberrypi.com, with no address to find. It's the easiest way back in when you're on the hotspot.
+4. Write the card, put it in the Pi, and power it from the **wall supply**. Wait 3–5 minutes: the first boot resizes the card and restarts once by itself. It's ready when the green light is mostly off. SSH can refuse connections for the first minute or two.
+
+> Got the desktop version instead of Lite? No need to re-flash: `sudo raspi-config nonint do_boot_behaviour B1` boots it to text mode (saves memory). Connect's screen sharing then goes away; its remote shell stays.
+>
+> **Card reader not showing up on a Mac?** Look for the "Allow accessory to connect?" pop-up (System Settings → Privacy & Security). MacBook Pros also have an SD slot: use the microSD's adapter sleeve.
 
 ## 2. Log in and install the basics
 From your computer on the same Wi-Fi:
@@ -57,8 +62,12 @@ From your computer on the same Wi-Fi:
 ssh <user>@car-diag.local
 sudo apt update && sudo apt full-upgrade -y
 sudo apt install -y git python3-venv ffmpeg espeak-ng alsa-utils tmux
-sudo usermod -aG dialout,audio $USER      # serial port + mic access
+sudo usermod -aG dialout,audio $USER      # serial port + mic access (Imager users usually have these already)
+echo 'dtoverlay=gpio-fan,gpiopin=14,temp=60000' | sudo tee -a /boot/firmware/config.txt   # official case fan: on at 60 °C
 sudo reboot                               # group changes need a fresh login
+```
+`sudo` asks for your password, so run these yourself (Claude can't type it). The official case fan has 3 wires on pins 4 (red, 5 V), 6 (black, ground) and 8 (blue, control): the outer row, starting at the second pin from the corner by the USB-C port.
+```sh
 ```
 
 ## 3. Add your phone's hotspot as a second Wi-Fi network
@@ -74,7 +83,7 @@ nmcli connection show                      # home + phone both listed
 ## 4. Install car-diag
 ```sh
 cd ~
-git clone https://github.com/<you>/car-diag.git     # private repo: run `gh auth login` first, or use an SSH deploy key
+git clone https://github.com/dotGiff/car-diag.git
 cd car-diag
 ./setup.sh
 ```
@@ -94,6 +103,11 @@ cd ~/car-diag && claude          # log in once; the skills and CLAUDE.md load fr
 Use it from your phone in one of two ways:
 - **Claude app (Remote Control):** start `claude` in a `tmux` session on the Pi (`tmux new -s car`, then `claude`). Then connect to it from the Claude app with Remote Control. Remote Control is newer than this guide, so check the Claude Code docs or `/help` for the current steps. `tmux` keeps the session alive if your connection drops.
 - **SSH app** (Termius, Blink, JuiceSSH): `ssh <user>@car-diag.local`, then `tmux attach -t car`.
+- **Raspberry Pi Connect** (phone browser): Remote shell, then `tmux attach -t car`. Use this when Claude was closed and you're on the hotspot.
+
+If `tmux new -s car` says `duplicate session: car`, the session is still running: `tmux attach -t car`. Leave tmux without stopping Claude: Ctrl-b, then d.
+
+**Test the hotspot before the car:** turn the hotspot on, run `sudo nmcli connection up phone` (your SSH from the computer will freeze; that's expected), then ask Claude from the phone app which Wi-Fi it's on. Turn the hotspot off and the Pi returns to home Wi-Fi within a minute.
 
 ## 6. First test in the car (engine off, parked)
 1. Plug the car charger into the 12 V socket and the Pi into it. Plug the OBDLink EX into the Pi and the OBD port. Turn the hotspot on.
