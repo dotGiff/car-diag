@@ -551,11 +551,17 @@ footer ul { margin: 0; padding-left: 18px; }
     charging: "Charging voltage out of range", cam_timing: "Cam timing off target", title_clean: "Title problem",
     vin_match: "VIN mismatch", mileage_consistent: "Mileage doesn't add up", open_recalls: "Open safety recalls"
   };
+  /* the latest `scorecard set --supersede` override still in effect: not undone by a newer photo answer, and the
+     check still has the status it set (an earlier one can be in effect when a later one was undone) */
+  function overrideInEffect(c) {
+    var ov = null;
+    (c.overrides || []).forEach(function (o) { if (!o.undone && (!o.to || o.to === c.status)) ov = o; });
+    return ov;
+  }
   function item(c, cls, mark, title, pill) {
-    /* a check set by hand over a photo-backed walkthrough concern/fail (scorecard set --supersede) says so,
-       only while that override is in effect: not undone by a newer photo answer, and the check still has its status */
-    var ov = nonEmpty(c.overrides) ? c.overrides[c.overrides.length - 1] : null;
-    if (ov && !ov.undone && (!ov.to || ov.to === c.status)) pill = (pill ? pill + " " : "") + '<span class="pill">Photo overruled</span>' +
+    /* a check set by hand over a photo-backed walkthrough concern/fail says so, with its reason */
+    var ov = overrideInEffect(c);
+    if (ov) pill = (pill ? pill + " " : "") + '<span class="pill">Photo overruled</span>' +
       (ov.reason ? ' <span class="ovr">(' + esc(ov.reason) + ")</span>" : "");
     return '<li class="' + cls + '"><span class="mark">' + mark + '</span><div><div class="t">' + esc(title) + (pill ? " " + pill : "") +
       "</div>" + (c.detail ? '<div class="d">' + esc(c.detail) + "</div>" : "") + '</div><span class="val">' + esc(c.value || "") + "</span></li>";
@@ -760,7 +766,9 @@ footer ul { margin: 0; padding-left: 18px; }
   if (pend.length) {
     show("pendPanel", true);
     var nh = pend.filter(function (c) { return c.severity === "high"; }).length;
-    $("pendLead").textContent = nh ? "The grade is provisional until the high-severity items are checked." : "None of these is high severity, so the grade stands.";
+    $("pendLead").textContent = nh ? "The grade is provisional until the high-severity items are checked."
+      : nonEmpty(G.cant_judge) ? "None of these is high severity, but the grade is provisional: the codes were cleared recently, and a key-on scan settles it."
+      : "None of these is high severity, so the grade stands.";
     var SRC = { listing: "from the listing", research: "research", obd: "OBD scan or drive", inspection: "look or feel", owner: "ask the owner" };
     $("pendList").innerHTML = pend.map(function (c) {
       return '<li class="pd"><span class="mark">?</span><div><div class="t">' + esc(c.label) + " " + sevPill(c.severity) + "</div>" +

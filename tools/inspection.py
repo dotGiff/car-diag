@@ -283,7 +283,7 @@ def walkthrough_verdict(steps, check_id):
     return ("pass" if full and all(r == "pass" for r in res) else "pending"), full
 
 
-UNDONE = "Override undone (a newer photo answer): "
+UNDONE = scorecard.OVERRIDE_UNDONE
 
 
 def undo_overrides(sc, check_id):
@@ -301,9 +301,7 @@ def undo_overrides(sc, check_id):
         if not new:
             continue
         ov["undone"] = {"at": dt.datetime.now().isoformat(timespec="seconds"), "by": "walkthrough", "steps": new}
-        for holder in (ch, (sc["inspection"].get("base") or {}).get(check_id) or {}):
-            if holder.get("detail"):
-                holder["detail"] = holder["detail"].replace("Override: ", UNDONE, 1)
+        scorecard.sync_override_lines(ch)  # this override's own line, reworded; apply_to_check re-syncs the result
         out.append(f"{check_id}: override undone (\"{ov.get('reason')}\"): a newer answer on "
                    f"{', '.join(new)} counts again. Re-run `scorecard set ... --supersede` to overrule it again.")
     return out
@@ -357,8 +355,9 @@ def apply_to_check(sc, check_id):
         lead = base.get("detail") or f"{status.capitalize()} set {who}"
     detail = ((lead + " · ") if lead else "") + "Walkthrough: " + ". ".join(bits)
     ch["status"], ch["value"], ch["detail"] = status, value, detail
+    scorecard.sync_override_lines(ch)
     scorecard.stamp(ch, "walkthrough")
-    ins.setdefault("applied", {})[check_id] = {"status": status, "value": value, "detail": detail}
+    ins.setdefault("applied", {})[check_id] = {k: ch.get(k) for k in FIELDS}  # as written (override lines synced)
     return ch
 
 

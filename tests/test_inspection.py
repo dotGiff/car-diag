@@ -762,7 +762,7 @@ class TestSetOverrulesPhoto(Base):
         scorecard_cli(["render", str(self.d), "--out", str(out)])
         html = out.read_text(encoding="utf-8")
         self.assertIn('"overrides": [{"reason": "Mechanic: towel had brake cleaner', html)  # the page's data
-        self.assertIn('nonEmpty(c.overrides)', html)  # and the template marks such a check "Photo overruled"
+        self.assertIn('Photo overruled', html)  # the template marks such a check
 
     def test_worse_never_needs_a_reason(self):
         run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "Damp valve cover edge",
@@ -865,7 +865,67 @@ class TestSetOverrulesPhoto(Base):
 
     def test_pill_only_while_in_effect(self):
         tpl = (inspection.scorecard.TEMPLATE).read_text(encoding="utf-8")
-        self.assertIn("ov && !ov.undone && (!ov.to || ov.to === c.status)", tpl)
+        self.assertIn("var ov = overrideInEffect(c);", tpl)
+
+    def two_overrides(self, second_step_result):
+        """R1 overrules the dipstick fail → pass; R2 overrules a later cap answer → `to`; returns the check."""
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "R1 lab oil sample clean"])
+        run(["record", str(self.d), "oil_cap", "--result", second_step_result, "--reason", "sludge",
+             "--photo", str(PHOTOS / "towel.jpg")])
+        to = "pass"
+        scorecard_cli(["set", str(self.d), "oil_condition", to, "--supersede", "R2 cap is aftermarket residue"])
+        return self.check("oil_condition")
+
+    def test_undo_rewords_its_own_line(self):
+        # round 3: a new cap answer undoes R2 (the cap's override) only, and only R2's line is reworded
+        self.two_overrides("fail")
+        out = run(["record", str(self.d), "oil_cap", "--result", "pass", "--reason", "clean retake",
+                   "--photo", str(PHOTOS / "dark.jpg"), "--supersede", "retake in daylight"])
+        self.assertIn('override undone ("R2', out)
+        ch = self.check("oil_condition")
+        self.assertEqual([bool(o["undone"]) for o in ch["overrides"]], [False, True])
+        self.assertEqual(ch["status"], "pass")
+        self.assertTrue(ch["detail"].startswith(ch["overrides"][0]["line"]), ch["detail"])  # R1 still leads
+        self.assertIn(inspection.UNDONE + "photo walkthrough fail (underside of the oil cap) → pass by hand: R2", ch["detail"])
+        self.assertNotIn(inspection.UNDONE + "photo walkthrough fail (engine oil on the dipstick)", ch["detail"])
+        self.assertEqual(ch["detail"].count("R1 lab oil sample clean"), 1)
+
+    def test_pill_shows_earlier_override_in_effect(self):
+        # round 3: the last override undone, an earlier one still in effect → the pill shows R1's reason
+        self.two_overrides("fail")
+        run(["record", str(self.d), "oil_cap", "--result", "pass", "--reason", "clean retake",
+             "--photo", str(PHOTOS / "dark.jpg"), "--supersede", "retake in daylight"])
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        import re
+        import subprocess
+        tpl = inspection.scorecard.TEMPLATE.read_text(encoding="utf-8")
+        fn = re.search(r"function overrideInEffect\(c\) \{.*?\n  \}", tpl, re.S).group(0)
+        js = fn + "\nconsole.log(JSON.stringify(overrideInEffect(" + json.dumps(self.check("oil_condition")) + ")));"
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(r.stdout)["reason"], "R1 lab oil sample clean")
+
+    def test_other_writer_then_plain_set_restores_the_reason(self):
+        # round 3: previsit replaces the detail; a plain `set pass` brings R1 back with its line leading
+        import previsit
+        run(["record", str(self.d), "body_sides", "--result", "concern", "--reason", "door shade off",
+             "--photo", str(PHOTOS / "tread.jpg")])
+        scorecard_cli(["set", str(self.d), "body_accident", "pass", "--supersede", "R1 paint meter even"])
+        sc = scorecard.load(self.d)
+        previsit.apply_facts(sc, [("accidents", "minor")], "seller", "small fender bender")
+        scorecard.save(self.d, sc)
+        ch = self.check("body_accident")
+        self.assertEqual(ch["status"], "warn")
+        self.assertNotIn("R1 paint meter even", ch["detail"])  # not in effect at warn: no claim it is
+        scorecard_cli(["set", str(self.d), "body_accident", "pass"])
+        ch = self.check("body_accident")
+        self.assertTrue(ch["detail"].startswith("Override: photo walkthrough concern (body sides) → pass by hand: R1"))
+        run(["plan", str(self.d)])
+        ch = self.check("body_accident")
+        self.assertEqual(ch["status"], "pass")
+        self.assertTrue(ch["detail"].startswith("Override: "))
+        self.assertEqual(ch["detail"].count("R1 paint meter even"), 1)
 
 
 class TestReportScriptParses(Base):

@@ -373,7 +373,28 @@ def stamp(ch, by):
 
 def setc(ch, status, value=None, detail=None, by="obd"):
     ch["status"], ch["value"], ch["detail"] = status, value, detail
+    sync_override_lines(ch)
     stamp(ch, by)
+
+
+OVERRIDE_UNDONE = "Override undone (a newer photo answer): "
+
+
+def sync_override_lines(ch):
+    """One invariant for `scorecard set --supersede` overrides (#15): every standing override whose `to` is the
+    check's status leads its detail with its "Override: …" line (latest first), then each undone override's line
+    reworded "Override undone (a newer photo answer): …", then the rest. Old copies of any override line are
+    dropped first, so writers can call this after every write. Every writer of a check's status/detail calls it."""
+    ovs = [ov for ov in ch.get("overrides") or [] if ov.get("line")]
+    if not ovs:
+        return ch
+    undone = lambda ov: OVERRIDE_UNDONE + ov["line"][len("Override: "):]
+    known = {ov["line"] for ov in ovs} | {undone(ov) for ov in ovs}
+    rest = [seg for seg in (ch.get("detail") or "").split(" · ") if seg and seg not in known]
+    lead = [ov["line"] for ov in reversed(ovs) if not ov.get("undone") and ov.get("to") == ch.get("status")]
+    lead += [undone(ov) for ov in reversed(ovs) if ov.get("undone")]
+    ch["detail"] = " · ".join(dict.fromkeys(lead + rest)) or None
+    return ch
 
 
 def band(x, ok, warn):
@@ -745,9 +766,7 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
     if detail is not None:
         ch["detail"] = detail
     # while an override stands its reason always leads the detail, also after a later --detail
-    keep = ov or next(iter(reversed(standing_overrides(ch))), None)
-    if keep and keep.get("line") and (ov or detail is not None) and keep["line"] not in (ch.get("detail") or ""):
-        ch["detail"] = keep["line"] + (f" · {ch['detail']}" if ch.get("detail") else "")
+    sync_override_lines(ch)  # a standing override's reason leads whenever the check is at its status
     stamp(ch, "manual")
     return ch, ov
 
@@ -933,8 +952,9 @@ def explain(sc, g):
         parts.append("Before the drive: this grade assumes the drive and inspection come out clean.")
     if g["provisional"]:
         ph = g["pending_high"]
-        parts.append(("Provisional until these are checked: " + ", ".join(lab(i).lower() for i in ph) + ".") if len(ph) <= 4
-                     else f"Provisional: {len(ph)} high-severity checks are still pending.")
+        if ph:  # an admitted clear alone makes it provisional: said above, no empty list here
+            parts.append(("Provisional until these are checked: " + ", ".join(lab(i).lower() for i in ph) + ".") if len(ph) <= 4
+                         else f"Provisional: {len(ph)} high-severity checks are still pending.")
     return head, " ".join(parts)
 
 

@@ -549,6 +549,23 @@ class AdmittedClear(unittest.TestCase):
         g = S.compute_grade(self.sc)
         self.assertIn("Problems found: check engine light on.", g["explanation"])
 
+    def test_provisional_wording_without_pending(self):
+        # round 3: only the admitted clear is provisional → no "Provisional until these are checked: ." and the
+        # report's pending lead says provisional, not "the grade stands"
+        for c in self.sc["checks"]:
+            if c["status"] == "pending":
+                c["status"] = "pass"
+        g = S.compute_grade(self.sc)
+        self.assertEqual((g["pending_high"], g["provisional"]), ([], True))
+        self.assertNotIn("Provisional until these are checked: .", g["explanation"])
+        self.assertNotIn("checked: .", g["explanation"])
+        self.assertIn("Can't judge yet", g["explanation"])
+        tpl = S.TEMPLATE.read_text(encoding="utf-8")
+        lead = tpl[tpl.index('$("pendLead").textContent'):]
+        lead = lead[:lead.index(";\n")]
+        self.assertIn("nonEmpty(G.cant_judge) ? ", lead)
+        self.assertLess(lead.index("nonEmpty(G.cant_judge)"), lead.index("so the grade stands"))
+
     def test_seller_cant_lift_it(self):
         apply(self.sc, ("cleared", "never"), ("cleared_days", 400))
         self.assertTrue(S.compute_grade(self.sc)["cant_judge"])
