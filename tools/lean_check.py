@@ -123,11 +123,16 @@ ALIASES = {"stft1": ("stft1_pct", "stft1"), "stft2": ("stft2_pct", "stft2"),
 def normalize(cols, rows):
     """Map either log format onto short names; wideband dropouts (λ ≤ 0.5) blank that bank's λ and STFT."""
     pick = {k: next((c for c in names if c in cols), None) for k, names in ALIASES.items()}
-    out, last = [], {"1": None, "2": None}
+    out, last, day, prev = [], {"1": None, "2": None}, 0, None
     for r in rows:
         x = {k: (r.get(c) if c else None) for k, c in pick.items()}
         x["wall"] = r.get("wall")
         x["s"] = secs(x["wall"])
+        if x["s"] is not None:                      # past midnight: keep counting up (00:00:10 = 86410)
+            if prev is not None and x["s"] + day < prev - 43200:
+                day += 86400
+            x["s"] += day
+            prev = x["s"]
         x["event"] = r.get("event")
         for b in "12":
             lam = x[f"lam{b}"]
@@ -147,7 +152,9 @@ def normalize(cols, rows):
 
 
 def load(path):
-    cols, rows = load_rows(path)
+    # trims and λ are read every row: a blank cell is a failed read, not a slow PID to carry forward
+    cols, rows = load_rows(path, no_fill={c for k in ("stft1", "stft2", "ltft1", "ltft2", "lam1", "lam2")
+                                           for c in ALIASES[k]})
     rows, pick = normalize(cols, rows)
     return cols, rows, pick
 
@@ -279,14 +286,19 @@ def analyse_trims(path):
         v["summary"] = f"Not enough warm idle in this log ({len(idle_all)} rows at {IDLE_RPM[0]}–{IDLE_RPM[1]} RPM)."
         L.append(v["summary"])
         return r
-    ib = {b: ph["idle"][f"B{b}"]["total_pct"] for b in banks}
-    il = {b: ph["idle"][f"B{b}"]["lambda"] for b in banks}
+    idle_b = {b: ph["idle"][f"B{b}"] or {} for b in banks}   # {} = no STFT at idle (every row a dropout)
+    for b in banks:
+        if not idle_b[b]:
+            r["notes"].append(f"B{b} has no usable short-term trim at idle (wideband dropouts blank it): bank {b} "
+                              "is judged at idle as n/a. Re-run test B if its adapter reads keep failing.")
+    ib = {b: idle_b[b].get("total_pct") for b in banks}
+    il = {b: idle_b[b].get("lambda") for b in banks}
     lp = ph[load_key]
     hb = {b: (lp[f"B{b}"] or {}).get("total_pct") if lp["rows"] else None for b in banks}
 
     def lean_idle(b):
-        st = ph["idle"][f"B{b}"]
-        pinned_lean = (st["stft_max"] or 0) >= STFT_PINNED and (st["lambda"] or 0) > LAMBDA_LEAN
+        st = idle_b[b]
+        pinned_lean = (st.get("stft_max") or 0) >= STFT_PINNED and (st.get("lambda") or 0) > LAMBDA_LEAN
         return ib[b] is not None and (ib[b] > LEAN or pinned_lean)
 
     has_load = lp["rows"] >= 10
@@ -327,7 +339,7 @@ def analyse_trims(path):
     L.append(f"Warm idle: {fmt(ib)} total trim (extra fuel the computer adds)"
              + (f", λ {lam_txt}" if lam_txt else "") + f", MAF {ph['idle']['maf_gps']} g/s.")
     if lp["rows"] >= 10:
-        hl = ", ".join(f"B{b} {lp[f'B{b}']['lambda']:.2f}" for b in banks if lp[f"B{b}"]["lambda"] is not None)
+        hl = ", ".join(f"B{b} {hl_lam[b]:.2f}" for b in banks if hl_lam[b] is not None)
         where = f"At {lp['rpm']:.0f} RPM" if load_key == "hold_2500" else f"At cruise ({lp['rpm']:.0f} RPM)"
         L.append(f"{where}: {fmt(hb)}" + (f", λ {hl}" if hl else "") + ".")
     else:
@@ -391,8 +403,8 @@ def analyse_trims(path):
             v["summary"] += (f" Bank {bn} is leaner: a bank-{bn} cause (runner or port leak, injector, exhaust leak "
                              "ahead of its upstream O2 sensor).")
     for b in banks:
-        st = ph["idle"][f"B{b}"]
-        if (st["stft_max"] or 0) >= STFT_PINNED:
+        st = idle_b[b]
+        if (st.get("stft_max") or 0) >= STFT_PINNED:
             lam = st["lambda"]
             r["notes"].append(f"B{b} short-term trim reaches {st['stft_max']:+.0f}% at idle, near its ceiling"
                               + (f"; λ {lam:.2f}: really lean, the correction has run out." if lam and lam > LAMBDA_LEAN
@@ -424,7 +436,7 @@ def analyse_trims(path):
         v["summary"] += " (No coolant reading: warmth not confirmed.)"
     if ph["idle_before"]["rows"] >= MIN_IDLE and ph["idle_after"]["rows"] >= MIN_IDLE:
         for b in banks:
-            a, c = ph["idle_before"][f"B{b}"]["total_pct"], ph["idle_after"][f"B{b}"]["total_pct"]
+            a, c = ((ph[k][f"B{b}"] or {}).get("total_pct") for k in ("idle_before", "idle_after"))
             if a is not None and c is not None and abs(a - c) >= 8:
                 r["notes"].append(f"B{b} idle total changed from {pct(a)} before the hold to {pct(c)} after "
                                   "(the computer re-learned during the test); the verdict uses both.")
@@ -692,7 +704,7 @@ def ev_text(ev, banks, wide):
     rpm = ""
     if ev["rpm_base"] is not None:
         rpm = f", RPM {ev['rpm_max'] - ev['rpm_base']:+.0f}"
-    deep = f" (deepest {ev['peak_wall']})" if ev.get("peak_wall") and secs(ev["peak_wall"]) - (ev["s"] or 0) >= 3 else ""
+    deep = f" (deepest {ev['peak_wall']})" if ev.get("peak_wall") and (secs(ev["peak_wall"]) - (ev["s"] or 0)) % 86400 >= 3 else ""
     return (f"{ev['wall'] or ev['t_s']}{deep}: {ev['grade'].upper()} hit, bank {' and '.join(ev['banks'])}: "
             f"{', '.join(parts)}; MAF steady {ev['maf_range_gps'][0]:.2f}–{ev['maf_range_gps'][1]:.2f} g/s{rpm}.")
 
@@ -738,7 +750,10 @@ def analyse_spray(path, mark_files=None):
     # marks
     files = list(mark_files or []) or default_marks(path)
     marks = parse_marks(files) if files else []
-    s0, s1 = secs(w0), secs(w1)
+    s0, s1 = rows[0]["s"], rows[-1]["s"]
+    if s0 is not None and s1 is not None and s1 >= 86400:
+        # the log runs past midnight: a mark before noon is on its second day
+        marks = sorted(({**m, "s": m["s"] + 86400} if m["s"] < 43200 else m for m in marks), key=lambda m: m["s"])
     inside = [m for m in marks if s0 is not None and s1 is not None and s0 - 5 <= m["s"] <= s1 + 5]
     r["marks_files"] = sorted({m["file"] for m in inside})
     if mark_files and not inside:
