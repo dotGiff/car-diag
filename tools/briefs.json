@@ -132,6 +132,19 @@
       "skills": ["test-drive"],
       "planned": [],
       "source": "car-intake SKILL §Bring + test-drive SKILL §4–§5"
+    },
+    "inspection": {
+      "title": "Inspection photo walkthrough",
+      "time": "about 20 min (15–18 photo steps)",
+      "car": "parked level, engine off; fluids read cool or from the overflow tank only",
+      "tools": ["flashlight", "phone with camera"],
+      "consumables": ["white paper towels or a rag (dipstick)"],
+      "helper": "no: you take the photos, Claude reads them",
+      "optional": ["gloves", "a coin for tread depth", "something to kneel on for the underside photos"],
+      "safety": "Never open a hot radiator cap; never reach under a car held up by a jack alone.",
+      "skills": ["test-drive"],
+      "planned": [],
+      "source": "test-drive SKILL §5 + inspection.md; tools/inspection.py STANDARD_STEPS"
     }
   }
 }

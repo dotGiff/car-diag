@@ -145,6 +145,19 @@ Rounding: top and B− thresholds to the nearest $50; the C− threshold UP to t
 - `render <dir> [--out PATH]` → grades, then writes `reports/<YYYY-MM-DD>_purchase-report.html` from `templates/purchase-report.html` (injects scorecard JSON). Prints the path.
 - `sheet <dir> [--out PATH]` → phone offer sheet `reports/<YYYY-MM-DD>_offer-sheet.html` (self-contained, fits 390 px, light/dark) and a text copy on stdout. Numbers come from the same `compute_grade` as the report: opening = top rung max, target = B− max, walk away above C− max (dealbreaker → walk away at any price; as-is mid or as-is hi $0 → "Repairs cost more than the car is worth: walk away, or parts-car price only", no numbers; top rung $0 alone → "Open $0 (no good-deal price)" with target and walk-away still shown; no market tiers → no offer numbers). One line per repair, in red-flag order (a repair covering several flags is listed once; several repairs on one flag each get a line; codes/MIL fold into those repairs), then repairs tied to no red flag as "Other repair"; first 5 shown, the rest as "+N more" with their summed ranges, so the lines add up to the total. DIY-only repairs show "DIY $x, shop ?". VIN: last 6 only.
 
+### tools/inspection.py: photo walkthrough (`./diag run inspection <cmd> <dir>`)
+Claude reads each photo; the tool records typed results and never judges a photo.
+- `plan <dir>` → writes `inspection` into scorecard.json (re-running keeps answers):
+  `{ "created": "YYYY-MM-DD", "steps": [ { "id", "zone": "engine bay|outside|underneath|inside", "check": "<check id>", "title", "ask", "look_for",
+     "source": "standard|model_issue", "issue": "<model_issues.area>|null", "status": "not_checked|pass|concern|fail", "reason": null,
+     "photos": ["inspection/<id>.jpg"], "evidence": "photo|owner|null", "recorded_at": null } ], "prior": { "<check id>": {status, value, detail} } }`.
+  Order: by zone; in each zone the model weak spots first, then the standard steps (+ rear diff/transfer case for AWD/4WD).
+  A model issue becomes a step when it has `"inspect": { "ask", "look_for", "check", "zone" }` (all optional; `"inspect": false` opts out), else when its area/problem/signs mention a leak, drip, seal, rust, crack, crust, tire, boot, bushing or mount (vacuum/evap leaks excluded).
+- `next <dir> [--json]` → the first unanswered step (ask, look for, record command).
+- `record <dir> <step> --result pass|concern|fail|not-checked --reason "one line" [--photo X.jpg | --by-eye]` → a pass needs a photo or `--by-eye` (buyer's word). The photo must be a JPEG (`photo` converts); it is copied to `<dir>/inspection/<step>[_N].jpg` with EXIF/GPS, XMP, comments and trailing data removed (orientation kept).
+  The step's check is recomputed: any fail → `fail`; any concern → `warn`; else any step not checked → `pending`; else `pass`. A warn/fail the check had before the walkthrough (`prior`) is kept when worse. A weak-spot step sets its model issue's `this_car` (concern/fail → `yes`, pass → `no_sign`, never over a `yes`).
+- `status <dir> [--json]` → every step and the not-checked list. `scorecard status`, `sheet` and `render` show the not-checked steps too; not checked never reads as a pass.
+
 ### tools/nhtsa.py (no vehicle dir; `./diag run nhtsa <cmd>`; stdlib urllib only; prints JSON)
 - `decode <VIN>` → vPIC DecodeVinValues: year, make, model, trim, engine (displacement, cylinders), transmission, drive, plant.
 - `recalls <make> <model> <year>` → api.nhtsa.gov/recalls/recallsByVehicle: campaign, component, summary, date.

@@ -861,6 +861,28 @@ def cmd_status(a):
             print(f" ? {c['label']} ({c['severity']})")
     elif rest:
         print(f"+ {len(rest)} medium/low pending (status --all to list)")
+    ins = inspection_summary(sc)
+    if ins:
+        print(ins["line"])
+
+
+# ----------------------------------------------------------------------------- inspection walkthrough
+def soft_lower(t):
+    """Lowercase only plain words, so "Weak spot: 6F35 transmission" keeps 6F35 and "A/C" stays A/C."""
+    return " ".join(w if any(ch.isdigit() for ch in w) or (len(w) > 1 and w.isupper()) else w.lower() for w in str(t).split(" "))
+
+
+def inspection_summary(sc):
+    """Counts and the not-checked list from the photo walkthrough (tools/inspection.py). None without one.
+    A step nobody answered, or answered "not checked", is never counted as a pass."""
+    steps = (sc.get("inspection") or {}).get("steps") or []
+    if not steps:
+        return None
+    cnt = {k: sum(1 for s in steps if s.get("status") == k) for k in ("pass", "concern", "fail", "not_checked")}
+    missing = [s.get("title") or s.get("id") for s in steps if s.get("status") not in ("pass", "concern", "fail")]
+    line = (f"Walkthrough: {len(steps) - cnt['not_checked']}/{len(steps)} photo steps checked · ✓{cnt['pass']} "
+            f"!{cnt['concern']} ✕{cnt['fail']}" + (f" · not checked: {', '.join(soft_lower(m) for m in missing)}" if missing else ""))
+    return {"total": len(steps), "counts": cnt, "not_checked": missing, "line": line}
 
 
 # ----------------------------------------------------------------------------- render
@@ -971,7 +993,8 @@ def sheet_data(sc, g=None):
             "pending_high": [C[i]["label"] if i in C else i for i in g["pending_high"]], "pre_drive": g.get("pre_drive"),
             "dealbreakers": [C[i]["label"] if i in C else i for i in g["dealbreakers"]],
             "negotiation": negotiation(g), "flags": flags, "hidden": hidden,
-            "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None}
+            "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None,
+            "inspection": inspection_summary(sc)}
 
 
 UPSIDE_DOWN = "Repairs cost more than the car is worth: walk away, or parts-car price only."
@@ -1010,7 +1033,15 @@ def sheet_text(s):
         lines.append(f"Repairs total: shop {mrange(sh)} · DIY {mrange(dy)}")
     if s["codes"]:
         lines.append(f"Show the seller: codes {s['codes']}")
+    if s.get("inspection") and s["inspection"]["not_checked"]:
+        lines.append(inspection_gap_text(s["inspection"]))
     return "\n".join(lines)
+
+
+def inspection_gap_text(ins):
+    miss = ins["not_checked"]
+    return (f"Not checked in the walkthrough ({len(miss)} of {ins['total']}): " + ", ".join(soft_lower(m) for m in miss[:6])
+            + (f" + {len(miss) - 6} more" if len(miss) > 6 else ""))
 
 
 SHEET_CSS = """
@@ -1093,6 +1124,8 @@ def sheet_html(s, title):
         notes.append("Before the drive: assumes the drive and inspection come out clean.")
     if s["provisional"] and s["pending_high"]:
         notes.append("Not checked yet: " + ", ".join(x.lower() for x in s["pending_high"]) + ".")
+    if s.get("inspection") and s["inspection"]["not_checked"]:
+        notes.append(inspection_gap_text(s["inspection"]) + ".")
     for t in notes:
         out.append(f'<p class="muted">{e(t)}</p>')
     out += ["</main>", "</body>", "</html>"]

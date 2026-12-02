@@ -80,6 +80,12 @@
       "signs": "Red drips at the driver-side axle, harsh 1–2 shift",
       "this_car": "not_checked",
       "watch_on_drive": "Shift feel 1–2 and 2–3",
+      "inspect": {
+        "check": "leaks",
+        "zone": "underneath",
+        "ask": "Flashlight. Photo from behind the front left (driver-side) wheel: where the axle enters the transmission (left halfshaft seal).",
+        "look_for": "Dry: pass. Damp red film around the seal: concern. Red drips or a wet transmission case below the seal: fail."
+      },
       "source": [
         {
           "label": "TrueDelta",
@@ -98,6 +104,12 @@
       "this_car": "no_sign",
       "this_car_note": "Cooling normal",
       "watch_on_drive": "Coolant temperature steady",
+      "inspect": {
+        "check": "leaks",
+        "zone": "engine bay",
+        "ask": "Engine off. Flashlight. Photo: the water pump pulley on the belt side of the engine and the area just below it.",
+        "look_for": "Clean and dry: pass. Light dried crust (white, green or orange) at the pump: concern. Wet coolant or drips from the pump: fail."
+      },
       "source": {
         "label": "CarComplaints",
         "url": "https://www.carcomplaints.com/Ford/Fusion/2012/cooling_system/leaking_coolant.shtml"

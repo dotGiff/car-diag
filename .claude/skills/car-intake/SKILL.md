@@ -39,6 +39,7 @@ Red-flag phrasing to note in `notes`: "needs a sensor", "just needs a recharge",
 - `$NH complaints <make> <model> <year> --top 8` → evidence for the top problem areas.
 - Web search for this model/year/engine's known problems (owner forums, TSBs, consumer sites). **Open every page you cite**; never cite a search snippet. Check the problem applies to *this* engine and transmission (e.g. a 3.5L problem isn't a 3.0L problem).
 - Write 3–8 `model_issues[]`, most expensive first, each with `area`, `problem`, `signs`, `this_car: not_checked` (or `check_by_vin`), `watch_on_drive` (what to look for in the data or by feel: e.g. "λ bank 1 > 1.05 at cruise", "flare between 2–3 shift", "coolant above 105 °C at idle"), and `source {label, url}`.
+  A problem you can see (leak, seal, rust, crack): add `inspect {check, zone, ask, look_for}` so the photo walkthrough asks for the right spot (spec §inspection; Fusion example: 6F35 seal).
 - Engine facts the drive needs: number of banks (inline engines: no bank 2, those checks become `na`), whether the car reports wideband λ, timing belt or chain and its interval.
 
 ## 5. Market value (`market`)
