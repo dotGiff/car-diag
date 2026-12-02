@@ -76,7 +76,7 @@ ALIASES = {"rest": "rest", "resting": "rest", "key_off": "rest", "keyon": "key_o
 
 # ======================================================================================== log (hardware)
 def log_cmd(secs=600, wait=0.0):
-    from obd_tool import open_adapter, parse_volts, isotp_payloads
+    from obd_tool import open_adapter, parse_volts
     from platform_util import find_ports
 
     if wait and not find_ports():
@@ -95,21 +95,21 @@ def log_cmd(secs=600, wait=0.0):
         path = path.with_name(f"{dt.datetime.now():%Y-%m-%d_%H%M}_charging.csv")
     print(f"Logging battery volts to {path} for {secs:.0f}s (Ctrl-C stops)", flush=True)
 
-    def ecu():
-        """{'rpm': .., 'module_V': ..} from one 01 0C 42 request, or {} when the computer doesn't answer."""
-        p = isotp_payloads(e.cmd("010C42", wait=1.0)).get("7E8", [])
-        out, i = {}, 1 if p and p[0] == 0x41 else len(p)
-        while i + 2 < len(p):
-            if p[i] == 0x0C:
-                out["rpm"] = (256 * p[i + 1] + p[i + 2]) / 4
-            elif p[i] == 0x42:
-                out["module_V"] = (256 * p[i + 1] + p[i + 2]) / 1000
-            else:
-                break
-            i += 3
-        return out
+    single = [False]  # True once the multi-PID request fails but single PIDs work (most non-CAN cars)
 
-    t0, n, online, next_try = time.time(), 0, False, 0.0
+    def ecu():
+        """{'rpm': .., 'module_V': ..} or {} when the computer doesn't answer. Tries 01 0C 42 in one request
+        (CAN), then 010C and 0142 one at a time (K-line / J1850 / cars that refuse multi-PID requests)."""
+        if not single[0]:
+            got = parse_mode01(e.cmd("010C42", wait=1.0))
+            if got:
+                return got
+        got = {**parse_mode01(e.cmd("010C", wait=1.0)), **parse_mode01(e.cmd("0142", wait=1.0))}
+        if got:
+            single[0] = True
+        return got
+
+    t0, n, online, next_try, warned = time.time(), 0, False, 0.0, False
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["t_s", "wall", "batt_V", "module_V", "rpm"])
         w.writeheader()
@@ -117,9 +117,16 @@ def log_cmd(secs=600, wait=0.0):
             while time.time() - t0 < secs:
                 row = {"batt_V": parse_volts(e.cmd("ATRV", wait=1.0))}
                 if online or time.time() >= next_try:
+                    answered = None
                     if not online:
-                        e.cmd("0100", wait=8)  # protocol search; key off = "UNABLE TO CONNECT", try again in 5 s
+                        # protocol search; key off = "UNABLE TO CONNECT", try again in 5 s
+                        answered = mode01_answered(e.cmd("0100", wait=8))
                     got = ecu()
+                    if answered and not got and not warned:
+                        print("\nThe engine computer answers but not with RPM or volts on this car's protocol: "
+                              "only battery volts (ATRV) will be logged. The guide can't see key-on or the start; "
+                              "mark the steps by hand (see /charging).", flush=True)
+                        warned = True
                     if got and not online:
                         print("\nEngine computer answered (key on).", flush=True)
                     online = bool(got)
@@ -139,6 +146,52 @@ def log_cmd(secs=600, wait=0.0):
     el = time.time() - t0
     print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / max(el, 1e-6):.1f} Hz)")
     e.close()
+
+
+def _reply_bytes(line):
+    """Hex bytes of one ELM reply line (ATS1 spaces), or None for status text. An 11-bit CAN header ("7E8")
+    is dropped; 29-bit CAN ("18 DA F1 10") and non-CAN ("48 6B 10") headers stay as bytes (skipped by the
+    0x41 search in parse_mode01)."""
+    toks = line.replace(":", " ").split()
+    if not toks or any(w in line.upper() for w in ("SEARCHING", "NO DATA", "ERROR", "STOPPED", "UNABLE",
+                                                     "BUS INIT", "CAN ERROR", "?")):
+        return None
+    if len(toks[0]) == 3:
+        toks = toks[1:]
+    try:
+        out = [int(x, 16) for x in toks if len(x) == 2]
+    except ValueError:
+        return None
+    return out if len(out) == len([x for x in toks if x]) else None
+
+
+def parse_mode01(lines, pids={0x0C: ("rpm", lambda a, b: (256 * a + b) / 4),
+                              0x42: ("module_V", lambda a, b: (256 * a + b) / 1000)}):
+    """{'rpm', 'module_V'} from Mode 01 reply lines in any of the ELM formats: CAN 11-bit with headers
+    (`7E8 06 41 0C 0B B8 42 37 DC`), CAN 29-bit (`18 DA F1 10 06 41 0C ...`), non-CAN with header and checksum
+    (`48 6B 10 41 0C 0B B8 C4`) or no headers (`41 0C 0B B8`). Every line is searched for 0x41 followed by
+    known PIDs and their two data bytes; the first ECU that answers a PID wins."""
+    out = {}
+    for line in lines:
+        b = _reply_bytes(line)
+        if not b:
+            continue
+        for i in range(len(b) - 3):
+            if b[i] != 0x41 or b[i + 1] not in pids:
+                continue
+            j = i + 1
+            while j + 2 < len(b) and b[j] in pids:
+                name, dec = pids[b[j]]
+                out.setdefault(name, dec(b[j + 1], b[j + 2]))
+                j += 3
+            break
+    return out
+
+
+def mode01_answered(lines):
+    """True when any ECU gave a positive Mode 01 reply (0x41) to 0100, in any reply format."""
+    return any(b and any(b[i] == 0x41 and b[i + 1] == 0x00 for i in range(len(b) - 1))
+               for b in (_reply_bytes(l) for l in lines))
 
 
 # ======================================================================================== guide (cues)
@@ -184,7 +237,8 @@ def guide_cmd(glob="logs/*charging*.csv", speed=1.0, poll=0.5):
         if "until" in how:
             if not wait_cond(how["until"], how["timeout"]):
                 print(f"STOPPED at {label}: no `{how['until']}` in the log after {how['timeout']} s. "
-                      "Ask the owner what happened (no key-on? no start?).", flush=True)
+                      "Ask the owner what happened (no key-on? no start?). If the logger said the engine computer "
+                      "doesn't give RPM on this protocol, mark the steps by hand instead.", flush=True)
                 return 1
             time.sleep(how.get("after", 0) / speed)
         if "confirm" in how:
@@ -372,8 +426,8 @@ def analyse(path, marks=None):
         a, b = win["crank"]
         if source == "marks" and t_run is not None and t_run >= a:
             b = min(b, t_run + 0.5)
-        cv = [V(x) for x in rows if a <= x["t_s"] < b]
-        S["crank"] = stats(cv)
+        cv = [(x["t_s"], V(x)) for x in rows if a <= x["t_s"] < b and V(x) is not None]
+        S["crank"] = stats(v for _, v in cv)
         if S["crank"] is not None:
             S["crank"]["started"] = t_run is not None and t_run >= a
             S["crank"]["dip"] = crank_dip(cv)
@@ -423,7 +477,7 @@ def analyse(path, marks=None):
             b_txt.append(f"resting {v:.2f} V ({kind}): discharged or weak. Charge it and have it load-tested "
                          "(free at most parts stores)")
     crank = S.get("crank")
-    if crank and crank["n"] >= 2:
+    if crank and crank.get("dip") is not None:
         v = crank["dip"]
         if not crank.get("started"):
             r["notes"].append("The engine cranked (or the volts sagged) but didn't start in this log.")
@@ -441,9 +495,12 @@ def analyse(path, marks=None):
                          + ("; it rested fine, so also suspect the battery cables or the starter"
                             if rest and rest["median"] >= T["rest_ok"] else ""))
     elif "crank" in win or i_run:
-        r["notes"].append("Cranking dip not measured: too few volts reads during the crank "
-                          f"({vcol} {'every ~2 s in obd_log' if vcol == 'module_V' else 'missing'}). "
-                          "Use `charging log` (reads volts ~5-10 times a second).")
+        msg = ("cranking dip not measured: the logger read volts too slowly during the crank "
+               f"({vcol}{', every ~2 s in obd_log' if vcol == 'module_V' else ''}). Use `charging log`, which "
+               "reads volts ~5-10 times a second")
+        r["notes"].append(msg[:1].upper() + msg[1:] + ".")
+        if crank:
+            b_txt.append(msg)
     verdicts["battery"] = worst(b_status, b_txt, "no key-off rest or crank in this log (was the engine already running?)")
 
     # ------------------------------------------------ alternator
@@ -460,7 +517,7 @@ def analyse(path, marks=None):
                          "Check the belt, the alternator fuse and the alternator plug")
         elif v > T["idle_high"]:
             a_status.append("warn")
-            a_txt.append(f"{what} {v:.1f} V: charging, but above {T['idle_high']} V (see Overcharging)")
+            a_txt.append(f"{what} {v:.1f} V: too high (see Overcharging)")
         elif v >= T["idle_ok"]:
             a_status.append("ok")
             a_txt.append(f"{what} {v:.1f} V: charging")
@@ -475,7 +532,10 @@ def analyse(path, marks=None):
     loads = S.get("loads")
     if loads:
         v = loads["median"]
-        if v >= T["loaded_ok"]:
+        if v > T["over_warn"]:
+            a_status.append("warn")
+            a_txt.append(f"loaded idle {v:.1f} V: too high (see Overcharging)")
+        elif v >= T["loaded_ok"]:
             a_status.append("ok")
             a_txt.append(f"loaded idle {v:.1f} V: keeps up")
         elif v >= T["loaded_bad"]:
@@ -489,7 +549,10 @@ def analyse(path, marks=None):
     if high:
         v = high["median"]
         lab = f"{high.get('rpm', 2000):,.0f} RPM{' with loads' if loads else ''}"
-        if v >= T["high_ok"]:
+        if v > T["over_warn"]:
+            a_status.append("warn")
+            a_txt.append(f"{lab} {v:.1f} V: too high (see Overcharging)")
+        elif v >= T["high_ok"]:
             a_status.append("ok")
             a_txt.append(f"{lab} {v:.1f} V: good output")
         elif v >= T["high_bad"]:
@@ -499,7 +562,7 @@ def analyse(path, marks=None):
             a_status.append("bad")
             a_txt.append(f"{lab} {v:.1f} V: low even at speed (healthy ≥ {T['high_ok']:.1f} V)")
     good = [n for n, st in ((LABEL["loads"], loads), (LABEL["rpm2000"], high))
-            if st and st["median"] >= (T["loaded_ok"] if st is loads else T["high_ok"])]
+            if st and (T["loaded_ok"] if st is loads else T["high_ok"]) <= st["median"] <= T["over_warn"]]
     if i_idle is not None and good:
         # A low idle with healthy loaded / 2,000 RPM volts is smart charging (the computer lowers the target when
         # the battery is full), not a weak alternator: the alternator delivered as soon as it was asked to.
@@ -567,13 +630,17 @@ def analyse(path, marks=None):
     return r
 
 
-def crank_dip(vals):
-    """Lowest volts held for at least 2 reads in a row (min over pairs of the pair's max). A single low read is
-    the starter's inrush spike (a few ms), which pulls even a healthy battery under 9.6 V; it isn't judged."""
-    vals = [v for v in vals if v is not None]
-    if len(vals) < 2:
-        return min(vals) if vals else None
-    return round(min(max(a, b) for a, b in zip(vals, vals[1:])), 2)
+PAIR_GAP_S = 0.6     # s: two volts reads further apart than this aren't "in a row" for the crank dip
+
+
+def crank_dip(reads):
+    """Lowest volts held for 2 reads in a row, from [(t_s, volts)]: min over neighbouring pairs of the pair's max.
+    A single low read is the starter's inrush spike (a few ms), which pulls even a healthy battery under 9.6 V;
+    it isn't judged. Pairs count only when the reads are at most PAIR_GAP_S apart, so sparse data (obd_log's
+    module_V every ~2 s) gives None (not measured) instead of hiding the dip behind a later, higher read."""
+    reads = [(t, v) for t, v in reads if v is not None]
+    pairs = [max(a[1], b[1]) for a, b in zip(reads, reads[1:]) if b[0] - a[0] <= PAIR_GAP_S]
+    return round(min(pairs), 2) if pairs else None
 
 
 def worst(statuses, texts, none="no step for it in this log"):

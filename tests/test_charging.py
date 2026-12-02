@@ -159,8 +159,68 @@ class ReviewRound1(unittest.TestCase):
         self.assertEqual(r["steps"]["crank"]["min"], 8.5)
         self.assertGreaterEqual(r["steps"]["crank"]["dip"], 10.0)
         self.assertEqual(r["verdicts"]["battery"]["status"], "ok")
-        self.assertEqual(charging.crank_dip([11.0, 8.5, 10.6, 10.4, 10.5]), 10.5)
-        self.assertEqual(charging.crank_dip([11.0, 9.0, 9.1, 10.5]), 9.1)
+        tv = lambda vs: [(i / 10, v) for i, v in enumerate(vs)]  # noqa: E731  (10 reads a second)
+        self.assertEqual(charging.crank_dip(tv([11.0, 8.5, 10.6, 10.4, 10.5])), 10.5)
+        self.assertEqual(charging.crank_dip(tv([11.0, 9.0, 9.1, 10.5])), 9.1)
+
+
+class ReviewRound2(unittest.TestCase):
+    """Fixes from review round 2 (SYNTHETIC data and recorded-format reply strings)."""
+
+    def test_sparse_module_v_crank_is_not_measured(self):
+        # obd_log style: rpm every 0.5 s, module_V only every ~2 s (blank between). The true crank sag is 8.0 V
+        # but only one read lands in it, next to a 12.3 V read 2 s later: it must not be called "strong".
+        rows = []
+        for i in range(40):
+            t = i / 2
+            rpm = 0 if t < 10 else 200 if t < 11.5 else 750
+            v = {0.0: 12.4, 2.0: 12.4, 4.0: 12.4, 6.0: 12.4, 8.0: 12.4, 10.5: 8.0, 12.5: 12.3}.get(t)
+            if t >= 14 and t % 2 == 0:
+                v = 14.3
+            rows.append((t, "", v, rpm))
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "obd_log.csv"
+            p.write_text("t_s,wall,rpm,module_V\n" + "".join(
+                f"{t},10:00:{int(t):02d},{rpm},{'' if v is None else v}\n" for t, _, v, rpm in rows))
+            r = charging.analyse(p)
+        self.assertEqual(r["volts_column"], "module_V")
+        self.assertIsNone(r["steps"]["crank"]["dip"])
+        bat = r["verdicts"]["battery"]["text"]
+        self.assertNotIn("strong", bat)
+        self.assertIn("not measured", bat)
+        self.assertIn("charging log", bat)
+        self.assertIsNone(charging.crank_dip([(10.5, 8.0), (12.5, 12.3)]))
+
+    def test_alternator_never_calls_overcharge_good(self):
+        r = check("overcharging")
+        alt = r["verdicts"]["alternator"]["text"]
+        self.assertNotIn("good output", alt)
+        self.assertNotIn("keeps up", alt)
+        self.assertEqual(alt.count("too high (see Overcharging)"), 3)
+        self.assertEqual(r["verdicts"]["overcharging"]["status"], "bad")
+
+    def test_parse_mode01_reply_formats(self):
+        want = {"rpm": 750.0, "module_V": 14.3}
+        cases = {
+            "CAN 11-bit, multi-PID": ["7E8 06 41 0C 0B B8 42 37 DC"],
+            "CAN 11-bit, two ECUs": ["7E9 04 41 0C 0B B8", "7E8 06 41 0C 0B B8 42 37 DC"],
+            "CAN 29-bit, multi-PID": ["18 DA F1 10 06 41 0C 0B B8 42 37 DC"],
+            "non-CAN, single PIDs, header + checksum": ["48 6B 10 41 0C 0B B8 E3", "48 6B 10 41 42 37 DC 42"],
+            "no headers": ["41 0C 0B B8", "41 42 37 DC"],
+            "search line first": ["SEARCHING...", "7E8 06 41 0C 0B B8 42 37 DC"],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                self.assertEqual(charging.parse_mode01(lines), want)
+        for dead in (["NO DATA"], ["UNABLE TO CONNECT"], ["BUS INIT: ...ERROR"], ["?"], []):
+            self.assertEqual(charging.parse_mode01(dead), {})
+        self.assertEqual(charging.parse_mode01(["48 6B 10 41 0C 0B B8 E3"]), {"rpm": 750.0})
+
+    def test_mode01_answered(self):
+        self.assertTrue(charging.mode01_answered(["7E8 06 41 00 BE 3F A8 13"]))
+        self.assertTrue(charging.mode01_answered(["18 DA F1 10 06 41 00 BE 3F A8 13"]))
+        self.assertTrue(charging.mode01_answered(["SEARCHING...", "48 6B 10 41 00 BE 3F A8 13 C2"]))
+        self.assertFalse(charging.mode01_answered(["UNABLE TO CONNECT"]))
 
 
 class Marks(unittest.TestCase):

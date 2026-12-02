@@ -31,6 +31,7 @@ The whole test takes about 5 minutes. No tools needed. **The optional drain chec
 ## 3. Run the guided test
 1. Key OFF. Background (`run_in_background: true`): `./diag $V charging log 600`
    It reads adapter volts several times a second even with the key off, and RPM + module volts once the computer answers.
+   **Older cars (K-line / J1850, roughly pre-2008):** it falls back to one PID per request, which is slower. If it prints "engine computer answers but not with RPM or volts on this car's protocol", the guide can't see key-on or the start: skip `charging guide`, cue each step in chat yourself and write the marks file by hand (`rest HH:MM:SS`, one line per step, reference §Data). Battery volts (ATRV) still log on every car.
 2. Background: `./diag $V wait "logs/*charging*.csv" --active --until 't_s>=1' --timeout 120`. When it returns, post the steps in chat:
    **Charging test (about 5 min). Follow the voice:**
    1. Key off, everything off, hands off 30 s.
