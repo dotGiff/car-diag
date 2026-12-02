@@ -15,11 +15,18 @@ lean_check_verdict(tv)   on lean_check.analyse_trims(test B)["verdict"]:
     clear only when lean is false, pattern "normal" and confidence not "low".
     "rich" blocks too (a rich mixture overheats and fouls a converter), route /check-engine; anything else
     (vacuum_leak, fuel_or_maf, borderline, inconclusive) or no test B log: /lean-vacuum.
+    gate() adds two more blocks to the lean side:
+      - an undated test B (log_start can't read YYYY-MM-DD and a time from the name, HHMM or the first row's
+        wall clock; never the file's modified time): the repeat-fail count needs to know when it ran.
+      - a mixture code on the newest scan (P0171/P0174 lean → /lean-vacuum, P0172/P0175 rich → /check-engine;
+        stored, pending or permanent), even when test B reads normal: the code is newer evidence.
 gate(d, scans=None, trims=None)   both, plus the order: misfires first (raw fuel cooks a converter fastest), but
     a spread misfire is the lean path itself, so lean first then.
 catalyst_fails(scans, mid, since)   separate monitor runs where that catalyst MID failed at or after `since`
-    (the test B log's start). A converter needs CAT_FAILS of them: the fail has to repeat after the mixture is
-    proven right.
+    (the test B log's start). A run counts only when its value is new: Mode 06 keeps the last result until the
+    monitor re-runs, so a fail whose value equals the previous result (the last one before `since`, or the
+    previous scan in the window) is a leftover, whatever the day or warm-up count says. A converter needs
+    CAT_FAILS of them: the fail has to repeat after the mixture is proven right.
 """
 import re
 import sys
@@ -34,6 +41,9 @@ from scan_data import load_scans, mode06_tests  # noqa: E402
 CAT_FAILS = 2              # catalyst must fail in this many monitor runs after the mixture is proven right
 CAT_MID = {1: 0x21, 2: 0x22, 3: 0x23, 4: 0x24}
 MISFIRE_FAULTS = ("single", "few", "spread", "code_only", "clearing")
+LEAN_CODES = ("P0171", "P0174")
+RICH_CODES = ("P0172", "P0175")
+UNDATED = "can't tell when test B ran: name it YYYY-MM-DD_HHMM_…"
 
 
 # ------------------------------------------------------------------------------------- test B log
@@ -49,7 +59,8 @@ def trims_log(d, given=None):
 
 
 def log_start(path):
-    """'YYYY-MM-DDTHH:MM' when a log started: the name's date, and its HHMM or else the first row's wall clock."""
+    """'YYYY-MM-DDTHH:MM' when a log started: the name's date, and its HHMM or else the first row's wall clock.
+    "" when that can't be read (no date in the name, or a date but no time): never the file's modified time."""
     p = Path(path)
     m = re.match(r"(\d{4}-\d{2}-\d{2})(?:_(\d{2})(\d{2}))?_", p.name)
     if not m:
@@ -66,7 +77,7 @@ def log_start(path):
             return f"{m.group(1)}T{int(t.group(1)):02d}:{t.group(2)}"
     except (OSError, IndexError, ValueError):
         pass
-    return m.group(1)
+    return ""
 
 
 # ------------------------------------------------------------------------------------- repeat fails
@@ -78,27 +89,26 @@ def mid_result(s, mid):
 
 
 def catalyst_fails(scans, mid, since=""):
-    """Scans (at or after `since`) where catalyst MID `mid` FAILS, counting a result once: Mode 06 keeps the last
-    result until the monitor re-runs, so a scan counts only on a different day, after more warm-ups, or with a
-    changed value than the last counted one."""
-    out, last = [], None
+    """Separate monitor runs, at or after `since`, where catalyst MID `mid` FAILS. Mode 06 keeps the last result
+    until the monitor re-runs, so a result counts as a new run only when its value differs from the result before
+    it: the last one before `since` (a stale fail carried over from before test B counts zero), then each previous
+    scan in the window (a key-on and a hot scan with one value are one run, whatever the day or warm-up count)."""
+    out, prev = [], None
     for s in scans:
-        if (s.get("taken_at") or "") < since:
-            continue
         r = mid_result(s, mid)
-        if not r or r.get("status") != "FAIL":
+        if not r:
             continue
-        wu = (s.get("since_clear") or {}).get("warmups")
-        cur = {"file": s["file"], "day": (s.get("taken_at") or "")[:10], "warmups": wu, "value": r.get("value"),
-               "max": r.get("max")}
-        if last is not None:
-            reran = (cur["day"] != last["day"]
-                     or (wu is not None and last["warmups"] is not None and wu > last["warmups"])
-                     or cur["value"] != last["value"])
-            if not reran:
-                continue
-        out.append(cur)
-        last = cur
+        v = r.get("value")
+        if (s.get("taken_at") or "") < since:
+            prev = v
+            continue
+        new = prev is None or v != prev
+        prev = v
+        if r.get("status") != "FAIL" or not new:
+            continue
+        out.append({"file": s["file"], "day": (s.get("taken_at") or "")[:10],
+                    "warmups": (s.get("since_clear") or {}).get("warmups"), "value": v, "max": r.get("max"),
+                    "tid": r.get("tid")})
     return out
 
 
@@ -171,6 +181,19 @@ def lean_check_verdict(tv, log=None):
     return g
 
 
+def mixture_codes(rec):
+    """{"lean": [...], "rich": [...]}: P0171/P0174 and P0172/P0175 on a scan, stored, pending or permanent."""
+    codes = (rec or {}).get("codes") or {}
+    have = {c for k in ("stored", "pending", "permanent") for c in codes.get(k) or []}
+    return {"lean": [c for c in LEAN_CODES if c in have], "rich": [c for c in RICH_CODES if c in have]}
+
+
+def _block(lean, route, reason):
+    if lean["status"] != "blocked":
+        lean.update(status="blocked", route=route)
+    lean["reasons"].append(reason)
+
+
 def gate(d, scans=None, trims=None):
     """Both checks and the order. `scans` overrides load_scans(d); `trims` is the test B log (default: newest)."""
     d = Path(d)
@@ -179,12 +202,22 @@ def gate(d, scans=None, trims=None):
     tv = lean_check.analyse_trims(tlog)["verdict"] if tlog else None
     mis = misfire_check(scans[-1] if scans else None)
     lean = lean_check_verdict(tv, tlog)
+    since = log_start(tlog) if tlog else ""
+    if tlog and not since:
+        _block(lean, "/lean-vacuum", f"{UNDATED} ({Path(tlog).name}; re-run test B with obd_log, which names it)")
+    mc = mixture_codes(scans[-1] if scans else None)
+    if mc["lean"]:
+        _block(lean, "/lean-vacuum", f"lean code {', '.join(mc['lean'])} on the newest scan ({scans[-1]['file']}), "
+                                     "newer than test B can vouch for: fix the lean running first (/lean-vacuum)")
+    if mc["rich"]:
+        _block(lean, "/check-engine", f"rich code {', '.join(mc['rich'])} on the newest scan ({scans[-1]['file']}): "
+                                      "a rich mixture fouls converters, fix it first (/check-engine, rich branch)")
     blocked = [k for k, g in (("misfire", mis), ("lean", lean)) if g["status"] == "blocked"]
     if "misfire" in blocked and "lean" in blocked and mis.get("route") == "/lean-vacuum":
         blocked = ["lean", "misfire"]  # a spread misfire is the lean path itself
     first = {"misfire": mis, "lean": lean}[blocked[0]]["route"] if blocked else None
     return {"clear": not blocked, "fix_first": first, "order": blocked, "misfire": mis, "lean": lean,
-            "test_b": str(tlog) if tlog else None, "since": log_start(tlog) if tlog else "",
+            "test_b": str(tlog) if tlog else None, "since": since,
             "reasons": lean["reasons"] + mis["reasons"], "evidence": lean["evidence"] + mis["evidence"],
             "cautions": mis["cautions"], "scans": scans}
 

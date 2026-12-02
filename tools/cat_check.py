@@ -10,8 +10,9 @@ saved files, so it's safe while a logger runs. Five parts:
 
 1. Codes and readiness (newest scan, scan_data.load_scan): P0420-P0424 = bank 1, P0430-P0434 = bank 2;
    catalyst and O2 sensor monitors.
-2. Mode 06 now: the newest scan's catalyst tests (MID 0x21-0x24 = bank 1-4), judged with
-   scan_data.mode06_tests (never raw rows). Lower is better; FAIL = over the limit.
+2. Mode 06 now: the newest scan's catalyst tests (MID 0x21-0x24 = bank 1-4), one result per bank over
+   every TID of its MID (converter_gate.mid_result on scan_data.mode06_tests, never raw rows): any TID
+   failing fails the bank, and the failing TID is shown. Lower is better; FAIL = over the limit.
    Trend: `trend --json` (run as a separate process: its JSON is the contract, not its internals), the
    mode06:0x21..0x24 measures: every reading with its date, headroom to the limit, % of the limit used,
    and trend's verdict (worse / steady / better ...).
@@ -44,7 +45,8 @@ saved files, so it's safe while a logger runs. Five parts:
    Fix first: misfires before lean (a misfire dumps raw fuel into the converter), except a spread misfire,
    which is the lean path itself. Routes: /misfire, /lean-vacuum, /check-engine (rich).
 5. Converter (only when the gate is clear, a bank is failing, and that bank's Mode 06 test failed in
-   CAT_FAILS (2) separate monitor runs at or after the test B log's start: /parts' repeat-fail rule, from
+   CAT_FAILS (2) separate monitor runs at or after the test B log's start, a run counting only when its
+   value is new (the same value as the result before it is Mode 06's leftover): /parts' repeat-fail rule, from
    converter_gate.catalyst_fails): where it is, from profile.md (the
    "Bank N = ..." line for the bank's position, the line that mentions the converter/catalyst for the
    location), and whether the part is typically dealer-only (a profile line that says so wins; otherwise a
@@ -84,7 +86,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, mode06_tests, scan_files  # noqa: E402
+from scan_data import load_scan, scan_files  # noqa: E402
 from scorecard import is_cruise, load_log  # noqa: E402
 import converter_gate  # noqa: E402  (the one converter gate, shared with parts / /parts)
 from converter_gate import CAT_FAILS  # noqa: E402
@@ -321,12 +323,15 @@ def scan_part(d):
              for k in ("stored", "pending", "permanent")}
     ready = rec.get("readiness") or {}
     m06 = []
-    for t in mode06_tests(rec):
-        b = CAT_MIDS.get(t.get("mid"))
-        if b is None:
+    # One result per bank over every TID of its MID (converter_gate.mid_result, as /parts judges it): any TID
+    # failing fails the bank, and that failing TID is the one shown.
+    for mid, b in sorted(CAT_MIDS.items()):
+        t = converter_gate.mid_result(rec, mid)
+        if t is None:
             continue
         lim = t.get("max")
-        m06.append({"bank": b, "mid": t["mid"], "value": t.get("value"), "limit": lim, "status": t.get("status"),
+        m06.append({"bank": b, "mid": mid, "tid": t.get("tid"), "value": t.get("value"), "limit": lim,
+                    "status": t.get("status"),
                     "used_pct": round(100 * t["value"] / lim) if lim and t.get("value") is not None else None})
     return {"rec": rec, "codes": codes, "m06": m06,
             "readiness": {"catalyst": ready.get("CATALYST_MONITORING"), "o2": ready.get("OXYGEN_SENSOR_MONITORING")}}
@@ -372,7 +377,8 @@ def bank_verdicts(scan, trend, o2, positions):
         fail = m and m["status"] == "FAIL"
         near = m and m["status"] == "PASS" and m["used_pct"] is not None and m["used_pct"] >= NEAR_LIMIT * 100
         if m and m["status"] != "NOT RUN":
-            ev.append(f"Mode 06 {fmt_ratio(m['value'])} vs limit {fmt_ratio(m['limit'])} ({m['status']})")
+            tid = f" TID 0x{m['tid']:02X}" if isinstance(m.get("tid"), int) else ""
+            ev.append(f"Mode 06{tid} {fmt_ratio(m['value'])} vs limit {fmt_ratio(m['limit'])} ({m['status']})")
         if o and o["ratio"] is not None:
             ev.append(f"O2 ratio {o['ratio']:.2f} ({o['verdict'].replace('_', ' ')})")
         if codes:
@@ -401,6 +407,13 @@ def blocker(g):
         return "Rule out misfires (scan after a drive)"
     if k == "lean":
         p = g["lean"].get("pattern")
+        why = " ".join(g["lean"].get("reasons") or [])
+        if "rich code" in why and p != "rich":
+            return "Fix the rich mixture (rich code on the newest scan)"
+        if "lean code" in why and p in ("normal", "rich"):
+            return "Fix the lean running (lean code on the newest scan)"
+        if converter_gate.UNDATED in why and p == "normal":
+            return "Re-run test B with a dated log name"
         return {"vacuum_leak": "Fix the vacuum leak", "fuel_or_maf": "Fix the lean running (fuel delivery or MAF)",
                 "rich": "Fix the rich mixture", "not_tested": "Rule out lean running (test B)"}.get(
                     p, "Rule out lean running (a clear, warm test B)")
@@ -436,7 +449,8 @@ def converter_part(d, text, banks, g, full):
         since = f" since test B ({g['since']})" if g.get("since") else ""
         conv["text"] = (f"NOT YET for {names}: the root causes are clear, but Mode 06 failed in "
                         + ", ".join(f"{conv['confirmed_fails'][b]} run(s) on bank {b}" for b in short)
-                        + f"{since}; it needs {CAT_FAILS} separate runs (another day or more warm-ups).")
+                        + f"{since}; it needs {CAT_FAILS} separate runs (a new Mode 06 value each: the same value again is "
+                        "the old result).")
         return conv
     conv["recommend"] = True
     conv["dealer"] = dealer_note(lines, text, kind)
@@ -572,6 +586,8 @@ def render(r):
         lean_txt += "."
     else:
         lean_txt += f". {ln.get('summary')}"
+    if ln["status"] != "clear" and ln.get("pattern") == "normal":  # blocked by the gate's extra rules
+        lean_txt += " " + "; ".join(r[0].upper() + r[1:] for r in ln.get("reasons") or []) + "."
     out.append(lean_txt)
     out.append("")
     cv = r["converter"]

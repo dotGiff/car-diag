@@ -28,9 +28,11 @@ always gates the lookup's own part (a different --part is refused).
                and per-cylinder Mode 06 misfire counts exist and all read 0 (misfire verdict "no_data", no
                per-cylinder counts, blocks a converter; a clear_check "warn" clear is a caution, not a block); and the catalyst Mode 06 test for that bank (0x21 bank 1,
                0x22 bank 2; the text must name the bank, or a side the profile's "Bank N = ..." line maps) FAILS
-               (any of that MID's tests failing counts) in at least CAT_FAILS separate monitor runs at or after the test B log's start (date + time): a
-               scan counts only on another day, after more warm-ups, or with a new value (Mode 06 keeps the last
-               result, so a key-on and a hot scan of one session are one run).
+               (any of that MID's tests failing counts) in at least CAT_FAILS separate monitor runs at or after the test B log's start (date + time;
+               an undated test B blocks): a run counts only when its value is new (Mode 06 keeps the last
+               result until the monitor re-runs, so a fail with the same value as the result before it, the last
+               one before test B or the previous scan, is a leftover, whatever the day or warm-up count). A lean
+               or rich code (P0171/P0174, P0172/P0175) on the newest scan blocks too, even with a normal test B.
   other        any other part: at least one --supported-by (the diagnosis skill's verdict in words, e.g.
                "cooling_check: thermostat stuck_open, confirmed at cruise") with an --evidence file that exists
                in the vehicle dir (the log, scan or report it came from), AND at least one --confirmed check.
@@ -226,7 +228,8 @@ def _check_catalyst(d, part, scans, trims, reasons, ev, cautions):
     if len(fails) < CAT_FAILS:
         reasons.append(f"{tag} fails in {len(fails)} separate run(s) since the test B log"
                        f"{' (' + since + ')' if since else ''}; need {CAT_FAILS} after the root causes are fixed "
-                       "(a scan counts once per monitor run: another day, more warm-ups or a new value)")
+                       "(a run counts only with a new value: the same value as the result before it is Mode 06's "
+                       "leftover, whatever the day or warm-up count)")
 
 
 def _check_other(d, supported_by, evidence, confirmed, reasons, ev):

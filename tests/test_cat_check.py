@@ -24,6 +24,28 @@ LEAN_FIX = ROOT / "tests" / "fixtures" / "lean_check"
 MIS_FIX = ROOT / "tests" / "fixtures" / "misfire"
 
 
+def fusion_copy(tmp, name="2012-ford-fusion", test_b="normal.csv", test_b_name="2026-11-01_0900_warm_idle_2500.csv"):
+    """The Fusion in a temp vehicle dir with its test B log swapped for a lean_check fixture, under a dated name
+    (before both Fusion scans, so both catalyst fails count). Returns (dir, test B path). The .md scan twins
+    are dropped so tests can edit the JSONs."""
+    d = Path(tmp) / name
+    shutil.copytree(FUSION, d)
+    for f in (d / "logs").glob("*2500*.csv"):
+        f.unlink()
+    for f in (d / "scans").glob("scan_*.md"):
+        f.unlink()
+    tb = d / "logs" / test_b_name
+    shutil.copy(LEAN_FIX / test_b, tb)
+    return d, tb
+
+
+def edit_newest_scan(d, fn):
+    f = sorted((Path(d) / "scans").glob("scan_*.json"))[-1]
+    rec = json.loads(f.read_text(encoding="utf-8"))
+    fn(rec)
+    f.write_text(json.dumps(rec), encoding="utf-8")
+
+
 def bank(r, b, key="banks"):
     return next(x for x in r[key] if x["bank"] == b)
 
@@ -104,9 +126,18 @@ class FusionAcceptance(unittest.TestCase):
 
 
 class GateClear(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
     def test_normal_test_b_clears_gate_and_names_location(self):
-        r = cc.analyse(FUSION, test_b=LEAN_FIX / "normal.csv")
-        self.assertTrue(r["gate"]["clear"])
+        d, tb = fusion_copy(self.tmp)
+        r = cc.analyse(d)  # the newest *2500* log: the dated normal copy
+        self.assertEqual(r["gate"]["test_b"], str(tb))
+        self.assertEqual(r["gate"]["since"], "2026-11-01T09:00")
+        self.assertTrue(r["gate"]["clear"], r["gate"]["reasons"])
         cv = r["converter"]
         self.assertTrue(cv["recommend"])
         self.assertEqual(cv["location_kind"], "manifold")
@@ -114,7 +145,7 @@ class GateClear(unittest.TestCase):
         self.assertIn("dealer-only", cv["dealer"])
         self.assertIn("CARB", cv["dealer"])  # the profile's CARB line
         self.assertIn("front bank", cv["text"])
-        self.assertEqual(cv["confirmed_fails"][2], 2)  # 11-28 and 12-01: two runs, /parts' CAT_FAILS
+        self.assertEqual(cv["confirmed_fails"][2], 2)  # 11-28 (0.578) and 12-01 (0.547): two runs
         self.assertIn("/parts", r["next"])
         txt = cc.render(r)
         self.assertIn("Where: The front catalytic converters are built into the exhaust manifolds.", txt)
@@ -124,6 +155,72 @@ class GateClear(unittest.TestCase):
         self.assertFalse(r["gate"]["clear"])
         self.assertEqual(r["gate"]["fix_first"], "/check-engine")
         self.assertFalse(r["converter"]["recommend"])
+
+
+class GateExtraBlocks(unittest.TestCase):
+    """Round 1 review: things that made a false 'replace' on both tools."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def both(self, d, tb=None):
+        import parts
+        r = cc.analyse(d, test_b=tb)
+        g = parts.gate(d, "bank 2 catalytic converter", trims=str(tb) if tb else None)
+        return r, g
+
+    def test_undated_test_b_blocks(self):
+        d, _ = fusion_copy(self.tmp)
+        r, g = self.both(d, LEAN_FIX / "normal.csv")  # no date in the name
+        self.assertEqual(r["gate"]["lean"]["pattern"], "normal")
+        self.assertFalse(r["gate"]["clear"])
+        self.assertEqual(r["gate"]["since"], "")
+        self.assertTrue(any("can't tell when test B ran: name it YYYY-MM-DD_HHMM_" in x
+                            for x in r["gate"]["reasons"]), r["gate"]["reasons"])
+        self.assertFalse(r["converter"]["recommend"])
+        self.assertFalse(g["open"])
+        self.assertIn("Can't tell when test B ran", cc.render(r))
+        self.assertIn("dated log name", r["next"])
+
+    def test_lean_codes_on_newest_scan_block_despite_normal_test_b(self):
+        d, _ = fusion_copy(self.tmp)
+        edit_newest_scan(d, lambda rec: rec["codes"]["stored"].extend(["P0171", "P0174"]))
+        r, g = self.both(d)
+        self.assertEqual(r["gate"]["lean"]["pattern"], "normal")
+        self.assertFalse(r["gate"]["clear"])
+        self.assertEqual(r["gate"]["fix_first"], "/lean-vacuum")
+        self.assertTrue(any("P0171, P0174" in x for x in r["gate"]["reasons"]), r["gate"]["reasons"])
+        self.assertFalse(r["converter"]["recommend"])
+        self.assertFalse(g["open"])
+
+    def test_rich_code_routes_to_check_engine(self):
+        d, _ = fusion_copy(self.tmp)
+        edit_newest_scan(d, lambda rec: rec["codes"]["pending"].append("P0172"))
+        r, g = self.both(d)
+        self.assertEqual(r["gate"]["fix_first"], "/check-engine")
+        self.assertIn("rich", cc.blocker(r["gate"]))
+        self.assertFalse(r["converter"]["recommend"])
+        self.assertFalse(g["open"])
+
+    def test_split_tids_any_failing_fails_the_bank(self):
+        """MID 0x22 with two TIDs: 0x81 passes, 0x82 fails -> bank 2 fails, readout shows TID 0x82."""
+        d, _ = fusion_copy(self.tmp)
+
+        def split(rec):
+            rows = [x for x in rec["mode06"] if x.get("mid") != 0x22]
+            rows += [{"mid": 0x22, "tid": 0x81, "value": 0.30, "min": None, "max": 0.449, "status": "PASS"},
+                     {"mid": 0x22, "tid": 0x82, "value": 0.547, "min": None, "max": 0.449, "status": "FAIL"}]
+            rec["mode06"] = rows
+        edit_newest_scan(d, split)
+        r = cc.analyse(d)
+        m = bank(r, 2, "mode06")
+        self.assertEqual((m["status"], m["tid"]), ("FAIL", 0x82))
+        self.assertAlmostEqual(m["value"], 0.547, places=3)
+        self.assertEqual(bank(r, 2)["verdict"], "failing")
+        self.assertIn("TID 0x82", cc.render(r))
 
 
 class RepeatFails(unittest.TestCase):
@@ -321,11 +418,16 @@ class AgreesWithParts(unittest.TestCase):
         import parts
         tmp = Path(tempfile.mkdtemp())
         try:
+            dated, dated_tb = fusion_copy(tmp, "dated")
+            nd = no_data_car(tmp)
+            nd_tb = nd / "logs" / "2026-11-01_0900_warm_idle_2500.csv"
+            shutil.copy(LEAN_FIX / "normal.csv", nd_tb)
             cases = [  # (name, vehicle dir, test B log or None, expected open)
                 ("fusion: vacuum leak", FUSION, None, False),
                 ("rich test B", FUSION, LEAN_FIX / "rich.csv", False),
-                ("normal test B", FUSION, LEAN_FIX / "normal.csv", True),
-                ("no_data misfire", no_data_car(tmp), LEAN_FIX / "normal.csv", False),
+                ("normal test B, dated", dated, dated_tb, True),
+                ("normal test B, undated", dated, LEAN_FIX / "normal.csv", False),
+                ("no_data misfire", nd, nd_tb, False),
             ]
             for name, d, tb, want in cases:
                 r = cc.analyse(d, test_b=tb)
@@ -333,7 +435,7 @@ class AgreesWithParts(unittest.TestCase):
                 self.assertEqual(r["converter"]["recommend"], want, (name, r["converter"]["text"]))
                 self.assertEqual(g["open"], want, (name, g["reasons"]))
                 self.assertEqual(r["converter"]["recommend"], g["open"], name)
-            r = cc.analyse(cases[3][1], test_b=LEAN_FIX / "normal.csv")
+            r = cc.analyse(nd, test_b=nd_tb)
             self.assertEqual(r["gate"]["misfire"]["verdict"], "no_data")
             self.assertEqual(r["gate"]["misfire"]["status"], "blocked")
         finally:

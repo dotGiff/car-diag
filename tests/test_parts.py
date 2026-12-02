@@ -122,7 +122,8 @@ CATEGORY_TABLE = [
 STUB_NORMAL = {"pattern": "normal", "scope": None, "lean": False, "confidence": "high"}
 STUB_LEAK = {"pattern": "vacuum_leak", "scope": "both_banks", "lean": True, "confidence": "high"}
 EVID = {"supported_by": ["cooling_check: thermostat stuck_open"], "evidence": ["logs/2026-12-01_test_drive.csv"]}
-TWO_DAYS = [scan("s1", "2026-12-05T08:00", warmups=70), scan("s2", "2026-12-09T08:00", warmups=78)]
+# A new monitor run shows as a new value (a repeated value is Mode 06's leftover), so two runs differ.
+TWO_DAYS = [scan("s1", "2026-12-05T08:00", warmups=70), scan("s2", "2026-12-09T08:00", warmups=78, b2_value=0.57)]
 # (name, part, gate kwargs, test B verdict stub, scans or None for the real Fusion scans, expected open)
 GATE_TABLE = [
     # stated categories never loosen
@@ -139,8 +140,10 @@ GATE_TABLE = [
     ("two days", "bank 2 catalytic converter", {}, STUB_NORMAL, TWO_DAYS, True),
     ("same session key-on + hot", "bank 2 catalytic converter", {}, STUB_NORMAL,
      [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T09:10", warmups=70)], False),
-    ("same day, monitor re-ran (more warm-ups)", "bank 2 catalytic converter", {}, STUB_NORMAL,
-     [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T18:10", warmups=71)], True),
+    ("more warm-ups but the same value (a leftover)", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T18:10", warmups=71)], False),
+    ("two days, same value (a leftover)", "bank 2 catalytic converter", {}, STUB_NORMAL,
+     [scan("s1", "2026-12-05T08:00", warmups=70), scan("s2", "2026-12-09T08:00", warmups=78)], False),
     ("same day, new value", "bank 2 catalytic converter", {}, STUB_NORMAL,
      [scan("k", "2026-12-05T08:00", b2_value=0.55), scan("h", "2026-12-05T18:10", b2_value=0.58)], True),
     ("no bank in the text", "passenger side catalytic converter", {}, STUB_NORMAL,
@@ -152,20 +155,20 @@ GATE_TABLE = [
     ("lean blocks the converter", "bank 2 catalytic converter", {}, STUB_LEAK, TWO_DAYS, False),
     # misfires: /misfire's verdict decides (round 3 repros: all had 0 counts and no stored/pending code)
     ("codes recently cleared (misfire: recently_cleared)", "bank 2 catalytic converter", {}, STUB_NORMAL,
-     [scan("a", "2026-12-20T08:00", warmups=3, km=30), scan("b", "2026-12-21T08:00", warmups=5, km=50)], False),
+     [scan("a", "2026-12-20T08:00", warmups=3, km=30), scan("b", "2026-12-21T08:00", warmups=5, km=50, b2_value=0.57)], False),
     ("permanent P0302 after a coil fix (misfire: clearing)", "bank 2 catalytic converter", {}, STUB_NORMAL,
      [scan("a", "2026-12-20T08:00", warmups=60, km=1450, permanent=["P0302"]),
-      scan("b", "2026-12-22T08:00", warmups=64, km=1530, permanent=["P0302"])], False),
+      scan("b", "2026-12-22T08:00", warmups=64, km=1530, permanent=["P0302"], b2_value=0.57)], False),
     ("misfire monitor incomplete", "bank 2 catalytic converter", {}, STUB_NORMAL,
-     [scan("a", "2026-12-20T08:00", monitor="incomplete"), scan("b", "2026-12-22T08:00", monitor="incomplete")], False),
+     [scan("a", "2026-12-20T08:00", monitor="incomplete"), scan("b", "2026-12-22T08:00", monitor="incomplete", b2_value=0.57)], False),
     ("misfire counts found by MID alone (no cylinder key)", "bank 2 catalytic converter", {}, STUB_NORMAL,
-     [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False, misfire=2.0)], False),
+     [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False, misfire=2.0, b2_value=0.57)], False),
     ("clean car, rows by MID alone", "bank 2 catalytic converter", {}, STUB_NORMAL,
-     [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False)], True),
+     [scan("a", "2026-12-20T08:00", tagged=False), scan("b", "2026-12-22T08:00", tagged=False, b2_value=0.57)], True),
     # round 4 repro: only 0x21/0x22 rows, monitor complete, no codes, 0x22 FAIL on two days. /misfire says
     # no_data (ruled out, low confidence); a converter needs the counts to exist.
     ("no per-cylinder counts (misfire: no_data)", "bank 2 catalytic converter", {}, STUB_NORMAL,
-     [scan("a", "2026-12-20T08:00", cyl_rows=False), scan("b", "2026-12-22T08:00", cyl_rows=False)], False),
+     [scan("a", "2026-12-20T08:00", cyl_rows=False), scan("b", "2026-12-22T08:00", cyl_rows=False, b2_value=0.57)], False),
 ]
 
 
@@ -235,7 +238,7 @@ class GateTable(unittest.TestCase):
     def test_warn_clear_is_a_caution_not_a_block(self):
         parts.lean_check.analyse_trims = lambda p: {"verdict": dict(STUB_NORMAL)}
         # 300 mi / 30 warm-ups since the clear: clear_check "warn", misfire still "none"
-        sc = [scan("a", "2026-12-20T08:00", warmups=28, km=450), scan("b", "2026-12-22T08:00", warmups=30, km=480)]
+        sc = [scan("a", "2026-12-20T08:00", warmups=28, km=450), scan("b", "2026-12-22T08:00", warmups=30, km=480, b2_value=0.57)]
         g = parts.gate(FUSION, "bank 2 catalytic converter", scans=sc)
         self.assertTrue(g["open"], g["reasons"])
         self.assertTrue(any("fairly recently" in c for c in g["cautions"]), g)
@@ -312,7 +315,7 @@ class GateCatalystRules(unittest.TestCase):
         return parts.gate(FUSION, "bank 2 manifold catalytic converter", scans=scans)
 
     def test_open_after_two_fails(self):
-        r = self.g([scan("s1", "2026-12-05T08:00"), scan("s2", "2026-12-09T08:00")])
+        r = self.g([scan("s1", "2026-12-05T08:00"), scan("s2", "2026-12-09T08:00", b2_value=0.57)])
         self.assertTrue(r["open"], r["reasons"])
 
     def test_one_fail_is_not_enough(self):
@@ -324,14 +327,29 @@ class GateCatalystRules(unittest.TestCase):
         self.assertFalse(r["open"])
 
     def test_misfires_block(self):
-        r = self.g([scan("s1", "2026-12-05T08:00"), scan("s2", "2026-12-09T08:00", misfire=3.0)])
+        r = self.g([scan("s1", "2026-12-05T08:00"), scan("s2", "2026-12-09T08:00", misfire=3.0, b2_value=0.57)])
         self.assertFalse(r["open"])
-        r = self.g([scan("s1", "2026-12-05T08:00"), scan("s2", "2026-12-09T08:00", codes=["P0304"])])
+        r = self.g([scan("s1", "2026-12-05T08:00"), scan("s2", "2026-12-09T08:00", codes=["P0304"], b2_value=0.57)])
         self.assertFalse(r["open"])
 
     def test_same_day_scan_counts_only_after_test_b_time(self):
-        self.assertFalse(self.g([scan("s0", "2026-11-28T11:27"), scan("s1", "2026-12-05T08:00")])["open"])
-        self.assertTrue(self.g([scan("s0", "2026-11-28T12:30"), scan("s1", "2026-12-05T08:00")])["open"])
+        self.assertFalse(self.g([scan("s0", "2026-11-28T11:27"), scan("s1", "2026-12-05T08:00", b2_value=0.57)])["open"])
+        self.assertTrue(self.g([scan("s0", "2026-11-28T12:30"), scan("s1", "2026-12-05T08:00", b2_value=0.57)])["open"])
+
+    def test_stale_fail_after_test_b_counts_zero(self):
+        """The 11-28 key-on read 0.578 before test B; scans after it still showing 0.578 are that same result."""
+        stale = [scan("s0", "2026-11-28T11:27", b2_value=0.578), scan("s1", "2026-12-05T08:00", b2_value=0.578),
+                 scan("s2", "2026-12-09T08:00", b2_value=0.578, warmups=90)]
+        self.assertEqual(parts.catalyst_fails(stale, 0x22, "2026-11-28T11:46"), [])
+        self.assertFalse(self.g(stale)["open"])
+        # a new value after test B is a run; the leftover before it still isn't
+        fresh = stale[:2] + [scan("s2", "2026-12-09T08:00", b2_value=0.56)]
+        self.assertEqual([f["file"] for f in parts.catalyst_fails(fresh, 0x22, "2026-11-28T11:46")], ["s2"])
+
+    def test_key_on_and_hot_scan_same_value_is_one_run(self):
+        same = [scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T18:10", warmups=71)]
+        self.assertEqual([f["file"] for f in parts.catalyst_fails(same, 0x22)], ["k"])
+        self.assertFalse(self.g(same)["open"])
 
     def test_no_data_reason(self):
         r = self.g([scan("s1", "2026-12-05T08:00", cyl_rows=False), scan("s2", "2026-12-09T08:00", cyl_rows=False)])
