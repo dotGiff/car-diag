@@ -53,8 +53,18 @@ makes the whole span look steady.
    "measures": [{
      "id", "name", "kind": "mode06" | "log", "units",
      "mid": int | null, "index": int | null, "tid": int | null, "bank": int | null,
-     "limit": {"min": float|null, "max": float|null, "kind": "fail" | "normal"},   from the latest reading
-     "better": "lower" | "higher" | "inside",
+     "limit": {"min": float|null, "max": float|null,     raw, from the latest reading (scan min/max, which
+                                                        may be placeholders such as 65535 or ±8192)
+               "kind": "fail" | "normal",
+               "active": {"min": float|null, "max": float|null},   the limits the verdict uses: placeholder
+                                                        ends and a Mode 06 min of 0 are null (0 is the floor
+                                                        of a lower-is-better test, not a limit to approach);
+                                                        for log measures, the normal range
+               "rule": "headroom" | "count_rise" | "none"},   how the verdict was judged: distance to the
+                                                        active limits; a rise in a Mode 06 count with no real
+                                                        limit; or nothing to judge against ("no limit")
+     "better": "lower" | "higher" | "inside" | null,    from the active limits; "lower" for count_rise;
+                                                        null when rule is "none"
      "points": [{"date", "value", "min", "max", "status": "pass"|"fail"|"outside"|"inside"|null,
                  "headroom": float|null, "source": "scan"|"log"|"history"|"scorecard",
                  "file": str|null, "samples": int|null, "note": str|null}],      oldest first
@@ -215,7 +225,9 @@ def better_word(m):
         return "lower"
     if hi is None and lo is not None:
         return "higher"
-    return "inside"
+    if lo is not None:
+        return "inside"
+    return "lower" if is_count_without_limit(m) else None
 
 
 # ----------------------------------------------------------------------------- collect
@@ -396,6 +408,10 @@ def finish(m):
         p["headroom"] = round(h, 6) if h is not None else None
         if p["status"] is None and h is not None:
             p["status"] = ("pass" if h >= 0 else "fail") if kind == "fail" else ("inside" if h >= 0 else "outside")
+    a_lo, a_hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
+    m["limit"]["active"] = {"min": a_lo, "max": a_hi}
+    m["limit"]["rule"] = ("count_rise" if is_count_without_limit(m) else
+                          "headroom" if a_lo is not None or a_hi is not None else "none")
     m["better"] = better_word(m)
     pts, step = m["points"], step_for(m)
     first, last = pts[0], pts[-1]
@@ -471,6 +487,8 @@ def limit_text(m):
         return f"higher is better, fail below {fmt(lo)}"
     if lo is not None:
         return f"pass between {fmt(lo)} and {fmt(hi)}"
+    if is_count_without_limit(m):
+        return f"no limit; judged on count rise, {COUNT_STEP}+ counts = worse"
     return "no limit"
 
 
@@ -530,7 +548,7 @@ def render_text(res, show_all=False):
     if hidden:
         out += ["", f"{hidden} more Mode 06 results steady and inside their limits (--all shows them)."]
     flags = [m for m in res["measures"] if m["flag"]]
-    out += ["", "Flagged (moved toward the limit): " + (", ".join(m["name"] + (f" [{m['index']}]" if m["kind"] == "mode06"
+    out += ["", "Flagged (getting worse): " + (", ".join(m["name"] + (f" [{m['index']}]" if m["kind"] == "mode06"
                                                                                and m["index"] else "")
                                                              for m in flags) if flags else "none")]
     return "\n".join(out)

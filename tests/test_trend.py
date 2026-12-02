@@ -64,7 +64,7 @@ class FusionAcceptance(unittest.TestCase):
     def test_text_output(self):
         out = trend.render_text(self.res)
         self.assertIn(">> WORSE: 0.379 → 0.547 (limit 0.449)", out)
-        self.assertIn("Flagged (moved toward the limit): Catalyst Monitor Bank 2, Warm-idle fuel trim, bank 1", out)
+        self.assertIn("Flagged (getting worse): Catalyst Monitor Bank 2, Warm-idle fuel trim, bank 1", out)
         self.assertIn(">> WORSE since the last reading: +25.7% → +40.7%", out)
 
     def test_log_measures_match_scorecard(self):
@@ -156,6 +156,11 @@ class ReviewRound1(unittest.TestCase):
 
     def test_misfire_count_climb_flags(self):
         m = measure(0xA3, 0, "count", 0.0, 65535.0, [0, 22, 3000], "Misfire Cylinder 2 Data")
+        self.assertEqual(m["limit"]["active"], {"min": None, "max": None})
+        self.assertEqual((m["limit"]["rule"], m["better"]), ("count_rise", "lower"))
+        self.assertIn("[no limit; judged on count rise, 10+ counts = worse]",
+                      trend.render_text({"vehicle": "x", "sources": {"scans": [], "logs": [], "history": []},
+                                         "measures": [m]}))
         self.assertEqual((m["change"]["verdict"], m["change"]["last_step"], m["flag"]), ("worse", "worse", True))
         m = measure(0xA3, 0, "count", 0.0, 65535.0, [0, 3, 2])
         self.assertEqual((m["change"]["verdict"], m["flag"]), ("steady", False))
@@ -163,7 +168,20 @@ class ReviewRound1(unittest.TestCase):
     def test_evap_one_real_side(self):
         # 0.090" leak test: must pull below -1992.5 Pa; -8192 is the encoding floor
         m = measure(0x3A, 2, "pascal", -8192.0, -1992.5, [-2600, -2000])
+        self.assertEqual(m["limit"]["active"], {"min": None, "max": -1992.5})
+        self.assertEqual((m["limit"]["min"], m["limit"]["rule"]), (-8192.0, "headroom"))  # raw kept
         self.assertEqual((m["better"], m["change"]["verdict"], m["flag"]), ("lower", "worse", True))
+
+    def test_active_limits_in_json(self):
+        cat = measure(0x22, 0, "ratio", 0.0, 0.44921875, [0.3])
+        self.assertEqual(cat["limit"]["active"], {"min": None, "max": 0.44921875})   # 0 floor is not a limit
+        o2 = measure(0x01, 0, "ampere", 1.62, 3.8, [2.8])
+        self.assertEqual((o2["limit"]["active"], o2["better"]), ({"min": 1.62, "max": 3.8}, "inside"))
+        pct = measure(0xA1, 0, "percent", 0.0, 1.9988175, [0.1, 0.5])   # placeholder max, not a count
+        self.assertEqual((pct["limit"]["rule"], pct["better"], pct["change"]["verdict"]), ("none", None, "no limit"))
+        res, _ = build(FUSION)
+        idle = by_id(res)["idle_trim_b1"]
+        self.assertEqual((idle["limit"]["active"], idle["limit"]["rule"]), ({"min": -10.0, "max": 10.0}, "headroom"))
 
     def test_moving_is_its_own_verdict(self):
         m = measure(0x22, 0, "ratio", 0.0, 0.44921875, [0.05, 0.22])
