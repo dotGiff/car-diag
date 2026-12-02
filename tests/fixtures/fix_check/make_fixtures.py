@@ -8,6 +8,8 @@ evap repair (filler neck) recorded on 2026-12-02 at 162,300 mi, codes cleared at
               there (needs another passing drive); P0430 back (the catalyst was never fixed: not a target)
   not_held/   2026-12-04: P0457 back as pending after 2 warm-ups, evap monitor still incomplete
   waiting/    2026-12-03: no codes, evap monitor incomplete, evap Mode 06 NOT RUN (1 warm-up since the clear)
+  split_pass/ 2026-12-06: the real Fusion split-limit 0x3A rows at -2,400 Pa (vacuum reached), evap complete
+  split_fail/ same, at -519 Pa (the Fusion's real failing value): the 0.090" test failed after the repair
 """
 import copy
 import json
@@ -29,6 +31,8 @@ def trim(rec):
 def evap_rows(rows, state):
     for m in rows:
         if not 0x39 <= m["mid"] <= 0x3D:
+            continue
+        if state == "keep":  # leave the real rows as they are
             continue
         if state == "pass":  # a sealed system: pulls well past the gross-leak limit, every test ran and passed
             m.update(value=-2400.0 if m["units"] == "pascal" else 1.0, min=-8192.0, max=8191.75, status="PASS")
@@ -73,6 +77,16 @@ def main():
                                    "incomplete", "not_run")], fix)
     write("waiting", [base, after(base, "2026-12-03_0800", 1, 15.0, [], [], ["P0455", "P0430", "P0457"],
                                   "incomplete", "not_run")], fix)
+    # The Fusion's real 0x3A rows: one test reported as two rows with complementary limits ([-1992.5, 8191.75]
+    # and [-8192, -1992.5]) plus an all-zero row. Only the value changes; each row's status is recomputed the way
+    # scan_data does, so one of the pair always reads FAIL. Passing = vacuum reached: -2,400 Pa (pass), -519 (fail).
+    for name, value in (("split_pass", -2400.0), ("split_fail", -519.0)):
+        r = after(base, "2026-12-06_0800", 6, 180.0, [], [], ["P0430", "P0455", "P0457"], "complete", "keep")
+        for m in r["mode06"]:
+            if m["mid"] == 0x3A and m["status"] != "NOT RUN":
+                m["value"] = value
+                m["status"] = "PASS" if m["min"] <= value <= m["max"] else "FAIL"
+        write(name, [base, r], fix)
 
 
 if __name__ == "__main__":

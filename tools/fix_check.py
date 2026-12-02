@@ -57,7 +57,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clear_check import counters_dropped  # noqa: E402  (#2: one rule for 'cleared in between')
-from scan_data import load_scan, scan_files  # noqa: E402
+from scan_data import load_scan, mode06_tests, scan_files  # noqa: E402
 
 SCHEMA = 1
 DRIVES_HELD = 3  # warm-up drives with no code before a continuous-monitor fix counts as held
@@ -273,12 +273,13 @@ def clear_info(fix, base, post):
 
 
 def m6_rows(rec, mids):
-    return [r for r in rec.get("mode06") or [] if r.get("mid") in mids]
+    """This code's Mode 06 tests (scan_data.mode06_tests: a split-limit row pair counts as one test)."""
+    return [r for r in mode06_tests(rec) if r.get("mid") in mids]
 
 
 def mode06_state(rec, base, mids, fresh):
     """pass / fail / partial / not_run / stale / None (no rows) for this code's Mode 06 tests.
-    pass needs every row to have run and passed; some rows still NOT RUN (none failed) is "partial"."""
+    pass needs every test to have run and passed; some still NOT RUN (none failed) is "partial"."""
     rows = m6_rows(rec, mids)
     if not rows:
         return None
@@ -286,8 +287,9 @@ def mode06_state(rec, base, mids, fresh):
     if not ran:
         return "not_run"
     if not fresh:
-        before = {(r.get("mid"), r.get("index")): (r.get("value"), r.get("status")) for r in m6_rows(base, mids)}
-        now = {(r.get("mid"), r.get("index")): (r.get("value"), r.get("status")) for r in ran}
+        key = lambda r: (r.get("mid"), tuple(r.get("indexes") or ()))  # noqa: E731
+        before = {key(r): (r.get("value"), r.get("status")) for r in m6_rows(base, mids)}
+        now = {key(r): (r.get("value"), r.get("status")) for r in ran}
         if all(before.get(k) == v for k, v in now.items()):
             return "stale"  # unchanged since the baseline: may be the old result, not a new run
     if any(r.get("status") == "FAIL" for r in ran):
@@ -298,15 +300,16 @@ def mode06_state(rec, base, mids, fresh):
 def num(v):
     if v is None:
         return "?"
-    return f"{v:,.0f}" if abs(v) >= 100 else (f"{v:.3f}".rstrip("0").rstrip(".") or "0")
+    return f"{v:,.1f}".rstrip("0").rstrip(".") if abs(v) >= 100 else (f"{v:.3f}".rstrip("0").rstrip(".") or "0")
 
 
 def fail_rows_text(rec, mids):
     out = []
     for r in m6_rows(rec, mids):
         if r.get("status") == "FAIL":
-            out.append(f"{r.get('mid_name')} {num(r.get('value'))} {r.get('units') or ''} "
-                       f"(limit {num(r.get('min'))} to {num(r.get('max'))})".replace("  ", " "))
+            lim = (f"passes at or below {num(r['boundary'])}" if r.get("split")
+                   else f"limit {num(r.get('min'))} to {num(r.get('max'))}")
+            out.append(f"{r.get('mid_name')} {num(r.get('value'))} {r.get('units') or ''} ({lim})".replace("  ", " "))
     return "; ".join(out)
 
 
@@ -385,7 +388,8 @@ def judge_code(code, fix, base, post, clear_idx, drives):
             return out
         if ready == "complete" and code in base_set:
             out.update(verdict="held", reason="went_away",
-                       text=f"the code went away after passing drives (no clear), {M['name']} complete.")
+                       text=f"the code went away after passing drives (no clear detected since the repair), "
+                            f"{M['name']} complete.")
             return out
         if ready == "complete":
             out.update(reason="not_cleared",

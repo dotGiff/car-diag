@@ -140,6 +140,7 @@ class Judging(Temp):
         self.assertEqual(r["mode06"], "stale")
         self.assertEqual(r["verdict"], "held")  # was stored at the baseline, gone now, monitor complete
         self.assertEqual(r["reason"], "went_away")
+        self.assertIn("no clear detected", r["text"])  # neutral: a clear may have happened unnoticed
 
     def test_clear_detected_from_counters(self):
         d = self.copy("waiting")
@@ -236,6 +237,56 @@ class Judging(Temp):
         self.put_scan(d, rec)
         r = by_code(evaluate(d))["P0455"]
         self.assertEqual((r["verdict"], r["reason"], r["mode06"]), ("held", "mode06_pass", "pass"))
+
+
+class SplitLimitMid(unittest.TestCase):
+    """Review round 2: the Fusion reports the 0.090" evap test (0x3A) as two rows with the same value and limits
+    [-1992.5, 8191.75] / [-8192, -1992.5]; one of them always reads FAIL. The pair is one test, passing at or
+    below -1,992.5 Pa (vacuum reached, per the evap-leak reference)."""
+
+    def test_real_fusion_rows_are_one_failing_test(self):
+        from scan_data import load_scan, mode06_tests
+        for stem, value in (("scan_2026-11-28_1127", -522.25), ("scan_2026-12-01_1714", -519.0)):
+            rec = load_scan(FUSION / "scans" / f"{stem}.json")
+            tests = [t for t in mode06_tests(rec) if t["mid"] == 0x3A]
+            self.assertEqual(len(tests), 2, stem)  # the split pair + the all-zero row
+            split = next(t for t in tests if t["split"])
+            self.assertEqual(split["indexes"], [0, 2])
+            self.assertEqual((split["value"], split["boundary"], split["status"]), (value, -1992.5, "FAIL"))
+            self.assertEqual(next(t for t in tests if not t["split"])["status"], "NOT RUN")
+            # other MIDs pass through one row per test
+            self.assertEqual(sum(1 for t in mode06_tests(rec) if t["mid"] == 0x22), 1)
+
+    def test_split_pair_passes_when_vacuum_reached(self):
+        from scan_data import mode06_tests
+        rows = [{"mid": 0x3A, "index": 0, "value": -2400.0, "min": -1992.5, "max": 8191.75, "units": "pascal",
+                 "status": "FAIL"},
+                {"mid": 0x3A, "index": 1, "value": 0.0, "min": 0.0, "max": 0.0, "units": "pascal", "status": "NOT RUN"},
+                {"mid": 0x3A, "index": 2, "value": -2400.0, "min": -8192.0, "max": -1992.5, "units": "pascal",
+                 "status": "PASS"}]
+        split = next(t for t in mode06_tests({"mode06": rows}) if t["split"])
+        self.assertEqual(split["status"], "PASS")
+
+    def test_fusion_split_pass_is_held(self):
+        res = evaluate(FIX / "split_pass")
+        self.assertEqual(res["verdict"], "held")
+        for code in ("P0455", "P0457"):
+            r = by_code(res)[code]
+            self.assertEqual(r["verdict"], "held")
+            self.assertEqual(r["mode06"], "partial")  # pair passed; the all-zero row is still NOT RUN
+
+    def test_fusion_split_fail_is_not_held(self):
+        r = by_code(evaluate(FIX / "split_fail"))["P0455"]
+        self.assertEqual((r["verdict"], r["reason"], r["mode06"]), ("not_held", "mode06_fail", "fail"))
+        self.assertIn("passes at or below -1,992.5", r["text"])
+
+    def test_unrelated_rows_not_merged(self):
+        from scan_data import mode06_tests
+        rows = [{"mid": 0x3A, "index": 0, "value": -500.0, "min": -1992.5, "max": 8191.75, "units": "pascal",
+                 "status": "PASS"},
+                {"mid": 0x3A, "index": 1, "value": -400.0, "min": -8192.0, "max": -1992.5, "units": "pascal",
+                 "status": "FAIL"}]  # different values: two tests
+        self.assertEqual([t["split"] for t in mode06_tests({"mode06": rows})], [False, False])
 
 
 class Monitors(unittest.TestCase):
