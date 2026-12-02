@@ -332,13 +332,27 @@ def apply_to_check(sc, check_id):
 
 
 def apply_to_issue(sc, step):
-    """A weak-spot step sets its model issue's `this_car`: concern/fail → yes, pass → no_sign (never over a yes)."""
+    """A weak-spot step sets its model issue's `this_car`: concern/fail → yes, pass → no_sign (never over a yes).
+
+    A yes the walkthrough set itself is stamped (`this_car_by: walkthrough`, with the value it replaced and the
+    note it wrote), so a superseding pass can undo it. A yes from anyone else (seller, report, owner) stays."""
     if not step.get("issue"):
         return
     for m in sc.get("model_issues") or []:
         if m.get("area") == step["issue"]:
+            ours = m.get("this_car_by") == "walkthrough" and m.get("this_car_note") == (m.get("this_car_prior") or {}).get("wrote")
             if step["status"] in ("concern", "fail"):
+                if m.get("this_car") != "yes" or ours:
+                    prior = m["this_car_prior"] if ours else {"this_car": m.get("this_car"), "note": m.get("this_car_note")}
+                    m["this_car_by"], m["this_car_prior"] = "walkthrough", dict(prior, wrote=step["reason"])
                 m["this_car"], m["this_car_note"] = "yes", step["reason"]
+            elif step["status"] == "pass" and m.get("this_car") == "yes" and ours:
+                prior = m.pop("this_car_prior")
+                m.pop("this_car_by")
+                if prior.get("this_car") in (None, "not_checked", "no_sign"):
+                    m["this_car"], m["this_car_note"] = "no_sign", step["reason"]
+                else:
+                    m["this_car"], m["this_car_note"] = prior["this_car"], prior.get("note")
             elif step["status"] == "pass" and m.get("this_car") in (None, "not_checked", "no_sign"):
                 m["this_car"], m["this_car_note"] = "no_sign", step["reason"]
 
@@ -466,6 +480,8 @@ def record(d, step_id, result, reason, photo_path=None, by_eye=False, supersede=
     reason = " ".join(str(reason or "").split())
     if not reason:
         sys.exit("--reason is required: one line saying what the photo shows (or why it couldn't be checked)")
+    if len(reason) > 200:
+        sys.exit(f"reason is over 200 characters ({len(reason)}): keep it to one line")
     if result == "pass" and not photo_path and not by_eye:
         sys.exit("a pass needs --photo (a photo you looked at) or --by-eye (the buyer looked and said so). "
                  "Not sure? Record --result not-checked with the reason.")
@@ -482,7 +498,7 @@ def record(d, step_id, result, reason, photo_path=None, by_eye=False, supersede=
             sys.exit(f"{step_id}: a {cur['result']} backed by a photo can only be superseded with a new photo (--photo), not by eye.")
     else:
         supersede = None  # nothing milder to replace: a normal answer
-    entry = {"result": new, "reason": reason[:200], "evidence": "photo" if photo_path else ("owner" if by_eye else None),
+    entry = {"result": new, "reason": reason, "evidence": "photo" if photo_path else ("owner" if by_eye else None),
              "photos": [store_photo(d, step_id, photo_path)] if photo_path else [],
              "at": dt.datetime.now().isoformat(timespec="seconds"), "supersede": supersede}
     s.setdefault("history", []).append(entry)

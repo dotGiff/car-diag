@@ -400,6 +400,8 @@ def fact_issue(sc, iid, val, origin, quote, symptom=None, price_repair=False):
     if val == "yes":
         mi["this_car"] = "yes"
         mi["this_car_note"] = f"{who}: {symptom or quote or 'admitted'}"
+        mi.pop("this_car_by", None)  # the seller/report owns this yes now: a walkthrough pass can't clear it
+        mi.pop("this_car_prior", None)
         rep = mi.get("repair")
         if not price_repair:
             hint = (f" If their words name the fault this repair fixes ({rep.get('fixes')}), re-run with --price-repair;"
