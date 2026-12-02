@@ -59,10 +59,6 @@
       {
         "label": "CarMax: 2012 Fusion offer history",
         "url": "https://www.carmax.com/value/ford/fusion/2012"
-      },
-      {
-        "label": "iSeeCars: Fusion listings",
-        "url": "https://www.iseecars.com/used_cars-t10341-ford-fusion"
       }
     ]
   },
@@ -692,7 +688,7 @@
     "basis": "price",
     "pre_drive": false,
     "note": null,
-    "computed_at": "2026-12-01T18:35:36",
+    "computed_at": "2026-12-01T18:38:42",
     "headline": "Only if you do the repairs yourself. Fair price as-is: $810–2,210.",
     "explanation": "The good news: no misfires, good charging, normal cooling, nobody cleared the codes before the sale and correct fuel trims at cruise. But it needs $1,050–2,050 of repairs at a shop ($400–900 if you do them yourself). That's 32–72% of what a good-condition example sells for. At $2,860 (assumed: no listing; assumed KBB good-condition price) it's a C−. It's a fair price at $2,200 or less, and a good deal at $1,200 or less. Provisional until these are checked: clean title, mileage consistent with history."
   },
