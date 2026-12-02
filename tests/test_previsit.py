@@ -541,6 +541,20 @@ class AdmittedClear(unittest.TestCase):
         self.assertIn("Before the drive", S.sheet_text(S.sheet_data(self.sc, self.g)) + " ".join(
             S.sheet_html(S.sheet_data(self.sc, self.g), "t").split()))
 
+    def test_any_previsit_obd_answer_is_still_before_the_drive(self):
+        # round 4: a warn-level admitted clear (20 days) or the seller's "light is on" is no OBD result either
+        for facts in ((("cleared_days", 20),), (("mil", "on"),), (("cleared_days", 20), ("mil", "on"))):
+            sc = fresh()
+            apply(sc, *facts, quote="x")
+            self.assertTrue(any(c.get("set_by") == "previsit" and c.get("source") == "obd" for c in sc["checks"]), facts)
+            g = S.compute_grade(sc)
+            self.assertTrue(g["pre_drive"], facts)
+            self.assertIn("Before the drive", g["explanation"], facts)
+        sc = fresh()  # a real OBD result still ends "before the drive"
+        apply(sc, ("cleared_days", 20), quote="x")
+        S.check_map(sc)["misfires"].update(status="pass", set_by="obd")
+        self.assertFalse(S.compute_grade(sc)["pre_drive"])
+
     def test_no_pass_label_as_a_problem(self):
         # finding 4: never "Problems found: codes not recently cleared" (the passing label)
         self.assertNotIn("codes not recently cleared", self.g["explanation"].lower())

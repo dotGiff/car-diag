@@ -373,28 +373,34 @@ def stamp(ch, by):
 
 def setc(ch, status, value=None, detail=None, by="obd"):
     ch["status"], ch["value"], ch["detail"] = status, value, detail
-    sync_override_lines(ch)
+    ch.pop("override_write", None)  # another writer's result: a new base, not an override's hand decision
     stamp(ch, by)
 
 
-OVERRIDE_UNDONE = "Override undone (a newer photo answer): "
+def override_lines(ch):
+    """Display-time lines for the check's `scorecard set --supersede` overrides in effect (not undone, and the check
+    is at the status the override set), latest first. Never stored in `detail`: every view renders them from
+    `overrides[]`, so no writer has to keep them in sync."""
+    return [ov["line"] for ov in reversed(ch.get("overrides") or [])
+            if ov.get("line") and override_in_effect(ch, ov)]
 
 
-def sync_override_lines(ch):
-    """One invariant for `scorecard set --supersede` overrides (#15): every standing override whose `to` is the
-    check's status leads its detail with its "Override: …" line (latest first), then each undone override's line
-    reworded "Override undone (a newer photo answer): …", then the rest. Old copies of any override line are
-    dropped first, so writers can call this after every write. Every writer of a check's status/detail calls it."""
-    ovs = [ov for ov in ch.get("overrides") or [] if ov.get("line")]
-    if not ovs:
-        return ch
-    undone = lambda ov: OVERRIDE_UNDONE + ov["line"][len("Override: "):]
-    known = {ov["line"] for ov in ovs} | {undone(ov) for ov in ovs}
-    rest = [seg for seg in (ch.get("detail") or "").split(" · ") if seg and seg not in known]
-    lead = [ov["line"] for ov in reversed(ovs) if not ov.get("undone") and ov.get("to") == ch.get("status")]
-    lead += [undone(ov) for ov in reversed(ovs) if ov.get("undone")]
-    ch["detail"] = " · ".join(dict.fromkeys(lead + rest)) or None
-    return ch
+def override_in_effect(ch, ov):
+    """Same rule as the report's inEffect(): not undone, and the check is at the status the override set."""
+    return not ov.get("undone") and (not ov.get("to") or ov["to"] == ch.get("status"))
+
+
+def display_detail(ch):
+    """The check's detail as shown: override lines in effect first, then the stored detail."""
+    return " · ".join(override_lines(ch) + ([ch["detail"]] if ch.get("detail") else [])) or None
+
+
+def override_write(ch):
+    """The standing override this check's last write restated (`scorecard set` at that override's status), or
+    None. Such a write is the hand decision of that override, never a walkthrough base."""
+    if ch.get("set_by") != "manual" or not ch.get("override_write"):
+        return None
+    return next((ov for ov in standing_overrides(ch) if ov.get("id") == ch["override_write"]), None)
 
 
 def band(x, ok, warn):
@@ -736,7 +742,7 @@ def photo_backed(sc, ch, status=None):
 
 def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
     """`scorecard set`. Making a check milder than a photo-backed walkthrough concern/fail needs `supersede` (why);
-    the override is kept on the check (`overrides[]`) and leads its detail. Making a check worse never needs one.
+    the override is kept on the check (`overrides[]`) and shown ahead of its detail (display_detail). Making a check worse never needs one.
     Returns (check, override or None). Raises SystemExit on refusal."""
     C = check_map(sc)
     if check_id not in C:
@@ -750,13 +756,17 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         sys.exit(f"{check_id}: the photo walkthrough has a {worst} ({names}). Setting it {status} overrules "
                  f"a photo: add --supersede \"why\" (e.g. the mechanic found it dry on the lift), or re-answer the "
                  f"step with `inspection record ... --supersede`.")
+    if (sc.get("inspection") or {}).get("steps"):
+        import inspection  # noqa: E402  (lazy: it imports this module)
+        inspection.refresh_base(sc, check_id)  # what the check was before this write stays the walkthrough's base
     ov = None
     if steps:
         mine = [st for st in (sc.get("inspection") or {}).get("steps") or [] if st.get("check") == check_id]
-        ov = {"reason": supersede, "by": "manual", "at": dt.datetime.now().isoformat(timespec="seconds"),
+        ov = {"id": len(ch.get("overrides") or []) + 1, "reason": supersede, "by": "manual",
+              "at": dt.datetime.now().isoformat(timespec="seconds"),
               "to": status, "was": {k: ch.get(k) for k in ("status", "value", "set_by", "set_at")},
               "steps": [st["id"] for st in steps], "seen": {st["id"]: len(st.get("history") or []) for st in mine},
-              "undone": None}
+              "undone": None, "wrote": {"value": value, "detail": detail}}
         was = "fail" if any(st["status"] == "fail" for st in steps) else "concern"
         ov["line"] = f"Override: photo walkthrough {was} ({names}) → {status} by hand: {supersede}"
         ch.setdefault("overrides", []).append(ov)
@@ -765,8 +775,18 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         ch["value"] = value
     if detail is not None:
         ch["detail"] = detail
-    # while an override stands its reason always leads the detail, also after a later --detail
-    sync_override_lines(ch)  # a standing override's reason leads whenever the check is at its status
+    # A write at a standing override's status restates that override (its hand decision, not a base); any other
+    # write is a plain hand result. Override lines are never put in `detail` (display_detail renders them).
+    hand = ov or next((o for o in reversed(standing_overrides(ch)) if o.get("to") == status), None)
+    if hand:
+        ch["override_write"] = hand.get("id")
+        if not ov:
+            hand.setdefault("wrote", {"value": None, "detail": None})
+            for k, v in (("value", value), ("detail", detail)):
+                if v is not None:
+                    hand["wrote"][k] = v
+    else:
+        ch.pop("override_write", None)
     stamp(ch, "manual")
     return ch, ov
 
@@ -776,7 +796,8 @@ def cmd_set(a):
     sc = load(d)
     ch, ov = set_check(sc, a.check_id, a.status, a.value, a.detail, a.supersede)
     save(d, sc)
-    print(f"{ch['id']}: {ch['status']}" + (f" ({ch['value']})" if ch["value"] else "") + (f" · {ch['detail']}" if ch["detail"] else ""))
+    shown = display_detail(ch)
+    print(f"{ch['id']}: {ch['status']}" + (f" ({ch['value']})" if ch["value"] else "") + (f" · {shown}" if shown else ""))
     if a.supersede and not ov:
         print("(--supersede not needed: this doesn't overrule a photo-backed walkthrough answer; nothing recorded for it)")
 
@@ -851,7 +872,9 @@ def compute_grade(sc):
                         if adm else []), "risk_reserve": 0,
          "dealbreakers": dealbreakers, "basis": "price" if good else "condition",
          # an admitted clear (set_by previsit) is no OBD result: the car is still before its drive
-         "pre_drive": all(c["status"] == "pending" for c in checks if c.get("source") == "obd" and c is not adm),
+         # what a seller or report said (set_by previsit) is no OBD result: the car is still before its drive
+         "pre_drive": all(c["status"] == "pending" for c in checks
+                          if c.get("source") == "obd" and c.get("set_by") != "previsit"),
          "note": ("The ladder is against private-party value; dealer prices typically run higher, so compare "
                   "against dealer retail too" if lst.get("seller_type") == "dealer" else None),
          "computed_at": dt.datetime.now().isoformat(timespec="seconds")}

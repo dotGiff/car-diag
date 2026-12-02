@@ -553,10 +553,17 @@ footer ul { margin: 0; padding-left: 18px; }
   };
   /* the latest `scorecard set --supersede` override still in effect: not undone by a newer photo answer, and the
      check still has the status it set (an earlier one can be in effect when a later one was undone) */
+  function inEffect(c, o) { return !o.undone && (!o.to || o.to === c.status); }
   function overrideInEffect(c) {
     var ov = null;
-    (c.overrides || []).forEach(function (o) { if (!o.undone && (!o.to || o.to === c.status)) ov = o; });
+    (c.overrides || []).forEach(function (o) { if (inEffect(c, o)) ov = o; });
     return ov;
+  }
+  /* override lines are never stored in the detail: rendered here from overrides[] (in effect, latest first) */
+  function shownDetail(c) {
+    var lines = (c.overrides || []).filter(function (o) { return o.line && inEffect(c, o); })
+      .map(function (o) { return o.line; }).reverse();
+    return lines.concat(c.detail ? [c.detail] : []).join(" · ");
   }
   function item(c, cls, mark, title, pill) {
     /* a check set by hand over a photo-backed walkthrough concern/fail says so, with its reason */
@@ -564,7 +571,7 @@ footer ul { margin: 0; padding-left: 18px; }
     if (ov) pill = (pill ? pill + " " : "") + '<span class="pill">Photo overruled</span>' +
       (ov.reason ? ' <span class="ovr">(' + esc(ov.reason) + ")</span>" : "");
     return '<li class="' + cls + '"><span class="mark">' + mark + '</span><div><div class="t">' + esc(title) + (pill ? " " + pill : "") +
-      "</div>" + (c.detail ? '<div class="d">' + esc(c.detail) + "</div>" : "") + '</div><span class="val">' + esc(c.value || "") + "</span></li>";
+      "</div>" + (shownDetail(c) ? '<div class="d">' + esc(shownDetail(c)) + "</div>" : "") + '</div><span class="val">' + esc(c.value || "") + "</span></li>";
   }
   var passes = checks.filter(function (c) { return c.status === "pass" && !assumed(c); })
     .sort(function (a, b) { return rank(a) - rank(b); });
@@ -772,7 +779,7 @@ footer ul { margin: 0; padding-left: 18px; }
     var SRC = { listing: "from the listing", research: "research", obd: "OBD scan or drive", inspection: "look or feel", owner: "ask the owner" };
     $("pendList").innerHTML = pend.map(function (c) {
       return '<li class="pd"><span class="mark">?</span><div><div class="t">' + esc(c.label) + " " + sevPill(c.severity) + "</div>" +
-        '<div class="d">' + esc(c.detail || ("How: " + (SRC[c.source] || c.source))) + '</div></div><span class="val">' + esc(c.value || "") + "</span></li>";
+        '<div class="d">' + esc(shownDetail(c) || ("How: " + (SRC[c.source] || c.source))) + '</div></div><span class="val">' + esc(c.value || "") + "</span></li>";
     }).join("");
   }
 

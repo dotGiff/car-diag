@@ -755,13 +755,16 @@ class TestSetOverrulesPhoto(Base):
         self.assertEqual(ov["reason"], "Mechanic: towel had brake cleaner on it; oil sample clean")
         self.assertEqual((ov["was"]["status"], ov["was"]["set_by"], ov["steps"]), ("fail", "walkthrough", ["oil_dipstick"]))
         self.assertTrue(ov["at"])
-        self.assertTrue(ch["detail"].startswith("Override: photo walkthrough fail (engine oil on the dipstick) → pass by hand: Mechanic"))
-        self.assertIn("Oil changed, no coolant", ch["detail"])
+        self.assertEqual(ch["detail"], "Oil changed, no coolant")  # round 4: no override line stored in the detail
+        shown = scorecard.display_detail(ch)
+        self.assertTrue(shown.startswith("Override: photo walkthrough fail (engine oil on the dipstick) → pass by hand: Mechanic"))
+        self.assertTrue(shown.endswith(" · Oil changed, no coolant"))
+        self.assertEqual(self.shown_in_report(ch), shown)  # the report renders the same line
         # the report carries the check (with its override) into the page and marks it
         out = self.tmp / "r.html"
         scorecard_cli(["render", str(self.d), "--out", str(out)])
         html = out.read_text(encoding="utf-8")
-        self.assertIn('"overrides": [{"reason": "Mechanic: towel had brake cleaner', html)  # the page's data
+        self.assertIn('"reason": "Mechanic: towel had brake cleaner', html)  # the page's data
         self.assertIn('Photo overruled', html)  # the template marks such a check
 
     def test_worse_never_needs_a_reason(self):
@@ -818,7 +821,8 @@ class TestSetOverrulesPhoto(Base):
         ch = self.check("oil_condition")
         self.assertEqual(ch["status"], "pass")
         self.assertIsNone(ch["overrides"][-1]["undone"])
-        self.assertTrue(ch["detail"].startswith("Override: "))
+        self.assertNotIn("Override: ", ch["detail"])
+        self.assertTrue(scorecard.display_detail(ch).startswith("Override: "))
 
     def test_new_answer_on_the_step_undoes_it(self):
         scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mechanic: oil sample clean"])
@@ -829,8 +833,8 @@ class TestSetOverrulesPhoto(Base):
         self.assertEqual(ch["status"], "fail")
         self.assertTrue(ch["overrides"][-1]["undone"])
         self.assertEqual(ch["overrides"][-1]["undone"]["steps"], ["oil_dipstick"])
-        self.assertNotIn("Override: ", ch["detail"])
-        self.assertIn(inspection.UNDONE, ch["detail"])
+        self.assertNotIn("Override: ", scorecard.display_detail(ch))  # undone: no longer shown as in effect
+        self.assertEqual(self.shown_in_report(ch), scorecard.display_detail(ch))
         run(["plan", str(self.d)])
         self.assertEqual(self.check("oil_condition")["status"], "fail")
         with self.assertRaises(SystemExit):  # the photo counts again: a new override needs a new reason
@@ -847,21 +851,20 @@ class TestSetOverrulesPhoto(Base):
         ch = self.check("oil_condition")
         self.assertEqual(ch["status"], "pass")
         self.assertEqual([o["to"] for o in ch["overrides"]], ["warn", "pass"])
-        self.assertTrue(ch["detail"].startswith("Override: photo walkthrough fail (engine oil on the dipstick) → pass"))
+        self.assertTrue(scorecard.display_detail(ch).startswith("Override: photo walkthrough fail (engine oil on the dipstick) → pass"))
 
     def test_reason_survives_a_later_detail(self):
         # round 2: a later `set --detail` can't drop the reason while the override stands
         scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mech ok"])
         scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--detail", "fresh oil"])
         ch = self.check("oil_condition")
-        self.assertTrue(ch["detail"].startswith("Override: "))
-        self.assertIn("by hand: mech ok", ch["detail"])
-        self.assertIn("fresh oil", ch["detail"])
-        out = self.tmp / "r.html"
-        scorecard_cli(["render", str(self.d), "--out", str(out)])
-        html = out.read_text(encoding="utf-8")
-        self.assertIn("by hand: mech ok · fresh oil", html)  # the check's detail in the page data
-        self.assertIn("esc(ov.reason)", html)  # and the pill prints the reason itself
+        self.assertEqual(ch["detail"], "fresh oil")
+        shown = scorecard.display_detail(ch)
+        self.assertTrue(shown.startswith("Override: "))
+        self.assertTrue(shown.endswith("by hand: mech ok · fresh oil"))
+        self.assertEqual(self.shown_in_report(ch), shown)
+        tpl = inspection.scorecard.TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("esc(ov.reason)", tpl)  # and the pill prints the reason itself
 
     def test_pill_only_while_in_effect(self):
         tpl = (inspection.scorecard.TEMPLATE).read_text(encoding="utf-8")
@@ -885,10 +888,12 @@ class TestSetOverrulesPhoto(Base):
         ch = self.check("oil_condition")
         self.assertEqual([bool(o["undone"]) for o in ch["overrides"]], [False, True])
         self.assertEqual(ch["status"], "pass")
-        self.assertTrue(ch["detail"].startswith(ch["overrides"][0]["line"]), ch["detail"])  # R1 still leads
-        self.assertIn(inspection.UNDONE + "photo walkthrough fail (underside of the oil cap) → pass by hand: R2", ch["detail"])
-        self.assertNotIn(inspection.UNDONE + "photo walkthrough fail (engine oil on the dipstick)", ch["detail"])
-        self.assertEqual(ch["detail"].count("R1 lab oil sample clean"), 1)
+        shown = scorecard.display_detail(ch)
+        self.assertTrue(shown.startswith(ch["overrides"][0]["line"]), shown)  # R1 still leads
+        self.assertNotIn("R2 cap is aftermarket residue", shown)  # undone: not shown as in effect
+        self.assertEqual(shown.count("R1 lab oil sample clean"), 1)
+        self.assertNotIn("Override", ch["detail"])
+        self.assertEqual(self.shown_in_report(ch), shown)
 
     def test_pill_shows_earlier_override_in_effect(self):
         # round 3: the last override undone, an earlier one still in effect → the pill shows R1's reason
@@ -901,7 +906,8 @@ class TestSetOverrulesPhoto(Base):
         import re
         import subprocess
         tpl = inspection.scorecard.TEMPLATE.read_text(encoding="utf-8")
-        fn = re.search(r"function overrideInEffect\(c\) \{.*?\n  \}", tpl, re.S).group(0)
+        fn = "\n".join(re.search(r"function " + n + r"\(.*?\) \{.*?\n  \}", tpl, re.S).group(0)
+                       for n in ("inEffect", "overrideInEffect"))
         js = fn + "\nconsole.log(JSON.stringify(overrideInEffect(" + json.dumps(self.check("oil_condition")) + ")));"
         r = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(r.stdout)["reason"], "R1 lab oil sample clean")
@@ -917,15 +923,99 @@ class TestSetOverrulesPhoto(Base):
         scorecard.save(self.d, sc)
         ch = self.check("body_accident")
         self.assertEqual(ch["status"], "warn")
-        self.assertNotIn("R1 paint meter even", ch["detail"])  # not in effect at warn: no claim it is
+        self.assertNotIn("R1 paint meter even", scorecard.display_detail(ch))  # not in effect at warn: no claim it is
         scorecard_cli(["set", str(self.d), "body_accident", "pass"])
         ch = self.check("body_accident")
-        self.assertTrue(ch["detail"].startswith("Override: photo walkthrough concern (body sides) → pass by hand: R1"))
+        self.assertTrue(scorecard.display_detail(ch).startswith("Override: photo walkthrough concern (body sides) → pass by hand: R1"))
         run(["plan", str(self.d)])
         ch = self.check("body_accident")
         self.assertEqual(ch["status"], "pass")
-        self.assertTrue(ch["detail"].startswith("Override: "))
-        self.assertEqual(ch["detail"].count("R1 paint meter even"), 1)
+        shown = scorecard.display_detail(ch)
+        self.assertTrue(shown.startswith("Override: "))
+        self.assertEqual(shown.count("R1 paint meter even"), 1)
+        self.assertNotIn("R1 paint meter even", ch["detail"] or "")
+
+    # round 4: override lines are rendered from overrides[] at display time; an override write is never a base
+
+    def shown_in_report(self, ch):
+        """The detail the report's JS renders for this check (shownDetail), or the Python view if node is missing."""
+        node = shutil.which("node")
+        if not node:
+            return scorecard.display_detail(ch) or ""
+        import re
+        import subprocess
+        tpl = inspection.scorecard.TEMPLATE.read_text(encoding="utf-8")
+        fns = [re.search(r"function " + n + r"\(.*?\) \{.*?\n  \}", tpl, re.S).group(0)
+               for n in ("inEffect", "shownDetail")]
+        js = "\n".join(fns) + "\nconsole.log(JSON.stringify(shownDetail(" + json.dumps(ch) + ")));"
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True, check=True)
+        return json.loads(r.stdout)
+
+    def leaks_override_then_retake(self, middle=None):
+        """leaks starts as "assume it passes"; a photo concern, an override to pass, optionally `middle`, then a new
+        passing answer on the overruled step undoes the override."""
+        self.assertTrue(scorecard.is_assumed(self.check("leaks")))
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "Damp valve cover",
+             "--photo", str(PHOTOS / "tread.jpg")])
+        self.assertEqual(self.check("leaks")["status"], "warn")
+        scorecard_cli(["set", str(self.d), "leaks", "pass", "--supersede", "mechanic: dry on lift"])
+        self.assertEqual(self.check("leaks")["status"], "pass")
+        if middle:
+            middle()
+        out = run(["record", str(self.d), "engine_top", "--result", "pass", "--reason", "Retake: dry",
+                   "--photo", str(PHOTOS / "dark.jpg"), "--supersede", "retake in daylight"])
+        self.assertIn("override undone", out)
+        return self.check("leaks")
+
+    def test_undo_returns_to_photos_and_pre_override_base(self):
+        # s1: the override's pass is no base; after undo the photos + "assume it passes" (no verdict) leave pending
+        ch = self.leaks_override_then_retake()
+        self.assertEqual(ch["status"], "pending", scorecard.display_detail(ch))
+        self.assertNotIn("set by hand", ch["detail"])
+        self.assertNotIn("Override", scorecard.display_detail(ch))
+        base = scorecard.load(self.d)["inspection"]["base"]["leaks"]
+        self.assertNotEqual(base.get("set_by"), "manual")
+        self.assertTrue(scorecard.is_assumed(base))
+        run(["plan", str(self.d)])
+        self.assertEqual(self.check("leaks")["status"], "pending")
+
+    def test_answer_on_another_step_keeps_the_base(self):
+        # s2: the walkthrough rewriting the check while the override stands is not a hand edit ("unstamped" base)
+        def other():
+            run(["record", str(self.d), "ground_spot", "--result", "pass", "--reason", "dry ground",
+                 "--photo", str(PHOTOS / "dark.jpg")])
+            self.assertEqual(self.check("leaks")["status"], "pass")
+            base = scorecard.load(self.d)["inspection"]["base"]["leaks"]
+            self.assertNotEqual(base.get("set_by"), "unstamped")
+            self.assertTrue(scorecard.is_assumed(base))
+        ch = self.leaks_override_then_retake(other)
+        self.assertEqual(ch["status"], "pending")
+        base = scorecard.load(self.d)["inspection"]["base"]["leaks"]
+        self.assertNotIn(base.get("set_by"), ("unstamped", "manual"))
+
+    def test_reason_with_separator_is_shown_once(self):
+        # s4: a reason containing " · " is one line, shown once, and unrelated segments are never collapsed
+        why = "mechanic: dry · lab sample clean"
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", why])
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--detail", "fresh oil · fresh oil"])
+        run(["plan", str(self.d)])
+        run(["plan", str(self.d)])
+        ch = self.check("oil_condition")
+        shown = scorecard.display_detail(ch)
+        self.assertEqual(shown.count(why), 1, shown)
+        self.assertEqual(shown.count("Override: "), 1, shown)
+        self.assertNotIn(why, ch["detail"])
+        self.assertIn("fresh oil · fresh oil", shown)  # the owner's own repeated text is left alone
+        self.assertEqual(self.shown_in_report(ch), shown)
+
+    def test_drive_notes_write_shows_no_override_off_its_status(self):
+        # minor: drive_notes writes leaks directly; at warn, the pass override is not shown as in effect
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mech ok"])
+        sc = scorecard.load(self.d)
+        ch = scorecard.check_map(sc)["oil_condition"]
+        ch.update(status="warn", value="driver noticed", detail="12:01 “smells like oil”", set_by="drive_notes")
+        self.assertEqual(scorecard.display_detail(ch), "12:01 “smells like oil”")
+        self.assertEqual(self.shown_in_report(ch), "12:01 “smells like oil”")
 
 
 class TestReportScriptParses(Base):

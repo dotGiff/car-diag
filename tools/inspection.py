@@ -242,15 +242,37 @@ def refresh_base(sc, check_id):
     """The check as its other writers left it, kept in inspection.base[check]. Taken whenever the check's last
     writer (`set_by`) isn't the walkthrough: fill-obd, `scorecard set`, previsit, drive_notes, the listing. A check
     the walkthrough wrote that no longer matches what it wrote was changed by an unstamped writer (a hand edit of
-    the JSON): that is a new base too. The walkthrough's own value and detail segment are dropped from a base."""
+    the JSON): that is a new base too. The walkthrough's own value and detail segment are dropped from a base.
+    An override write (`scorecard set --supersede`, or a later set at that override's status) is never a base: it
+    is recorded as the hand decision (`inspection.hand[check]` = override id) and, while that override stands, the
+    effective base is its `to`. Once it is undone, the stored pre-override base counts again."""
     ins = sc["inspection"]
     ch = scorecard.check_map(sc).get(check_id)
     if ch is None:
         return None
     live = {k: ch.get(k) for k in FIELDS}
     wrote = (ins.get("applied") or {}).get(check_id)
+    hand = scorecard.override_write(ch)
     if ch.get("set_by") == "walkthrough" and (wrote is None or live == wrote):
-        return (ins.get("base") or {}).get(check_id)
+        pass  # the walkthrough's own result: nothing new
+    elif hand:
+        ins.setdefault("hand", {})[check_id] = hand["id"]
+    elif ch.get("set_by") == "manual" and ch.get("override_write") is not None:
+        pass  # an undone override's write: still no base, the pre-override base counts again
+    else:
+        new_base(ins, ch, check_id, live, wrote)
+    hid = (ins.get("hand") or {}).get(check_id)
+    ov = next((o for o in scorecard.standing_overrides(ch) if hid is not None and o.get("id") == hid), None)
+    if ov:
+        w = ov.get("wrote") or {}
+        return {"status": ov["to"], "value": w.get("value"), "detail": w.get("detail"), "set_by": "manual",
+                "set_at": ov.get("at"), "override": ov["id"]}
+    return (ins.get("base") or {}).get(check_id)
+
+
+def new_base(ins, ch, check_id, live, wrote):
+    """Another writer's result becomes the base; it also ends any override hand decision."""
+    (ins.get("hand") or {}).pop(check_id, None)
     b = dict(live, set_by=ch.get("set_by") if ch.get("set_by") != "walkthrough" else "unstamped",
              set_at=ch.get("set_at"))
     if wrote and b["value"] == wrote.get("value"):
@@ -283,13 +305,11 @@ def walkthrough_verdict(steps, check_id):
     return ("pass" if full and all(r == "pass" for r in res) else "pending"), full
 
 
-UNDONE = scorecard.OVERRIDE_UNDONE
-
-
 def undo_overrides(sc, check_id):
     """A new answer on a step a `scorecard set --supersede` overruled undoes that override: the photos count again.
-    Marks it `undone`, rewrites its "Override: " detail line in the check and its base, and returns one message
-    per override undone (record prints them). A re-plan adds no answers, so it never undoes one."""
+    Marks it `undone` and returns one message per override undone (record prints them). Its hand decision stops
+    counting: the check goes back to the pre-override base + the photos. A re-plan adds no answers, so it never
+    undoes one."""
     ch = scorecard.check_map(sc).get(check_id)
     if not ch:
         return []
@@ -301,7 +321,6 @@ def undo_overrides(sc, check_id):
         if not new:
             continue
         ov["undone"] = {"at": dt.datetime.now().isoformat(timespec="seconds"), "by": "walkthrough", "steps": new}
-        scorecard.sync_override_lines(ch)  # this override's own line, reworded; apply_to_check re-syncs the result
         out.append(f"{check_id}: override undone (\"{ov.get('reason')}\"): a newer answer on "
                    f"{', '.join(new)} counts again. Re-run `scorecard set ... --supersede` to overrule it again.")
     return out
@@ -355,9 +374,8 @@ def apply_to_check(sc, check_id):
         lead = base.get("detail") or f"{status.capitalize()} set {who}"
     detail = ((lead + " · ") if lead else "") + "Walkthrough: " + ". ".join(bits)
     ch["status"], ch["value"], ch["detail"] = status, value, detail
-    scorecard.sync_override_lines(ch)
     scorecard.stamp(ch, "walkthrough")
-    ins.setdefault("applied", {})[check_id] = {k: ch.get(k) for k in FIELDS}  # as written (override lines synced)
+    ins.setdefault("applied", {})[check_id] = {k: ch.get(k) for k in FIELDS}
     return ch
 
 
