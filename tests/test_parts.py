@@ -227,6 +227,17 @@ class Category(unittest.TestCase):
         self.assertEqual(parts.bank_of("firewall side converter", FUSION), 1)
         self.assertIsNone(parts.bank_of("passenger side catalytic converter", FUSION))
 
+    def test_both_banks_named(self):
+        # issue #50: a part naming both banks covers both converters; bank_of has no single answer
+        for t in ("bank 1 and bank 2 catalytic converters", "B1 and B2 converters", "both catalytic converters",
+                  "catalytic converters, both banks", "bank 1/2 converter pair", "bank 1 & 2 converters",
+                  "B1/B2 converters", "dual catalytic converters", "pair of catalytic converters"):
+            self.assertEqual(parts.banks_of(t), {1, 2}, t)
+            self.assertIsNone(parts.bank_of(t), t)
+        self.assertEqual(parts.banks_of("front and rear catalytic converters", FUSION), {1, 2})
+        self.assertEqual(parts.banks_of("bank 2 catalytic converter"), {2})
+        self.assertEqual(parts.banks_of("catalytic converter"), set())
+
 
 class GateTable(unittest.TestCase):
     def setUp(self):
@@ -268,6 +279,24 @@ class GateTable(unittest.TestCase):
         g = parts.gate(FUSION, "bank 2 catalytic converter", scans=sc)
         self.assertTrue(g["open"], g["reasons"])
         self.assertTrue(any("fairly recently" in c for c in g["cautions"]), g)
+
+    def test_both_banks_need_both_to_fail(self):
+        # issue #50: bank 1 fails twice, bank 2 passes -> a pair of converters stays blocked, naming bank 2
+        parts.lean_check.analyse_trims = lambda p: {"verdict": dict(STUB_NORMAL)}
+        b1 = [scan("s0", "2026-11-20T08:00", cat_b1="FAIL", cat_b2="PASS"),
+              scan("s1", "2026-12-05T08:00", cat_b1="FAIL", cat_b2="PASS"),
+              scan("s2", "2026-12-09T08:00", cat_b1="FAIL", cat_b2="PASS")]
+        b1[1]["mode06"][0]["value"], b1[2]["mode06"][0]["value"] = 0.62, 0.65
+        self.assertTrue(parts.gate(FUSION, "bank 1 catalytic converter", scans=b1)["open"])
+        for t in ("bank 1 and bank 2 catalytic converters", "both catalytic converters"):
+            g = parts.gate(FUSION, t, scans=b1)
+            self.assertFalse(g["open"], t)
+            self.assertTrue(any("MID 0x22" in r and "fails in 0" in r for r in g["reasons"]), (t, g["reasons"]))
+        # both failing, each with new values -> open
+        both = [dict(x, mode06=[dict(r) for r in x["mode06"]]) for x in b1]
+        for x, v in zip(both, (0.50, 0.55, 0.57)):
+            x["mode06"][1].update(status="FAIL", value=v)
+        self.assertTrue(parts.gate(FUSION, "both catalytic converters", scans=both)["open"])
 
     def test_same_session_counted_once(self):
         same = [PRE, scan("k", "2026-12-05T08:00", warmups=70), scan("h", "2026-12-05T09:10", warmups=70)]
@@ -336,6 +365,13 @@ class GateFusion(unittest.TestCase):
         g = parts.gate(FUSION, "thermostat", confirmed=["x"], supported_by=["y"],
                        evidence=[str(FUSION / "logs" / "2026-12-01_test_drive.csv")])
         self.assertTrue(g["open"], g["reasons"])
+
+    def test_directory_is_not_evidence(self):
+        # issue #48: `--evidence .` (the vehicle dir itself) or a subdirectory is not a log, scan or report
+        for e in (".", "logs", str(FUSION)):
+            g = parts.gate(FUSION, "thermostat", confirmed=["x"], supported_by=["y"], evidence=[e])
+            self.assertFalse(g["open"], e)
+            self.assertFalse(any(x.startswith("file: ") for x in g["evidence"]), (e, g["evidence"]))
 
 
 class GateCatalystRules(unittest.TestCase):
@@ -523,6 +559,83 @@ class Privacy(unittest.TestCase):
         lk = load(GASKET)
         lk["availability"][0]["note"] = "Fel-Pro MS 97194 on shelf"
         self.assertEqual(parts.validate(lk), [])
+
+    @staticmethod
+    def put(field, text):
+        lk = load(GASKET)
+        if field == "fitment":
+            lk["fitment_notes"] = [text]
+        elif field == "dealer":
+            lk["dealer_only_note"] = text
+        else:
+            lst, key = {"seller": ("availability", "seller"), "avnote": ("availability", "note"),
+                        "oemnote": ("oem", "note")}[field]
+            lk[lst][0][key] = text
+        return parts.validate(lk)
+
+    # issue #49 + review: the owner's location in any string, not just availability[].seller
+    LEAKS = [("seller", "AutoZone Springfield, 123 Main St"), ("seller", "AutoZone #4521"), ("seller", "AutoZone 80202"),
+             ("oemnote", "in stock at the Elm St store, 62704"), ("avnote", "pick up at 4501 W. Oak Avenue"),
+             ("avnote", "store on Route 66 has it"), ("avnote", "Springfield, IL store"),
+             ("fitment", "nearest store 62704"), ("fitment", "call 62704-1234 store"), ("dealer", "dealer near 62704 has it"),
+             ("avnote", "at 1200 W 5th St"), ("avnote", "the store on 5th Ave"), ("avnote", "AutoZone 1200 main st"),
+             ("avnote", "Springfield IL store"), ("avnote", "Advance Auto, Springfield MO"),
+             ("avnote", "on I-55 frontage road"), ("avnote", "AutoZone US-41 store"), ("avnote", "near Springfield"),
+             ("avnote", "AutoZone store #4521, 1200 Main St"), ("avnote", "O'Reilly in Springfield, IL 62704"),
+             ("avnote", "AutoZone at 1200 Main"), ("avnote", "Napa at 55 Broadway"), ("avnote", "St. Louis, MO store has 2"),
+             ("avnote", "stock at the Oak Park, IL location"), ("avnote", "Lake Oswego, OR store"),
+             ("avnote", "3 in stock at store 62704"), ("avnote", "Springfield store (62704)"), ("avnote", "ZIP 62704"),
+             ("avnote", "store on Main Street"), ("avnote", "store on Elm St."),
+             # round 2: seller is a chain or site name only; named stores, full state names, phones
+             ("seller", "AutoZone Springfield"), ("seller", "Advance Auto Parts, Springfield"),
+             ("seller", "AutoZone (Springfield)"), ("seller", "NAPA Auto Parts Chatham"),
+             ("seller", "O'Reilly Auto Parts - Springfield (Main St)"),
+             ("avnote", "pickup today at the Glenwood store"), ("avnote", "Store 1234, 500 Elm Street"),
+             ("avnote", "call (217) 555-0123 to reserve"), ("avnote", "217-555-0123"), ("avnote", "in stock, zip 62704"),
+             ("avnote", "in stock at springfield, il"), ("avnote", "in stock at the Springfield store"),
+             ("avnote", "2 in stock at AutoZone on Wabash Ave"), ("avnote", "available at Chatham location"),
+             ("avnote", "in stock 3.2 mi away"), ("avnote", "Pickup at O'Reilly in Springfield, Illinois"),
+             ("avnote", "in stock at Springfield, Illinois"), ("avnote", "stock checked for 62704"),
+             ("avnote", "Springfield IL 62704"), ("avnote", "closest: AutoZone, 2 miles"),
+             ("avnote", "in stock: Glenwood Ave store"), ("avnote", "ready for pickup at store 4521"),
+             ("avnote", "AutoZone store #4521")]
+    SELLERS_FINE = ["AutoZone", "RockAuto", "O'Reilly Auto Parts", "Advance Auto Parts", "eBay", "Steeda (online)",
+                    "Ford Parts (parts.ford.com)", "fordpartsdeal.com (Ford dealer, online)",
+                    "Koskowski Auto Parts (online)"]
+    # wrong-fit traps, part/SKU/casting numbers and units are what fitment_notes are for: never refused
+    FINE = ["Fel-Pro MS 96012 is for the 3.5L, not this engine", "Upper gasket MS 92101 also listed but wrong year",
+            "trap: Fel-Pro 35805 fits the 2.5L only", "Felpro 17345 lower set sold separately", "use Loctite 24200",
+            "SKU 12345", "casting number 12345", "coolant capacity 10500 ml", "RockAuto part 12345",
+            "Motorcraft, OR equivalent", "Felpro, OK for V6", "4 Wheel Dr only", "Fel-Pro MS 97194 replaces the old set",
+            "recheck after 100000 miles", "2 Dr sedan only; 3 way valve stays", "Fusion SE, 4 door",
+            "Dorman 615-187 superseded by 615-188", "torque to 10 Nm in 3 passes", "replace at 60,000 miles",
+            "check Ford Way intake routing", "1 Way Valve stays", "Fits Fusion, Milan, MKZ", "Ford TSB 12345",
+            "I-4 engines use a different gasket", "Bank 1 = Front, Bank 2 = Rear", "$12345 at dealer",
+            # round 2: model years aren't house numbers, emissions states aren't places, 7-digit part numbers
+            "Fits 2012 All Wheel Drive models", "Fits 2010-2012 Front Wheel Drive only",
+            "Fits 2012 models. Place order before 3pm", "Order by 2 PM CT for same day; 2012 Fusion. Drive belt sold separately",
+            "Fits 2012 Fusion SE. Pair with gasket kit", "Includes 12 Point Socket Head Bolts",
+            "Fits 3.0L V6, 2010 Fusion Sport Rd test", "Engine built at Lima Engine Plant",
+            "For CA, NY, MA emissions (PZEV) models", "California emissions (CA) models use a different converter",
+            "Interchange Part Number 12345; Item 54321", "Victor Reinz 15-10777-01 alt; Beck Arnley 039-6538",
+            "Mfr part 26258 (Fel-Pro). Weight 0.45 lbs", "Fits 2010 2011 2012 Ford Fusion SE SEL Sport 3.0L",
+            "Front Wheel Drive and All Wheel Drive (AWD)", "Replaces OE 7T4Z-9E936-A; Interchange 12345-67890",
+            "Fits models built after 10/2010; 2 required; 4.2 oz", "Store pickup available",
+            "Limited stock at nearby stores", "Ships in 2-3 business days from warehouse",
+            "Ford Parts Center: ships from Michigan warehouse", "Fits Ford Fusion SE, Mercury Milan Premier, Lincoln MKZ"]
+
+    def test_location_in_any_string_refused(self):
+        for field, text in self.LEAKS:
+            self.assertTrue(self.put(field, text), (field, text))
+
+    def test_seller_chain_or_site_names_fine(self):
+        for name in self.SELLERS_FINE:
+            self.assertEqual(self.put("seller", name), [], name)
+
+    def test_part_numbers_and_units_are_not_location(self):
+        for text in self.FINE:
+            self.assertEqual(self.put("fitment", text), [], text)
+            self.assertEqual(self.put("avnote", text), [], text)
 
     def test_full_vin_refused(self):
         lk = load(GASKET)

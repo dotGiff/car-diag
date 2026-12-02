@@ -3,7 +3,8 @@
 (phone app, claude.ai) can pick the car up while the Pi or laptop is off. No rclone, no keys.
 
   ./diag <vehicle> cloud plan          what to upload: one JSON line per action, ready for the connector
-  ./diag <vehicle> cloud mark <rel> <drive_id> [--url URL]   record an upload (or a folder: rel "", "logs", ...)
+  ./diag <vehicle> cloud mark <rel> <drive_id> --sha256 <hex>   record a file upload: the plan line's sha256
+  ./diag <vehicle> cloud mark <rel> <drive_id> [--url URL]      record a folder (rel "", "logs", ...)
   ./diag <vehicle> cloud status        folder link, car file, how many files are up to date / pending
 
 Claude does the uploads (create_file / update_file). The bytes never pass through the conversation:
@@ -15,11 +16,14 @@ Plan actions, in order:
   {"action":"create","rel":"logs/x.csv","title":"x.csv","parent_rel":"logs","mime":"text/csv","ref":...}
   {"action":"update","rel":"profile.md","id":"<drive id>","mime":"text/markdown","ref":...}
 A "create" whose parent folder has no id yet comes after that folder's "mkdir": mark the folder first.
+Marking a file records the sha256 from its plan line (what was uploaded), never the file as it is now: a log
+that grew between plan and mark must show up again in the next plan.
 The vehicle's top folder (rel "") is "car-diag · <vehicle>" in My Drive; files over --max-mb are skipped.
 """
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -97,7 +101,13 @@ def plan(vdir, max_mb):
         print(json.dumps({"action": "none", "note": "everything is up to date"}))
 
 
-def mark(vdir, rel, drive_id, url):
+def planned_sha(value):
+    """The uploaded content's sha256 from --sha256: the plan line's "sha256" (hex) or its "ref"."""
+    m = re.fullmatch(r"(?:sha256:)?([0-9a-fA-F]{64})(?::.*)?", (value or "").strip(), re.S)
+    return m.group(1).lower() if m else None
+
+
+def mark(vdir, rel, drive_id, url, sha=None):
     st = load(vdir)
     st.setdefault("folders", {})
     st.setdefault("files", {})
@@ -107,7 +117,14 @@ def mark(vdir, rel, drive_id, url):
         if rel == "":
             st["folder_url"] = url or f"https://drive.google.com/drive/folders/{drive_id}"
     elif p.is_file():
-        st["files"][rel] = {"id": drive_id, "sha256": sha256(p)}
+        uploaded = planned_sha(sha)
+        if not uploaded:
+            # Hashing the file now would mark content that may never have been uploaded as up to date.
+            sys.exit(f"cloud mark {rel}: pass --sha256 with the plan line's sha256 (what was uploaded)"
+                     + (f"; {sha!r} is not a sha256" if sha else ""))
+        st["files"][rel] = {"id": drive_id, "sha256": uploaded}
+        if uploaded != sha256(p):
+            print(f"note: {rel} changed since the plan; the next plan will upload it again")
     else:
         sys.exit(f"no such file or folder in {vdir.name}: {rel!r}")
     save(vdir, st)
@@ -135,6 +152,7 @@ def main():
     pm.add_argument("rel")
     pm.add_argument("drive_id")
     pm.add_argument("--url")
+    pm.add_argument("--sha256", help="for a file: the plan line's sha256 (or its ref)")
     pc = sub.add_parser("car-file", help="record the car file doc: car-file <drive_id> <url>")
     pc.add_argument("drive_id")
     pc.add_argument("url")
@@ -146,7 +164,7 @@ def main():
     if a.cmd == "plan":
         plan(vdir, a.max_mb)
     elif a.cmd == "mark":
-        mark(vdir, a.rel, a.drive_id, a.url)
+        mark(vdir, a.rel, a.drive_id, a.url, a.sha256)
     elif a.cmd == "car-file":
         st = load(vdir)
         st.update(car_file_id=a.drive_id, car_file_url=a.url)

@@ -18,7 +18,7 @@ from pathlib import Path
 
 from obd_tool import open_adapter
 from obd_log import flatten, query
-from platform_util import speak, take_port_arg
+from platform_util import open_new, speak, take_port_arg
 
 DROP = 8.0       # % below rolling baseline that counts as a hit
 LDROP = 0.035    # lambda drop below baseline that counts as a hit (works even when STFT is pinned)
@@ -36,13 +36,14 @@ def main():
     e.cmd("ATH1")
     e.cmd("0100", wait=10)
     Path("logs").mkdir(exist_ok=True)
-    path = Path("logs") / f"{dt.datetime.now():%Y-%m-%d_%H%M}_leak_hunt.csv"  # timestamped: never overwrite
+    # timestamped, and _2, _3 ... on a same-minute restart: never overwrite
+    f, path = open_new(Path("logs") / f"{dt.datetime.now():%Y-%m-%d_%H%M}_leak_hunt.csv", newline="")
     hist1, hist2, histm, hl1, hl2 = (deque(maxlen=40) for _ in range(5))  # ~10 s of baseline
     last_alert, low1, low2, quiet_until = 0, 0, 0, 0
     say("Leak detector ready")
     print(f"Logging to {path}")
     t0 = time.time()
-    with path.open("w", newline="", encoding="utf-8") as f:
+    with f:
         w = csv.writer(f)
         w.writerow(["t_s", "wall", "rpm", "maf_gps", "stft1", "lam1", "stft2", "lam2", "base1", "base2", "event"])
         while time.time() - t0 < minutes * 60:

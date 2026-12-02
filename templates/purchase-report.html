@@ -402,10 +402,11 @@ footer ul { margin: 0; padding-left: 18px; }
   /* ---------- stat tiles ---------- */
   var tiles = [];
   var rep = G.repairs || {}, shop = rep.shop || [0, 0], diy = rep.diy || [0, 0];
+  var asIsNote = "good value minus shop repairs" + ((rep.shop_unknown || []).length ? " (DIY-only repairs at their DIY price: shop price unknown)" : "");
   if (LST.asking_price != null) tiles.push(["Asking price", money(LST.asking_price), [LST.source, LST.seller_type].filter(function (x) { return x && x !== "unknown" && x !== "none"; }).join(" · ") || "from the listing", ""]);
   if (TIERS.good) tiles.push(["Good-condition value", range(TIERS.good), NOTES.good || "private party, good condition", ""]);
   if (shop[1] > 0) tiles.push(["Repairs needed (shop)", range(shop), "DIY about " + range(diy), "var(--bad)"]);
-  if (G.as_is) tiles.push(["Fair price as-is", range(G.as_is), "good value minus shop repairs", "var(--accent)"]);
+  if (G.as_is) tiles.push(["Fair price as-is", range(G.as_is), asIsNote, "var(--accent)"]);
   if (hasDrive && D.minutes) tiles.push(["Drive logged", Math.round(D.minutes) + " min",
     (D.samples ? Number(D.samples).toLocaleString("en-US") + " samples" : "") + (D.cruise_minutes ? " · " + Math.round(D.cruise_minutes) + " min at 45–75 mph" : ""), ""]);
   if (tiles.length) {
@@ -428,7 +429,7 @@ footer ul { margin: 0; padding-left: 18px; }
     if (r && r.length === 2) rows.push({ label: t[1], note: NOTES[t[0]] || "", lo: r[0], hi: r[1], c: t[2] });
   });
   if (G.as_is) {
-    var asIs = { label: "This car as-is", note: "good value minus shop repairs", lo: G.as_is[0], hi: G.as_is[1], c: "var(--accent)", strong: true };
+    var asIs = { label: "This car as-is", note: asIsNote, lo: G.as_is[0], hi: G.as_is[1], c: "var(--accent)", strong: true };
     var at = rows.findIndex(function (r) { return r.lo > asIs.lo; });
     rows.splice(at < 0 ? rows.length : at, 0, asIs);
   }
@@ -577,7 +578,7 @@ footer ul { margin: 0; padding-left: 18px; }
   /* a check set by hand over a photo-backed walkthrough concern/fail says so, with its reason (every list) */
   function ovPill(c) {
     var ov = overrideInEffect(c);
-    return ov ? '<span class="pill">Photo overruled</span>' +
+    return ov ? '<span class="pill">' + (ov.by_eye ? "By-eye answer overruled" : "Photo overruled") + "</span>" +
       (ov.reason ? ' <span class="ovr">(' + esc(ov.reason) + ")</span>" : "") : "";
   }
   function item(c, cls, mark, title, pill) {
