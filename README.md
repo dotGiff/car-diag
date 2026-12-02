@@ -33,6 +33,7 @@ Then just talk to it: *"New car: 2015 Honda Civic, check engine light is on, ada
 | **`/cooling`** | P0128, overheating, gauge high or dropping on the highway, no cabin heat, fan never on | One log (warm-up, a short drive, 10 min parked idle) read for the coolant sensor, thermostat, fan cycling and temperature under load. |
 | **`/evap-leak`** | P0455/P0456/P0442/P0457, gas smell, "gas cap code" | Evap tests from Mode 06, tank pressure during purge, a check of whether the evap monitor could run, then physical checks from cheapest up (cap → hoses → tank side → smoke test). |
 | **`/lean-vacuum`** | P0171/P0174, high fuel trims at idle, "vacuum leak" | Test B (warm idle → 2,500 → idle) read by `lean_check`: vacuum leak, fuel/MAF, one bank, rich or normal. Then a guided carb-cleaner spray test (spoken on cars with wideband sensors, marked sprays read from short-term trim on others) and spray-drift checks before naming a joint. |
+| **`/fix-check`** | After a repair or a code clear; "did my fix work?", monitors not ready | Records the repair and a baseline scan, gives a plain drive recipe for each code's monitor, then on every later scan says per code: fix held, still waiting (and what's missing), or didn't hold. Tracks permanent codes until they erase. |
 | **`/car-intake`** | Before seeing a used car | Turns a marketplace listing into a scorecard: known problems for that model, NHTSA recalls and complaints, market value, questions for the seller, and a price ladder for the drive. |
 | **`/test-drive`** | At the seller's car | Key-on scan for recently cleared codes, cold start, a logged drive watched live (alerts only), optional voice narration, hot scan, and a guided inspection. |
 | **`/car-grade`** | After the drive | Repair estimates, a **price-dependent grade** (as-is value = good-condition value − repair cost), and a published HTML report. |
@@ -42,7 +43,7 @@ More specialized diagnostic skills are planned: catalyst and sensor circuit. `ch
 ## Tools (`tools/`)
 One runner, `diag`, for everything (`diag.py`; `./diag` on macOS/Linux/Git Bash, `.\diag.cmd` in Windows cmd/PowerShell, or `python diag.py` anywhere):
 - `./diag <vehicle> <tool> [args]`: car-facing tools, run inside `vehicles/<vehicle>/` so output lands there. `<vehicle>` can also be a path, e.g. `examples/2012-ford-fusion`.
-- `./diag run <tool> [args]`: tools that take paths (scorecard, evap_check, cold_check, cooling_check, lean_check, nhtsa, drive_watch, drive_notes, trend, photo), run from the repo root.
+- `./diag run <tool> [args]`: tools that take paths (scorecard, evap_check, cold_check, cooling_check, lean_check, nhtsa, drive_watch, drive_notes, trend, fix_check, photo), run from the repo root.
 - `./diag list`; and file helpers `./diag <vehicle> latest|wait|tail "<glob>"` (see `./diag help`).
 
 It uses the venv's Python, and keeps the computer awake while `obd_log` and `leak_hunt` run.
@@ -63,6 +64,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `cooling_check` | Cooling verdict from a saved log: coolant sensor believable, thermostat, fan cycling at idle, temperature under load, overheating |
 | `trend` | Better or worse over time: Mode 06 results, warm-idle and cruise trims, cruise λ and charging volts by date, with limits; flags what moved toward its limit. `--json`, `--chart` (SVG/HTML). Earlier readings from other tools go in the vehicle's `history.csv` |
 | `misfire check / swap / verdict / say` | Misfire counts per cylinder and a verdict (`misfires_ruled_out` in `--json`), a coil/plug swap plan with spoken steps, and the after-swap verdict |
+| `fix_check start / status / recipe` | Did the repair hold? Per-code verdict from the scans since the repair (monitor ran, code back, Mode 06), permanent codes with the reason they remain, drive recipes per monitor |
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
 | `clear_check` | Were the codes cleared recently? Clean / recently cleared / can't tell from a key-on scan, with the evidence (miles and warm-ups since the clear, monitors not ready). `--for owner` wording, `--speak`, `--json` |
 | `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
