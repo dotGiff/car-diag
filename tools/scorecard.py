@@ -775,6 +775,13 @@ def set_check(sc, check_id, status, value=None, detail=None, supersede=None):
         shown = ", ".join(soft_lower(st.get("title") or st["id"]) for st, _ in photo_backed(sc, ch))
         sys.exit(f"{check_id}: a photo shows something ({shown}), so it can't be \"not applicable\". "
                  f"Use pending, warn or pass with --supersede \"why\".")
+    if status == "na":  # a by-eye concern/fail saw something too: na would drop it from every list, unshown
+        seen = [st for st in (sc.get("inspection") or {}).get("steps") or []
+                if st.get("check") == check_id and st.get("status") in STEP_RANK]
+        if seen:
+            shown = ", ".join(soft_lower(st.get("title") or st["id"]) for st in seen)
+            sys.exit(f"{check_id}: a by-eye answer saw something ({shown}), so it can't be \"not applicable\". "
+                     f"Answer that step again instead, or use pending, warn or pass.")
     steps = [st for st, _ in photo_backed(sc, ch, status)]
     names = ", ".join(soft_lower(st.get("title") or st["id"]) for st in steps)
     if steps and not supersede:

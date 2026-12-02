@@ -890,6 +890,23 @@ class TestSetOverrulesPhoto(Base):
         scorecard_cli(["set", str(self.d), "leaks", "pass"])
         self.assertEqual(self.check("leaks")["status"], "pass")
 
+    def test_by_eye_concern_refuses_na(self):
+        # review: na over a by-eye concern would silence it with no reason and hide it from every list
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "damp", "--by-eye"])
+        with self.assertRaises(SystemExit) as cm:
+            scorecard_cli(["set", str(self.d), "leaks", "na"])
+        self.assertIn("by-eye answer saw something", str(cm.exception))
+        self.assertEqual(self.check("leaks")["status"], "warn")
+        self.assertNotIn("overrides", self.check("leaks"))
+        # also after a by-hand pass overrule of that step
+        scorecard_cli(["set", str(self.d), "leaks", "pass"])
+        with self.assertRaises(SystemExit):
+            scorecard_cli(["set", str(self.d), "leaks", "na"])
+        self.assertEqual(self.check("leaks")["status"], "pass")
+        run(["record", str(self.d), "ground_spot", "--result", "pass", "--reason", "dry",
+             "--photo", str(PHOTOS / "towel.jpg")])
+        self.assertEqual(self.check("leaks")["status"], "pass")
+
     def test_by_eye_pill_says_by_eye(self):
         run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "damp", "--by-eye"])
         scorecard_cli(["set", str(self.d), "leaks", "pass"])
