@@ -529,6 +529,36 @@ class Cli(Tmp):
         self.assertIn("FAN NOT CYCLING", txt)
 
 
+class ReviewPR21(Tmp):
+    """Review on PR #21: a parked plateau that the drive later disproves; the gap guard on time over 105 °C."""
+
+    def test_parked_plateau_then_holds_92_at_cruise_is_ok(self):
+        # 8 min warming 20 → 78 °C at idle, 6 min parked at 78 °C, then 10 min at 59 mph (95 km/h) holding 92 °C
+        warm = [20 + i * 58 / 239 for i in range(240)]
+        rows = stitched(("idle", warm + [78] * 180),
+                        ((2200, 95), [78 + i for i in range(14)] + [92] * 286))
+        t = cc.analyse(self.log(rows))["thermostat"]
+        self.assertEqual(t["verdict"], "ok")
+        self.assertNotIn("STUCK OPEN", t["text"])
+
+    def test_plateau_without_recovery_is_still_likely_stuck_open(self):
+        warm = [20 + i * 58 / 239 for i in range(240)]
+        t = cc.analyse(self.log(stitched(("idle", warm + [78] * 180))))["thermostat"]
+        self.assertEqual(t["verdict"], "stuck_open")
+
+    def test_gap_while_hot_is_not_time_over_105(self):
+        # parked idle up to 106 °C, then rows 25 s apart (adapter dropouts, short enough to stay one stop) while it
+        # reads 106 °C: the missing time isn't time over 105 °C, so no "fan dead" from the gaps alone
+        rows = stitched(("drive", [95] * 150), ("idle", [95 + i * 0.1 for i in range(110)] + [106] * 6))
+        for k, x in enumerate(rows[-5:], 1):
+            x["t_s"] += 23 * k
+        r = cc.analyse(self.log(rows))
+        self.assertLess(r["fan"]["over_105_s"], 30)
+        self.assertEqual(r["fan"]["over_105_s"], r["load"]["over_105_s"])
+        self.assertTrue(all(st["over_105_after_last_cycle_s"] < 30 for st in r["fan"]["stops"]))
+        self.assertNotEqual(r["fan"]["verdict"], "not_cycling")
+
+
 class ColdCheckShared(unittest.TestCase):
     """cold_check's warm-up curve is shared; its verdict codes must stay put."""
 
