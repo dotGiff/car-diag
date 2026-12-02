@@ -71,7 +71,8 @@ PHRASINGS = [
     ("Replaced oil drain plug gasket", set()),
     # coolant
     ("coolant flush", {"coolant"}),                                         # repro
-    ("Drain and fill coolant", {"coolant"}),                                # repro
+    ("Drain and fill coolant", set()),                                      # imperative: a to-do (review of #47)
+    ("Drained and filled coolant", {"coolant"}),
     ("Coolant change, Motorcraft Orange", {"coolant"}),
     ("Flushed cooling system and refilled antifreeze", {"coolant"}),
     ("Replaced coolant temp sensor", set()),                                # repro
@@ -93,7 +94,8 @@ PHRASINGS = [
     ("Replaced cabin and engine air filters", {"air_filter", "cabin_filter"}),
     ("New air filter", {"air_filter"}),
     ("Replaced engine air filter", {"air_filter"}),
-    ("Replace cabin air filter", {"cabin_filter"}),
+    ("Replace cabin air filter", set()),                                    # imperative: a to-do (review of #47)
+    ("Replaced cabin air filter", {"cabin_filter"}),
     ("Cabin filter replaced", {"cabin_filter"}),
     ("Inspected cabin air filter, OK", set()),
     ("Replaced air filter box lid clip", set()),
@@ -118,8 +120,9 @@ PHRASINGS = [
     ("Tires rotated", {"tires"}),                                           # round 6
     ("Tires rotated and balanced", {"tires"}),
     ("Rotated and balanced tires", {"tires"}),
-    ("Rotate and balance", {"tires"}),
-    ("Rotate & balance", {"tires"}),
+    ("Rotate and balance", set()),                                          # imperative (review of #47)
+    ("Rotate & balance", set()),
+    ("Rotated & balanced", {"tires"}),
     ("Tires, rotation", {"tires"}),
     ("4 new tires, rotation", {"tires"}),
     ("Tires balanced", set()),                                              # balance alone is not a rotation
@@ -306,7 +309,29 @@ PHRASINGS = [
     ("Oil change: done", {"oil"}),
     ("Oil change - no leaks", {"oil"}),
     ("Replaced spark plugs, no misfires since", {"spark_plugs"}),
-    ("Replace spark plugs", {"spark_plugs"}),                               # verb before the noun: shop-line style
+    ("Replace spark plugs", set()),                                         # imperative: a to-do line
+    # review of #47: free text counts only with a positive done signal; hedges and to-dos never count
+    ("Transmission service \u2014 wait until spring", set()),
+    ("Should replace spark plugs", set()),
+    ("plan to change oil", set()),
+    ("Customer wants oil change", set()),
+    ("Ask about coolant flush", set()),
+    ("Oil change soon", set()),
+    ("Oil change maybe", set()),
+    ("Oil change: tomorrow", set()),
+    ("Oil change in 3,000 miles", set()),
+    ("Coolant flush in spring", set()),
+    ("Coolant flush?", set()),
+    ("Oil change (customer to bring oil)", set()),
+    ("Spark plugs to be replaced", set()),
+    ("Rotate tires", set()),
+    ("Change oil and filter", set()),
+    ("Flush cooling system", set()),
+    ("Oil change coupon", set()),                                           # done-noun followed by a non-remark
+    ("Changed oil and filter", {"oil"}),
+    ("Rotated tires", {"tires"}),
+    ("Oil change: no issues", {"oil"}),
+    ("Oil change. No leaks.", {"oil"}),
 ]
 
 
@@ -511,6 +536,16 @@ class Explain(unittest.TestCase):
         self.assertIn('row skipped: says "declined" (declined/recommended/not done) - log done work on its own row',
                       out)
         self.assertRegex(out, re.compile(r"^UNKNOWN\s+Engine oil and filter", re.M))
+
+    def test_explain_hints_at_not_clearly_done_rows(self):  # review of #47
+        log = _log_with(self, "2026-10-10,160400,Replace spark plugs", "2026-11-01,161000,Diagnostic only scan")
+        code, out, _ = run("due", str(FUSION), "--odometer", "162205", "--date", "2026-12-02",
+                           "--log", log, "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn('"Replace spark plugs"\n    (not clearly done: log it with `maintenance log spark_plugs`', out)
+        self.assertRegex(out, re.compile(r"^UNKNOWN\s+Spark plugs", re.M))
+        after_diag = out.split('"Diagnostic only scan"')[1].split("\n")[1]
+        self.assertNotIn("not clearly done", after_diag)   # a row naming no item gets no hint
 
     def test_plain_output_has_no_rows(self):
         _, out, _ = run("due", str(FUSION), "--odometer", "162205", "--date", "2026-12-02", "--log", str(LOG))

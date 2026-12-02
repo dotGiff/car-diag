@@ -12,15 +12,19 @@ for every interval; format in the file's _about and in examples/2012-ford-fusion
 The history is <dir>/repair-log.csv. Rows written by `maintenance log` start with a `[maint:<item>]` tag
 and are read exactly (the best way to log done work). Other rows go through a free-text reader. A row counts for an item only with positive evidence in work_done
 that the work was DONE: one of the item's `done_forms` ("Oil change", "LOF", "Coolant flush", "Tire
-rotation"), or one of its `nouns` with a done verb (replaced, changed, installed, flushed, rotated, new,
-done, performed, serviced, R&R...) close by in the same clause ("Replaced spark plugs", "Air filter
-replaced"). A part mentioned without that ("Spark plugs fouled", "Bought plugs") counts for nothing.
+rotation") standing as a record (only a remark after it), or one of its `nouns` with a PAST-TENSE done
+verb (replaced, changed, installed, flushed, rotated, new, done, performed, serviced, R&R...) close by in
+the same clause ("Replaced spark plugs", "Air filter replaced"). A part mentioned without that ("Spark
+plugs fouled", "Bought plugs") or a to-do line ("Replace spark plugs", "Change oil and filter", "Rotate
+tires") counts for nothing.
 The latest matching row is the last time it was done (highest odometer when both rows have one, else
 newest date). Log ONE done job per row, named plainly. A row that says declined, recommended, needed,
 due, not / -n't, scheduled, next, todo, will, later, pending, bought, ordered, reinstalled, light, reset,
-reminder and the like (ROW_VETO) counts for no item at all, even if it also names done work ("oil change;
+reminder, overdue, skip, requested, should, want, plan, ask, maybe, soon, tomorrow, wait, "in 3,000
+miles", a "?" or an answer of no / N/A ("Coolant flush: no") and the like (ROW_VETO) counts for no item at all, even if it also names done work ("oil change;
 declined coolant flush" counts nothing).
---explain prints which row each item matched, the rows that matched nothing, and the vetoed rows.
+--explain prints which row each item matched, the rows that matched nothing (with a "not clearly done"
+hint when they name an item), and the vetoed rows.
 
 The odometer always comes from the owner (--odometer). It isn't available over OBD, and this tool never
 takes it from a scan, the profile or the repair log. Without it, it stops and says to ask.
@@ -109,8 +113,10 @@ def load_log(path):
 
 
 # A row counts for an item only with positive evidence the work was done: one of the item's done forms
-# ("oil change", "coolant flush", "LOF"), or one of its nouns ("spark plugs", "cabin filter") with a done
-# verb close by in the same clause. A mention of a part alone counts for nothing (the safe direction).
+# ("oil change", "coolant flush", "LOF") standing as a record (nothing after it but a remark, no imperative
+# before it), or one of its nouns ("spark plugs", "cabin filter") with a PAST-TENSE done verb close by in the
+# same clause ("replaced", "changed", "new", "done", "R&R"). A mention of a part, or an imperative/to-do line
+# ("Replace spark plugs", "Change oil and filter", "Rotate tires"), counts for nothing (the safe direction).
 DONE_VERBS = (r"replac\w*|chang\w*|install\w*|flush\w*|rotat\w*|swap\w*|renew\w*|put\s+in|new|done|"
               r"perform\w*|complet\w*|servic\w*|exchang\w*|R\s*&\s*R|drain(ed)?\s+and\s+(re)?fill\w*")
 VERB_BEFORE = 4   # "Replaced coil packs and plugs": the verb may sit up to 4 words before the noun
@@ -118,9 +124,17 @@ VERB_AFTER = 3    # "Timing chain and guides replaced": or up to 3 words after i
 CLAUSES = re.compile(r"[;,:]|\.\s")
 # A verb AFTER the noun only counts when it ends the clause or is followed by a detail word, so
 # "Coolant replaced the hose" doesn't count but "Spark plugs changed at 160k" does.
-# ...and only in a done form: "Spark plugs - replace" is a to-do line, not a record (bare/-s/-ing forms).
-AFTER_IMPERATIVE = re.compile(r"^(replac|chang|install|flush|rotat|swap|renew|perform|complet|servic|exchang)"
-                              r"(e|es|s|ing)?$", re.I)
+# A done verb only counts in a done form: "replaced", "new", "done", "R&R", "drained and refilled".
+# "Replace", "replacing", "replacement" are to-dos or nouns, not records.
+DONE_TENSE = re.compile(r"(ed|done|new|put\s+in|R\s*&\s*R)$", re.I)
+# An imperative/to-do verb before a done form: "Change oil and filter", "Rotate tires", "Flush coolant".
+IMPERATIVE = re.compile(r"\b(replac(e|es|ing)|chang(e|es|ing)|install(s|ing)?|flush(es|ing)?|rotat(e|es|ing)"
+                        r"|swap(s|ping)?|renew(s|ing)?|perform(s|ing)?|servic(e|es|ing)|exchang(e|es|ing)"
+                        r"|drain(s|ing)?|inspect(s|ing)?|check(s|ing)?|do(es|ing)?)\b", re.I)
+# What may follow a done form for it to stand as a record: the row/clause end, punctuation, a detail word, a
+# past-tense verb ("Oil change done", "Radiator flush completed") or the rest of the service name.
+DONE_TAIL = re.compile(r"^\s*($|[-\u2013\u2014,;:.()/&+#@\d]|(and|w/|with|at|on|by|per|today|for|in|using|ok"
+                       r"|good|fine|no|change|service|plus|incl\w*|due\s+to)\b|\w+ed\b|done\b)", re.I)
 AFTER_OK = re.compile(r"^\s*($|(at|on|with|by|per|today|and|for|in|using|ok|good|fine|no)\b|[-(\d#@&])", re.I)
 
 # Row veto: a row that says a job was declined, recommended, planned, bought or not done counts for NO item,
@@ -130,7 +144,10 @@ ROW_VETO = re.compile(
     r"\b(declin\w*|recommend\w*|suggest\w*|advis\w*|quot\w*|estimate\w*|defer\w*|postpon\w*|skip\w*"
     r"|needs?|needed|not|never|refus\w*|waiv\w*|pending|scheduled|todo|to\s+do|will|later|next|reset|light"
     r"|reminders?|reinstall\w*|bought|ordered|on\s+order|purchased|parts\s+only|request\w*|(un)?decid\w*"
-    r"|tbd|n\s*/\s*a|" + NT + r"|(over)?due(?!\s+to\b))\b"
+    r"|tbd|n\s*/\s*a|should|ought|wants?|wanted|plan\w*|ask\w*|maybe|soon|tomorrow|wait\w*|to\s+be"
+    r"|(customer|cust|owner)\s+to\s+\w+|in\s+[\d,.]+\s*k?\s*(miles?|mi|km|months?|mos?|weeks?|wks?|days?"
+    r"|years?|yrs?)|in\s+(the\s+)?(spring|summer|fall|autumn|winter)|" + NT + r"|(over)?due(?!\s+to\b))\b"
+    r"|\?"   # a question is not a record: "Coolant flush?"
     # an answer after a separator: "Coolant flush: no", "Oil change? No.", "- none", "— N/A"
     r"|[-\u2013\u2014:?]\s*(no|none|nope|na)\b(?!\s*(issues?|leaks?|problems?|codes?|misfires?|noises?)\b)"
     r"|\bno\s*\W*$", re.I)
@@ -183,16 +200,32 @@ def _is_head(item, rest):
     return bool(m)
 
 
+def _done_tense(v):
+    return bool(DONE_TENSE.search(v.group(0)))
+
+
 def _verb_near(item, clause, m):
     rx = _verbs(item)
     before = " ".join(re.findall(r"\S+", clause[:m.start()])[-VERB_BEFORE:])
-    if rx.search(before):
+    if any(_done_tense(v) for v in rx.finditer(before)):
         return True
     rest = clause[m.end():]
     words = list(re.finditer(r"\S+", rest))[:VERB_AFTER]
     window = rest[:words[-1].end()] if words else ""
-    return any(AFTER_OK.match(rest[v.end():]) and not AFTER_IMPERATIVE.match(v.group(0))
-               for v in rx.finditer(window))
+    return any(AFTER_OK.match(rest[v.end():]) and _done_tense(v) for v in rx.finditer(window))
+
+
+def _done_form_stands(item, blanked, m):
+    """A done-form match is a record: no not-done word, no imperative verb before it in its clause, its own
+    leading verb (if any) in a done form, and only a remark after it."""
+    clause_before = CLAUSES.split(blanked[:m.start()])[-1]
+    if NO_BEFORE.search(clause_before):
+        return False
+    if IMPERATIVE.search(clause_before) or IMPERATIVE.match(m.group(0)):
+        return False
+    if re.search(r"\w+ed\b|\bdone\b", m.group(0), re.I):   # "Rotated and balanced tires": already a record
+        return True
+    return bool(DONE_TAIL.match(blanked[m.end():]))
 
 
 def tag_of(text):
@@ -212,7 +245,7 @@ def matches(item, text):
     blanked = _blank_resets(text)
     for x in item.get("done_forms", []):  # whole row, so a form may span a comma ("Tires, rotation")
         for m in re.finditer(x, blanked, re.I):
-            if not NO_BEFORE.search(CLAUSES.split(blanked[:m.start()])[-1]):
+            if _done_form_stands(item, blanked, m):
                 return True
     for clause in CLAUSES.split(blanked):
         for noun in item.get("nouns", []):
@@ -226,6 +259,15 @@ def matches(item, text):
                 if _verb_near(item, clause, m):
                     return True
     return False
+
+
+def mentions(item, text):
+    """True when free text names this item's job or part at all (done or not): for --explain hints."""
+    if tag_of(text) is not None:
+        return False
+    blanked = _blank_resets(text or "")
+    rxs = list(item.get("done_forms", [])) + [n if isinstance(n, str) else n["rx"] for n in item.get("nouns", [])]
+    return any(re.search(x, blanked, re.I) for x in rxs)
 
 
 def _later(a, b):
@@ -381,7 +423,8 @@ def due_list(vdir, odometer, today=None, severe=False, schedule=None, log=None):
         items.append(a)
     items.sort(key=lambda a: ORDER[a["status"]])
     skipped = [dict(row_json(r), veto=row_veto(r["work_done"])) for r in rows if row_veto(r["work_done"])]
-    unmatched = [row_json(r) for r in rows if not row_veto(r["work_done"])
+    unmatched = [dict(row_json(r), mentions=[it["id"] for it in sched["items"] if mentions(it, r["work_done"])])
+                 for r in rows if not row_veto(r["work_done"])
                  and not any(matches(it, r["work_done"]) for it in sched["items"])]
     return {"unmatched": unmatched, "skipped": skipped, "vehicle": sched.get("vehicle"), "engine": sched.get("engine"), "odometer": odometer,
             "odometer_source": "owner (--odometer)", "date": today.isoformat(),
@@ -425,7 +468,13 @@ def render(res, explain=False):
     if explain:
         lines += ["", "* = the row used as the last time it was done.",
                   "Repair-log rows that matched no item (fine for diagnostics and off-schedule repairs):"]
-        lines += [f"  {_row(r)}" for r in res["unmatched"]] or ["  none"]
+        for r in res["unmatched"]:
+            lines.append(f"  {_row(r)}")
+            if r.get("mentions"):
+                lines.append(f"    (not clearly done: log it with `maintenance log {'|'.join(r['mentions'])}`"
+                             " --odometer N if it was)")
+        if not res["unmatched"]:
+            lines.append("  none")
         for r in res["skipped"]:
             lines.append(f"  {_row(r)}\n    row skipped: says \"{r['veto']}\" (declined/recommended/not done)"
                          " - log done work on its own row")
