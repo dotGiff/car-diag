@@ -173,6 +173,16 @@ class SensorChecks(Tmp):
         self.assertEqual(r2["sensor"]["verdict"], "ok")
         self.assertIn("--soak-hours", r2["sensor"]["text"])
 
+    def test_ambient_says_intake_air_is_off(self):
+        # coolant 20, intake air 35, outside 20: the IAT reads hot, the coolant sensor is fine
+        rows = series([20 + i * 0.25 for i in range(300)], key_on=20, iat=35)
+        for soak in (None, 10):
+            r = cc.analyse(self.log(rows), soak_hours=soak, ambient=20)
+            self.assertEqual(r["sensor"]["verdict"], "ok")
+            self.assertTrue(r["sensor"].get("iat_suspect"))
+            self.assertIn("intake-air sensor reads hot", r["sensor"]["text"])
+            self.assertFalse(r["overall"].startswith("Coolant sensor"))
+
     def test_normal_rise_is_plausible(self):
         r = cc.analyse(self.log(series([15 + i * 0.15 for i in range(300)], key_on=15, iat=14)))
         self.assertEqual(r["sensor"]["verdict"], "ok")
@@ -209,6 +219,21 @@ class FanAndLoad(Tmp):
         r = cc.analyse(self.log(rows))
         self.assertEqual(r["load"]["verdict"], "hot")
         self.assertEqual(r["load"]["where"], "idle")
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
+
+    def test_log_ends_just_over_105_is_not_judged(self):
+        drive = series([95] * 150, rpm=2200, kph=100)
+        idle = [96 + i * 0.1 for i in range(96)]                     # parked 96 → 105.5 °C, then the log ends
+        r = cc.analyse(self.log(drive + series(idle, t0=drive[-1]["t_s"] + 2)))
+        self.assertEqual(r["fan"]["verdict"], "not_judged")
+        self.assertIn("Keep idling", r["fan"]["text"])
+        self.assertEqual(r["load"]["verdict"], "ok")
+        self.assertNotIn("fan", r["overall"].split(".")[0].lower())
+
+    def test_parked_108_no_fall_is_not_cycling_even_if_brief(self):
+        drive = series([95] * 150, rpm=2200, kph=100)
+        idle = [96 + i * 0.25 for i in range(50)]                    # to 108.25 °C quickly
+        r = cc.analyse(self.log(drive + series(idle, t0=drive[-1]["t_s"] + 2)))
         self.assertEqual(r["fan"]["verdict"], "not_cycling")
 
     def test_fan_still_rising(self):

@@ -41,7 +41,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. Read `$D/profile.md` first.
 4. The run (say each step, handshake "ready"):
    - **Idle 3–5 min** parked. Heater on full hot, fan low: you'll feel when the heat comes.
    - **Drive 10+ min** with **5+ min steady at 40–65 mph**. Nobody touches the laptop while driving.
-   - **Park and idle 10 min**, A/C off. This is the fan test: coolant should rise to ~100–105 °C and fall back as the fan cycles. Then **A/C on 2 min** (runs the fan on most cars) and look and listen for it.
+   - **Park and idle 10 min**, A/C off. This is the fan test: coolant should rise to ~100–108 °C and fall back as the fan cycles. Then **A/C on 2 min** (runs the fan on most cars) and look and listen for it.
 5. Stop the logger (TaskStop / `kill <PID>`; never `pkill -f`). Read it: `./diag run cooling_check $D [<log>] --soak-hours <H> --ambient <°C>` (`--json` for numbers). Order: overall, sensor, thermostat, fan, under load.
 6. Re-scan: new pending codes (P0128 often shows as pending after one drive).
 
@@ -51,7 +51,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. Read `$D/profile.md` first.
 | Sensor suspect | Engine cold: look at the sensor connector (corrosion, latch, broken wire); compare OBD with the dash gauge; an IR thermometer on the upper hose near the thermostat housing when warm. Then the sensor (cheap, usually DIY; look up its location for this engine). |
 | Thermostat stuck open (confirmed at cruise, or never warm) | Coolant level cold first. Then the thermostat: look up the part for this VIN, stock nearby, and whether it's a housing assembly (common on modern engines). Moderate DIY: drain some coolant, bleed air after. |
 | Thermostat likely stuck open (idle only) | Drive 10 min at 40+ mph with the logger; confirm before buying. |
-| Fan not cycling | At 100–105 °C, look and listen. Not running: fuse, then swap its relay with an identical one, then the connector at the fan, then the motor (12 V test at the plug: helper or shop). Running but still hot: radiator fins blocked, weak fan speed. |
+| Fan not cycling | At 100–108 °C, look and listen. Not running: fuse, then swap its relay with an identical one, then the connector at the fan, then the motor (12 V test at the plug: helper or shop). Running but still hot: radiator fins blocked, weak fan speed. |
 | Hot at speed, fine at idle | Coolant level cold; look for leaks (white crust, sweet smell); radiator blocked (outside: debris; inside: shop flow test); water pump (weep hole, belt). |
 | Hot everywhere, no plateau | Low coolant or air pocket first; thermostat stuck shut; head gasket signs (bubbles in the reservoir, sweet white exhaust, milky oil): shop combustion-leak (block) test. |
 | All OK but no cabin heat | Coolant is hot, so not the thermostat: low coolant/air in the heater core, clogged heater core (both heater hoses hot?), blend door. |

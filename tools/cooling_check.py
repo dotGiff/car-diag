@@ -16,9 +16,9 @@ Plain-language verdict first, details below:
               a reading that never moves while the engine runs. If it isn't, the rest can't be trusted.
   thermostat  warm-up rate and plateau from cold_check's warm-up curve, plus the drive: holds 85–105 °C = OK;
               levels off under 80 °C, drops at cruise, or never warms on a drive = stuck open (P0128)
-  fan         parked warm idle: coolant rising to ~100–105 °C and falling back 2 °C+ = the fan cycling;
-              reaching 105 °C+ at idle with no drop = fan not cycling; idle-ups (MAF up 25%+ for a few
-              seconds, as in leak_hunt's fan-cycle event) are listed as supporting evidence
+  fan         parked warm idle: coolant rising to ~100–108 °C and falling back 2 °C+ = the fan cycling;
+              over 105 °C at idle for 60 s+, or 108 °C+, with no drop = fan not cycling; idle-ups (MAF up
+              25%+ for a few seconds, as in leak_hunt's fan-cycle event) are listed as supporting evidence
   load        coolant at speed (30+ mph) and under load (40%+): peak, time over 105 °C (hot) and 110 °C
               (overheating), and whether it's hot at idle only (fan) or at speed only (radiator, pump, coolant)
 Thresholds are in /cooling reference.md; the warm-up curve is tools/cold_check.py's. Stdlib only.
@@ -35,7 +35,8 @@ from cold_check import CRANKING, HOT, NORMAL, RUNNING, SOAK_GAP, WARM, cf, load_
 
 OVERHEAT = 110        # °C: overheating, stop (P0217 territory on many cars)
 FAN_DROP = 2.0        # °C fall at parked idle = the fan switched on
-FAN_SUSPECT = HOT     # °C reached at parked idle with no fall = fan not cycling
+FAN_SUSPECT = HOT     # °C: parked idle over this for HOT_IDLE_S with no fall = fan not cycling
+FAN_DEAD = 108        # °C: parked idle this hot with no fall = fan not cycling, however brief
 FAN_ON_LOW = 100      # °C: below this most fans haven't been asked to run yet (a fall from a lower peak is
                       #     the thermostat hunting, not the fan)
 HOT_SPEED_S = 30      # s over HOT at speed = running hot
@@ -134,11 +135,18 @@ def sensor_check(rows, run, soak_hours=None, ambient=None):
         gap = c0 - a0
         s["key_on"] = {"coolant_C": c0, "iat_C": a0, "gap_C": gap, "soak_hours": soak_hours, "ambient_C": ambient}
         soaked = soak_hours is not None and soak_hours >= 6
-        which = ""
+        which, off = "", None
         if ambient is not None and abs(gap) > SOAK_GAP:
             off = "coolant" if abs(c0 - ambient) > abs(a0 - ambient) else "intake-air"
             which = (f" Outside air was about {ambient:.0f} °C, so the {off} sensor is the one that's off.")
-        if gap < -SOAK_GAP and not soaked and ambient is None:
+        if off == "intake-air" and (gap < -SOAK_GAP or soaked):
+            # the outside air sides with the coolant reading: the coolant sensor is fine, the cooling verdicts stand
+            s["iat_suspect"] = True
+            s["notes"].append(f"Key-on coolant {c0:.0f} °C vs intake air {a0:.0f} °C, outside air about "
+                              f"{ambient:.0f} °C: the coolant reading matches outside air, so it's plausible. The "
+                              "intake-air sensor reads " + ("hot" if a0 > c0 else "cold") + " (or the sun heated it): "
+                              "worth a look on its own (P0110–P0114), not a cooling fault.")
+        elif gap < -SOAK_GAP and not soaked and ambient is None:
             s["checks"] = [f"after sitting it read {c0:.0f} °C, {-gap:.0f} °C colder than the intake air "
                            f"({a0:.0f} °C). Either the coolant sensor reads cold, or the intake air was heated (sun "
                            "on the car, a hot afternoon). Rerun with --soak-hours and --ambient, or read it again "
@@ -304,7 +312,8 @@ def fan_check(run, has_speed):
                 if run_len == 2:
                     idle_ups += 1
     f["cycles"], f["idle_ups"] = cycles, idle_ups
-    if not segs or secs < MIN_IDLE_S:
+    dead = bool(segs) and not cycles and max(x["coolant_C"] for sg in segs for x in sg) >= FAN_DEAD
+    if not segs or (secs < MIN_IDLE_S and not dead):
         f["text"] = ("Fan not judged: " + (f"only {secs:.0f} s of" if secs else "no") + " parked idle at 85 °C+ "
                      "in this log. Idle parked "
                      "10 min after the drive (or switch the A/C on: on most cars that runs the fan).")
@@ -313,7 +322,10 @@ def fan_check(run, has_speed):
     top, end = max(allc), segs[-1][-1]["coolant_C"]
     last = [x["coolant_C"] for x in segs[-1] if x["t_s"] >= segs[-1][-1]["t_s"] - 120]
     rise2 = last[-1] - last[0] if len(last) > 1 else 0
-    f.update({"max_C": top, "end_C": end, "rise_last_2min_C": rise2})
+    over = 0.0
+    for seg in segs:
+        over += sum(b["t_s"] - a["t_s"] for a, b in zip(seg, seg[1:]) if b["coolant_C"] > FAN_SUSPECT)
+    f.update({"max_C": top, "end_C": end, "rise_last_2min_C": rise2, "over_105_s": round(over)})
     ups = f" Idle-ups (MAF up {IDLE_UP * 100 - 100:.0f}%+ for a moment, fan or A/C load): {idle_ups}."
     if cycles:
         pk = max(c["peak_C"] for c in cycles)
@@ -321,22 +333,22 @@ def fan_check(run, has_speed):
         f["verdict"] = "cycles"
         f["text"] = (f"Fan OK: parked at idle the coolant rose to {pk:.0f} °C and fell back to {lo:.0f} °C "
                      f"{len(cycles)}× in {secs / 60:.0f} min: the fan switching on and off." + ups)
-    elif top >= FAN_SUSPECT:
+    elif top >= FAN_DEAD or over >= HOT_IDLE_S:
         f["verdict"] = "not_cycling"
         f["text"] = (f"FAN NOT CYCLING: parked at idle the coolant climbed to {top:.0f} °C ({f_(top)}) and never "
-                     f"came back down. A working fan pulls it back by about 100–105 °C."
+                     f"came back down. A working fan pulls it back by about 100–108 °C."
                      + (" No idle-ups either (no fan load seen)." if idle_ups == 0 else ups)
                      + " Look and listen for the fan now; then its fuse, relay and connector.")
     elif top < FAN_ON_LOW and rise2 <= STEADY:
         f["verdict"] = "not_needed"
         f["text"] = (f"Fan not needed yet: parked idle held {top:.0f} °C, below where most fans switch on "
-                     "(about 100–105 °C), so it can't be judged. Switch the A/C on (runs the fan on most cars) or "
+                     "(about 100–108 °C), so it can't be judged. Switch the A/C on (runs the fan on most cars) or "
                      "idle longer on a warm day." + ups)
     else:
         f["verdict"] = "not_judged"
         f["text"] = (f"Fan not judged yet: parked idle reached {top:.0f} °C, {end:.0f} °C at the end and "
-                     f"{'still rising' if rise2 > STEADY else 'steady'}. Keep idling: it should fall back "
-                     f"before {FAN_SUSPECT} °C; engine off at {OVERHEAT} °C." + ups)
+                     f"{'still rising' if rise2 > STEADY else 'steady'}. Keep idling: a working fan pulls it "
+                     f"back by about {FAN_DEAD} °C; engine off at {OVERHEAT} °C." + ups)
     return f
 
 
@@ -421,7 +433,7 @@ def overall(r):
                     "motor). Check coolant level cold first.")
         if L.get("where") == "idle":
             return ("Hot only when parked: airflow is missing at a stop. Check coolant level cold, then watch the "
-                    "fan at 100–105 °C (running? full speed?) and look for debris on the radiator.")
+                    "fan at 100–108 °C (running? full speed?) and look for debris on the radiator.")
         if L.get("where") == "speed":
             return ("Hot at speed, fine at idle: low coolant, a clogged radiator or a weak water pump. Check the "
                     "coolant level cold first.")
