@@ -19,8 +19,8 @@ events the log can see (idle, hard accelerate, hard brake) refine the offset by 
 
 Outputs: notes CSV (transcribe); <vehicle>/reports/<date>_drive-notes.md, an annotated copy of the log
 (<log>_annotated.csv with a `note` column), and with --apply: scorecard.json drive.notes + inspection
-checks set from what the driver said (an issue → warn, a plainly all-good remark on a pending check → pass;
-an unclear one, e.g. "not sure about the brakes", changes nothing).
+checks set from what the driver said (an issue → warn, a remark that is only plain praise on a pending check → pass;
+anything hedged, conditional, past tense or unrecognized changes nothing).
 Read-only with respect to the car: this tool never talks to the adapter.
 """
 import argparse
@@ -51,7 +51,7 @@ EVENTS = [  # (label, regex) — first match wins
 ]
 OBS = [  # (check_id, regex for the topic)
     ("trans_shifts", r"shift|slip|flare|transmission|\btrans\b|downshift|upshift|hesitat|shudder|lurch|delay"),
-    ("brakes", r"brak.*(pull|squeal|squeak|grind|puls|soft|spongy|vibrat)|(pull|squeal|squeak|grind|puls|soft|spongy).*brak|pedal|rotor"),
+    ("brakes", r"\bbrak|pedal|rotor"),
     ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pulls? (to the )?(left|right)|vibrat|wobble|shimmy|\bshak|steering|alignment|play in"),
     ("leaks", r"smell|smoke|burning|steam|drip"),
     ("electrics_ac", r"\ba/?c\b|air condition|heater|\bheat\b|window|radio|light(s)? (out|on)|warning light|dash light"),
@@ -61,8 +61,7 @@ OBS = [  # (check_id, regex for the topic)
 NEG_WORDS = (r"\b(clunk|knock|rattl|slip|flare|harsh|hard shift|delay|hesitat|shudder|lurch|squeal|squeak|grind|puls"
              r"|soft|spongy|wander|pull(s|ing|ed)?\b|vibrat|wobbl|shimmy|shak|whin(e|ing)|hum(s|ming)?\b|nois|smell"
              r"|smok|burn|steam|drip|weird|strange|bad\b|rough|stall|di(es|ed|ing)\b|miss(es|ing|ed)?\b|misfir|surg"
-             r"|bog(s|ging|ged)?\b|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking"
-             r"|blow(s|ing)? warm)")
+             r"|bog(s|ging|ged)?\b|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking)")
 POS_WORDS = (r"\b(smooth|fine|good|great|clean|solid|quiet|normal|perfect|tight|crisp|works?\b|working|okay\b"
              r"|responsive)")
 # Complaints when negated: "not right", "won't shift", "isn't blowing cold" — but "turn right" is not praise.
@@ -77,47 +76,76 @@ NEGATED = re.compile(rf"\b({NEGATORS})\s+((feel|seem|sound|look|hear|notice|see|
                      r"(?P<word>[\w'-]+(\s+shift)?)")
 # Anything that makes praise less than plain: limiters, conditions, hedges, contrast, a question. A remark with
 # any of these is never 'ok' (it can still be an issue). Allowlist logic: ok needs plain, unhedged praise.
-HEDGES = re.compile(
-    r"\?|\b(barely|hardly|scarcely|sometimes|occasionally|intermittent\w*|at times|now and then|on and off|only"
-    r"|until|till|unless|used to|far from|anything but|less than|lack\w*|neither|nor|should|supposed to|ought"
-    r"|i think|i guess|i believe|hard to say|hard to tell|not sure|unsure|kind of|kinda|sort of|sorta|mostly"
-    r"|a bit|a little|slightly|somewhat|fairly|pretty much|almost|nearly|maybe|probably|perhaps|seems?|seemed"
-    r"|so far|for now|at first|initially|when|whenever|if|after|once|then|except|but|though|although|however"
-    r"|whereas|while|yet|still)\b"
-    r"|(?:^|[.!;,]\s*)(?:is|are|does|do|did|was|were|can|could|will|would)\s+(?:it|they|the|this|that)\b")
 CONTRAST = r"\b(?:but|except|though|although|however|whereas|while|yet)\b"
+
+# ---- OK is a template match, not "praise word present": a clause passes only when, after removing the check's
+# own topic words, it is exactly [subject] [present-tense verb] [intensifier] PRAISE [too], or a plain negated
+# complaint ("no clunk", "never stalled"). Any other word (a hedge, a condition, a past tense, a second topic)
+# leaves the remark neutral. Safe direction: unknown phrasing never passes a check.
+TOPICS = {
+    "trans_shifts": r"transmission|trans|gearbox|gear ?changes?|gears?|(up|down)?shift(s|ing)?",
+    "brakes": r"brake pedal|brakes?|braking|pedal|rotors?",
+    "steering_suspension": r"steering wheel|steering|wheel|suspension|ride|alignment|handling",
+    "leaks": r"engine bay|engine|underneath|exhaust",
+    "electrics_ac": r"air conditioning|air conditioner|air con|a/?c|heater|heat|radio|windows?|dash lights?|lights?",
+}
+GENERIC_PRAISE = r"fine|good|great|smooth|smoothly|perfect|ok|okay|works|working"
+PRAISE = {
+    "brakes": r"solid|firm|straight|strong|stops? straight",
+    "electrics_ac": None,  # depends on which part the clause names (below)
+}
+SUBJ = r"(the|my|its|it|they|this|that|these|those|both)"
+VERB = r"(is|are|feels?|works?|shifts?|drives?|stops?|blows?)"
+INTENS = r"(very|really|super|totally)"
+NEG_LEAD = (r"(" + SUBJ + r"\s+)?((has|have|had)\s+)?(no|never|without|zero|(didn't|don't|doesn't)\s+"
+            r"(hear|feel|notice|have|make)s?)\s+(any\s+|a\s+)?")
+
+
+def _ok_clause(clause, cid):
+    """True when this clause is plain, unhedged praise (or a plain negated complaint) for check cid."""
+    c = re.sub(r"\s+", " ", clause).strip()
+    if not c:
+        return None  # nothing here (e.g. "Brakes, good" → the bare topic clause)
+    m = re.fullmatch(NEG_LEAD + r"(?P<w>.+)", c)
+    if m and re.fullmatch(NEG_WORDS + r"[\w-]*( [\w-]+)?", m["w"]) and not re.search(r"\b(from|in|on|at|of)\b", m["w"]):
+        return True  # "no clunk", "never stalled", "no hard shifts"
+    praise = GENERIC_PRAISE
+    if cid == "electrics_ac":
+        if re.search(r"\b(air con\w*|a/?c)\b", c):
+            praise += r"|cold|ice cold"
+        elif re.search(r"\bheat(er)?\b", c):
+            praise += r"|hot|warm"
+    elif PRAISE.get(cid):
+        praise += "|" + PRAISE[cid]
+    if cid in TOPICS:
+        c = re.sub(rf"\b({TOPICS[cid]})\b", " ", c)
+        c = re.sub(r"\s+", " ", c).strip()
+        if not c:
+            return None
+    return bool(re.fullmatch(rf"({SUBJ} )?({VERB} )?({INTENS} )?({praise})( (too|as well))?", c))
 
 
 def clause_polarity(clause):
-    """One clause, no hedge handling: 'issue', 'ok', 'unclear' (a negation of something else, or a bare
-    negator such as "the AC isn't") or 'neutral'."""
-    neg_of_neg = neg_of_pos = unclear = False
+    """One clause: 'issue' (a complaint, or negated praise such as "not smooth"), else 'other'."""
+    if re.search(r"\b(air con\w*|a/?c)\b", clause) and not re.search(r"\bheat", clause) \
+            and re.search(r"\b(warm|hot)\b", NEGATED.sub(" ", clause)):
+        return "issue"  # "AC blows warm" (a heater blowing warm is fine)
     for m in NEGATED.finditer(clause):
-        word = m["word"]
-        if re.match(NEG_WORDS, word):
-            neg_of_neg = True
-        elif re.match(NEGATED_POS, word):
-            neg_of_pos = True
-        else:
-            unclear = True
-    rest = NEGATED.sub(" ", clause)
-    if neg_of_pos or re.search(NEG_WORDS, rest):
-        return "issue"
-    if unclear or re.search(rf"\b({NEGATORS})\b", rest):
-        return "unclear"
-    if neg_of_neg or re.search(POS_WORDS, rest):
-        return "ok"
-    return "neutral"
+        if not re.match(NEG_WORDS, m["word"]) and re.match(NEGATED_POS, m["word"]):
+            return "issue"
+    return "issue" if re.search(NEG_WORDS, NEGATED.sub(" ", clause)) else "other"
 
 
 def _norm(text):
-    return (text or "").lower().replace("’", "'")
+    t = (text or "").lower().replace("’", "'")
+    return re.sub(r"\b(it|that|he|she|there|what)'s\b", r"\1 is", re.sub(r"(\w)'re\b", r"\1 are",
+                  re.sub(r"(\w)'s\b(?! \w+ing)", r"\1 is", t)))
 
 
 def clauses(text):
-    """[(clause, [check ids it mentions], polarity)] split on sentence ends, commas and contrast words."""
+    """[(clause, [check ids it mentions], 'issue'|'other')] split on sentence ends, commas, colons, contrast."""
     out = []
-    for c in re.split(rf"[.;!?,]|{CONTRAST}", _norm(text)):
+    for c in re.split(rf"[.;:!?,]|{CONTRAST}", _norm(text)):
         if c.strip():
             out.append((c, [cid for cid, rx in OBS if re.search(rx, c)], clause_polarity(c)))
     return out
@@ -125,21 +153,16 @@ def clauses(text):
 
 def check_polarity(text, cid):
     """Polarity of one remark for one inspection check. Safe direction: an issue anywhere that isn't clearly
-    about another check counts; 'ok' only for plain, unhedged praise in the clause about this check."""
+    about another check counts; 'ok' only when every clause is plain praise in the template (see _ok_clause)."""
     cl = clauses(text)
     mine = [p for c, ids, p in cl if cid in ids]
     loose = [p for c, ids, p in cl if not ids]   # clauses naming no check ("a bit rough")
-    if "issue" in mine or "issue" in loose:
+    if "issue" in mine or "issue" in loose or (not mine and any(p == "issue" for _, _, p in cl)):
         return "issue"
-    if not mine and any(p == "issue" for _, ids, p in cl):  # check not named in the text: can't rule it out
-        return "issue"
-    if HEDGES.search(_norm(text)) or any(p == "unclear" for _, _, p in cl):
+    if "?" in (text or "") or re.search(CONTRAST, _norm(text)):
         return "neutral"
-    if mine:
-        return "ok" if all(p in ("ok", "neutral") for p in mine) and "ok" in mine + loose else "neutral"
-    # a check the text doesn't name (set by hand in the notes file): only a remark about nothing else, all praise
-    named = [ids for _, ids, _ in cl if ids]
-    return "ok" if not named and "ok" in loose else "neutral"
+    verdicts = [_ok_clause(c, cid) for c, _, _ in cl]
+    return "ok" if True in verdicts and False not in verdicts else "neutral"
 
 
 def polarity(text):
@@ -147,9 +170,8 @@ def polarity(text):
     cl = clauses(text)
     if any(p == "issue" for _, _, p in cl):
         return "issue"
-    if HEDGES.search(_norm(text)) or any(p == "unclear" for _, _, p in cl):
-        return "neutral"
-    return "ok" if any(p == "ok" for _, _, p in cl) else "neutral"
+    ids = [cid for _, i, _ in cl for cid in i] or [None]
+    return "ok" if all(check_polarity(text, cid) == "ok" for cid in ids) else "neutral"
 
 
 def classify(text):

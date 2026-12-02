@@ -59,7 +59,7 @@ class Polarity(unittest.TestCase):
 
     def test_issue_words_need_a_word_start(self):
         self.assertEqual(dn.polarity("Transmission feels smooth"), "ok")   # "miss" inside "transmission"
-        self.assertEqual(dn.polarity("human voice on the radio, sounds good"), "ok")  # "hum" inside "human"
+        self.assertNotEqual(dn.polarity("human voice on the radio"), "issue")  # "hum" inside "human"
 
     def test_negated_praise_is_an_issue(self):
         for t in ("AC not working", "shifts are not smooth", "steering not right", "Steering doesn't feel right",
@@ -67,7 +67,7 @@ class Polarity(unittest.TestCase):
             self.assertEqual(dn.polarity(t), "issue", t)
 
     def test_negated_complaint_is_ok(self):
-        for t in ("no clunk", "didn't hear any clunk over the bump", "Brakes good, no pulsing", "no problems",
+        for t in ("no clunk", "didn't hear any clunk", "Brakes good, no pulsing", "no problems",
                   "never stalled", "without any hesitation"):
             self.assertEqual(dn.polarity(t), "ok", t)
 
@@ -110,7 +110,7 @@ class HedgedPraise(unittest.TestCase):
         self.assertNotEqual(dn.check_polarity(t, "electrics_ac"), "ok")
         t = "clunk over the bump, transmission smooth"
         self.assertEqual(dn.check_polarity(t, "steering_suspension"), "issue")
-        self.assertEqual(dn.check_polarity(t, "trans_shifts"), "ok")
+        self.assertNotEqual(dn.check_polarity(t, "trans_shifts"), "ok")  # every clause must be plain praise
 
     def test_plain_praise_still_ok(self):
         for t, cid in (("Transmission feels smooth", "trans_shifts"), ("AC works", "electrics_ac"),
@@ -121,6 +121,49 @@ class HedgedPraise(unittest.TestCase):
         for t in ("AC isn't blowing cold", "AC blows warm", "not shifting", "won't shift", "wheel shakes",
                   "dies at idle"):
             self.assertEqual(dn.polarity(t), "issue", t)
+
+
+# Round-2 review of #46: phrasings a hedge list would miss. OK is a template match, so all stay neutral.
+UNTEMPLATED = [
+    "the seller says the AC is fine", "shifts are smooth for the most part", "steering is fine on smooth roads",
+    "the AC might be fine", "the AC could be fine", "the AC must be fine", "the AC is supposedly fine",
+    "the AC is apparently fine", "the AC looks fine", "the AC appears fine", "the AC is great in theory",
+    "AC is fine-ish", "AC is good enough", "AC usually fine", "AC generally fine", "AC fine overall",
+    "AC is fine most days", "shifts fine at low speed", "transmission smooth on the highway", "AC fine in the front",
+    "AC works on driver side", "the AC is good, relatively", "transmission fine, 2nd gear aside",
+    "transmission fine besides the 2-3 shift", "shifting is fine as long as you baby it", "the AC is fine now",
+    "the AC is fine again", "the AC finally works", "AC works now that it's recharged", "the AC was fine yesterday",
+    "AC worked fine", "the AC is fine I suppose", "AC fine I reckon", "AC fine I'd guess", "AC fine, idk",
+    "AC fine lol", "transmission fine as far as I can tell", "transmission seems smooth to me",
+]
+PLAIN_PRAISE = [
+    ("transmission feels smooth", "trans_shifts"), ("shifts are smooth", "trans_shifts"),
+    ("AC works great", "electrics_ac"), ("the AC is fine", "electrics_ac"), ("the AC blows cold", "electrics_ac"),
+    ("AC is ice cold", "electrics_ac"), ("heater is hot", "electrics_ac"), ("the heater blows warm", "electrics_ac"),
+    ("brakes feel solid", "brakes"), ("brakes are firm", "brakes"), ("brakes stop straight", "brakes"),
+    ("brakes good", "brakes"), ("it's okay", "brakes"), ("no problems", "brakes"),
+]
+
+
+class TemplateOk(unittest.TestCase):
+    def test_untemplated_praise_is_neutral(self):
+        for t in UNTEMPLATED:
+            self.assertNotEqual(dn.polarity(t), "ok", t)
+            for cid in dn.classify(t)[1]:
+                self.assertNotEqual(dn.check_polarity(t, cid), "ok", (t, cid))
+
+    def test_plain_praise_passes(self):
+        for t, cid in PLAIN_PRAISE:
+            self.assertEqual(dn.check_polarity(t, cid), "ok", t)
+
+    def test_praise_words_are_per_part(self):
+        self.assertNotEqual(dn.check_polarity("the AC is warm", "electrics_ac"), "ok")
+        self.assertNotEqual(dn.check_polarity("heater is cold", "electrics_ac"), "ok")
+
+    def test_brakes_topic_alone(self):
+        self.assertEqual(dn.classify("brakes feel solid")[1], ["brakes"])
+        self.assertEqual(dn.check_polarity("brakes feel solid", "brakes"), "ok")
+        self.assertEqual(dn.check_polarity("brakes fine apart from the noise", "brakes"), "issue")
 
 
 class ApplyAndMidnight(unittest.TestCase):
@@ -153,6 +196,17 @@ class ApplyAndMidnight(unittest.TestCase):
             _, C, _, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids}, csv_pol=csv_pol)
             for c in ids:
                 self.assertNotEqual(C[c]["status"], "pass", (csv_pol, c, C[c]))
+
+    def test_apply_never_passes_untemplated_praise(self):
+        remarks = [(f"10:0{i // 6}:{i % 6}0", t) for i, t in enumerate(UNTEMPLATED)]
+        ids = ("electrics_ac", "trans_shifts", "brakes", "steering_suspension")
+        _, C, _, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids})
+        for c in ids:
+            self.assertNotEqual(C[c]["status"], "pass", (c, C[c]))
+
+    def test_apply_brakes_complaint_after_praise_warns(self):
+        _, C, _, _ = self.run_apply([("10:01:00", "brakes fine apart from the noise")], statuses={"brakes": "pending"})
+        self.assertEqual(C["brakes"]["status"], "warn")
 
     def test_apply_smooth_transmission_is_not_a_warning(self):
         _, C, _, _ = self.run_apply([("10:01:00", "Transmission feels smooth")],
