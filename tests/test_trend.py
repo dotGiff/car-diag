@@ -53,13 +53,19 @@ class FusionAcceptance(unittest.TestCase):
     def test_bank1_catalyst_not_flagged(self):
         self.assertFalse(self.m["mode06:0x21:0"]["flag"])
 
-    def test_only_catalyst_flagged(self):
-        self.assertEqual(self.res["flags"], ["mode06:0x22:0"])
+    def test_flags_catalyst_overall_and_idle_trim_last_step(self):
+        # bank 1 idle trim: hand-entered +44% (Oct) → +25.7 (Nov 28) → +40.7 (Dec 1): steady overall, worse lately
+        self.assertEqual(self.res["flags"], ["mode06:0x22:0", "idle_trim_b1"])
+        self.assertEqual(self.m["mode06:0x22:0"]["flag_reason"], "overall")
+        idle = self.m["idle_trim_b1"]
+        self.assertEqual((idle["change"]["verdict"], idle["change"]["last_step"], idle["flag_reason"]),
+                         ("steady", "worse", "last_step"))
 
     def test_text_output(self):
         out = trend.render_text(self.res)
         self.assertIn(">> WORSE: 0.379 → 0.547 (limit 0.449)", out)
-        self.assertIn("Flagged (moved toward the limit): Catalyst Monitor Bank 2", out)
+        self.assertIn("Flagged (moved toward the limit): Catalyst Monitor Bank 2, Warm-idle fuel trim, bank 1", out)
+        self.assertIn(">> WORSE since the last reading: +25.7% → +40.7%", out)
 
     def test_log_measures_match_scorecard(self):
         # scorecard fill-obd graded the 12-01 drive: idle +40.7/+26.2, cruise +5.1/-0.5, λ 1.010/1.007
@@ -109,7 +115,8 @@ class Mode06AndHistory(unittest.TestCase):
 
     def test_flags(self):
         self.assertEqual(self.res["flags"], ["mode06:0x21:0", "idle_trim_b1"])
-        self.assertEqual(self.m["mode06:0xA1:0"]["change"]["verdict"], "steady")   # 0 → 5 of 32: far from limit
+        self.assertEqual(self.m["mode06:0xA1:0"]["change"]["verdict"], "moving")   # 0 → 5 of 32: far from limit
+        self.assertFalse(self.m["mode06:0xA1:0"]["flag"])
         self.assertEqual(self.m["mode06:0xA1:1"]["change"]["verdict"], "context")  # a temperature
         self.assertNotIn("mode06:0x3C:0", self.m)                                    # NOT RUN everywhere
 
@@ -130,6 +137,63 @@ class Mode06AndHistory(unittest.TestCase):
         self.assertEqual(trend.verdict(0.3, 0.25, 0.1), ("steady", False))
 
 
+def measure(mid, index, units, lo, hi, values, name=None):
+    m = trend.new_measure(mid, index, name, units)
+    for i, v in enumerate(values):
+        m["points"].append({"date": f"2026-0{i + 1}-01", "value": v, "min": lo, "max": hi, "source": "scan",
+                            "file": None, "samples": None, "note": None, "status": None})
+    return trend.finish(m)
+
+
+class ReviewRound1(unittest.TestCase):
+    def test_placeholder_bounds(self):
+        for b in (65535.0, -8192.0, 8191.75, 7995.2699999999995, 1.9988175):
+            self.assertTrue(trend.is_placeholder(b), b)
+        for b in (0.0, 0.44921875, 372.0, -1992.5, 17.32, 3.8, None):
+            self.assertFalse(trend.is_placeholder(b), b)
+        self.assertEqual(trend.active_limits("fail", -8192.0, -1992.5), (None, -1992.5))
+        self.assertEqual(trend.active_limits("fail", -996.25, 8191.75), (-996.25, None))
+
+    def test_misfire_count_climb_flags(self):
+        m = measure(0xA3, 0, "count", 0.0, 65535.0, [0, 22, 3000], "Misfire Cylinder 2 Data")
+        self.assertEqual((m["change"]["verdict"], m["change"]["last_step"], m["flag"]), ("worse", "worse", True))
+        m = measure(0xA3, 0, "count", 0.0, 65535.0, [0, 3, 2])
+        self.assertEqual((m["change"]["verdict"], m["flag"]), ("steady", False))
+
+    def test_evap_one_real_side(self):
+        # 0.090" leak test: must pull below -1992.5 Pa; -8192 is the encoding floor
+        m = measure(0x3A, 2, "pascal", -8192.0, -1992.5, [-2600, -2000])
+        self.assertEqual((m["better"], m["change"]["verdict"], m["flag"]), ("lower", "worse", True))
+
+    def test_moving_is_its_own_verdict(self):
+        m = measure(0x22, 0, "ratio", 0.0, 0.44921875, [0.05, 0.22])
+        self.assertEqual((m["change"]["verdict"], m["flag"], m["flag_reason"]), ("moving", False, None))
+        m = measure(0x22, 0, "ratio", 0.0, 0.44921875, [0.05, 0.40])
+        self.assertEqual((m["change"]["verdict"], m["flag"]), ("worse", True))
+
+    def test_history_with_bom(self):
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "history.csv").write_bytes(
+                "\ufeffdate,measure,value,min,max,source,note\n2026-01-01,mode06:0x22,0.3,0,0.449,x,\n".encode("utf-8"))
+            res, warnings = build(t)
+            self.assertEqual(warnings, [])
+            self.assertEqual(by_id(res)["mode06:0x22:0"]["points"][0]["value"], 0.3)
+
+    def test_nan_values_skipped(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "logs").mkdir()
+            rows = "".join(f"{i},700,{'nan' if i % 2 else 10},5,5,5,90,0,14.0\n" for i in range(80))
+            (d / "logs" / "2026-01-01_idle.csv").write_text(
+                "t_s,rpm,stft1_pct,ltft1_pct,stft2_pct,ltft2_pct,coolant_C,speed_kph,module_V\n" + rows)
+            (d / "history.csv").write_text("date,measure,value,min,max,source,note\n2026-01-01,idle_trim_b2,nan,,,,\n")
+            res, warnings = build(d)
+            self.assertEqual(len(warnings), 1)
+            m = by_id(res)
+            self.assertEqual(m["idle_trim_b1"]["points"][0]["value"], 15.0)
+            self.assertIn("<svg", trend.render_svg(res))
+
+
 class Cli(unittest.TestCase):
     def run_main(self, *args):
         buf, err = io.StringIO(), io.StringIO()
@@ -144,7 +208,7 @@ class Cli(unittest.TestCase):
         self.assertEqual([m["id"] for m in res["measures"]], ["mode06:0x21:0", "mode06:0x22:0"])
         m = res["measures"][1]
         for k in ("id", "name", "kind", "units", "mid", "index", "tid", "bank", "limit", "better", "points",
-                  "change", "flag"):
+                  "change", "flag", "flag_reason"):
             self.assertIn(k, m)
         self.assertEqual((m["bank"], m["better"], m["limit"]["kind"]), (2, "lower", "fail"))
         for k in ("date", "value", "min", "max", "status", "headroom", "source", "file", "samples", "note"):

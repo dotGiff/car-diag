@@ -31,17 +31,25 @@ Flag rule. Headroom = distance from the value to the nearest active limit (negat
 limits are the scan's min/max, with min = 0 treated as "no lower limit" (lower is better). Log measures
 use the normal ranges above. Verdict, first reading vs latest:
   worse   headroom fell by ≥ the step, or the value crossed a limit  → flagged. For Mode 06 the latest
-          value must also sit in the half of the min..max range nearest the limit (a misfire share going
-          0 → 5% of a 32% limit is a move, not a warning)
+          value must also sit in the half of the range nearest the limit
+  moving  Mode 06 only: headroom fell by ≥ the step but the value is still in the safe half of its range
+          (a misfire share going 0 → 5% of a 32% limit). Shown, not flagged
   better  headroom grew by ≥ the step, or it came back inside
   steady  otherwise;  "one reading" with a single date;  "no limit" when there is nothing to measure against;
   context Mode 06 temperatures (test conditions such as catalyst temperature, not health): never flagged
-Step: Mode 06 = 10% of the min..max range; trims 5 points; λ 0.02; volts 0.3 V.
+Step: Mode 06 = 10% of the range; trims 5 points; λ 0.02; volts 0.3 V. The Mode 06 range is min..max when
+both ends are real (a 0 floor counts), else the size of the one real limit. A Mode 06 limit at the end of
+the 16-bit encoding (65535 counts, ±8192 Pa, 7995 mV: 65535, 32767 or −32768 × a J1979 scaling factor) is a
+placeholder, i.e. no limit on that side. Mode 06 counts with no real limit (misfire counters) are judged by
+the value itself: a rise of 10 counts or more is "worse".
+The same verdict is also worked out for the last step (previous reading vs latest, with 3+ dates). A measure
+is flagged when either one is "worse", so a recent turn for the worse is caught even when an old reading
+makes the whole span look steady.
 
 --json (schema 1; add fields freely, bump SCHEMA on any change a reader must know about):
   {"schema": 1, "vehicle": dir name, "generated_at": "YYYY-MM-DDTHH:MM:SS",
    "sources": {"scans": [stem], "logs": [file name], "history": [file name]},
-   "flags": [measure id],                       measures whose verdict is "worse", in output order
+   "flags": [measure id],                       measures with "flag": true, in output order
    "measures": [{
      "id", "name", "kind": "mode06" | "log", "units",
      "mid": int | null, "index": int | null, "tid": int | null, "bank": int | null,
@@ -51,9 +59,10 @@ Step: Mode 06 = 10% of the min..max range; trims 5 points; λ 0.02; volts 0.3 V.
                  "headroom": float|null, "source": "scan"|"log"|"history"|"scorecard",
                  "file": str|null, "samples": int|null, "note": str|null}],      oldest first
      "change": {"first": float, "latest": float, "delta": float, "headroom_delta": float|null,
-                "verdict": "worse"|"better"|"steady"|"one reading"|"no limit"|"context",
+                "verdict": "worse"|"moving"|"better"|"steady"|"one reading"|"no limit"|"context",
                 "crossed": bool, "last_step": same verdict words | null},
-     "flag": bool}]}
+     "flag": bool,                              verdict or last_step is "worse"
+     "flag_reason": "overall" | "last_step" | null}]}   overall = first vs latest; last_step = only the last step
 --chart writes an SVG (or an HTML page holding it) for a report or an artifact: catalyst, every flagged
 Mode 06 test, idle and cruise trims, cruise λ and charging volts, with limits and normal ranges drawn.
 """
@@ -61,6 +70,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import math
 import re
 import statistics
 import sys
@@ -72,6 +82,7 @@ from scorecard import is_cruise, is_warm_idle, load_log  # noqa: E402
 
 SCHEMA = 1
 M06_STEP = 0.10  # share of the Mode 06 min..max range that counts as a meaningful move
+COUNT_STEP = 10  # Mode 06 counts with no real limit (misfire counters): a rise this big is "worse"
 NEAR = 0.5       # Mode 06 "worse" also needs the latest value within this share of the range from the limit
 
 LOG_MEASURES = {  # id: (name, units, lo, hi, step)
@@ -107,11 +118,42 @@ def bank_of(name):
 
 
 # ----------------------------------------------------------------------------- limits and verdicts
+# J1979 Mode 06 unit/scaling factors (Appendix E, unsigned and signed IDs). A limit that equals the 16-bit
+# end of the encoding (65535, 32767 or -32768 × a factor) is a placeholder: "no limit on that side".
+SCALES = (1, 0.1, 0.01, 0.001, 0.0001, 0.0000305, 0.000305, 0.25, 0.5, 0.122, 0.00390625, 0.0117, 0.079, 10,
+          100, 2, 0.05, 0.00024414, 0.001526, 0.003052, 0.0039062)
+EXTREMES = (65535, 32767, -32768)
+
+
+def is_placeholder(b):
+    if b is None or b == 0:
+        return False
+    if not math.isfinite(b):
+        return True
+    return any(abs(b / s - e) <= 2e-4 * abs(e) for s in SCALES for e in EXTREMES)
+
+
 def active_limits(kind, lo, hi):
-    """Mode 06 min = 0 is the floor of most tests (lower is better), not a limit worth approaching."""
-    if kind == "fail" and lo == 0:
-        lo = None
+    """Mode 06 limits worth approaching. min = 0 is the floor of most tests (lower is better), and a limit at
+    the end of the 16-bit encoding (65535 counts, ±8192 Pa, 7995 mV...) is a placeholder: neither counts."""
+    if kind == "fail":
+        if lo == 0 or is_placeholder(lo):
+            lo = None
+        if is_placeholder(hi):
+            hi = None
     return lo, hi
+
+
+def span(kind, lo, hi):
+    """Scale for steps and "near the limit": the min..max range when both ends are real (a 0 floor counts),
+    else the size of the one real limit."""
+    if kind == "fail":
+        lo = None if is_placeholder(lo) else lo
+        hi = None if is_placeholder(hi) else hi
+    if lo is not None and hi is not None:
+        return hi - lo if hi > lo else None
+    one = hi if hi is not None else lo
+    return abs(one) if one else None
 
 
 def headroom(value, kind, lo, hi):
@@ -126,8 +168,8 @@ def headroom(value, kind, lo, hi):
 def step_for(m):
     if m["kind"] == "log":
         return LOG_MEASURES[m["id"]][4]
-    lo, hi = m["limit"]["min"], m["limit"]["max"]
-    return M06_STEP * (hi - lo) if lo is not None and hi is not None and hi > lo else None
+    sp = span("fail", m["limit"]["min"], m["limit"]["max"])
+    return M06_STEP * sp if sp else None
 
 
 def verdict(h0, h1, step):
@@ -148,9 +190,23 @@ def is_context(m):
 
 
 def near_limit(m, h):
-    """Mode 06: latest headroom inside the half of the min..max range nearest the limit."""
-    lo, hi = m["limit"]["min"], m["limit"]["max"]
-    return h is None or lo is None or hi is None or hi <= lo or h < NEAR * (hi - lo)
+    """Mode 06: latest headroom inside the half of the range (see span) nearest the limit."""
+    sp = span("fail", m["limit"]["min"], m["limit"]["max"])
+    return h is None or not sp or h < NEAR * sp
+
+
+def is_count_without_limit(m):
+    lo, hi = active_limits("fail", m["limit"]["min"], m["limit"]["max"])
+    return m["kind"] == "mode06" and lo is None and hi is None and (m["units"] or "").lower() == "count"
+
+
+def count_verdict(v0, v1):
+    """Counts with no real limit (misfire counters, 0..65535): more is worse, by COUNT_STEP or more."""
+    if v1 - v0 >= COUNT_STEP:
+        return "worse"
+    if v0 - v1 >= COUNT_STEP:
+        return "better"
+    return "steady"
 
 
 def better_word(m):
@@ -195,7 +251,7 @@ def collect_scans(vdir, measures, sources):
     for date, rec in sorted(last_of_day.items()):
         sources["scans"].append(rec.get("file"))
         for r in rec.get("mode06") or []:
-            if r.get("mid") is None or r.get("status") == "NOT RUN" or r.get("value") is None:
+            if r.get("mid") is None or r.get("status") == "NOT RUN" or fnum(r.get("value")) is None:
                 continue
             m = new_measure(r["mid"], r.get("index", 0), r.get("mid_name"), r.get("units"), r.get("tid"))
             add_point(measures, m, {"date": date, "value": r["value"], "min": r.get("min"), "max": r.get("max"),
@@ -224,6 +280,7 @@ def window_stats(paths):
         except (OSError, csv.Error, UnicodeDecodeError):
             continue
         for r in rows:
+            r = {k: (v if v is None or math.isfinite(v) else None) for k, v in r.items()}
             if is_warm_idle(r):
                 idle.append(r)
                 used["idle"].add(p.name)
@@ -268,9 +325,10 @@ def collect_logs(vdir, measures, sources):
 
 def fnum(x):
     try:
-        return float(x)
+        v = float(x)
     except (TypeError, ValueError):
         return None
+    return v if math.isfinite(v) else None
 
 
 def collect_history(vdir, measures, sources, warn):
@@ -278,7 +336,7 @@ def collect_history(vdir, measures, sources, warn):
     if not p.is_file():
         return
     sources["history"].append(p.name)
-    with open(p, newline="", encoding="utf-8") as f:
+    with open(p, newline="", encoding="utf-8-sig") as f:  # -sig: Excel/Numbers save a BOM
         for i, r in enumerate(csv.DictReader(f), start=2):
             mid_ = parse_id(r.get("measure") or "")
             date, val = (r.get("date") or "").strip(), fnum(r.get("value"))
@@ -345,17 +403,24 @@ def finish(m):
         v, crossed, last_step = "one reading", False, None
     elif is_context(m):
         v, crossed, last_step = "context", False, None
+    elif is_count_without_limit(m):
+        v, crossed = count_verdict(first["value"], last["value"]), False
+        last_step = count_verdict(pts[-2]["value"], last["value"]) if len(pts) > 2 else None
     else:
-        v, crossed = verdict(first["headroom"], last["headroom"], step)
-        last_step = verdict(pts[-2]["headroom"], last["headroom"], step)[0] if len(pts) > 2 else None
-        if v == "worse" and not crossed and m["kind"] == "mode06" and not near_limit(m, last["headroom"]):
-            v = "steady"  # moved, but still in the safe half of its range: not worth a flag
+        def judged(p0):
+            w, c = verdict(p0["headroom"], last["headroom"], step)
+            if w == "worse" and not c and m["kind"] == "mode06" and not near_limit(m, last["headroom"]):
+                w = "moving"  # toward the limit, but still in the safe half of its range: shown, not flagged
+            return w, c
+        v, crossed = judged(first)
+        last_step = judged(pts[-2])[0] if len(pts) > 2 else None
     hd = (last["headroom"] - first["headroom"]) if first["headroom"] is not None and last["headroom"] is not None \
         else None
     m["change"] = {"first": first["value"], "latest": last["value"], "delta": round(last["value"] - first["value"], 6),
                    "headroom_delta": round(hd, 6) if hd is not None else None, "verdict": v, "crossed": crossed,
                    "last_step": last_step}
-    m["flag"] = v == "worse"
+    m["flag"] = v == "worse" or last_step == "worse"
+    m["flag_reason"] = "overall" if v == "worse" else ("last_step" if last_step == "worse" else None)
     return m
 
 
@@ -411,7 +476,7 @@ def limit_text(m):
 
 def interesting(m):
     """Mode 06 tests shown without --all: flagged, improved, or failing on the latest reading."""
-    return m["kind"] == "log" or m["flag"] or m["change"]["verdict"] == "better" or \
+    return m["kind"] == "log" or m["flag"] or m["change"]["verdict"] in ("better", "moving") or \
         (m["points"][-1]["headroom"] is not None and m["points"][-1]["headroom"] < 0)
 
 
@@ -446,7 +511,8 @@ def render_text(res, show_all=False):
         if c["verdict"] == "one reading":
             continue
         tag = {"worse": ">> WORSE", "better": "   better", "steady": "   steady", "no limit": "   no limit",
-               "context": "   test condition, not a health score"}[c["verdict"]]
+               "context": "   test condition, not a health score",
+               "moving": "   moving toward the limit (still in the safe half)"}[c["verdict"]]
         line = f"{tag}: {fmt(c['first'], u)} → {fmt(c['latest'], u)}"
         lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
         if c["verdict"] == "worse" and hi is not None and m["better"] == "lower":
@@ -455,7 +521,11 @@ def render_text(res, show_all=False):
             line += ", now outside the limit" if m["limit"]["kind"] == "fail" else ", now outside the normal range"
         if c["last_step"] and c["last_step"] != c["verdict"]:
             prev = m["points"][-2]
-            line += f". Last step {c['last_step']}: {fmt(prev['value'], u)} → {fmt(c['latest'], u)}"
+            step_txt = f"{fmt(prev['value'], u)} → {fmt(c['latest'], u)}"
+            if m.get("flag_reason") == "last_step":
+                line = f">> WORSE since the last reading: {step_txt}. Overall " + line.strip()
+            else:
+                line += f". Last step {c['last_step']}: {step_txt}"
         out.append(line)
     if hidden:
         out += ["", f"{hidden} more Mode 06 results steady and inside their limits (--all shows them)."]
@@ -538,7 +608,7 @@ def render_svg(res):
     for i, (title, units, ms) in enumerate(ps):
         top = 40 + i * PH + T
         bot = 40 + (i + 1) * PH - 24
-        vals = [p["value"] for m in ms for p in m["points"]]
+        vals = [p["value"] for m in ms for p in m["points"] if math.isfinite(p["value"])]
         lims = []
         for m in ms:
             lo, hi = active_limits(m["limit"]["kind"], m["limit"]["min"], m["limit"]["max"])
