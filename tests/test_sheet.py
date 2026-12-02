@@ -167,6 +167,45 @@ class FusionMatchesReport(unittest.TestCase):
         self.assertNotIn("VIN", self.html)
 
 
+class DiyOnlyGrade(unittest.TestCase):
+    """#44: a repair priced DIY only is never $0 in the grade, the as-is value or the ladder."""
+
+    def setUp(self):
+        self.sc = json.loads((FUSION / "scorecard.json").read_text(encoding="utf-8"))
+        self.before = scorecard.compute_grade(self.sc)
+
+    def test_diy_only_counts_at_diy_price_and_is_provisional(self):
+        for r in self.sc["repairs"]:
+            r["shop"] = None  # DIY still $400–900 in total
+        g = scorecard.compute_grade(self.sc)
+        good = self.sc["market"]["tiers"]["good"]
+        self.assertEqual(g["repairs"]["counted"], [400, 900])
+        self.assertEqual(g["as_is"], [good[0] - 900, good[1] - 400])
+        self.assertLess(g["as_is"][1], good[1])  # not the full good-condition value
+        self.assertLessEqual(g["ladder"][0]["max"], self.before["ladder"][0]["max"] + 1000)
+        self.assertNotEqual(g["letter"], "B-")  # was B− with every repair at $0
+        self.assertTrue(g["provisional"])
+        self.assertEqual(len(g["repairs"]["shop_unknown"]), 3)
+        self.assertIn("Shop price unknown for 3 repairs", g["explanation"])
+        self.assertIn("counted at the DIY price ($400–900)", g["explanation"])
+        self.assertIn("Provisional until a shop quote is in", g["explanation"])
+        self.assertIn("provisional", scorecard.sheet_text(scorecard.sheet_data(self.sc, g)))
+
+    def test_one_diy_only_repair_adds_its_diy_range(self):
+        self.sc["repairs"][0]["shop"] = [0, 0]  # intake gasket: shop $300–500 → unknown, DIY $50–150
+        g = scorecard.compute_grade(self.sc)
+        sh = self.before["repairs"]["shop"]
+        self.assertEqual(g["repairs"]["counted"], [sh[0] - 300 + 50, sh[1] - 500 + 150])
+        self.assertTrue(g["provisional"])
+        self.assertIn("Shop price unknown for Upper intake gasket", g["explanation"])
+
+    def test_fully_shop_priced_grade_unchanged(self):
+        g = self.before
+        self.assertEqual(g["repairs"]["counted"], g["repairs"]["shop"])
+        self.assertEqual(g["repairs"]["shop_unknown"], [])
+        self.assertEqual((g["letter"], g["as_is"]), ("C-", [810, 2210]))
+
+
 class WidthChecker(unittest.TestCase):
     def test_catches_wide_things(self):
         ok = '<meta name="viewport" content="width=device-width, initial-scale=1"><style>main{max-width:480px}</style>'
@@ -292,6 +331,22 @@ class EdgeCases(unittest.TestCase):
         html = scorecard.sheet_html(scorecard.sheet_data(self.sc), "t")
         self.assertIn("VIN …004352", html)
         self.assertNotIn("1HGCM8263", html)
+
+    def test_vin_mismatch_flag_shows_last_six_only(self):
+        """#42: on a VIN mismatch the flag's value is the scan's full VIN; the sheet prints its last 6 only."""
+        self.sc["vehicle"]["vin"] = "1HGCM82633A004352"  # synthetic test VINs
+        c = next(c for c in self.sc["checks"] if c["id"] == "vin_match")
+        c.update(status="fail", value="1HGCM82633A654321",
+                 detail="The car reports 1HGCM82633A654321, but the listing says 1HGCM82633A004352")
+        self.sc["repairs"][0]["item"] = "Confirm 1HGCM82633A004352 on the dash plate"
+        s = scorecard.sheet_data(self.sc)
+        f = next(f for f in s["flags"] if f["id"] == "vin_match")
+        self.assertEqual(f["value"], "…654321")
+        out = scorecard.sheet_text(s) + scorecard.sheet_html(s, "t")
+        self.assertIn("…654321", out)
+        for full in ("1HGCM82633A654321", "1HGCM82633A004352", "1HGCM8263"):
+            self.assertNotIn(full, out)
+        self.assertNotIn("33A654", out)  # nothing past the last 6
 
     def test_escapes_text(self):
         self.sc["repairs"][0]["item"] = "<script>x</script>"

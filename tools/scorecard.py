@@ -856,6 +856,17 @@ def repair_priced(r):
     return any(any(range_of(r, k) or [0, 0]) for k in ("shop", "diy"))
 
 
+def shop_or_diy(r):
+    """What the grade counts for a repair: its shop range, else its DIY range as a floor (a shop never charges less
+    than the parts), else None. A DIY-only repair is never $0 in the grade (it also makes the grade provisional)."""
+    return range_of(r, "shop") if any(range_of(r, "shop") or [0, 0]) else (range_of(r, "diy") if any(range_of(r, "diy") or [0, 0]) else None)
+
+
+def shop_unknown(repairs):
+    """Repairs priced DIY only (no real shop range): the grade counts them at the DIY range until a shop quote."""
+    return [r for r in repairs if not any(range_of(r, "shop") or [0, 0]) and any(range_of(r, "diy") or [0, 0])]
+
+
 def sum_ranges(repairs, key):
     """Sum of the repairs' [lo, hi] ranges; a missing or null range counts as unpriced ($0), never a crash."""
     rs = [range_of(r, key) or [0, 0] for r in repairs]
@@ -884,6 +895,10 @@ def compute_grade(sc):
     pending_high = [c["id"] for c in checks if c["status"] == "pending" and c["severity"] == "high"]
     repairs = sc.get("repairs") or []
     diy, shop = sum_ranges(repairs, "diy"), sum_ranges(repairs, "shop")
+    # as-is value and the ladder: shop prices, with DIY-only repairs counted at their DIY range (never $0)
+    dly = shop_unknown(repairs)
+    cost = [sum(x[0] for x in (shop_or_diy(r) or [0, 0] for r in repairs)),
+            sum(x[1] for x in (shop_or_diy(r) or [0, 0] for r in repairs))]
     lst = sc.get("listing", {})
     price = lst.get("asking_price")
     assumed = False
@@ -891,8 +906,10 @@ def compute_grade(sc):
         price, assumed = lst["assumed_price"], True
     good = (sc.get("market", {}).get("tiers") or {}).get("good")
     g = {"letter": None, "label": None, "price": price, "price_is_assumed": assumed, "ladder": [],
-         "as_is": None, "as_is_mid": None, "repairs": {"diy": diy, "shop": shop}, "repair_share_pct": None,
-         "provisional": bool(pending_high or adm), "red_flags": [c["id"] for c in red], "pending_high": pending_high,
+         "as_is": None, "as_is_mid": None, "repairs": {"diy": diy, "shop": shop, "counted": cost,
+                                          "shop_unknown": [str(r.get("item") or "a repair") for r in dly]},
+         "repair_share_pct": None,
+         "provisional": bool(pending_high or adm or dly), "red_flags": [c["id"] for c in red], "pending_high": pending_high,
          "cant_judge": ([{"id": adm["id"], "value": adm.get("value"), "settled_by": "key-on scan (clear_check)"}]
                         if adm else []), "risk_reserve": 0,
          "dealbreakers": dealbreakers, "basis": "price" if good else "condition",
@@ -906,8 +923,8 @@ def compute_grade(sc):
     if good:
         glo, ghi = good
         gmid = (glo + ghi) / 2
-        smid = (shop[0] + shop[1]) / 2
-        g["as_is"] = [max(0, glo - shop[1]), max(0, ghi - shop[0])]
+        smid = (cost[0] + cost[1]) / 2
+        g["as_is"] = [max(0, glo - cost[1]), max(0, ghi - cost[0])]
         g["as_is_mid"] = max(0, round(gmid - smid))
         res = g["risk_reserve"] = round50(CLEARED_RESERVE_SHARE * gmid) if adm else 0
         top = max(0, round50(g["as_is_mid"] - 0.10 * gmid - res))  # never a negative price
@@ -918,7 +935,7 @@ def compute_grade(sc):
                        {"grade": "B-", "max": bminus, "label": GRADE_LABELS["B-"]},
                        {"grade": "C-", "max": cminus, "label": GRADE_LABELS["C-"]},
                        {"grade": "D", "max": None, "label": GRADE_LABELS["D"]}]
-        g["repair_share_pct"] = [round(100 * shop[0] / ghi), round(100 * shop[1] / glo)] if glo and ghi else None
+        g["repair_share_pct"] = [round(100 * cost[0] / ghi), round(100 * cost[1] / glo)] if glo and ghi else None
         if price is not None:
             rung = next(r for r in g["ladder"] if r["max"] is None or price <= r["max"])
             g["letter"], g["label"] = rung["grade"], rung["label"]
@@ -965,6 +982,13 @@ def explain(sc, g):
             lo, hi = g["repair_share_pct"]
             s += f" That's {lo}–{hi}% of what a good-condition example sells for."
         parts.append(s)
+    unknown = g["repairs"].get("shop_unknown") or []
+    if unknown:
+        dly = sum_ranges(shop_unknown(sc.get("repairs") or []), "diy")
+        what = unknown[0] if len(unknown) == 1 else f"{len(unknown)} repairs ({' · '.join(unknown)})"
+        parts.append((f"Shop price unknown for {what}"
+                      + f": counted at the DIY price ({mrange(dly)}) until a shop quote is in, so the real cost is"
+                      " likely higher."))
     covered = {cid for r in sc.get("repairs") or [] if repair_priced(r) for cid in r.get("check_ids") or []}
     symptoms = {"mil_off", "stored_codes", "permanent_codes"}
     judged_later = {x["id"] for x in g.get("cant_judge") or []}  # said above: a red flag, not a repair to price
@@ -1000,6 +1024,8 @@ def explain(sc, g):
         parts.append("Before the drive: this grade assumes the drive and inspection come out clean.")
     if g["provisional"]:
         ph = g["pending_high"]
+        if g["repairs"].get("shop_unknown"):
+            parts.append("Provisional until a shop quote is in for the DIY-only repairs.")
         if ph:  # an admitted clear alone makes it provisional: said above, no empty list here
             parts.append(("Provisional until these are checked: " + ", ".join(lab(i).lower() for i in ph) + ".") if len(ph) <= 4
                          else f"Provisional: {len(ph)} high-severity checks are still pending.")
@@ -1155,6 +1181,28 @@ def negotiation(g):
             "opening": lad[0]["max"], "target": by.get("B-"), "walk_away": by.get("C-")}
 
 
+VIN_RUN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{17}", re.I)
+
+
+def vin_tail_masker(sc):
+    """Shared pages show a VIN as its last 6 only: the car's VIN (separators allowed between its characters) and
+    any 17-character VIN-like run (e.g. a different VIN read from the car on a mismatch) become "…<last 6>"."""
+    known = re.sub(r"[^A-Za-z0-9]", "", str((sc.get("vehicle") or {}).get("vin") or "").split("*")[0])
+    rx = re.compile(r"[^A-Za-z0-9]*".join(map(re.escape, known)), re.I) if len(known) >= 8 else None
+
+    def tail(m):
+        flat = re.sub(r"[^A-Za-z0-9]", "", m.group(0))
+        return "…" + flat[-6:].upper() if len(flat) == 17 else "[VIN]"
+
+    def mask(t):
+        if t is None:
+            return t
+        t = str(t)
+        t = rx.sub(tail, t) if rx else t
+        return VIN_RUN_RE.sub(tail, t)
+    return mask
+
+
 def sheet_flags(sc, g, limit=SHEET_FLAGS):
     """Red flags in grade order, one entry per repair (each listed once, with its own ranges), then repairs that
     cover no red flag ("other"), then nothing else. Returns (shown, hidden) where hidden = {count, shop, diy},
@@ -1187,6 +1235,9 @@ def sheet_flags(sc, g, limit=SHEET_FLAGS):
         if i not in used:
             entries.append({"id": None, "title": "Other repair", "value": None, "repair": r.get("item"),
                             "shop": range_of(r, "shop"), "diy": range_of(r, "diy"), "other": True})
+    mask = vin_tail_masker(sc)
+    for f in entries:  # values and repair items go on shared pages (sheet, compare): VIN last 6 only
+        f["value"], f["repair"] = mask(f["value"]), mask(f["repair"])
     shown, rest = entries[:limit], entries[limit:]
     return shown, {"count": len(rest), "shop": sum_ranges(rest, "shop"), "diy": sum_ranges(rest, "diy")}
 
@@ -1221,7 +1272,7 @@ def sheet_data(sc, g=None):
             "dealbreakers": [C[i]["label"] if i in C else i for i in g["dealbreakers"]],
             "negotiation": negotiation(g), "flags": flags, "hidden": hidden,
             "cant_judge": bool(g.get("cant_judge")), "risk_reserve": g.get("risk_reserve") or 0,
-            "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None,
+            "repairs": g["repairs"], "as_is": g["as_is"], "codes": vin_tail_masker(sc)(codes[0]) if codes else None,
             "inspection": inspection_summary(sc)}
 
 
