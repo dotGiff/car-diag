@@ -9,7 +9,7 @@ Supports `SKILL.md`. CLAUDE.md "Analysis rules" is the source of truth. If anyth
 | Flashing MIL | Active misfire. Unburned fuel overheats the catalytic converter. No driving except gently to a safe spot. Idle-only tests |
 | Temperature gauge high, steam, sweet smell, coolant on the ground | Engine off. Never open a hot radiator or reservoir cap. Test A only once it's cold, with coolant topped up |
 | Oil-pressure light, or a knock that rises with RPM | Engine off. Check the oil level. Don't restart until it's understood (OBD can't see oil pressure on most cars) |
-| Battery light, dimming lights, under 12.8 V running | Short trips only. The car will die when the battery runs flat. Go to the charging path |
+| Battery light, dimming lights, under 12.8 V running | Short trips only. The car will die when the battery runs flat. Go to `/charging` |
 | Strong raw-fuel smell or dripping fuel | Don't run it. Tow it or fix the leak first |
 | Rotten-egg smell plus power loss | The converter may be glowing or clogged. Avoid long idling and hard driving |
 
@@ -22,7 +22,7 @@ Manufacturer codes (P1xxx, P3xxx) and codes not listed here: look up their meani
 | P2195–P2198 | Upstream O2 stuck lean / rich | the same as lean/rich, so believe it only once trims make sense; then the sensor | B, then λ vs trims |
 | P0100–P0104 | MAF circuit / range | dirty element, air leak after the MAF, connector | RAW maf_gps + MAF check |
 | P0105–P0109 | MAP circuit / range | loose or cracked sensor, vacuum port, connector | RAW 0x0B vs 0x33 key on (they should match) |
-| P0110–P0119, P0125, P0128 | IAT / coolant sensor, slow warm-up | thermostat stuck open (P0128), sensor, connector | A |
+| P0110–P0119, P0125, P0128 | IAT / coolant sensor, slow warm-up | thermostat stuck open (P0128), sensor, connector | A, then `/cooling` |
 | P0120–P0124, P2135 | Throttle position | sensor, connector; often an electronic throttle body | RAW 0x11 key on, pedal slowly 0 → 100 |
 | P0130–P0167 | O2 sensor circuit, heater, slow response | heater circuit = fuse, wiring or sensor; slow response = an aged sensor or exhaust leak | A (heater), C (response) |
 | P0300 | Random or multiple misfire | lean, low fuel pressure, vacuum leak, worn plugs | M6, then B |
@@ -36,7 +36,7 @@ Manufacturer codes (P1xxx, P3xxx) and codes not listed here: look up their meani
 | P0440–P0457 | Evap | `/evap-leak` | (skill) |
 | P0500–P0503 | Vehicle speed sensor | sensor, tone ring, ABS module (on newer cars) | C (speed column) |
 | P0505–P0507 | Idle control | dirty throttle body, vacuum leak, idle relearn needed | B |
-| P0560–P0563, P0620–P0625 | System voltage, generator | battery, alternator, belt, grounds | charging path |
+| P0560–P0563, P0620–P0625 | System voltage, generator | battery, alternator, belt, grounds | `/charging` |
 | P0600–P0606 | PCM internal | voltage and grounds first; reflash or replace = dealer or shop | escalate |
 | P0700–P0799 | Transmission | voltage, speed sensor, fluid level and condition; then OEM data | escalate |
 | U0100–U0199 | Lost comms with a module | low voltage, a module asleep or dead, a CAN wiring fault | voltage, then OEM software |
@@ -95,8 +95,9 @@ Check Mode 07 pending codes and near-limit Mode 06 rows first. They often show t
 | Hard start, cold only | A; leaking injector or coolant sensor |
 | Hard start, hot only | A after a hot soak (same logger); fuel pressure bleed-down = gauge or shop |
 | Poor mpg | C trims (rich?); A coolant (thermostat stuck open?) |
-| Temperature gauge climbing | Safety stops; C with drive_watch (coolant_max alert) |
-| No start / no crank | Not OBD-first: battery volts via probe, then a shop or a starter/battery test at a parts store |
+| Temperature gauge climbing | Safety stops; C with drive_watch (coolant_max alert); `/cooling` |
+| No or weak cabin heat, gauge drops on the highway | `/cooling` (thermostat stuck open vs heater core) |
+| No start / no crank | Not OBD-first: battery volts via probe, then `/charging` (resting volts, crank dip), then a shop or a starter/battery test at a parts store |
 
 ## Escalation (what standard OBD can't reach)
 - **OEM-level software** (read the exported report): FORScan (Ford/Mazda/Lincoln, Windows), Techstream (Toyota/Lexus), VCDS or OBDeleven (VW/Audi), or a bidirectional scan tool for others. Use it for ABS, BCM, SRS and TCM codes, Mode 22 live data, relearns and actuator tests. Actuator tests run only when the owner explicitly asks.
@@ -105,7 +106,7 @@ Check Mode 07 pending codes and near-limit Mode 06 rows first. They often show t
 
 ## Tool gaps (as of 2026-12-01)
 1. `leak_hunt` needs wideband λ and STFT on both banks; on single-bank or narrowband cars it logs nothing.
-2. `obd_log` doesn't log narrowband upstream O2 (0x14/0x18), fuel pressure (0x0A/0x22/0x23), EGR (0x2C/0x2D) or ambient (0x46). Loop status (0x03 `fuel_sys`) and run time (0x1F `run_s`) are logged every 4th row since 2026-12-01. Volts come every 4th row, so there's no cranking-voltage test.
+2. `obd_log` doesn't log narrowband upstream O2 (0x14/0x18), fuel pressure (0x0A/0x22/0x23), EGR (0x2C/0x2D) or ambient (0x46). Loop status (0x03 `fuel_sys`) and run time (0x1F `run_s`) are logged every 4th row since 2026-12-01. Volts come every 4th row, so there's no cranking-voltage test in `obd_log`; `charging log` (the `/charging` skill) reads volts fast enough for one.
 3. `obd_tool scan`'s freeze-frame section uses python-OBD and prints `None`. Mode 02 has to be read and decoded by hand.
 4. No analyzer for test B phases (idle / 2,500 / idle medians). Test A has `cold_check`; `drive_watch` covers drives.
 5. No tool diffs codes against the last scan.
