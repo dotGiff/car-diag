@@ -1,0 +1,56 @@
+# misfire reference
+
+Supports `SKILL.md`. `tools/misfire.py` applies the numbers marked *; if this file and the tool disagree, fix one of them.
+
+## Mode 06 misfire data
+| MID | What | TIDs |
+|---|---|---|
+| 0xA1 | Misfire monitor, general (manufacturer TIDs: totals, catalyst temperature) | maker-defined |
+| 0xA2 + n−1 | Cylinder n (0xA2 = cylinder 1 … 0xAD = cylinder 12) | **0x0B** average count over the last 10 drives, **0x0C** count on the last/current drive |
+- Limits are 0–65535 on most cars, so PASS/FAIL means nothing here. Read the counts.
+- Counts update once per drive. Scan after the drive, key on, engine off. A clear zeroes them.
+- No 0xA2+ rows = the car doesn't report per-cylinder counts. Codes are then the only OBD evidence; live counts need OEM software (Mode 22, e.g. FORScan).
+
+## Verdict rules (`misfire check`)
+- **Floor*:** a cylinder counts at 5+ misfires on the last drive, or 2+ on the 10-drive average. The last drive is used when any cylinder reaches its floor, else the average.
+- **Share*:** a cylinder is flagged when it also has at least half the worst cylinder's count.
+- 1 flagged = `single`, 2 = `few`, 3+ = `spread`.
+- `misfires_ruled_out` is true only for `none` (no codes, counts under the floor, monitor complete) and `no_data` (no counts on this car, no codes; confidence low). Stored, pending or permanent P0300–P0316 keep it false.
+
+## JSON for other skills (`misfire check --json`, schema 1)
+`{"schema": 1, "tool": "misfire", "scan", "taken_at", "verdict", "misfires_ruled_out", "ruled_out_basis", "confidence", "basis", "worst_cylinders", "cylinders": [{"cylinder", "current", "avg10", "flagged"}], "codes", "code_cylinders", "monitor", "summary", "next", "route"}`.
+`/catalyst` reads `misfires_ruled_out`: don't judge a converter while it's false.
+
+## Swap plan (`misfire_swap.json`)
+`{"schema": 1, "created", "cylinder", "before_scan", "basis", "before_counts": {"2": {"current", "avg10"}}, "moves": {"coil": 1, "plug": 3}, "layout": {"banks", "source"}, "steps": [{"n", "text", "cue"}], "results": [verdict…]}`.
+Each part goes to a different cylinder, so one drive separates them. Targets: same bank, nearest position, never a misfiring cylinder; other bank only when the bank runs out.
+After-swap verdict*: the old cylinder is quiet when it's under the floor or under 25% of its before count. The misfire "moved" when a flagged cylinder is where a part went.
+
+## Codes
+| Code | Meaning | First move |
+|---|---|---|
+| P0300 | Random / multiple misfire | `misfire check`: spread → `/lean-vacuum`; one cylinder hiding behind it → swap |
+| P0301–P0312 | Misfire, cylinder n | swap test on n |
+| P0313 | Misfire with low fuel | fill the tank, re-check |
+| P0314 | Single-cylinder misfire, cylinder not named | `misfire check` names it |
+| P0316 | Misfire on startup (first 1,000 revs) | `/cold-start` |
+
+## Which part, cheapest check first
+1. **Coil** (coil-on-plug): swap. Look for a cracked boot or carbon tracking.
+2. **Plug**: swap; read it. Oily = rings/valve seals; fuel-wet = not firing or flooding; white/blistered = lean or too hot; cracked insulator.
+3. **Injector**: swap if it's on top of the engine. Under the intake: a mechanic's stethoscope (or a long screwdriver to the ear) at idle, compare with its neighbors; a noid light (loaner) checks the driver signal. A clogged injector often shows its bank's trims leaner.
+4. **Compression** (below).
+Waste-spark packs fire two cylinders from one coil (companions, e.g. 1/4 and 2/3 on many 4-cylinders): two misfiring companions point to the pack.
+
+## Compression
+Needs a screw-in compression gauge (loaner from AutoZone, O'Reilly or Advance; or about $30–40). Shop: about $100–150.
+1. Engine warm, then off. Fuel pump fuse (or relay) and the coil connectors out.
+2. All plugs out. Gauge in cylinder 1. Throttle pedal to the floor.
+3. Crank 4–5 compression strokes; write down the reading. Repeat for every cylinder.
+4. Healthy: all within about 10–15% of each other (most engines 130–190 psi; the spec matters less than the spread).
+5. One low → a teaspoon of oil in that cylinder, retest. Rises = rings. Stays = valve or head gasket → leak-down test (shop). Two neighbors low = head gasket.
+
+## Worked case: 2012 Fusion 3.0 V6 (examples/2012-ford-fusion)
+- Bank 1 = rear (1–3, under the intake), bank 2 = front (4–6). Oct 2026: P0300/P0316 with cylinder 2 suspected.
+- Oct 20 swap: cylinder 2's plug to 4, its coil to 5 (front bank, easy reach; with the tool: `misfire swap --cyl 2 --plug-to 4 --coil-to 5`). The misfire didn't follow either: plug and coil ruled out.
+- The real cause was a shared vacuum leak (+44% trim at idle, MAP sensor missing its bolt, then an intake corner bolt). Once it was fixed, Mode 06 read 0 on all six cylinders (Nov 28, Dec 1: `misfire check` = `none`, ruled out). Lesson: a misfire that ignores the swap on a lean engine is often the mixture, so check trims before the injector and compression steps.

@@ -1,0 +1,170 @@
+"""tools/misfire.py: per-cylinder misfire verdicts, swap plans and the after-swap verdict.
+
+Fixtures in tests/fixtures/misfire/ are SYNTHETIC counts on the Fusion's real scan shape (see make_fixtures.py
+there): no logged car has had misfire counts yet. The clean case reads the real Fusion scan in examples/.
+"""
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import misfire  # noqa: E402
+from scan_data import load_scan  # noqa: E402
+
+FIX = ROOT / "tests" / "fixtures" / "misfire"
+FUSION = ROOT / "examples" / "2012-ford-fusion"
+BEFORE = "scan_2026-12-05_0900.json"
+
+
+def scan(case, name):
+    return load_scan(FIX / case / "scans" / name)
+
+
+def run(*argv):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        misfire.main(list(argv))
+    return out.getvalue()
+
+
+class Check(unittest.TestCase):
+    def test_fusion_clean_is_ruled_out(self):
+        r = misfire.analyse(load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json"))
+        self.assertEqual(r["verdict"], "none")
+        self.assertTrue(r["misfires_ruled_out"])
+        self.assertEqual(len(r["cylinders"]), 6)
+        self.assertEqual(r["worst_cylinders"], [])
+
+    def test_fusion_markdown_scan_reads_the_same(self):
+        r = misfire.analyse(misfire.load_scan(FUSION / "scans" / "scan_2026-11-28_1127.md"))
+        self.assertEqual(r["verdict"], "none")
+        self.assertEqual(len(r["cylinders"]), 6)
+
+    def test_one_cylinder_names_it(self):
+        r = misfire.analyse(scan("one_cylinder", BEFORE))
+        self.assertEqual(r["verdict"], "single")
+        self.assertEqual(r["worst_cylinders"], [2])
+        self.assertEqual(r["basis"], "current")
+        self.assertFalse(r["misfires_ruled_out"])
+        self.assertEqual(r["route"], "/misfire swap")
+        self.assertEqual(r["codes"]["stored"], ["P0302"])
+
+    def test_spread_routes_to_lean_vacuum(self):
+        r = misfire.analyse(scan("spread", "scan_2026-12-06_0800.json"))
+        self.assertEqual(r["verdict"], "spread")
+        self.assertEqual(sorted(r["worst_cylinders"]), [1, 3, 4, 6])
+        self.assertEqual(r["route"], "/lean-vacuum")
+        self.assertIn("/lean-vacuum", r["next"])
+        self.assertFalse(r["misfires_ruled_out"])
+
+    def test_code_without_counts(self):
+        rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+        rec["codes"]["pending"] = ["P0304"]
+        r = misfire.analyse(rec)
+        self.assertEqual((r["verdict"], r["worst_cylinders"], r["misfires_ruled_out"]), ("code_only", [4], False))
+
+    def test_permanent_only_is_not_ruled_out(self):
+        rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+        rec["codes"]["permanent"] = ["P0300"]
+        r = misfire.analyse(rec)
+        self.assertEqual((r["verdict"], r["misfires_ruled_out"]), ("clearing", False))
+
+    def test_no_per_cylinder_data(self):
+        rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+        rec["mode06"] = [r for r in rec["mode06"] if not 0xA1 <= (r["mid"] or 0) <= 0xAD]
+        r = misfire.analyse(rec)
+        self.assertEqual((r["verdict"], r["misfires_ruled_out"], r["confidence"]), ("no_data", True, "low"))
+
+    def test_json_contract(self):
+        r = json.loads(run("check", str(FIX / "one_cylinder"), BEFORE, "--json"))
+        for k in ("schema", "verdict", "misfires_ruled_out", "ruled_out_basis", "worst_cylinders", "cylinders",
+                  "codes", "route", "next"):
+            self.assertIn(k, r)
+        self.assertEqual(r["scan"], "scan_2026-12-05_0900")
+
+
+class Layout(unittest.TestCase):
+    def test_profile_banks(self):
+        self.assertEqual(misfire.profile_banks(FUSION), [[1, 2, 3], [4, 5, 6]])
+
+    def test_banks_flag(self):
+        self.assertEqual(misfire.parse_banks("1,3,5/2,4,6"), [[1, 3, 5], [2, 4, 6]])
+        self.assertEqual(misfire.parse_banks("1-4"), [[1, 2, 3, 4]])
+
+    def test_targets_stay_on_bank_and_skip_misfiring(self):
+        lay = {"banks": [[1, 2, 3], [4, 5, 6]]}
+        self.assertEqual(misfire.pick_targets(2, lay, {2}, 2), [1, 3])
+        self.assertEqual(misfire.pick_targets(3, lay, {3, 2}, 2), [1, 4])
+        odd_even = {"banks": [[1, 3, 5], [2, 4, 6]]}
+        self.assertEqual(misfire.pick_targets(3, odd_even, {3}, 2), [1, 5])
+
+
+class Swap(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        os.environ["CAR_DIAG_VOICE"] = "0"
+
+    def copy(self, case):
+        d = self.tmp / case
+        shutil.copytree(FIX / case, d)
+        return d
+
+    def test_one_cylinder_swap_guidance(self):
+        d = self.copy("one_cylinder")
+        out = run("swap", str(d), BEFORE)
+        plan = json.loads((d / misfire.PLAN).read_text())
+        self.assertEqual(plan["cylinder"], 2)
+        self.assertEqual(plan["moves"], {"coil": 1, "plug": 3})   # same bank (rear, 1-3), neighbors of 2
+        self.assertEqual(plan["layout"]["source"], "profile.md")
+        self.assertIn("Swap coil 2 and 1.", [s["cue"] for s in plan["steps"]])
+        self.assertIn("Drive", out)
+        self.assertIn("obd_tool scan", plan["steps"][-1]["text"])
+
+    def test_after_swap_coil_verdict(self):
+        d = self.copy("one_cylinder")
+        run("swap", str(d), BEFORE)
+        v = json.loads(run("verdict", str(d), "--json"))
+        self.assertEqual(v["verdict"], "coil")
+        self.assertEqual(v["after_scan"], "scan_2026-12-05_1130")
+        plan = json.loads((d / misfire.PLAN).read_text())
+        self.assertEqual([r["verdict"] for r in plan["results"]], ["coil"])
+
+    def test_plug_verdict_when_plug_went_there(self):
+        d = self.copy("one_cylinder")
+        run("swap", str(d), BEFORE, "--coil-to", "3", "--plug-to", "1")
+        self.assertEqual(json.loads(run("verdict", str(d), "--json"))["verdict"], "plug")
+
+    def test_stayed_then_injector_then_compression(self):
+        d = self.copy("stayed")
+        run("swap", str(d), BEFORE)
+        v = json.loads(run("verdict", str(d), "--json"))
+        self.assertEqual((v["verdict"], v["next_step"]), ("stayed", "injector"))
+        plan = misfire.make_plan(d, d / "scans" / BEFORE, parts=["injector"])
+        v2 = misfire.swap_verdict(plan, load_scan(d / "scans" / "scan_2026-12-05_1130.json"))
+        self.assertEqual((v2["verdict"], v2["next_step"]), ("stayed", "compression"))
+        self.assertIn("compression gauge", v2["next"])
+
+    def test_gone_and_no_new_scan(self):
+        d = self.copy("one_cylinder")
+        plan = misfire.make_plan(d, d / "scans" / BEFORE)
+        self.assertEqual(misfire.swap_verdict(plan, load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+                                              | {"file": "scan_2026-12-06_0000"})["verdict"], "gone")
+        self.assertEqual(misfire.swap_verdict(plan, load_scan(d / "scans" / BEFORE))["verdict"], "no_new_scan")
+
+    def test_say_prints_cue_with_voice_off(self):
+        d = self.copy("one_cylinder")
+        run("swap", str(d), BEFORE)
+        out = run("say", str(d), "2")
+        self.assertRegex(out, r"CUE \d\d:\d\d:\d\d Swap coil 2 and 1\.")
+
+
+if __name__ == "__main__":
+    unittest.main()
