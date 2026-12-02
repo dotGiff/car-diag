@@ -100,10 +100,11 @@ class FusionHandoff(unittest.TestCase):
         self.assertIn("Known weak spots the data showed", self.text)  # this_car "yes" from the data, one line
 
     def test_lift_has_weak_spot_and_unchecked_inspection(self):
-        self.assertIn("6F35 transmission · check: No fluid leaks: Oil, coolant, transmission and power-steering leaks"
-                      " from below", self.text)
+        # the weak spot maps to "leaks", which is itself pending: its area joins that line, the text prints once
+        self.assertIn("Oil, coolant, transmission and power-steering leaks from below · weak spots: 6F35 transmission",
+                      self.text)
+        self.assertEqual(self.text.count("power-steering leaks from below"), 1)
         self.assertNotIn("halfshaft", self.text)  # its problem/signs prose never prints
-        self.assertTrue(self.h["lift"][0]["weak_spot"])
         lift_ids = {x["id"] for x in self.h["lift"]}
         self.assertIn("rust", lift_ids)  # assumed pass ("Not inspected; owner said assume it passes") = not checked
         self.assertNotIn("electrics_ac", lift_ids)  # the buyer's check, listed under "Buyer checks"
@@ -553,10 +554,11 @@ class RoundThree(unittest.TestCase):
 
     def test_name_shape(self):
         for ok in ("6F35 transmission", "4T65E", "TSB 16-0043", "F-150 rear axle", "Evap purge valve", "PCV/intake",
+                   "Evap: purge valve", "F-150", "4R100", "3.0L", "6F35", "16-0043",
                    "Ford 6F35 halfshaft seal", "Weak spot area number 0"):
             self.assertTrue(handoff.name_ok(ok), ok)
         for bad in ("Call 555 0100", "€900 fix", "$900", "Ask @dwight_s", "123 Main Street", "84101-1234",
-                    "3FAHP0HG5CR123456", "3FA HP0 HG5 CR1 23456", "Evap: purge valve", "one two three four five six seven",
+                    "3FAHP0HG5CR123456", "3FA HP0 HG5 CR1 23456", "one two three four five six seven",
                     "", "x" * 30, "jdoe@mail.com", "Pump (2,860)"):
             self.assertFalse(handoff.name_ok(bad), bad)
 
@@ -729,7 +731,13 @@ class RoundThree(unittest.TestCase):
         return sc
 
     def test_layout_stress_cases(self):
-        for name, sc in (("stress", self._stress()), ("tokens", self._tokens()), ("fusion", fusion())):
+        weak = fusion()  # p10: nine open weak spots all mapped to a pending check
+        weak["model_issues"] = [{"area": f"Weak spot {chr(65 + i)} with a longer name here", "this_car": "not_checked",
+                                 "inspect": {"check": "leaks"}} for i in range(9)]
+        for c in weak["checks"]:
+            if c["source"] == "inspection":
+                c["status"] = "pending"
+        for name, sc in (("stress", self._stress()), ("tokens", self._tokens()), ("fusion", fusion()), ("weak", weak)):
             h = handoff.handoff_data(sc, FUSION)
             html, text = handoff.handoff_html(h, "t"), handoff.handoff_text(h)
             self.assertEqual(too_wide(html), [], name)
@@ -741,6 +749,131 @@ class RoundThree(unittest.TestCase):
             pages = pdf_pages(html)
             if pages is not None:
                 self.assertEqual(pages, 1, name)
+
+
+class RoundFour(unittest.TestCase):
+    """Round 4 probes (h17r4 p9-p10): price/handle words, a VIN in pieces, lift order, the lamp warn, "Evap:"."""
+
+    # p9 C / D: price- and contact-shaped words never pass as names
+    def test_price_and_handle_words_rejected(self):
+        for tok in ("2860OBO", "USD2860", "OBO2860", "2.8k", "2k", "1.9K", "x5550100", "Tel5550100", "Tel:5550100",
+                    "dwight.schrute", "fb.me/dwight", "gmail.com/jdoe", "@dwight", "555-01-00"):
+            for s in (f"Fusion {tok}", f"Transmission {tok}"):
+                self.assertFalse(handoff.name_ok(s), s)
+            sc = fusion()
+            sc["vehicle"]["model"] = f"Fusion {tok}"
+            sc["model_issues"].append({"area": f"Transmission {tok}", "this_car": "not_checked"})
+            h, out = build(sc)
+            self.assertNotIn(tok, out, tok)
+            self.assertEqual(h["name"], "2012 Ford SE")
+        for ok in ("6F35", "4T65E", "F-150", "4R100", "3.0L", "16-0043", "TSB 16-0043", "Evap:"):
+            self.assertTrue(handoff.name_ok(ok), ok)
+
+    # p9 B: a full VIN split across words is caught with the gaps taken out
+    def test_split_vin_never_prints(self):
+        vin = "1FAHP3HN5CW123456"
+        cases = [("model", f"Fusion {vin[:13]} {vin[13:15]} {vin[15:]}"), ("model", "Fusion 1FAHP3HN5CW 12 34 56"),
+                 ("model", "Fusion 1FAHP-3HN5C.W123/456"), ("trim", "SE 1FAHP3HN5CW12")]
+        for field, val in cases:
+            sc = fusion()
+            sc["vehicle"]["vin"] = vin
+            sc["vehicle"][field] = val
+            out = build(sc)[1]
+            self.assertNotIn("1FAHP", out, val)
+        sc = fusion()
+        sc["vehicle"]["vin"] = vin
+        sc["model_issues"].append({"area": "VIN 1FAHP3HN5CW12 34 56", "this_car": "not_checked"})
+        sc["model_issues"].append({"area": "Seen on 1FAH P3HN 5CW1 2345 6", "this_car": "check_by_vin"})
+        out = build(sc)[1]
+        self.assertNotIn("1FAH", out)
+        # a masked VIN: its visible part (6+ characters) counts as the car's VIN
+        self.assertFalse(handoff.name_ok("Fusion 3FAHP0 HG5CR", vin="3FAHP0HG5CR******"))
+        self.assertTrue(handoff.name_ok("Ford 6F35 halfshaft seal", vin="3FAHP0HG5CR******"))  # words run together
+
+    # p9 G: lift sorted by severity; high and dealbreaker checks never hidden behind general weak spots
+    def test_lift_sorted_by_severity_with_print_cap(self):
+        sc = fusion()
+        sc["model_issues"] = [{"area": f"Weak spot {chr(65 + i)}", "this_car": "not_checked"} for i in range(7)]
+        for c in sc["checks"]:
+            if c["source"] == "inspection":
+                c["status"] = "pending"
+        h, out = build(sc)
+        C = scorecard.check_map(sc)
+        full = handoff.lift_checks(sc)  # the whole list; h["lift"] is the screen-capped head of it
+
+        def top(x):
+            c = C[x["id"]]
+            return c["severity"] == "high" or bool(c.get("dealbreaker"))
+        high = [i for i, x in enumerate(full) if not x["weak_spot"] and top(x)]
+        weak = [i for i, x in enumerate(full) if x["weak_spot"]]
+        lower = [i for i, x in enumerate(full) if not x["weak_spot"] and not top(x)]
+        self.assertTrue(high and weak and lower)
+        self.assertLess(max(high), min(weak))  # general weak spots go after the high checks...
+        self.assertLess(max(weak), min(lower))  # ...and before medium / low
+        ranks = [scorecard.SEV_RANK[C[full[i]["id"]]["severity"]] for i in lower]
+        self.assertEqual(ranks, sorted(ranks))
+        self.assertEqual([x["text"] for x in h["lift"]], [x["text"] for x in full[:len(h["lift"])]])
+        cap = handoff.PRINT_CAPS["lift"]
+        self.assertGreater(cap, len(high))
+        shown = [x["id"] for x in h["lift"][:cap]]
+        for cid in ("rust", "trans_shifts", "oil_condition"):
+            self.assertIn(cid, shown)
+        lift_html = out[out.index('class="card lift"'):]
+        lis = re.findall(r'<li( class="np")?>(.*?)</li>', lift_html)
+        printed = " ".join(t for np, t in lis if not np)
+        self.assertEqual(sum(1 for np, _ in lis if not np), cap)
+        for i in high:
+            self.assertIn(handoff.html_escape(full[i]["text"]), printed)
+        # a weak spot takes its check's severity: mapped to rust it sorts with the high checks
+        sc["model_issues"].append({"area": "Rear subframe", "this_car": "not_checked", "inspect": {"check": "rust"}})
+        sc["checks"] = [c for c in sc["checks"] if c["id"] != "rust"]
+        texts = [x["text"] for x in build(sc)[0]["lift"]]
+        i = next(k for k, t in enumerate(texts) if t.startswith("Rear subframe"))
+        self.assertLess(i, min(k for k, t in enumerate(texts) if t.startswith("Weak spot")))
+
+    def test_weak_spot_never_repeats_a_pending_checks_lift_text(self):
+        sc = fusion()
+        for c in sc["checks"]:
+            if c["source"] == "inspection":
+                c["status"] = "pending"
+        sc["model_issues"] = [{"area": f"Seal {i}", "this_car": "not_checked", "inspect": {"check": "leaks"}}
+                              for i in range(3)]
+        h = build(sc)[0]
+        text = handoff.handoff_text(h)
+        self.assertEqual(text.count(handoff.LIFT["leaks"]), 1)
+        self.assertIn(f"{handoff.LIFT['leaks']} · weak spots: Seal 0, Seal 1, Seal 2", text)
+        self.assertFalse(any(x["weak_spot"] for x in h["lift"]))
+
+    # p9 F: a lamp warn is never lost
+    def test_mil_warn_shows_in_the_code_line(self):
+        sc = fusion()
+        C = scorecard.check_map(sc)
+        for cid in ("stored_codes", "permanent_codes"):
+            C[cid].update(status="pass", value="none")
+        C["mil_off"].update(status="warn", value="ON")
+        h, out = build(sc)
+        self.assertEqual(h["codes"], "Check engine light: needs a look")
+        self.assertIn("Check engine light: needs a look", out)
+        # a symptom folds out of the flags only when the code line covers it
+        g = {"red_flags": ["idle_trims", "mil_off"]}
+        sc2 = fusion()
+        C2 = scorecard.check_map(sc2)
+        for cid in ("stored_codes", "permanent_codes"):
+            C2[cid]["status"] = "pass"
+        C2["mil_off"]["status"] = "pending"
+        self.assertIsNone(handoff.codes_line(sc2))
+        self.assertIn("mil_off", [f["id"] for f in handoff.red_flags(sc2, g)])
+        C2["mil_off"]["status"] = "warn"
+        self.assertNotIn("mil_off", [f["id"] for f in handoff.red_flags(sc2, g)])
+
+    # p9 E: "Evap:" with a trailing colon prints by name
+    def test_fusion_evap_area_prints_by_name(self):
+        sc = fusion()
+        mi = next(m for m in sc["model_issues"] if str(m.get("area", "")).startswith("Evap:"))
+        mi["this_car"] = "check_by_vin"
+        out = build(sc)[1]
+        self.assertIn("Evap: purge valve and capless filler", out)
+        self.assertFalse(handoff.name_ok("Tel:5550100"))
 
 
 class RealisticPrint(unittest.TestCase):

@@ -10,14 +10,19 @@ Three sections, so the paid inspection spends its time on what OBD can't see:
      (Mode 06, 12-01 scan)"). The section is one re-check line instead when vin_match failed, or OBD passes exist
      but vin_match isn't pass or the scan's own VIN doesn't match vehicle.vin (or has none).
   2. Red flags to confirm: each fail/warn check with fixed "look at" and "likely fix" text, model issues the
-     seller or a report admitted (this_car "yes"), and the codes / check engine light on one line.
-  3. Checks only a lift can do: open model weak spots, inspection checks still pending or only assumed. Below it,
+     seller or a report admitted (this_car "yes"), and the codes / check engine light (on, or "needs a look" for a
+     warn) on one line. A code / lamp check folds into that line only when the line covers it.
+  3. Checks only a lift can do: open model weak spots and inspection checks still pending or only assumed, by
+     severity: high and dealbreaker checks first, then weak spots with no mapped check, then medium, then low. A
+     weak spot takes its check's severity; when that check is itself listed, the area joins its line
+     ("… · weak spots: 6F35 transmission") so the lift text never prints twice. Below it,
      one line each for OBD checks with no data ("Not checked by OBD: …"), recall/TSB checks by VIN, and the
      buyer's own checks, so nothing pending is dropped silently.
 
 Personal data and prices: print only things that match a known shape; anything else is dropped, never filtered.
   - Vehicle: year as 4 digits (1980 to next year); make (1-3 words), model (1-6) and trim (1-2 words of at most 12
-    characters) only in name shape (name_ok); engine reduced to displacement, cylinder layout, turbo / hybrid /
+    characters) only in name shape (name_ok: no 4+ digit runs, price words, domains or handles, and no VIN even
+    split across words); engine reduced to displacement, cylinder layout, turbo / hybrid /
     flex fuel; transmission and drivetrain mapped to a fixed vocabulary.
   - Check values: only in the exact shape fill-obd writes for that check (CHECK_SHAPES). Custom check labels in name shape.
   - Model issues: the area in name shape (else "Known weak spot (see intake notes)") plus the fixed lift text of
@@ -172,34 +177,67 @@ def trusted_value(v, cid):
 
 
 # Names (vehicle make/model/trim, model-issue areas, custom check labels) print only in a plain name shape:
-# 1–N words of letters, digits, hyphens, slashes and periods. No run of 3+ digits, except model codes that mix
-# letters and digits (6F35, 4T65E, F-150) and TSB ids (16-0043). Model-issue prose (problem, signs) never prints.
-WORD_RE = re.compile(r"[A-Za-z0-9./-]{1,24}")
+# 1–N words of letters, digits, hyphens, slashes and periods (a word may end in one colon: "Evap:"). Rejected:
+# a run of 4+ digits (except in a TSB id, 16-0043); a run of 3 digits outside a short model code that mixes
+# letters and digits (6F35, 4T65E, F-150, 4R100); a letter-digit mix longer than 10 (a VIN piece); a price
+# word (2k, 2.8K); a domain or handle shape (dwight.schrute, gmail.com/jdoe). The whole field also fails when,
+# with spaces, dots, slashes and hyphens taken out, it holds the car's VIN (or 6+ visible characters of a
+# masked one) or any 17-character VIN. Model-issue prose (problem, signs) never prints.
+WORD_RE = re.compile(r"[A-Za-z0-9./-]{1,24}:?")
 TSB_RE = re.compile(r"\d\d-\d{3,4}")
 MODEL_CODE_RE = re.compile(r"(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9-]{2,8}")
+PRICE_WORD_RE = re.compile(r"\d+(?:\.\d+)?[kK]")
+DOMAIN_RE = re.compile(r"[A-Za-z]{2,}\.[A-Za-z]{2,}")
 NO_NAME = "Known weak spot (see intake notes)"
+# A VIN with the gaps taken out: check digit (0-9 or X) 9th and a numeric serial at the end, so plain words run
+# together ("Ford 6F35 halfshaft seal") don't read as one.
+FLAT_VIN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{8}[0-9X][A-HJ-NPR-Z0-9]{4}[0-9]{4}")
 
 
-def name_ok(s, max_words=6, max_len=24):
-    """True when `s` is 1–max_words plain words (see above), each at most max_len characters."""
-    words = str(s or "").split()
-    if not 1 <= len(words) <= max_words:
+def _word_ok(w, max_len):
+    if len(w) > max_len + 1 or not WORD_RE.fullmatch(w):
         return False
-    for w in words:
-        if len(w) > max_len or not WORD_RE.fullmatch(w):
-            return False
-        if re.search(r"\d{3,}", w) and not (TSB_RE.fullmatch(w) or MODEL_CODE_RE.fullmatch(w)):
-            return False
-    return True
+    w = w[:-1] if w.endswith(":") else w
+    if TSB_RE.fullmatch(w):
+        return True
+    if re.search(r"\d{4,}", w) or PRICE_WORD_RE.fullmatch(w) or DOMAIN_RE.search(w):
+        return False
+    mixed = bool(re.search(r"[A-Za-z]", w)) and bool(re.search(r"\d", w))
+    if mixed and len(w.replace("-", "")) > 10:
+        return False
+    return not re.search(r"\d{3}", w) or bool(MODEL_CODE_RE.fullmatch(w))
 
 
-def area_of(mi):
+def holds_vin(s, vin=None):
+    """True when `s` holds a 17-character VIN, or, with spaces, dots, slashes and hyphens removed, holds the car's
+    VIN (or a 6+ character visible part of a masked one) or a VIN-shaped run (FLAT_VIN_RE)."""
+    flat = re.sub(r"[\s./-]", "", str(s or "")).upper()
+    if VIN_RE.search(str(s or "")) or FLAT_VIN_RE.search(flat):
+        return True
+    parts = [p for p in re.split(r"\*+", str(vin or "").upper().strip()) if len(p) >= 6]
+    return any(p in flat for p in parts)
+
+
+def name_ok(s, max_words=6, max_len=24, vin=None):
+    """True when `s` is 1–max_words plain words (see above), each at most max_len characters, and holds no VIN."""
+    words = str(s or "").split()
+    if not 1 <= len(words) <= max_words or holds_vin(s, vin):
+        return False
+    return all(_word_ok(w, max_len) for w in words)
+
+
+def car_vin(sc):
+    return (sc.get("vehicle") or {}).get("vin") if isinstance(sc, dict) else None
+
+
+def area_of(mi, vin=None):
     """A model issue's area if it is a plain name, else a fixed stand-in (never its problem or signs text)."""
     a = " ".join(str(mi.get("area") or "").split())
-    return a if name_ok(a) else NO_NAME
+    return a if name_ok(a, vin=vin) else NO_NAME
 
 
 LABELS = {t[0]: t[2] for t in S.STANDARD_CHECKS}
+SEV = {t[0]: t[4] for t in S.STANDARD_CHECKS}
 
 
 def label_of(c):
@@ -218,10 +256,10 @@ def issue_check(mi):
     return next((c for c in ids if c in LIFT), None)
 
 
-def weak_spot_line(mi):
+def weak_spot_line(mi, vin=None):
     """'<area> · check: <check label>: <fixed lift text>' (or 'check: general')."""
     cid = issue_check(mi)
-    return f"{area_of(mi)} · check: " + (f"{LABELS.get(cid, cid)}: {LIFT[cid]}" if cid else "general")
+    return f"{area_of(mi, vin)} · check: " + (f"{LABELS.get(cid, cid)}: {LIFT[cid]}" if cid else "general")
 
 
 def join_items(prefix, items, width=PRINT_LINE):
@@ -233,7 +271,8 @@ def join_items(prefix, items, width=PRINT_LINE):
         line = prefix + ", ".join(items[:k]) + (f" +{n - k} more" if n > k else "")
         if len(line) <= width:
             return line
-    return prefix + items[0] + (f" +{n - 1} more" if n > 1 else "")
+    tail = f" +{n - 1} more" if n > 1 else ""
+    return prefix + clip(items[0], max(8, width - len(prefix) - len(tail))) + tail
 
 
 # Vehicle fields come from the listing: print only what matches a name shape or a fixed vocabulary.
@@ -251,8 +290,9 @@ def vehicle_lines(v):
     make = " ".join(str(v.get("make") or "").split())
     model = " ".join(str(v.get("model") or "").split())
     trim = " ".join(str(v.get("trim") or "").split())
-    fields = [year, make if name_ok(make, 3) else "", model if name_ok(model) else "",
-              trim if name_ok(trim, 2, 12) else ""]
+    vin = v.get("vin")
+    fields = [year, make if name_ok(make, 3, vin=vin) else "", model if name_ok(model, vin=vin) else "",
+              trim if name_ok(trim, 2, 12, vin=vin) else ""]
     name = " ".join(x for x in fields if x)
     eng = str(v.get("engine") or "")
     parts = []
@@ -370,6 +410,16 @@ def vin_warning(sc, backed, any_passes, files):
     return None
 
 
+LAMP = {"fail": "Check engine light on", "warn": "Check engine light: needs a look"}
+
+
+def codes_covered(sc):
+    """The code / lamp checks codes_line speaks for (fail or warn); only these may fold out of the flags."""
+    C = S.check_map(sc)
+    return {cid for cid in ("stored_codes", "permanent_codes", "mil_off")
+            if (C.get(cid) or {}).get("status") in ("fail", "warn")}
+
+
 def codes_line(sc):
     C = S.check_map(sc)
     parts = []
@@ -382,21 +432,24 @@ def codes_line(sc):
     if pm and pm["status"] in ("fail", "warn"):
         found = list(dict.fromkeys(CODE_RE.findall(f"{pm.get('detail') or ''} {pm.get('value') or ''}")))
         parts.append(("permanent " + ", ".join(found)) if found else "permanent codes present")
-    mil = C.get("mil_off")
-    lamp = mil and mil["status"] == "fail"
+    lamp = LAMP.get((C.get("mil_off") or {}).get("status"))
     if not parts:
-        return "Check engine light on" if lamp else None
-    return ("Check engine light on. " if lamp else "") + "Codes: " + "; ".join(parts)
+        return lamp
+    return (f"{lamp}. " if lamp else "") + "Codes: " + "; ".join(parts)
 
 
 def red_flags(sc, g):
-    """Red flags ordered by severity (high > medium > low), then fail before warn. Codes/MIL fold into the code
-    line when other flags explain them. Model issues the car showed (this_car "yes") rank as high: one flag each
-    when a seller or report admitted it, the rest on one "Known weak spots the data showed" line."""
+    """Red flags ordered by severity (high > medium > low), then fail before warn. A code / lamp check folds into
+    the code line only when that line covers it and other flags explain it. Model issues the car showed
+    (this_car "yes") rank as high: one flag each when a seller or report admitted it, the rest on one
+    "Known weak spots the data showed" line."""
     C = S.check_map(sc)
+    vin = car_vin(sc)
     ids = list(g.get("red_flags") or [])
+    covered = codes_covered(sc)
     real = [i for i in ids if i not in S.SYMPTOMS]
-    ids = real or ids[:1]
+    ids = [i for i in ids if not (real and i in covered)] if real else \
+        ids[:1] + [i for i in ids[1:] if i not in covered]
     rows = []  # (severity rank, 0 fail / 1 warn, flag)
     for cid in ids:
         c = C.get(cid) or {"id": cid, "label": cid, "source": None}
@@ -415,11 +468,11 @@ def red_flags(sc, g):
         who = "seller says yes" if note.startswith("Seller") else ("report says yes" if note.startswith("Report") else None)
         if who:
             cid = issue_check(mi)
-            rows.append((0, 1, {"id": None, "title": f"{area_of(mi)} ({who})", "value": None,
+            rows.append((0, 1, {"id": None, "title": f"{area_of(mi, vin)} ({who})", "value": None,
                                 "look": (f"{LABELS.get(cid, cid)}: {LIFT[cid]}" if cid else "Confirm this known weak spot on the lift"),
                                 "fix": None}))
         else:
-            found.append(area_of(mi))
+            found.append(area_of(mi, vin))
     if found:
         rows.append((0, 1, {"id": None, "title": "Known weak spots the data showed", "value": None,
                             "look": join_items("", found, PRINT_LINE - len("Look at: ")), "fix": None}))
@@ -428,17 +481,35 @@ def red_flags(sc, g):
 
 
 def lift_checks(sc):
-    """Open weak spots ('<area> · check: <label>: <lift text>'), then inspection checks pending or only assumed.
-    Only fixed text and plain-name areas: a model issue's problem/signs prose never prints."""
-    out = [{"id": None, "weak_spot": True, "text": weak_spot_line(mi)}
-           for mi in sc.get("model_issues") or [] if mi.get("this_car") not in WEAK_SPOT_DONE]
-    rows = [c for c in sc.get("checks", [])
-            if c.get("source") == "inspection" and c["id"] not in NOT_LIFT
-            and (c["status"] == "pending" or S.is_assumed(c))]
-    rows.sort(key=lambda c: S.SEV_RANK.get(c.get("severity"), 3))
-    for c in rows:
-        out.append({"id": c["id"], "weak_spot": False, "text": LIFT.get(c["id"], label_of(c))})
-    return out
+    """Open weak spots and inspection checks pending or only assumed, by severity: high (dealbreakers first),
+    then weak spots with no mapped check ("general"), then medium, then low. A weak spot takes its check's
+    severity; when that check is itself on the list, the weak spot's area joins that check's line instead of
+    repeating its text. Only fixed text and plain-name areas: problem/signs prose never prints."""
+    C = S.check_map(sc)
+    vin = car_vin(sc)
+    pending = [c for c in sc.get("checks", [])
+               if c.get("source") == "inspection" and c["id"] not in NOT_LIFT
+               and (c["status"] == "pending" or S.is_assumed(c))]
+    listed = {c["id"] for c in pending}
+    joined, rows = {}, []  # rows: (severity rank, 0 dealbreaker / 1 check / 2 weak spot, item)
+    for mi in sc.get("model_issues") or []:
+        if mi.get("this_car") in WEAK_SPOT_DONE:
+            continue
+        cid = issue_check(mi)
+        if cid in listed:
+            joined.setdefault(cid, []).append(area_of(mi, vin))
+            continue
+        rank = S.SEV_RANK.get((C.get(cid) or {}).get("severity") or SEV.get(cid), 1) if cid else 0.5
+        rows.append((rank, 2, {"id": None, "weak_spot": True, "text": weak_spot_line(mi, vin)}))
+    for c in pending:
+        text = LIFT.get(c["id"], label_of(c))
+        if joined.get(c["id"]):
+            text = join_items(f"{text} · weak spots: ", joined[c["id"]])
+        rank = S.SEV_RANK.get(c.get("severity"), 3)
+        rows.append((0 if c.get("dealbreaker") else rank, 0 if c.get("dealbreaker") else 1,
+                     {"id": c["id"], "weak_spot": False, "text": text}))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return [r[2] for r in rows]
 
 
 def also_lines(sc, unbacked, by_hand=()):
@@ -451,7 +522,7 @@ def also_lines(sc, unbacked, by_hand=()):
         lines.append(join_items("Not checked by OBD: ", [label_of(c) for c in obd]))
     if by_hand:
         lines.append(join_items("Not checked by OBD (set by hand): ", [label_of(c) for c in by_hand]))
-    vin = [area_of(mi) for mi in sc.get("model_issues") or [] if mi.get("this_car") == "check_by_vin"]
+    vin = [area_of(mi, car_vin(sc)) for mi in sc.get("model_issues") or [] if mi.get("this_car") == "check_by_vin"]
     if vin:
         lines.append(join_items("Recall/TSB check by VIN: ", vin))
     buyer = [label_of(c) for c in checks if c.get("source") not in ("obd", "inspection") and c["status"] == "pending"]
