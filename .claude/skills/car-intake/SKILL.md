@@ -89,7 +89,8 @@ Don't recommend buying parts or paying for anything yet.
 2. Show the owner what you'll record (one line per fact, with their words), then run it:
    `./diag run previsit answer $D --from seller --quote "their words" --cleared-days 1 --title clean`
 3. Read the grade before → after.
-   - Salvage / rebuilt / flood / lemon / missing title, TMU mileage, or codes cleared recently → F. Say so plainly. For a recent clear, the detail says how many more days of driving make the scan meaningful: offer that, or walk away.
+   - Salvage / rebuilt / flood / lemon / missing title or TMU mileage → F. Say so plainly.
+   - Codes cleared recently → "can't judge yet": a red flag that weighs heavily (provisional, every price held back), not an F. The key-on scan settles it. The detail says how many more days of driving make the scan meaningful: offer that, or walk away.
 4. History report (NMVTIS, Carfax, AutoCheck): same flags with `--from report`. Only a report turns a history check ok, and only from pending: a clean report never clears a problem the seller admitted. A seller's word never ticks a history check.
 
 ## 10. Decision log

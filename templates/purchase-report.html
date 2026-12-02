@@ -552,6 +552,8 @@ footer ul { margin: 0; padding-left: 18px; }
     vin_match: "VIN mismatch", mileage_consistent: "Mileage doesn't add up", open_recalls: "Open safety recalls"
   };
   function item(c, cls, mark, title, pill) {
+    /* a check set by hand over a photo-backed walkthrough concern/fail (scorecard set --supersede) says so */
+    if (nonEmpty(c.overrides)) pill = (pill ? pill + " " : "") + '<span class="pill">Photo overruled</span>';
     return '<li class="' + cls + '"><span class="mark">' + mark + '</span><div><div class="t">' + esc(title) + (pill ? " " + pill : "") +
       "</div>" + (c.detail ? '<div class="d">' + esc(c.detail) + "</div>" : "") + '</div><span class="val">' + esc(c.value || "") + "</span></li>";
   }
@@ -567,13 +569,17 @@ footer ul { margin: 0; padding-left: 18px; }
       $("assumedList").innerHTML = assumedList.map(function (c) { return "<li>" + esc(c.label) + "</li>"; }).join("");
     }
   }
+  /* a recent code clear the seller admitted: can't judge yet, a red flag listed first, not a dealbreaker */
+  var cantJudge = {};
+  (G.cant_judge || []).forEach(function (x) { cantJudge[x.id] = true; });
   var flags = checks.filter(function (c) { return c.status === "fail" || c.status === "warn"; })
-    .sort(function (a, b) { return (a.status !== "fail") - (b.status !== "fail") || rank(a) - rank(b); });
+    .sort(function (a, b) { return (!cantJudge[a.id]) - (!cantJudge[b.id]) || (a.status !== "fail") - (b.status !== "fail") || rank(a) - rank(b); });
   if (flags.length) {
     show("flagPanel", true);
     $("flagList").innerHTML = flags.map(function (c) {
       var t = FLAG_TITLE[c.id] || c.label;
-      var pill = sevPill(c.severity) + (c.dealbreaker && c.status === "fail" ? ' <span class="pill bad">Dealbreaker</span>' : "");
+      var pill = sevPill(c.severity) + (cantJudge[c.id] ? ' <span class="pill bad">Can\'t judge yet</span>'
+        : c.dealbreaker && c.status === "fail" ? ' <span class="pill bad">Dealbreaker</span>' : "");
       return item(c, c.status === "fail" ? "no" : "wn", c.status === "fail" ? "✕" : "!", t, pill);
     }).join("");
   }
@@ -741,7 +747,7 @@ footer ul { margin: 0; padding-left: 18px; }
       var d = s.reason || (IM[s.status] ? "" : "Not answered");
       if (s.evidence === "owner" && IM[s.status]) d += " (buyer's word, no photo)";
       return '<li class="' + m[0] + '"><span class="mark">' + m[1] + '</span><div><div class="t">' + esc(s.title) + " " + pill + "</div>" +
-        '<div class="d">' + esc(d) + '</div></div><span class="val"></span></li>";
+        '<div class="d">' + esc(d) + '</div></div><span class="val"></span></li>';
     }).join("");
   }
 

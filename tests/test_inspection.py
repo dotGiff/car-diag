@@ -729,3 +729,85 @@ class TestReplanKeepsAnswers(Fresh):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSetOverrulesPhoto(Base):
+    """Owner decision on #15: `scorecard set` can't silently lift a check a photo-backed walkthrough step set to
+    concern/fail. It needs --supersede "why"; the reason and what it overrode are kept on the check and shown."""
+
+    def setUp(self):
+        super().setUp()
+        run(["plan", str(self.d)])
+        run(["record", str(self.d), "oil_dipstick", "--result", "fail", "--reason", "Milky tan oil on the towel",
+             "--photo", str(PHOTOS / "towel.jpg")])
+
+    def test_lift_without_reason_refused(self):
+        for status in ("pass", "warn", "pending", "na"):
+            with self.assertRaises(SystemExit) as cm:
+                scorecard_cli(["set", str(self.d), "oil_condition", status])
+            self.assertIn("--supersede", str(cm.exception))
+            self.assertEqual(self.check("oil_condition")["status"], "fail")
+            self.assertEqual(self.check("oil_condition")["set_by"], "walkthrough")
+
+    def test_lift_with_reason_recorded_and_shown(self):
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--detail", "Oil changed, no coolant",
+                       "--supersede", "Mechanic: towel had brake cleaner on it; oil sample clean"])
+        ch = self.check("oil_condition")
+        self.assertEqual((ch["status"], ch["set_by"]), ("pass", "manual"))
+        ov = ch["overrides"][-1]
+        self.assertEqual(ov["reason"], "Mechanic: towel had brake cleaner on it; oil sample clean")
+        self.assertEqual((ov["was"]["status"], ov["was"]["set_by"], ov["steps"]), ("fail", "walkthrough", ["oil_dipstick"]))
+        self.assertTrue(ov["at"])
+        self.assertTrue(ch["detail"].startswith("Override: photo walkthrough fail (engine oil on the dipstick) → pass by hand: Mechanic"))
+        self.assertIn("Oil changed, no coolant", ch["detail"])
+        # the report carries the check (with its override) into the page and marks it
+        out = self.tmp / "r.html"
+        scorecard_cli(["render", str(self.d), "--out", str(out)])
+        html = out.read_text(encoding="utf-8")
+        self.assertIn('"overrides": [{"reason": "Mechanic: towel had brake cleaner', html)  # the page's data
+        self.assertIn('nonEmpty(c.overrides)', html)  # and the template marks such a check "Photo overruled"
+
+    def test_worse_never_needs_a_reason(self):
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "Damp valve cover edge",
+             "--photo", str(PHOTOS / "tread.jpg")])
+        self.assertEqual(self.check("leaks")["status"], "warn")
+        scorecard_cli(["set", str(self.d), "leaks", "fail", "--detail", "Puddle on arrival"])
+        ch = self.check("leaks")
+        self.assertEqual(ch["status"], "fail")
+        self.assertNotIn("overrides", ch)
+
+    def test_by_eye_concern_is_not_photo_backed(self):
+        run(["record", str(self.d), "engine_top", "--result", "concern", "--reason", "buyer saw a damp edge", "--by-eye"])
+        scorecard_cli(["set", str(self.d), "leaks", "pass", "--detail", "Mechanic: dry on the lift"])
+        self.assertEqual(self.check("leaks")["status"], "pass")
+        self.assertNotIn("overrides", self.check("leaks"))
+
+    def test_a_later_photo_answer_reapplies(self):
+        # the override isn't a shield: a new walkthrough answer for the check re-applies the photos (worse wins)
+        scorecard_cli(["set", str(self.d), "oil_condition", "pass", "--supersede", "mechanic says clean"])
+        run(["record", str(self.d), "oil_cap", "--result", "concern", "--reason", "Light tan sludge",
+             "--photo", str(PHOTOS / "towel.jpg")])
+        ch = self.check("oil_condition")
+        self.assertEqual(ch["status"], "fail")
+        self.assertIn("Override:", ch["detail"])  # the hand-set base and its reason stay visible
+        with self.assertRaises(SystemExit):
+            scorecard_cli(["set", str(self.d), "oil_condition", "pass"])
+
+
+class TestReportScriptParses(Base):
+    """The report is one inline script: a syntax error anywhere blanks every section (a quote typo in the
+    walkthrough list did, before #15's follow-up). Needs node; skipped without it."""
+
+    def test_rendered_report_script_is_valid_js(self):
+        import re
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        out = self.tmp / "r.html"
+        scorecard_cli(["render", str(self.d), "--out", str(out)])
+        js = re.findall(r"<script[^>]*>(.*?)</script>", out.read_text(encoding="utf-8"), re.S)[-1]
+        f = self.tmp / "report.js"
+        f.write_text(js, encoding="utf-8")
+        r = subprocess.run([node, "--check", str(f)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
