@@ -1,7 +1,7 @@
 {
   "_about": "Pre-job 'bring this' briefs, one per hands-on test type. Shown with `./diag run brief <id>` before the first hands-on step of a skill. Every item comes from the skill that runs the test (SKILL.md / reference.md named in `source`), not from a generic list. `./diag run brief check` validates this file and the skills. Fields: title, time, car (state the car must be in), tools, consumables, helper, optional, safety (one line), skills (skill dirs that show it), planned (skills not written yet that will show it), source.",
   "always": "OBD adapter + USB · laptop charged, lid open (or the Pi + phone hotspot) · phone on this chat",
-  "no_hands_on": ["car-intake", "car-grade"],
+  "no_hands_on": ["car-intake", "car-grade", "parts"],
   "briefs": {
     "idle-2500": {
       "title": "Test B: warm idle → 2,500 → idle",
