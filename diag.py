@@ -5,7 +5,7 @@
   diag <vehicle> <tool> [args]               run tools/<tool>.py inside the vehicle dir (output lands there)
   diag run <tool> [args]                     run tools/<tool>.py from the current dir (tools that take paths:
                                              scorecard, evap_check, cold_check, lean_check, nhtsa, drive_watch,
-                                             drive_notes, photo)
+                                             drive_notes, scan_data, photo)
   diag <vehicle> latest <glob> [-n N]        newest file(s) matching <glob> under the vehicle dir, newest first
   diag <vehicle> wait <glob> [--active] [--until COL>=VALUE ...] [--timeout S]
                                              block until a matching file exists (--active: one written in the
