@@ -14,7 +14,7 @@ misfire_check(rec)   on the newest scan:
 lean_check_verdict(tv)   on lean_check.analyse_trims(test B)["verdict"]:
     clear only when lean is false, pattern "normal" and confidence not "low".
     "rich" blocks too (a rich mixture overheats and fouls a converter), route /check-engine; anything else
-    (vacuum_leak, fuel_or_maf, borderline, inconclusive) or no test B log: /lean-vacuum.
+    (vacuum_leak, fuel_or_maf, lambda_only_lean, borderline, inconclusive) or no test B log: /lean-vacuum.
     gate() adds two more blocks to the lean side:
       - an undated test B (log_start can't read YYYY-MM-DD and a time from the name, HHMM or the first row's
         wall clock; never the file's modified time): the repeat-fail count needs to know when it ran.

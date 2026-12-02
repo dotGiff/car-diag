@@ -212,12 +212,178 @@ class TrimsSynthetic(unittest.TestCase):
         self.assertIsNone(r["phases"]["hold_2500"]["B2"])
         self.assertEqual(r["verdict"]["pattern"], "normal")
 
+    def test_bank_dead_sensor_whole_hold_no_crash_not_cleared(self):
+        # #41: b2s1_lambda 0.0 for the whole hold blanks B2's STFT there; no crash, and B2 isn't judged
+        # at 2,500, so lean is not ruled out (confidence low: the converter gate stays shut)
+        r = self.dropout_copy(lambda t: 120 <= t < 180)
+        v = r["verdict"]
+        self.assertIsNone(v["load_total_pct"]["B2"])
+        self.assertEqual(v["pattern"], "normal")
+        self.assertIsNone(v["lean"])
+        self.assertEqual(v["confidence"], "low")
+        self.assertIn("B2 has no usable trim at 2,500", v["summary"])
+
     def test_bank_dropout_first_idle_only_no_crash(self):
         # review 4773174187: B2 dropout for the whole first idle, fine afterwards
         r = self.dropout_copy(lambda t: t < 120)
         self.assertIsNone(r["phases"]["idle_before"]["B2"])
         self.assertIsNotNone(r["phases"]["idle"]["B2"])
         self.assertEqual(r["verdict"]["pattern"], "normal")
+
+
+def lambda_copy(tmp, b2_lambda, b1_lambda=None):
+    """normal.csv (trims about +3%) with each bank's wideband λ replaced by a fixed value (None = keep)."""
+    return edited_copy(tmp, lambda row, t: row.update({k: v for k, v in (("b2s1_lambda", b2_lambda),
+                                                                         ("b1s1_lambda", b1_lambda)) if v is not None}))
+
+
+def edited_copy(tmp, fn, extra=(), drop=()):
+    """normal.csv with fn(row, t) applied to each row; `extra` columns added (blank unless fn sets them)."""
+    out = Path(tmp) / "edited_2500.csv"
+    with open(FIX / "normal.csv", newline="") as f, out.open("w", newline="") as g:
+        rd = csv.DictReader(f)
+        w = csv.DictWriter(g, [c for c in rd.fieldnames if c not in drop] + list(extra), extrasaction="ignore")
+        w.writeheader()
+        for row in rd:
+            fn(row, float(row["t_s"]))
+            w.writerow(row)
+    return out
+
+
+class TrimsLambda(unittest.TestCase):
+    """#40: a bank clearly lean on wideband λ is never 'normal', whatever its trims say."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_one_bank_lean_on_lambda_is_lean_not_normal(self):
+        r = lc.analyse_trims(lambda_copy(self.tmp, 1.09))
+        v = r["verdict"]
+        self.assertNotEqual(v["pattern"], "normal")
+        self.assertIs(v["lean"], True)
+        self.assertEqual(v["scope"], "bank_2")
+        self.assertNotEqual(v["confidence"], "high")      # λ-only lean: trims don't back it up
+        self.assertTrue([n for n in r["notes"] if "B2 reads lean on wideband" in n], r["notes"])
+
+    def test_lambda_just_out_of_band_is_borderline(self):
+        v = lc.analyse_trims(lambda_copy(self.tmp, 1.04))["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("borderline", "low"))
+        self.assertIsNone(v["lean"])
+        self.assertEqual(v["scope"], "bank_2")
+
+    def test_lambda_gap_between_banks_is_never_normal(self):
+        # both inside 0.97–1.03 but 0.06 apart: the λ-gap note means one bank is off
+        r = lc.analyse_trims(lambda_copy(self.tmp, 1.03, b1_lambda=0.97))
+        v = r["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("borderline", "low"))
+        self.assertIsNone(v["lean"])
+        self.assertEqual(v["scope"], "bank_2")
+        self.assertTrue([n for n in r["notes"] if "Trims are close but λ isn't" in n], r["notes"])
+
+    def test_lambda_only_lean_has_its_own_pattern(self):
+        v = lc.analyse_trims(lambda_copy(self.tmp, 1.09))["verdict"]
+        self.assertEqual(v["pattern"], "lambda_only_lean")
+        self.assertIn("exhaust leak", v["summary"])
+
+    def test_lambda_only_scope_is_the_lean_bank_not_the_trim_gap(self):
+        # review: B2 λ 1.09 with B2 trims about −9% and B1 +3% read scope bank_1 (from the trim gap)
+        def fn(row, t):
+            row.update(b2s1_lambda=1.09, ltft2_pct=-10)
+        v = lc.analyse_trims(edited_copy(self.tmp, fn))["verdict"]
+        self.assertEqual((v["pattern"], v["scope"]), ("lambda_only_lean", "bank_2"))
+
+    def test_lambda_only_at_hold_scope_is_that_bank(self):
+        v = lc.analyse_trims(edited_copy(self.tmp, lambda row, t: row.update(b2s1_lambda=1.09)
+                                         if 120 <= t < 180 else None))["verdict"]
+        self.assertEqual((v["pattern"], v["scope"], v["lean"]), ("lambda_only_lean", "bank_2", True))
+
+    def test_lambda_only_one_wideband_column_scope_is_that_bank(self):
+        v = lc.analyse_trims(edited_copy(self.tmp, lambda row, t: row.update(b1s1_lambda=1.09),
+                                         drop=("b2s1_lambda",)))["verdict"]
+        self.assertEqual((v["pattern"], v["scope"]), ("lambda_only_lean", "bank_1"))
+
+    def test_lambda_threshold_uses_unrounded_median(self):
+        # review: med() rounded 1.034 to 1.03 before the 1.03 line, so it read normal/high
+        v = lc.analyse_trims(lambda_copy(self.tmp, 1.034))["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("borderline", "low"))
+        self.assertEqual(v["idle_lambda"]["B2"], 1.03)              # output still rounded
+
+    def test_open_loop_rows_are_not_lambda_lean(self):
+        # review: fuel cut (PID 0x03 = 4) at the hold with λ 1.8, open loop (1) at idle with λ 1.2
+        def fn(row, t):
+            row["fuel_sys"] = 2
+            if 130 <= t < 170:
+                row.update(fuel_sys=4, b2s1_lambda=1.8)
+            elif t < 40:
+                row.update(fuel_sys=1, b1s1_lambda=1.2)
+        v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+        self.assertEqual((v["pattern"], v["lean"]), ("normal", False))
+
+    def test_open_loop_slow_pid_is_forward_filled(self):
+        # fuel_sys read 1 row in 4 (one read lands on the fuel cut's first row, t=130): the blank rows between
+        # take the last reading
+        def fn(row, t):
+            i = int(t / 2)
+            if 130 <= t < 170:
+                row["b2s1_lambda"] = 1.8
+                row["fuel_sys"] = 4 if i % 4 == 1 else ""
+            elif i % 4 == 1:
+                row["fuel_sys"] = 2
+        v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+        self.assertEqual((v["pattern"], v["lean"]), ("normal", False))
+
+    def test_commanded_lambda_off_one_is_skipped(self):
+        def fn(row, t):
+            row["cmd_lambda"] = 1.0
+            if 130 <= t < 170:
+                row.update(cmd_lambda=1.25, b1s1_lambda=1.25, b2s1_lambda=1.25)
+        v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("cmd_lambda",)))["verdict"]
+        self.assertEqual((v["pattern"], v["lean"]), ("normal", False))
+
+    def test_closed_loop_lambda_lean_still_counts_with_fuel_sys(self):
+        def fn(row, t):
+            row.update(fuel_sys=2, b2s1_lambda=1.09)
+        v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+        self.assertEqual((v["pattern"], v["lean"]), ("lambda_only_lean", True))
+
+    def test_fuel_sys_16_is_closed_loop(self):
+        # review r2: 16 = closed loop with an O2 sensor fault; it was read as open loop, dropping all λ
+        for every in (1, 4):
+            with self.subTest(every=every):
+                def fn(row, t):
+                    row.update(b2s1_lambda=1.09, fuel_sys=16 if int(t / 2) % every == 0 else "")
+                v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+                self.assertEqual((v["pattern"], v["lean"], v["scope"]), ("lambda_only_lean", True, "bank_2"))
+
+    def test_commanded_enrichment_throughout_is_blind_not_normal(self):
+        def fn(row, t):
+            row.update(fuel_sys=2, cmd_lambda=0.95, b2s1_lambda=1.09)
+        r = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys", "cmd_lambda")))
+        v = r["verdict"]
+        self.assertIsNone(v["lean"])
+        self.assertEqual(v["confidence"], "low")
+        self.assertIn("no closed-loop λ", v["summary"])
+        self.assertTrue([n for n in r["notes"] if "B2 wideband λ was logged" in n and "commanded λ" in n], r["notes"])
+
+    def test_open_loop_throughout_is_inconclusive(self):
+        def fn(row, t):
+            row.update(fuel_sys=4, b2s1_lambda=1.09)
+        v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("inconclusive", "low"))
+        self.assertIsNone(v["lean"])
+        self.assertIn("No closed-loop rows", v["summary"])
+
+    def test_open_loop_whole_hold_is_inconclusive(self):
+        def fn(row, t):
+            row["fuel_sys"] = 4 if 110 <= t < 190 else 2
+        v = lc.analyse_trims(edited_copy(self.tmp, fn, extra=("fuel_sys",)))["verdict"]
+        self.assertEqual(v["pattern"], "inconclusive")
+        self.assertIn("No closed-loop rows at 2,500", v["summary"])
+
+    def test_normal_lambda_stays_normal(self):
+        v = lc.analyse_trims(lambda_copy(self.tmp, 1.0, b1_lambda=1.0))["verdict"]
+        self.assertEqual((v["pattern"], v["confidence"]), ("normal", "high"))
+        self.assertIs(v["lean"], False)
 
 
 class SprayFusion(unittest.TestCase):
