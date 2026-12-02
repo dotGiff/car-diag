@@ -2,14 +2,16 @@
 """Maintenance due list: what's due, overdue or unknown for this car's engine at the owner's odometer.
 Read-only, no adapter, stdlib only, offline.
 
-    ./diag <vehicle> maintenance due --odometer 162205 [--date YYYY-MM-DD] [--severe] [--json]
+    ./diag <vehicle> maintenance due --odometer 162205 [--date YYYY-MM-DD] [--severe] [--explain] [--json]
     ./diag <vehicle> maintenance show                       # the schedule with its sources
     ./diag run maintenance due <dir> --odometer N [--log repair-log.csv] [--schedule maintenance.json]
 
 The schedule is <dir>/maintenance.json (one per vehicle, built from the owner's manual with a source URL
 for every interval; format in the file's _about and in examples/2012-ford-fusion/maintenance.json).
 The history is <dir>/repair-log.csv: each item's `match` regexes are searched in the work_done column,
-and the newest matching row is the last time it was done.
+and the latest matching row is the last time it was done (highest odometer when both rows have one,
+else newest date). Name the job plainly in work_done ("Oil change", "Spark plugs", "Coolant flush").
+--explain prints which row each item matched, and the rows that matched nothing, to spot a wrong match.
 
 The odometer always comes from the owner (--odometer). It isn't available over OBD, and this tool never
 takes it from a scan, the profile or the repair log. Without it, it stops and says to ask.
@@ -26,6 +28,7 @@ Intervals are "whichever comes first": miles from the last record's odometer, mo
 import argparse
 import csv
 import datetime as dt
+import functools
 import json
 import re
 import sys
@@ -87,8 +90,8 @@ def load_log(path):
     if not Path(path).exists():
         return rows
     with open(path, newline="", encoding="utf-8") as f:
-        for r in csv.DictReader(f):
-            rows.append({"date": parse_date(r.get("date")), "odometer": parse_miles(r.get("odometer")),
+        for n, r in enumerate(csv.DictReader(f), start=2):  # line 1 is the header
+            rows.append({"line": n, "date": parse_date(r.get("date")), "odometer": parse_miles(r.get("odometer")),
                          "work_done": (r.get("work_done") or "").strip()})
     return rows
 
@@ -99,11 +102,24 @@ def matches(item, text):
     return any(re.search(x, text, re.I) for x in item.get("match", []))
 
 
+def _later(a, b):
+    """cmp for repair-log rows: odometer when both have one, else date, else the one with an odometer."""
+    def sign(x, y):
+        return (x > y) - (x < y)
+    if a["odometer"] is not None and b["odometer"] is not None:
+        return sign(a["odometer"], b["odometer"]) or sign(a["date"] or dt.date.min, b["date"] or dt.date.min)
+    if a["date"] is not None and b["date"] is not None:
+        return sign(a["date"], b["date"])
+    return sign(a["odometer"] is not None, b["odometer"] is not None)
+
+
+def records(item, log):
+    return [r for r in log if matches(item, r["work_done"])]
+
+
 def last_record(item, log):
-    hits = [r for r in log if matches(item, r["work_done"])]
-    if not hits:
-        return None
-    return max(hits, key=lambda r: (r["date"] or dt.date.min, r["odometer"] or -1))
+    hits = records(item, log)
+    return max(hits, key=functools.cmp_to_key(_later)) if hits else None
 
 
 def intervals(item, severe):
@@ -139,13 +155,18 @@ def judge(odo, today, next_miles, next_date, soon):
     return "ok"
 
 
+def row_json(r):
+    return {"line": r.get("line"), "date": r["date"].isoformat() if r["date"] else None,
+            "odometer": r["odometer"], "work_done": r["work_done"]}
+
+
 def assess(item, log, odo, today, severe=False, in_service=None, soon=DUE_SOON):
     rec = last_record(item, log)
     out = {"id": item["id"], "name": item["name"], "status": None, "next_miles": None, "next_date": None,
            "last": None, "why": "", "note": item.get("note", "")}
     if rec:
-        out["last"] = {"date": rec["date"].isoformat() if rec["date"] else None, "odometer": rec["odometer"],
-                       "work_done": rec["work_done"]}
+        out["last"] = row_json(rec)
+    out["matched"] = [row_json(r) for r in records(item, log)]
     if item.get("interval") == "none":
         out["status"] = "no interval"
         out["why"] = "nothing scheduled"
@@ -192,6 +213,8 @@ def assess(item, log, odo, today, severe=False, in_service=None, soon=DUE_SOON):
             out["why"] = "last record has no odometer: add it to repair-log.csv"
             return out
         out["why"] = "last record has no odometer: judged by date only"
+    elif rec and rec["date"] is None and iv["months"]:
+        out["why"] = "judged by miles only (no date)"
     out["status"] = judge(odo, today, out["next_miles"], nd, soon)
     return out
 
@@ -216,7 +239,8 @@ def due_list(vdir, odometer, today=None, severe=False, schedule=None, log=None):
         a["severe_note"] = sev.get("when", "") if sev else ""
         items.append(a)
     items.sort(key=lambda a: ORDER[a["status"]])
-    return {"vehicle": sched.get("vehicle"), "engine": sched.get("engine"), "odometer": odometer,
+    unmatched = [row_json(r) for r in rows if not any(matches(it, r["work_done"]) for it in sched["items"])]
+    return {"unmatched": unmatched, "vehicle": sched.get("vehicle"), "engine": sched.get("engine"), "odometer": odometer,
             "odometer_source": "owner (--odometer)", "date": today.isoformat(),
             "schedule": "severe" if severe else "normal", "items": items}
 
@@ -230,7 +254,12 @@ def fmt_next(a):
     return " or ".join(parts)
 
 
-def render(res):
+def _row(r):
+    odo = f"{r['odometer']:,} mi" if r["odometer"] is not None else "no odometer"
+    return f"line {r['line']}: {r['date'] or 'no date'}, {odo}, \"{r['work_done']}\""
+
+
+def render(res, explain=False):
     lines = [f"Maintenance: {res['vehicle']} ({res['engine']})",
              f"At {res['odometer']:,} mi (owner's reading), {res['date']}, {res['schedule']} schedule", ""]
     for a in res["items"]:
@@ -243,6 +272,16 @@ def render(res):
             lines.append(f"            next: {nxt}")
         if a["why"]:
             lines.append(f"            {a['why']}")
+        if explain:
+            if not a["matched"]:
+                lines.append("            matched: no repair-log row")
+            for r in a["matched"]:
+                mark = "matched*" if a["last"] and r["line"] == a["last"]["line"] else "matched "
+                lines.append(f"            {mark} {_row(r)}")
+    if explain:
+        lines += ["", "* = the row used as the last time it was done.",
+                  "Repair-log rows that matched no item (fine for diagnostics and off-schedule repairs):"]
+        lines += [f"  {_row(r)}" for r in res["unmatched"]] or ["  none"]
     lines += ["", "unknown = no record in repair-log.csv: add a row when you find a receipt or sticker.",
               "Intervals are whichever comes first. Sources: `maintenance show`."]
     if res["schedule"] == "normal" and any(a["severe_note"] for a in res["items"]):
@@ -285,6 +324,7 @@ def main(argv=None):
     d.add_argument("--severe", action="store_true", help="use the special operating conditions schedule")
     d.add_argument("--schedule", help="schedule JSON (default <dir>/maintenance.json)")
     d.add_argument("--log", help="repair log CSV (default <dir>/repair-log.csv)")
+    d.add_argument("--explain", action="store_true", help="show which repair-log row each item matched")
     d.add_argument("--json", action="store_true")
     s = sub.add_parser("show", help="print the schedule with its sources")
     s.add_argument("dir", nargs="?", default=".")
@@ -321,7 +361,7 @@ def main(argv=None):
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2
-    print(json.dumps(res, indent=2) if a.json else render(res))
+    print(json.dumps(res, indent=2) if a.json else render(res, a.explain))
     return 0
 
 

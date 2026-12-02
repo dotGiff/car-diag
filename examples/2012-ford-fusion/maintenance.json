@@ -1,104 +1,228 @@
 {
-  "_about": "Factory maintenance schedule for this car's engine, read by `./diag <vehicle> maintenance due --odometer N`. Every item cites the page it came from (sources). Intervals: miles and/or months, whichever comes first; `first` = a different first interval (counted from 0 mi and the in-service date); `at` = one-time services at those odometers. `severe` = the special operating conditions schedule (used with --severe). `match` = regexes (case-insensitive) that find the job in repair-log.csv's work_done column. Built 2026-12-02 from the 2012 Fusion Owner's Guide (Scheduled Maintenance chapter).",
+  "_about": "Factory maintenance schedule for this car's engine, read by `./diag <vehicle> maintenance due --odometer N`. Every item cites the page it came from (sources). Intervals: miles and/or months, whichever comes first; `first` = a different first interval (counted from 0 mi and the in-service date); `at` = one-time services at those odometers. `severe` = the special operating conditions schedule (used with --severe). `match` = regexes (case-insensitive) that find the job in repair-log.csv's work_done column; `exclude` = regexes that veto a row. Every phrasing they must accept or reject is in tests/test_maintenance.py PHRASINGS: add a row there before changing a regex. Built 2026-12-02 from the 2012 Fusion Owner's Guide (Scheduled Maintenance chapter).",
   "vehicle": "2012 Ford Fusion SE",
   "engine": "3.0L V6 Duratec 30 (flex fuel), timing chain",
   "transmission": "6F35 6-speed automatic",
   "in_service_date": null,
-  "due_soon": {"miles": 1000, "days": 30},
+  "due_soon": {
+    "miles": 1000,
+    "days": 30
+  },
   "sources": {
-    "om-p355": {"title": "2012 Fusion Owner's Guide, Scheduled Maintenance p.355: Intelligent Oil Life Monitor, normal 7,500–10,000 mi, severe 5,000–7,499 mi, extreme 3,000–4,999 mi", "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=355"},
-    "om-p356": {"title": "2012 Fusion Owner's Guide p.356: Normal Scheduled Maintenance at every oil change; do not exceed one year or 10,000 mi between service intervals", "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=356"},
-    "om-p357": {"title": "2012 Fusion Owner's Guide p.357: additional maintenance items chart (20k–150k mi) and coolant footnote", "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=357"},
-    "om2011-p354": {"title": "2011 Fusion Owner's Guide p.354: the same chart written out as text (cross-check for p.357, whose web copy loses the column layout); 6F35 needs no filter", "url": "https://www.manualsdir.com/manuals/602156/ford-2011-fusion-v2.html?page=354"},
-    "om-p361": {"title": "2012 Fusion Owner's Guide p.361: special operating conditions (towing; extensive idling / low-speed driving)", "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=361"},
-    "om-p362": {"title": "2012 Fusion Owner's Guide p.362: special operating conditions (dusty or unpaved roads; E85)", "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=362"},
-    "autopadre": {"title": "Belt or chain table: 2010–2012 Fusion 3.0L V6 (Duratec 30) = timing chain, interference, lifetime", "url": "https://autopadre.com/belt-or-chain/ford-fusion"}
+    "om-p355": {
+      "title": "2012 Fusion Owner's Guide, Scheduled Maintenance p.355: Intelligent Oil Life Monitor, normal 7,500–10,000 mi, severe 5,000–7,499 mi, extreme 3,000–4,999 mi",
+      "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=355"
+    },
+    "om-p356": {
+      "title": "2012 Fusion Owner's Guide p.356: Normal Scheduled Maintenance at every oil change; do not exceed one year or 10,000 mi between service intervals",
+      "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=356"
+    },
+    "om-p357": {
+      "title": "2012 Fusion Owner's Guide p.357: additional maintenance items chart (20k–150k mi) and coolant footnote",
+      "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=357"
+    },
+    "om2011-p354": {
+      "title": "2011 Fusion Owner's Guide p.354: the same chart written out as text (cross-check for p.357, whose web copy loses the column layout); 6F35 needs no filter",
+      "url": "https://www.manualsdir.com/manuals/602156/ford-2011-fusion-v2.html?page=354"
+    },
+    "om-p361": {
+      "title": "2012 Fusion Owner's Guide p.361: special operating conditions (towing; extensive idling / low-speed driving)",
+      "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=361"
+    },
+    "om-p362": {
+      "title": "2012 Fusion Owner's Guide p.362: special operating conditions (dusty or unpaved roads; E85)",
+      "url": "https://www.manualsdir.com/manuals/602113/ford-2012-fusion-v2.html?page=362"
+    },
+    "autopadre": {
+      "title": "Belt or chain table: 2010–2012 Fusion 3.0L V6 (Duratec 30) = timing chain, interference, lifetime",
+      "url": "https://autopadre.com/belt-or-chain/ford-fusion"
+    }
   },
   "items": [
     {
       "id": "oil",
       "name": "Engine oil and filter",
-      "miles": 10000, "months": 12,
-      "severe": {"miles": 5000, "months": 6, "when": "dusty or unpaved roads (p.362); towing, mountains, extended idling or extended hot/cold use usually bring the oil message at 5,000–7,499 mi (p.355)"},
-      "match": ["oil change", "change (the )?(engine )?oil", "oil and filter", "oil & filter"],
-      "source": ["om-p356", "om-p355", "om-p362"],
+      "miles": 10000,
+      "months": 12,
+      "severe": {
+        "miles": 5000,
+        "months": 6,
+        "when": "dusty or unpaved roads (p.362); towing, mountains, extended idling or extended hot/cold use usually bring the oil message at 5,000–7,499 mi (p.355)"
+      },
+      "match": [
+        "\\boil change\\b",
+        "\\boil (and|&) filter\\b",
+        "\\bchang\\w*\\s+(the\\s+)?(engine\\s+)?oil\\b(?!\\s*(pressure|pan|cooler|level|leak|sensor|switch|sender|filter housing|line|seal|pump))",
+        "\\bLOF\\b",
+        "\\boil service\\b"
+      ],
+      "source": [
+        "om-p356",
+        "om-p355",
+        "om-p362"
+      ],
       "note": "Normally the oil life monitor decides (7,500–10,000 mi). This is the cap. Reset the monitor after each change. If it ran only on E85, fill up with regular at the oil change (p.362)."
     },
     {
       "id": "tires",
       "name": "Tire rotation and multi-point inspection (brakes, cooling hoses, exhaust, steering, boots)",
-      "miles": 10000, "months": 12,
-      "severe": {"miles": 5000, "when": "dusty or unpaved roads (p.362)"},
-      "match": ["rotat", "multi-point"],
-      "source": ["om-p356", "om-p362"],
+      "miles": 10000,
+      "months": 12,
+      "severe": {
+        "miles": 5000,
+        "when": "dusty or unpaved roads (p.362)"
+      },
+      "match": [
+        "\\btires? rotation",
+        "\\brotat\\w*\\s+(the\\s+)?tires\\b",
+        "\\bmulti-point\\b"
+      ],
+      "source": [
+        "om-p356",
+        "om-p362"
+      ],
       "note": "Done at every oil change on the factory schedule."
     },
     {
       "id": "cabin_filter",
       "name": "Cabin air filter",
       "miles": 20000,
-      "severe": {"miles": null, "when": "dusty roads or heavy idling: inspect often, replace as needed (p.361–362)"},
-      "match": ["cabin (air )?filter"],
-      "source": ["om-p357", "om2011-p354"]
+      "severe": {
+        "miles": null,
+        "when": "dusty roads or heavy idling: inspect often, replace as needed (p.361–362)"
+      },
+      "match": [
+        "(?<!inspected )(?<!checked )\\bcabin (and engine )?(air )?filters?\\b(?!\\s*(housing|door|cover))",
+        "\\bpollen filter\\b"
+      ],
+      "source": [
+        "om-p357",
+        "om2011-p354"
+      ]
     },
     {
       "id": "air_filter",
       "name": "Engine air filter",
       "miles": 30000,
-      "severe": {"miles": null, "when": "dusty roads or heavy idling: inspect often, replace as needed (p.361–362)"},
-      "match": ["air filter"],
-      "exclude": ["cabin"],
-      "source": ["om-p357", "om2011-p354"]
+      "severe": {
+        "miles": null,
+        "when": "dusty roads or heavy idling: inspect often, replace as needed (p.361–362)"
+      },
+      "match": [
+        "(?<!inspected )(?<!checked )\\bengine (and cabin )?air filters?\\b(?!\\s*(box|housing|lid|cover))",
+        "(?<!inspected )(?<!checked )(?<!cabin )(?<!cabin and engine )\\bair filters?\\b(?!\\s*(box|housing|lid|cover))"
+      ],
+      "source": [
+        "om-p357",
+        "om2011-p354"
+      ]
     },
     {
       "id": "spark_plugs",
       "name": "Spark plugs",
       "miles": 100000,
-      "severe": {"miles": 60000, "when": "extensive idling or long low-speed driving (taxi, delivery) (p.361)"},
-      "match": ["spark plug", "\\bplugs\\b"],
-      "source": ["om-p357", "om2011-p354", "om-p361"]
+      "severe": {
+        "miles": 60000,
+        "when": "extensive idling or long low-speed driving (taxi, delivery) (p.361)"
+      },
+      "match": [
+        "(?<!drain )(?<!freeze )(?<!glow )(?<!core )\\bplugs\\b(?!\\s*(wires?|leads?|boots?|tubes?|seals?|cables?))"
+      ],
+      "source": [
+        "om-p357",
+        "om2011-p354",
+        "om-p361"
+      ],
+      "exclude": [
+        "\\bswap"
+      ]
     },
     {
       "id": "coolant",
       "name": "Engine coolant change",
-      "first": {"miles": 100000, "months": 72},
-      "miles": 50000, "months": 36,
-      "match": ["coolant (change|flush|replace|drain)", "(change|flush|replace|drain).{0,20}coolant", "antifreeze"],
-      "source": ["om-p357", "om2011-p354"],
+      "first": {
+        "miles": 100000,
+        "months": 72
+      },
+      "miles": 50000,
+      "months": 36,
+      "match": [
+        "\\b(coolant|antifreeze)\\s+(flush|change|exchange|drain|replacement|service)",
+        "\\b(flush|drain|chang|replac|exchang)\\w*(\\s+and\\s+(fill|refill)\\w*)?(\\s+the)?(\\s+engine)?\\s+(coolant|antifreeze)\\b(?!\\s*(temp|sensor|reservoir|hose|tank|cap|bottle|level|leak|pump))",
+        "\\bcooling system\\s+(flush|drain)",
+        "\\b(flush|drain)\\w*\\s+(the\\s+)?cooling system"
+      ],
+      "source": [
+        "om-p357",
+        "om2011-p354"
+      ],
       "note": "First change at 6 years or 100,000 mi, then every 3 years or 50,000 mi, whichever comes first."
     },
     {
       "id": "atf",
       "name": "Automatic transmission fluid change",
       "miles": 150000,
-      "severe": {"miles": 30000, "when": "towing, extensive idling / low-speed driving, or dusty roads (p.361–362)"},
-      "match": ["transmission fluid", "\\batf\\b", "trans(mission)? (fluid )?(service|flush|change)"],
-      "source": ["om-p357", "om2011-p354", "om-p361", "om-p362"],
+      "severe": {
+        "miles": 30000,
+        "when": "towing, extensive idling / low-speed driving, or dusty roads (p.361–362)"
+      },
+      "match": [
+        "\\b(automatic\\s+)?(transmission|trans|atf)\\s+(fluid\\s+)?(change|exchange|flush|service|drain)",
+        "\\b(flush|drain|chang|replac|exchang)\\w*(\\s+and\\s+fill)?(\\s+the)?(\\s+automatic)?\\s+(transmission|trans)\\s+fluid\\b(?!\\s*(level|leak|cooler|line))",
+        "\\b(flush|drain|chang|replac|exchang)\\w*(\\s+and\\s+fill)?(\\s+the)?\\s+atf\\b(?!\\s*(level|leak|cooler|line))"
+      ],
+      "source": [
+        "om-p357",
+        "om2011-p354",
+        "om-p361",
+        "om-p362"
+      ],
       "note": "6F35: fluid only, no filter (2011 guide p.354)."
     },
     {
       "id": "belt_inspect",
       "name": "Accessory drive belt inspection",
-      "at": [100000, 120000],
-      "match": ["drive belt", "serpentine", "accessory belt"],
-      "source": ["om-p357", "om2011-p354"],
+      "at": [
+        100000,
+        120000
+      ],
+      "match": [
+        "\\b(drive|serpentine|accessory)\\s+belts?\\b(?!\\s*(tensioner|idler|pulley))"
+      ],
+      "source": [
+        "om-p357",
+        "om2011-p354"
+      ],
       "note": "Inspect at 100,000 mi with a follow-up at 120,000 mi."
     },
     {
       "id": "belt_replace",
       "name": "Accessory drive belt replacement",
-      "first": {"miles": 150000},
+      "first": {
+        "miles": 150000
+      },
       "miles": 100000,
-      "match": ["(replace|new).{0,20}(drive|serpentine|accessory) belt", "(drive|serpentine|accessory) belt.{0,20}(replace|new)"],
-      "source": ["om-p357", "om2011-p354"],
+      "match": [
+        "\\b(replac\\w*|new|install\\w*)\\s+(the\\s+)?(accessory\\s+|serpentine\\s+|drive\\s+)+belts?\\b(?!\\s*(tensioner|idler|pulley))",
+        "\\b(accessory|serpentine|drive)\\s+belts?\\s+(replaced|replacement|renewed)"
+      ],
+      "source": [
+        "om-p357",
+        "om2011-p354"
+      ],
       "note": "Replace at 150,000 mi if not replaced in the last 100,000 mi."
     },
     {
       "id": "timing",
       "name": "Timing chain",
       "interval": "none",
-      "match": ["timing (chain|belt)"],
-      "source": ["autopadre", "om2011-p354"],
+      "match": [
+        "\\btiming (chain|belt)"
+      ],
+      "source": [
+        "autopadre",
+        "om2011-p354"
+      ],
       "note": "Chain, no scheduled replacement (Ford's schedule lists a timing belt only for the Fiesta). Interference engine: a rattle at cold start is the warning sign."
     }
   ]

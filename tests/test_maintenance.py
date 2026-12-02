@@ -56,6 +56,86 @@ class Schedule(unittest.TestCase):
             p.unlink()
 
 
+# Realistic repair-log phrasings -> the set of item ids they must match (empty = none).
+# Review repros (round 1) are marked "repro".
+PHRASINGS = [
+    # spark plugs
+    ("Replaced spark plugs", {"spark_plugs"}),
+    ("Replaced coil packs and plugs", {"spark_plugs"}),                      # repro
+    ("New spark plugs (Motorcraft SP-515)", {"spark_plugs"}),
+    ("Spark plugs replaced, gapped 0.052", {"spark_plugs"}),
+    ("Replaced spark plug wires", set()),                                   # repro
+    ("spark plug wire set", set()),                                         # repro
+    ("Swap test: cyl 2 plug to cyl 4, coil to cyl 5", set()),
+    ("Swapped plugs between cylinders 2 and 4", set()),
+    ("Replaced oil drain plug gasket", set()),
+    # coolant
+    ("coolant flush", {"coolant"}),                                         # repro
+    ("Drain and fill coolant", {"coolant"}),                                # repro
+    ("Coolant change, Motorcraft Orange", {"coolant"}),
+    ("Flushed cooling system and refilled antifreeze", {"coolant"}),
+    ("Replaced coolant temp sensor", set()),                                # repro
+    ("Replaced coolant reservoir", set()),                                  # repro
+    ("Replaced upper coolant hose", set()),                                 # repro
+    ("Replaced antifreeze reservoir cap", set()),                           # repro
+    ("Topped off coolant", set()),
+    # oil
+    ("Changed engine oil", {"oil"}),                                        # repro
+    ("LOF", {"oil"}),                                                       # repro
+    ("Oil and filter change", {"oil"}),                                     # repro
+    ("Oil change, 5W-20", {"oil"}),
+    ("Change oil pressure switch", set()),                                  # repro
+    ("Oil pressure sender replaced", set()),                                # repro
+    ("Fixed oil leak at oil pan gasket", set()),
+    ("Checked oil level", set()),
+    # air filters
+    ("Replaced engine and cabin air filters", {"air_filter", "cabin_filter"}),  # repro
+    ("Replaced cabin and engine air filters", {"air_filter", "cabin_filter"}),
+    ("New air filter", {"air_filter"}),
+    ("Replaced engine air filter", {"air_filter"}),
+    ("Replace cabin air filter", {"cabin_filter"}),
+    ("Cabin filter replaced", {"cabin_filter"}),
+    ("Inspected cabin air filter, OK", set()),
+    ("Replaced air filter box lid clip", set()),
+    # transmission
+    ("Transmission fluid change", {"atf"}),
+    ("ATF drain and fill", {"atf"}),
+    ("Changed automatic transmission fluid (Mercon LV)", {"atf"}),
+    ("Transmission flush", {"atf"}),
+    ("Checked transmission fluid level", set()),                            # repro
+    ("Transmission fluid leak repaired at cooler line", set()),             # repro
+    ("Replaced ATF cooler line", set()),                                    # repro
+    # belts
+    ("New serpentine belt", {"belt_replace", "belt_inspect"}),
+    ("Replaced drive belt", {"belt_replace", "belt_inspect"}),
+    ("Replaced serpentine belt and tensioner", {"belt_replace", "belt_inspect"}),
+    ("Inspected accessory drive belt, no cracks", {"belt_inspect"}),
+    ("Replaced drive belt tensioner", set()),                               # repro
+    ("Replaced idler pulley", set()),
+    # tires / inspection
+    ("Tire rotation", {"tires"}),
+    ("Rotated tires", {"tires"}),
+    ("Tire pressure check", set()),
+    ("Replaced front brake rotors", set()),
+    # timing
+    ("Timing chain and guides replaced", {"timing"}),
+    # diagnostic rows like the real Fusion log
+    ("Diagnostic only: OBDLink EX scan, warm idle/2500 test, cruise log", set()),
+    ("Codes cleared (Mode 04) at owner request, no repair done", set()),
+    ("Purge valve replaced", set()),
+    ("Battery replaced", set()),
+]
+
+
+class Phrasings(unittest.TestCase):
+    def test_table(self):
+        items = mt.load_schedule(SCHEDULE)["items"]
+        for text, want in PHRASINGS:
+            got = {it["id"] for it in items if mt.matches(it, text)}
+            with self.subTest(text=text):
+                self.assertEqual(got, want)
+
+
 class DueList(unittest.TestCase):
     def setUp(self):
         self.res = mt.due_list(FUSION, 162205, TODAY, schedule=SCHEDULE, log=LOG)
@@ -123,6 +203,40 @@ class DueList(unittest.TestCase):
         res = mt.due_list(FUSION, 40000, TODAY, schedule=SCHEDULE, log=_log_with(self))
         self.assertEqual(by_id(res)["atf"]["status"], "ok")          # miles only, far from 150k
         self.assertEqual(by_id(res)["coolant"]["status"], "unknown")  # has a time limit, age unknown
+
+
+class LastRecord(unittest.TestCase):
+    def test_higher_odometer_beats_a_dated_row(self):
+        log = _log_with(self, "2020-05-01,100000,Replaced spark plugs", ",150000,Replaced spark plugs")
+        a = by_id(mt.due_list(FUSION, 162205, TODAY, schedule=SCHEDULE, log=log))["spark_plugs"]
+        self.assertEqual(a["last"]["odometer"], 150000)
+        self.assertEqual(a["next_miles"], 250000)
+
+    def test_dates_decide_when_an_odometer_is_missing(self):
+        log = _log_with(self, "2020-05-01,,Oil change", "2026-10-01,,Oil change")
+        a = by_id(mt.due_list(FUSION, 162205, TODAY, schedule=SCHEDULE, log=log))["oil"]
+        self.assertEqual(a["last"]["date"], "2026-10-01")
+
+    def test_odometer_without_date_is_judged_by_miles(self):
+        log = _log_with(self, ",160000,Oil change")
+        a = by_id(mt.due_list(FUSION, 162205, TODAY, schedule=SCHEDULE, log=log))["oil"]
+        self.assertEqual((a["status"], a["next_miles"], a["next_date"]), ("ok", 170000, None))
+        self.assertEqual(a["why"], "judged by miles only (no date)")
+
+
+class Explain(unittest.TestCase):
+    def test_explain_names_the_rows(self):
+        code, out, _ = run("due", str(FUSION), "--odometer", "162205", "--date", "2026-12-02",
+                           "--log", str(LOG), "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn('matched* line 8: 2026-10-15, 160,500 mi, "New spark plugs (Motorcraft SP-515)"', out)
+        self.assertIn("matched: no repair-log row", out)
+        unmatched = out.split("matched no item")[1]
+        self.assertIn("Diagnostic only", unmatched)
+
+    def test_plain_output_has_no_rows(self):
+        _, out, _ = run("due", str(FUSION), "--odometer", "162205", "--date", "2026-12-02", "--log", str(LOG))
+        self.assertNotIn("matched", out)
 
 
 class Odometer(unittest.TestCase):
