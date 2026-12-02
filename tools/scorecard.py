@@ -897,6 +897,7 @@ def compute_grade(sc):
     diy, shop = sum_ranges(repairs, "diy"), sum_ranges(repairs, "shop")
     # as-is value and the ladder: shop prices, with DIY-only repairs counted at their DIY range (never $0)
     dly = shop_unknown(repairs)
+    unpriced = [r for r in repairs if not repair_priced(r)]  # neither range: counted $0, so the grade can't be firm
     cost = [sum(x[0] for x in (shop_or_diy(r) or [0, 0] for r in repairs)),
             sum(x[1] for x in (shop_or_diy(r) or [0, 0] for r in repairs))]
     lst = sc.get("listing", {})
@@ -907,9 +908,10 @@ def compute_grade(sc):
     good = (sc.get("market", {}).get("tiers") or {}).get("good")
     g = {"letter": None, "label": None, "price": price, "price_is_assumed": assumed, "ladder": [],
          "as_is": None, "as_is_mid": None, "repairs": {"diy": diy, "shop": shop, "counted": cost,
-                                          "shop_unknown": [str(r.get("item") or "a repair") for r in dly]},
+                                          "shop_unknown": [str(r.get("item") or "a repair") for r in dly],
+                                          "unpriced": [str(r.get("item") or "a repair") for r in unpriced]},
          "repair_share_pct": None,
-         "provisional": bool(pending_high or adm or dly), "red_flags": [c["id"] for c in red], "pending_high": pending_high,
+         "provisional": bool(pending_high or adm or dly or unpriced), "red_flags": [c["id"] for c in red], "pending_high": pending_high,
          "cant_judge": ([{"id": adm["id"], "value": adm.get("value"), "settled_by": "key-on scan (clear_check)"}]
                         if adm else []), "risk_reserve": 0,
          "dealbreakers": dealbreakers, "basis": "price" if good else "condition",
@@ -989,6 +991,10 @@ def explain(sc, g):
         parts.append((f"Shop price unknown for {what}"
                       + f": counted at the DIY price ({mrange(dly)}) until a shop quote is in, so the real cost is"
                       " likely higher."))
+    nop = g["repairs"].get("unpriced") or []
+    if nop:
+        what = nop[0] if len(nop) == 1 else f"{len(nop)} repairs ({' · '.join(nop)})"
+        parts.append(f"No price yet for {what}: counted as $0 until it's priced, so the real cost is higher.")
     covered = {cid for r in sc.get("repairs") or [] if repair_priced(r) for cid in r.get("check_ids") or []}
     symptoms = {"mil_off", "stored_codes", "permanent_codes"}
     judged_later = {x["id"] for x in g.get("cant_judge") or []}  # said above: a red flag, not a repair to price
@@ -1026,6 +1032,8 @@ def explain(sc, g):
         ph = g["pending_high"]
         if g["repairs"].get("shop_unknown"):
             parts.append("Provisional until a shop quote is in for the DIY-only repairs.")
+        if g["repairs"].get("unpriced"):
+            parts.append("Provisional until every repair is priced.")
         if ph:  # an admitted clear alone makes it provisional: said above, no empty list here
             parts.append(("Provisional until these are checked: " + ", ".join(lab(i).lower() for i in ph) + ".") if len(ph) <= 4
                          else f"Provisional: {len(ph)} high-severity checks are still pending.")
@@ -1181,7 +1189,10 @@ def negotiation(g):
             "opening": lad[0]["max"], "target": by.get("B-"), "walk_away": by.get("C-")}
 
 
-VIN_RUN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{17}", re.I)
+# a VIN-like run standing on its own: 17 VIN characters with at least one letter and one digit, not part of a
+# longer letter/digit run (a 17-digit listing id, a hash or a part number survives); the car's own VIN is also
+# caught glued to text by vin_tail_masker's known-VIN pattern
+VIN_RUN_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Za-z0-9])", re.I)
 
 
 def vin_tail_masker(sc):
@@ -1298,6 +1309,19 @@ def sheet_data(sc, g=None):
 UPSIDE_DOWN = "Repairs cost more than the car is worth: walk away, or parts-car price only."
 
 
+def price_gap_lines(s):
+    """Provisional because a repair isn't fully priced: the offer numbers count it at $0 (no price) or at its DIY
+    price (no shop price), so they run high."""
+    out, r = [], s.get("repairs") or {}
+    n = len(r.get("unpriced") or [])
+    if n:
+        out.append(f"Provisional: {n} repair{'s' if n > 1 else ''} not priced yet, counted as $0: offer numbers run high.")
+    n = len(r.get("shop_unknown") or [])
+    if n:
+        out.append(f"Provisional: no shop price for {n} repair{'s' if n > 1 else ''}, counted at the DIY price.")
+    return out
+
+
 def hidden_text(h):
     cost = f": shop {mrange(h['shop'])}, DIY {mrange(h['diy'])}" if h["shop"][1] or h["diy"][1] else ""
     return f"+ {h['count']} more in the full report{cost}"
@@ -1331,6 +1355,7 @@ def sheet_text(s):
     sh, dy = s["repairs"]["shop"], s["repairs"]["diy"]
     if sh[1]:
         lines.append(f"Repairs total: shop {mrange(sh)} · DIY {mrange(dy)}")
+    lines += price_gap_lines(s)
     if s["codes"]:
         lines.append(f"Show the seller: codes {s['codes']}")
     if s.get("inspection") and s["inspection"]["not_checked"]:
@@ -1426,7 +1451,7 @@ def sheet_html(s, title):
     if sh[1]:
         out.append(f'<div class="card total"><span>Repairs, shop</span><span>{e(mrange(sh))}</span>'
                    f'<span class="muted">Repairs, DIY</span><span class="muted">{e(mrange(dy))}</span></div>')
-    notes = []
+    notes = price_gap_lines(s)
     if s["codes"]:
         notes.append(f"Show the seller: codes {s['codes']} and the scan.")
     if s["pre_drive"]:

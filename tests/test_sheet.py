@@ -199,6 +199,24 @@ class DiyOnlyGrade(unittest.TestCase):
         self.assertTrue(g["provisional"])
         self.assertIn("Shop price unknown for Upper intake gasket", g["explanation"])
 
+    def test_unpriced_repair_is_provisional_and_shown(self):
+        """A repair with neither a shop nor a DIY price counts $0, so the grade, sheet and report say so."""
+        for c in self.sc["checks"]:
+            if c["status"] == "pending":
+                c["status"] = "pass"
+        self.assertFalse(scorecard.compute_grade(self.sc)["provisional"])
+        self.sc["repairs"].append({"item": "Timing chain (seller mentioned rattle)", "diy": None, "shop": None, "check_ids": []})
+        g = scorecard.compute_grade(self.sc)
+        self.assertTrue(g["provisional"])
+        self.assertEqual(g["repairs"]["unpriced"], ["Timing chain (seller mentioned rattle)"])
+        self.assertIn("No price yet for Timing chain (seller mentioned rattle)", g["explanation"])
+        self.assertIn("Provisional until every repair is priced.", g["explanation"])
+        s = scorecard.sheet_data(self.sc, g)
+        txt, html = scorecard.sheet_text(s), scorecard.sheet_html(s, "t")
+        for out in (txt, html):
+            self.assertIn("Provisional: 1 repair not priced yet", out)
+        self.assertIn("provisional", txt.splitlines()[1])
+
     def test_fully_shop_priced_grade_unchanged(self):
         g = self.before
         self.assertEqual(g["repairs"]["counted"], g["repairs"]["shop"])
@@ -229,6 +247,8 @@ class SharedPagesVinLastSix(unittest.TestCase):
         sc = json.loads((FUSION / "scorecard.json").read_text(encoding="utf-8"))
         sc["vehicle"]["vin"] = "1HGCM82633A004352"  # synthetic test VINs
         sc["listing"]["url"] = "https://example.com/listing/1HGCM82633A004352"
+        sc["repairs"].append({"item": "Check title for 2T1BURHE0JC123456", "diy": [10, 20], "shop": None, "check_ids": []})
+        sc["repairs"].append({"item": "Ask about 2T1BURHE0JC654321", "check_ids": []})  # no price at all
         c = next(c for c in sc["checks"] if c["id"] == "vin_match")
         c.update(status="fail", value="1HGCM82633A654321",
                  detail="The car reports 1HGCM82633A654321, but the listing says 1HGCM82633A004352")
@@ -238,9 +258,25 @@ class SharedPagesVinLastSix(unittest.TestCase):
         s = scorecard.sheet_data(sc)
         cmp = compare.compare([("a", sc, None, "a"), ("b", json.loads((FUSION / "scorecard.json").read_text()), None, "b")])
         for out in (html, scorecard.sheet_text(s), scorecard.sheet_html(s, "t"), compare.text(cmp), compare.html(cmp), json.dumps(cmp)):
-            for bad in ("1HGCM82633A004352", "1HGCM82633A654321", "33A004", "33A654"):
+            for bad in ("1HGCM82633A004352", "1HGCM82633A654321", "33A004", "33A654", "2T1BURHE0JC"):
                 self.assertNotIn(bad, out)
         self.assertEqual(sc["vehicle"]["vin"], "1HGCM82633A004352")  # the scorecard itself keeps it
+        row = next(c for c in cmp["cars"] if c["dir"] == "a")
+        self.assertIn("Check title for …123456", row["repairs"]["shop_unknown"])
+        self.assertIn("Ask about …654321", row["repairs"]["unpriced"])
+
+    def test_masker_boundaries(self):
+        """A 17-digit listing id, a hash or a long part number survives; the car's VIN in a URL doesn't."""
+        sc = {"vehicle": {"vin": "1HGCM82633A004352"}}  # synthetic test VIN
+        m = scorecard.vin_tail_masker(sc)
+        for keep in ("https://www.facebook.com/marketplace/item/12345678901234567/",
+                     "https://example.com/itm/98765432109876543?hash=a3f9c2e81b7d4f60a3f9c2e81b7d4f60",
+                     "part ABCDEFGHJKLMNPRSTUV2", "ref 12345678901234567"):
+            self.assertEqual(m(keep), keep)
+        self.assertEqual(m("https://example.com/cars/1HGCM82633A004352/details"), "https://example.com/cars/…004352/details")
+        self.assertEqual(m("https://example.com/cars/vin1HGCM82633A004352x"), "https://example.com/cars/vin…004352x")
+        self.assertEqual(m("Reported VIN: 2T1BURHE0JC654321."), "Reported VIN: …654321.")
+        self.assertEqual(m("IMG_2T1BURHE0JC654321.jpg"), "IMG_…654321.jpg")
 
 
 class WidthChecker(unittest.TestCase):
