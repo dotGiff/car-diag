@@ -119,6 +119,28 @@ class Verdicts(unittest.TestCase):
         self.assertTrue(r["cleared_since_prev"])
         self.assertIn("since the 2026-12-01 scan", r["text"]["owner"])
 
+    def test_drop_with_old_counters_is_clean_with_evidence(self):
+        """Owned car cleared after a repair, then driven ~1,000 mi: the current counters decide, the drop is evidence."""
+        prev = load_scan(LONG_AGO)                                   # 1,212 mi / 68 warm-ups
+        all_done = dict(SPARK_DONE, EVAPORATIVE_SYSTEM_MONITORING="complete")
+        cur = rec(km=1600.0, warmups=60, readiness=all_done)
+        r = cc.verdict(cur, prev)
+        self.assertEqual((r["verdict"], r["status"]), ("clean", "pass"))
+        self.assertTrue(r["cleared_since_prev"])
+        self.assertIn("Cleared since the 2026-12-01T17:14 scan", "\n".join(r["evidence"]))
+        self.assertIn("(since the 2026-12-01 scan)", r["text"]["owner"])
+        self.assertEqual(r["value"], "994 mi and 60 warm-ups")
+        low = cc.verdict(rec(km=mi(300), warmups=60, readiness=all_done), prev)   # under WARN: recent
+        self.assertEqual((low["verdict"], low["status"]), ("recent", "warn"))
+
+    def test_prev_without_taken_at_and_no_readiness(self):
+        prev = dict(load_scan(LONG_AGO), taken_at=None)
+        r = cc.verdict(load_scan(FRESH), prev)
+        self.assertIn("since the earlier scan", r["text"]["owner"])
+        r = cc.verdict(rec(km=1600.0, warmups=60, readiness={}), prev)
+        self.assertEqual(r["verdict"], "clean")
+        self.assertNotIn("Every monitor", r["text"]["buyer"])
+
     def test_thresholds_live_in_one_place(self):
         self.assertEqual(cc.THRESHOLDS["fail_mi"], cc.FAIL_MI)
         self.assertNotIn("< 200", (ROOT / "tools" / "scorecard.py").read_text(encoding="utf-8"))
@@ -219,7 +241,8 @@ class ScorecardHiddenHistory(unittest.TestCase):
         self.assertEqual(ch["status"], "fail")
 
     def test_fill_obd_uses_previous_scan_like_the_cli(self):
-        """Previous scan 9,000 km / 200 warm-ups, current 1,700 km / 60: counters dropped, so both say fail."""
+        """Previous scan 9,000 km / 200 warm-ups, current 1,700 km / 60: the counters dropped. The current counters
+        decide (pass), and both the CLI and fill-obd see the previous scan and say "since the 2026-11-01 scan"."""
         tmp = Path(tempfile.mkdtemp())
         try:
             (tmp / "scans").mkdir()
@@ -230,8 +253,10 @@ class ScorecardHiddenHistory(unittest.TestCase):
                 (tmp / "scans" / f"{stem}.json").write_text(json.dumps(r), encoding="utf-8")
             cur = tmp / "scans" / "scan_2026-12-01_0900.json"
             cli = cc.verdict(*cc.pick(cur))
-            self.assertEqual(cli["status"], "fail")
-            self.assertEqual(cc.verdict(load_scan(cur))["status"], "pass")   # without the previous scan
+            self.assertEqual(cli["status"], "pass")
+            self.assertTrue(cli["cleared_since_prev"])
+            self.assertIn("since the 2026-11-01 scan", cli["text"]["buyer"])
+            self.assertNotIn("since the", cc.verdict(load_scan(cur))["text"]["buyer"])   # without the previous scan
             (tmp / "scorecard.json").write_text(json.dumps(self.card()), encoding="utf-8")
             args = mock.Mock(dir=str(tmp), scan=str(cur), log=None)
             with contextlib.redirect_stdout(io.StringIO()):

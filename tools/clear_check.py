@@ -105,8 +105,9 @@ def verdict(rec, prev=None):
         v, level = "unknown", None
         reason = ("the car doesn't report miles since the clear. Monitors are "
                   + ("all done" if not inc else "mostly done") + ", so no clear in the last few drives")
-    if dropped and v != "recent":
-        v, level, reason = "recent", "fail", None
+    # A counter drop since the previous scan is evidence only: the current counters decide. (A drop needs both
+    # scans' counters, and current counters under WARN_* already make it "recent", so it never forces a verdict.)
+    prev_day = ((prev or {}).get("taken_at") or "")[:10] or "earlier"
 
     n_inc = len(incomplete)  # shown to people: every monitor not ready (the thresholds leave evap out)
     evidence = []
@@ -124,7 +125,7 @@ def verdict(rec, prev=None):
                         + (" (with this many miles, they are just waiting for their monitor to pass)"
                            if v == "clean" else ""))
     if dropped:
-        evidence.append(f"Cleared since the {prev.get('taken_at', 'earlier')} scan: "
+        evidence.append(f"Cleared since the {prev.get('taken_at') or 'earlier'} scan: "
                         f"the since-clear counters went down")
 
     since = _since(mi, wu)
@@ -134,7 +135,7 @@ def verdict(rec, prev=None):
         if since and (mi or 0) < 1 and not wu:
             when = f"just now ({since})"
         if dropped and prev:
-            when += f", since the {prev.get('taken_at', 'earlier')[:10]} scan"
+            when += f", since the {prev_day} scan"
         buyer = (f"Codes were cleared {'recently' if level == 'fail' else 'fairly recently'}: {when}, {not_ready}. "
                  + ("Whatever was wrong may not show yet. " if level == "fail" else "")
                  + "Ask the seller why.")
@@ -155,9 +156,10 @@ def verdict(rec, prev=None):
                       + (f" Permanent {', '.join(perm_only)} with no stored code: an old fault whose monitor "
                          "hasn't passed since." if perm_only else ""))
         else:
-            caveat = " Every monitor has run since then."
-        buyer = f"No recent code clear: last cleared {since} ago." + caveat
-        owner = f"Codes last cleared {since} ago, so this isn't a fresh clear." + caveat
+            caveat = " Every monitor has run since then." if supported else ""  # no readiness data: no claim
+        ago = f"{since} ago" + (f" (since the {prev_day} scan)" if dropped else "")
+        buyer = f"No recent code clear: last cleared {ago}." + caveat
+        owner = f"Codes last cleared {ago}, so this isn't a fresh clear." + caveat
         say_b = say_o = "No recent code clear."
     else:
         buyer = f"Can't tell if the codes were cleared: {reason}."
