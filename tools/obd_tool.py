@@ -6,6 +6,7 @@ macOS (tested), Linux and Windows. Windows cmd/PowerShell: `.\\diag.cmd` instead
   ./diag <vehicle> obd_tool probe          # adapter only: find port, firmware, battery voltage
   ./diag <vehicle> obd_tool scan           # ignition ON: VIN, calibration ID/CVN, codes, monitors,
                                            #   time/distance since codes cleared, freeze frame, Mode 6
+                                           #   -> scans/scan_<stamp>.md + .json (scan_data.py: schema)
   ./diag <vehicle> obd_tool live [secs]    # engine running: log fuel trims/O2/etc to CSV
   ./diag <vehicle> obd_tool raw 0100 ...   # send raw commands, print raw replies (read-only modes only)
   ./diag <vehicle> obd_tool clear --yes    # WRITE: Mode 04 clear codes. Key ON, engine OFF.
@@ -26,7 +27,9 @@ from pathlib import Path
 
 import serial
 
+import scan_data as sd
 from platform_util import find_ports, no_port_help, port_table, take_port_arg
+from scan_data import ECU_NAMES, decode_dtcs, isotp_payloads  # noqa: F401  (obd_log imports isotp_payloads)
 
 BAUDS = [115200, 38400, 9600, 230400, 500000, 57600]
 OUT = Path.cwd() / "scans"  # run from the vehicle directory (see ./diag)
@@ -111,43 +114,6 @@ def hexbytes(lines):
     return out
 
 
-def isotp_payloads(lines):
-    """Reassemble CAN ISO-TP frames (needs ATH1) into {ecu_header: payload_bytes}."""
-    msgs = {}
-    for l in lines:
-        parts = l.split()
-        if len(parts) < 2 or len(parts[0]) != 3:
-            continue
-        try:
-            hdr, b = parts[0], [int(x, 16) for x in parts[1:]]
-        except ValueError:
-            continue
-        pci = b[0] >> 4
-        if pci == 0:                      # single frame
-            msgs[hdr] = b[1:1 + (b[0] & 0xF)]
-        elif pci == 1:                    # first frame
-            msgs[hdr] = {"len": ((b[0] & 0xF) << 8) | b[1], "data": b[2:]}
-        elif pci == 2 and isinstance(msgs.get(hdr), dict):
-            msgs[hdr]["data"] += b[1:]
-    return {h: (m["data"][:m["len"]] if isinstance(m, dict) else m) for h, m in msgs.items()}
-
-
-def decode_dtcs(lines):
-    """Decode mode 03/07/0A replies per ECU: payload = [resp, count, a, b, a, b, ...]."""
-    out = {}
-    for hdr, data in isotp_payloads(lines).items():
-        codes = []
-        for i in range(2, len(data) - 1, 2):
-            a, b = data[i], data[i + 1]
-            if a or b:
-                codes.append("PCBU"[a >> 6] + str((a >> 4) & 3) + f"{a & 0xF:X}{b:02X}")
-        out[hdr] = codes
-    return out
-
-
-ECU_NAMES = {"7E8": "PCM", "7E9": "TCM", "7EA": "ECU#3", "7EB": "ECU#4"}
-
-
 def mode09_records(lines, infotype, size):
     """Mode 09 reply (ATH1 lines) -> {ecu_header: [record bytes, ...]}.
 
@@ -177,14 +143,14 @@ def format_per_ecu(per_ecu):
 
 
 def read_mode09(e):
-    """Calibration ID (0904) and CVN (0906) lines, read with headers on."""
+    """Calibration ID (0904) and CVN (0906) per ECU header, read with headers on: ({hdr: [str]}, {hdr: [str]})."""
     e.cmd("ATH1")
     try:
         cal = {h: [t for t in calid_text(r) if t] for h, r in mode09_records(e.cmd("0904", wait=5), 0x04, 16).items()}
         cvn = {h: cvn_text(r) for h, r in mode09_records(e.cmd("0906", wait=5), 0x06, 4).items()}
     finally:
         e.cmd("ATH0")
-    return f"Calibration ID: {format_per_ecu(cal)}", f"CVN: {format_per_ecu(cvn)}"
+    return cal, cvn
 
 
 EVAP_MIDS = {0x39: 'cap off / 0.150"', 0x3A: '0.090" leak', 0x3B: '0.040" leak', 0x3C: '0.020" leak',
@@ -203,9 +169,7 @@ def m6_status(test):
         v, lo, hi = _mag(test.value), _mag(test.min), _mag(test.max)
     except (TypeError, ValueError):
         return "PASS" if test.passed else "FAIL"
-    if v == lo == hi == 0:
-        return "NOT RUN"
-    return "PASS" if lo <= v <= hi else "FAIL"
+    return sd.m6_status(v, lo, hi)
 
 
 def scan():
@@ -215,23 +179,30 @@ def scan():
     stamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M")
     OUT.mkdir(exist_ok=True)
     report = []
+    rec = sd.new_scan(stamp)  # the .json twin: filled from the same values the markdown prints
 
     def say(s=""):
         print(s)
         report.append(s)
 
     say(f"# Scan {stamp}")
-    say(f"Battery: {' '.join(e.cmd('ATRV'))}")
+    batt = ' '.join(e.cmd('ATRV'))
+    sd.set_battery(rec, batt)
+    say(f"Battery: {batt}")
     r = e.cmd("0100", wait=10)
     if not hexbytes(r):
         say(f"ECU did not answer 0100: {r}. Ignition ON? Key fully turned to RUN?")
         e.close()
         return
-    say(f"Protocol: {' '.join(e.cmd('ATDP'))}")
+    rec["protocol"] = ' '.join(e.cmd('ATDP'))
+    say(f"Protocol: {rec['protocol']}")
     vin = bytes(b for b in hexbytes(e.cmd("0902"))[3:] if 32 < b < 127).decode()
+    sd.set_vin(rec, vin[-17:] if vin else None)
     say(f"VIN: {vin[-17:] if vin else 'n/a'}")
-    for line in read_mode09(e):
-        say(line)
+    cal, cvn = read_mode09(e)
+    sd.set_calibration(rec, cal, cvn)
+    say(f"Calibration ID: {format_per_ecu(cal)}")
+    say(f"CVN: {format_per_ecu(cvn)}")
 
     raw = {}
     e.cmd("ATH1")
@@ -239,6 +210,7 @@ def scan():
         lines = e.cmd(mode, wait=5)
         raw[mode] = lines
         per_ecu = decode_dtcs(lines)
+        sd.set_dtcs(rec, mode, per_ecu, lines)
         txt = "; ".join(f"{ECU_NAMES.get(h, h)}: {', '.join(c) or 'none'}" for h, c in sorted(per_ecu.items()))
         say(f"{name:20s} {txt or 'none'}")
     e.cmd("ATH0")
@@ -254,6 +226,7 @@ def scan():
     st = c.query(C.STATUS)
     if not st.is_null():
         v = st.value
+        sd.set_status(rec, v)
         say(f"MIL (check engine light): {'ON' if v.MIL else 'off'}   DTC count: {v.DTC_count}")
         for k, t in vars(v).items():
             if getattr(t, "available", False):
@@ -264,10 +237,12 @@ def scan():
                 C.FUEL_STATUS, C.CONTROL_MODULE_VOLTAGE]:
         if c.supports(cmd):
             r = c.query(cmd)
+            sd.set_pid(rec, cmd.name, r.value)
             say(f"  {cmd.desc:32s} {r.value}")
 
     say("\n## Freeze frame (mode 02)")
     ff = c.query(C.FREEZE_DTC, force=True)
+    sd.set_freeze(rec, dtc=ff.value)
     say(f"  Freeze-frame DTC: {ff.value}")
     for name in ["RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "SHORT_FUEL_TRIM_1", "LONG_FUEL_TRIM_1",
                  "SHORT_FUEL_TRIM_2", "LONG_FUEL_TRIM_2", "INTAKE_PRESSURE", "FUEL_STATUS"]:
@@ -275,6 +250,7 @@ def scan():
         if fc is not None:
             r = c.query(fc, force=True)
             if not r.is_null():
+                sd.set_freeze(rec, name=name, value=r.value)
                 say(f"  {name:20s} {r.value}")
 
     say("\n## Mode 6 (on-board test results) — FAIL = value outside limits, (not run) = all zeros")
@@ -289,7 +265,10 @@ def scan():
         for test in r.value.tests if hasattr(r.value, "tests") else []:
             if test.value is None:
                 continue
-            st = m6_status(test)
+            try:
+                st = sd.add_mode06(rec, mid, cmd.desc, test.tid, test.desc, test.value, test.min, test.max)["status"]
+            except (TypeError, ValueError):  # value not a number: keep it in the .md only
+                st = m6_status(test)
             flag = {"FAIL": "   <-- FAIL", "NOT RUN": "   (not run)"}.get(st, "")
             say(f"  {cmd.desc[:38]:38s} {test.desc[:34]:34s} val={test.value} "
                 f"min={test.min} max={test.max} [MID {mid:02X} TID {test.tid:02X}]{flag}")
@@ -310,7 +289,8 @@ def scan():
         say(f"  {m}: {l}")
     path = OUT / f"scan_{stamp}.md"
     path.write_text("\n".join(report) + "\n", encoding="utf-8")
-    print(f"\nSaved {path}")
+    jpath = sd.save(sd.finish(rec), path)
+    print(f"\nSaved {path}\nSaved {jpath}")
 
 
 def live(seconds=120):

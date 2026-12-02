@@ -1,0 +1,170 @@
+{
+ "schema": 1,
+ "source": "markdown",
+ "file": "scan_2026-12-02_0900",
+ "taken_at": "2026-12-02T09:00",
+ "battery_v": 14.4,
+ "protocol": "AUTO, ISO 15765-4 (CAN 11/500)",
+ "vin": "1TESTVIN00X123456",
+ "vin_last6": "123456",
+ "calibration": {
+  "calid": {
+   "PCM": [
+    "TESTCAL-PCM-0001"
+   ]
+  },
+  "cvn": {
+   "PCM": [
+    "1A2B3C4D"
+   ]
+  }
+ },
+ "ecus": {
+  "PCM": {
+   "header": "7E8",
+   "stored": [
+    "P0430",
+    "P0457"
+   ],
+   "pending": [
+    "P0430",
+    "P0457"
+   ],
+   "permanent": [
+    "P0455",
+    "P0430",
+    "P0457"
+   ]
+  },
+  "TCM": {
+   "header": "7E9",
+   "stored": [
+    "P0700",
+    "P0731",
+    "P0741"
+   ],
+   "pending": [
+    "P0731"
+   ],
+   "permanent": []
+  }
+ },
+ "codes": {
+  "stored": [
+   "P0430",
+   "P0457",
+   "P0700",
+   "P0731",
+   "P0741"
+  ],
+  "pending": [
+   "P0430",
+   "P0457",
+   "P0731"
+  ],
+  "permanent": [
+   "P0455",
+   "P0430",
+   "P0457"
+  ]
+ },
+ "mil": true,
+ "dtc_count": 5,
+ "ignition": "spark",
+ "readiness": {
+  "MISFIRE_MONITORING": "complete",
+  "FUEL_SYSTEM_MONITORING": "complete",
+  "COMPONENT_MONITORING": "complete",
+  "CATALYST_MONITORING": "complete",
+  "EVAPORATIVE_SYSTEM_MONITORING": "incomplete",
+  "OXYGEN_SENSOR_MONITORING": "complete",
+  "OXYGEN_SENSOR_HEATER_MONITORING": "complete",
+  "EGR_VVT_SYSTEM_MONITORING": "complete",
+  "HEATED_CATALYST_MONITORING": "not_supported",
+  "SECONDARY_AIR_SYSTEM_MONITORING": "not_supported"
+ },
+ "since_clear": {
+  "distance_km": 312.0,
+  "warmups": 14,
+  "minutes": 420.0
+ },
+ "mil_on": {
+  "distance_km": 40.0,
+  "minutes": null
+ },
+ "pids": {
+  "DISTANCE_SINCE_DTC_CLEAR": {
+   "value": 312.0,
+   "units": "kilometer"
+  },
+  "WARMUPS_SINCE_DTC_CLEAR": {
+   "value": 14.0,
+   "units": "count"
+  },
+  "TIME_SINCE_DTC_CLEARED": {
+   "value": 420.0,
+   "units": "minute"
+  },
+  "DISTANCE_W_MIL": {
+   "value": 40.0,
+   "units": "kilometer"
+  },
+  "COOLANT_TEMP": {
+   "value": 21.0,
+   "units": "degree_Celsius"
+  },
+  "RPM": {
+   "value": 0.0,
+   "units": "revolutions_per_minute"
+  },
+  "FUEL_STATUS": {
+   "value": "('', '')",
+   "units": null
+  },
+  "CONTROL_MODULE_VOLTAGE": {
+   "value": 12.6,
+   "units": "volt"
+  }
+ },
+ "freeze_frame": {
+  "dtc": "P0700",
+  "pids": {
+   "RPM": {
+    "value": 1800.0,
+    "units": "revolutions_per_minute"
+   },
+   "COOLANT_TEMP": {
+    "value": 88.0,
+    "units": "degree_Celsius"
+   }
+  }
+ },
+ "mode06": [
+  {"mid": 1, "mid_name": "O2 Sensor Monitor Bank 1 - Sensor 1", "tid": 1, "tid_name": "Rich to lean sensor threshold voltage", "index": 0, "value": 449.692, "min": 0.0, "max": 7995.2699999999995, "units": "millivolt", "status": "PASS"},
+  {"mid": 1, "mid_name": "O2 Sensor Monitor Bank 1 - Sensor 1", "tid": 133, "tid_name": null, "index": 1, "value": 22.0, "min": 0.0, "max": 300.0, "units": "millisecond", "status": "PASS"},
+  {"mid": 34, "mid_name": "Catalyst Monitor Bank 2", "tid": 131, "tid_name": null, "index": 0, "value": 148.0, "min": 0.0, "max": 115.0, "units": "count", "status": "FAIL"},
+  {"mid": 58, "mid_name": "EVAP Monitor (0.090\")", "tid": 128, "tid_name": null, "index": 0, "value": -130.5, "min": -498.5, "max": 8191.75, "units": "pascal", "status": "PASS"},
+  {"mid": 58, "mid_name": "EVAP Monitor (0.090\")", "tid": 129, "tid_name": null, "index": 1, "value": 0.0, "min": 0.0, "max": 0.0, "units": "pascal", "status": "NOT RUN"},
+  {"mid": 58, "mid_name": "EVAP Monitor (0.090\")", "tid": 130, "tid_name": null, "index": 2, "value": -130.5, "min": -8192.0, "max": -498.5, "units": "pascal", "status": "FAIL"},
+  {"mid": 162, "mid_name": "Misfire Cylinder 1 Data", "tid": 11, "tid_name": "Average misfire counts for last ten driving cycles", "index": 0, "value": 0.0, "min": 0.0, "max": 65535.0, "units": "count", "status": "PASS", "cylinder": 1},
+  {"mid": 162, "mid_name": "Misfire Cylinder 1 Data", "tid": 12, "tid_name": "Misfire counts for last/current driving cycles", "index": 1, "value": 3.0, "min": 0.0, "max": 65535.0, "units": "count", "status": "PASS", "cylinder": 1},
+  {"mid": 163, "mid_name": "Misfire Cylinder 2 Data", "tid": 11, "tid_name": "Average misfire counts for last ten driving cycles", "index": 0, "value": 0.0, "min": 0.0, "max": 65535.0, "units": "count", "status": "PASS", "cylinder": 2},
+  {"mid": 163, "mid_name": "Misfire Cylinder 2 Data", "tid": 12, "tid_name": "Misfire counts for last/current driving cycles", "index": 1, "value": 0.0, "min": 0.0, "max": 65535.0, "units": "count", "status": "PASS", "cylinder": 2}
+ ],
+ "raw_dtc": {
+  "03": [
+   "7E8 06 43 02 04 30 04 57",
+   "7E9 10 08 43 03 07 00 07 31",
+   "7E9 21 07 41 00 00 00 00 00"
+  ],
+  "07": [
+   "7E8 06 47 02 04 30 04 57",
+   "7E9 04 47 01 07 31"
+  ],
+  "0A": [
+   "7E8 10 08 4A 03 04 55 04 30",
+   "7E8 21 04 57 00 00 00 00 00",
+   "7E9 02 4A 00"
+  ]
+ }
+}
