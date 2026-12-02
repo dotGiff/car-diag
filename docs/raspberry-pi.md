@@ -109,6 +109,17 @@ If `tmux new -s car` says `duplicate session: car`, the session is still running
 
 **Test the hotspot before the car:** turn the hotspot on, run `sudo nmcli connection up phone` (your SSH from the computer will freeze; that's expected), then ask Claude from the phone app which Wi-Fi it's on. Turn the hotspot off and the Pi returns to home Wi-Fi within a minute.
 
+**Start Claude automatically at boot** (recommended; then the Pi just shows up in the Claude app):
+```sh
+cd ~/car-diag && git pull
+pi/autostart.sh install
+sudo loginctl enable-linger $USER      # once: lets it start without anyone logging in
+sudo reboot
+```
+After boot it waits for internet (up to 3 min), then starts `claude --remote-control car-diag` in the tmux session `car`. `pi/autostart.sh status` checks it; `uninstall` removes it. If you booted with no signal, Remote Control may not connect: open a Connect shell, `tmux attach -t car`, exit Claude and run `claude --remote-control car-diag` again.
+
+**Shutting down:** always `sudo shutdown -h now` (from SSH or a Connect shell), wait for the green light to stop blinking, then unplug.
+
 ## 6. First test in the car (engine off, parked)
 1. Plug the car charger into the 12 V socket and the Pi into it. Plug the OBDLink EX into the Pi and the OBD port. Turn the hotspot on.
 2. Check power and heat:
