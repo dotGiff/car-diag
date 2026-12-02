@@ -7,7 +7,7 @@ The checks a scan tool can't do (fluids, leaks, tires, brakes, body, rust, under
 
 ## 0. Before the first photo
 - Send `./diag run brief inspection` (flashlight, paper towel, phone; car level and engine off).
-- `./diag run inspection plan $D`. It prints the ordered steps: engine bay → outside → underneath → inside. This model's known weak spots come first in their zone (Fusion: the 6F35 left halfshaft seal, the water pump). Only model issues with an `inspect` block get a step; a "Not planned" line lists the ones nobody has decided on yet. Add `inspect {check, zone, ask, look_for}` to each you can see in a photo, or `inspect: false`, then re-run `plan` (answers are kept).
+- `./diag run inspection plan $D`. It prints the ordered steps: engine bay → outside → underneath → inside. This model's known weak spots come first in their zone (Fusion: the 6F35 left halfshaft seal, the water pump). Only model issues with a valid `inspect` block get a step. A "Not planned / invalid" line lists the rest, with why. Fix each: `inspect {check, zone, ask, look_for}` (check = a photo check: oil_condition, coolant_condition, leaks, tires, brakes, body_accident, rust, electrics_ac), or `inspect: false`. Then re-run `plan`. Answers are kept; a step answered earlier that is no longer planned stays as "Kept from earlier" and still counts.
 - Tell the owner: "About 15–18 photos. Send each one here. Say skip for any you can't do."
 
 ## 1. Each step
@@ -21,7 +21,7 @@ The checks a scan tool can't do (fluids, leaks, tires, brakes, body, rust, under
    - `not-checked`: too dark, blurry, too far, the wrong part, or you can't tell. **Never guess a pass from a poor photo.** Ask once for a retake (flashlight, closer, from below); if the second one is no better, record not-checked with the reason.
 4. Record it, one line of reason saying what the photo shows:
    `./diag run inspection record $D <step> --result pass|concern|fail|not-checked --reason "Brown oil, between the marks" --photo <tmp>/<step>.jpg`
-   The tool copies the photo to `$D/inspection/` with no EXIF or GPS, sets the step, and updates its scorecard check: fail if any step failed, warn on a concern, pending while any step is not checked, pass only when every step passed. Steps marked partial (brake rotor, dash lights, weak spots) never pass a check on their own. The walkthrough never lifts a warn or fail the check got elsewhere (drive, narration, seller, `scorecard set`). A weak-spot step also sets that model issue's "this car".
+   The tool copies the photo to `$D/inspection/` with no EXIF or GPS, sets the step, and updates its scorecard check: fail if any step failed, warn on a concern, pending while any step is not checked, pass only when every step passed. Steps marked partial (brake rotor, dash lights, every weak spot) never pass a check on their own; brakes and electrics_ac never pass from photos. Whatever the check got elsewhere (drive, narration, seller, OBD, `scorecard set`, even after the walkthrough started) is its base: photos only make it worse, or move it from pending to pass. A weak-spot step also sets that model issue's "this car".
 5. Tell the owner the result in one line, then the next ask.
 
 - **Owner looked but can't send a photo:** `--by-eye` instead of `--photo`. It's recorded as the buyer's word. Only for a clear answer ("tires say 2223, tread looks even"); anything vague → not-checked.

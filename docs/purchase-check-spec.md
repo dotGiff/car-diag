@@ -64,7 +64,8 @@ Bank count: single-bank engines (inline 4/6) have no bank 2; leave `b2` null and
 
 ## Standard checks (`scorecard.py init` creates all, status `pending`)
 Each check: `{ "id", "group", "label", "source", "severity", "dealbreaker", "status", "value", "detail" }`
-- `source`: `listing | research | obd | inspection | owner`
+- `source`: `listing | research | obd | inspection | owner` (the check's category, fixed)
+- `set_by`, `set_at`: who last wrote it and when. Writers stamp it: `obd` (fill-obd), `manual` (`scorecard set`), `listing` (init), `previsit`, `drive_notes`, `walkthrough`. Missing = never written.
 - `status`: `pending | pass | warn | fail | na`
 - `severity`: `high | medium | low`. A `fail` with `dealbreaker: true` forces grade F.
 
@@ -186,15 +187,20 @@ Claude reads each photo; the tool records typed results and never judges a photo
      "source": "standard|model_issue", "issue": "<model_issues.area>|null", "status": "not_checked|pass|concern|fail", "reason": null,
      "covers": "full|partial", "photos": ["inspection/<id>.jpg"], "evidence": "photo|owner|null", "recorded_at": null,
      "history": [ { "result", "reason", "evidence", "photos": [..], "at", "supersede": null } ] } ],
-     "prior": { "<check id>": {status, value, detail} },     // plan-time snapshot
-     "applied": { "<check id>": {...} }, "outside": { "<check id>": {...} } }`  // what the walkthrough last wrote / verdicts set elsewhere since
+     "orphaned": true, "orphan_why": "..." } ],             // only on steps kept from an earlier plan
+     "base": { "<check id>": {status, value, detail, set_by, set_at} },  // the check as other writers left it
+     "applied": { "<check id>": {status, value, detail} } }`             // what the walkthrough last wrote
   Order: by zone; in each zone the model weak spots first, then the standard steps (+ rear diff/transfer case for AWD/4WD).
-  A model issue becomes a step only when it has `"inspect": { "check", "zone", "ask", "look_for", "covers"? }` (written by `/car-intake`; no keyword guessing). `"inspect": false` marks a non-visual issue; issues with no `inspect` key are printed by `plan` as "Not planned". Weak-spot steps default to `covers: partial`; the standard `brake_rotor` (brakes) and `dash_lights` (electrics_ac) steps are partial, the rest full.
+  A model issue becomes a step only when it has a valid `"inspect": { "check", "zone", "ask", "look_for" }` (written by `/car-intake`; no keyword guessing, no defaults). `check` must be a photo check: `oil_condition, coolant_condition, leaks, tires, brakes, body_accident, rust, electrics_ac`. `"inspect": false` marks a non-visual issue. Anything else (no `inspect`, `true`, `null`, `{}`, unknown check, bad zone, empty ask/look_for) is printed by `plan` as "Not planned / invalid: <area> (<why>)". Step ids are unique (`_2`, `_3` on a collision).
+  Weak-spot steps are always `covers: partial` (any `covers` in `inspect` is ignored); so are the standard `brake_rotor` and `dash_lights` steps. The rest are full.
+  **Re-plan never drops an answered step.** A step with history that is no longer planned (`inspect: false`, area renamed) or now planned for another check stays as `orphaned: true` and still counts toward the check it was answered for; `plan` prints "Kept from earlier: …". A new step that would take its id gets a suffix.
 - `next <dir> [--json]` → the first unanswered step (ask, look for, record command).
 - `record <dir> <step> --result pass|concern|fail|not-checked --reason "one line" [--photo X.jpg | --by-eye]` → a pass needs a photo or `--by-eye` (buyer's word). The photo must be a JPEG (`photo` converts); it is copied to `<dir>/inspection/<step>[_N].jpg` with EXIF/GPS, XMP, comments and trailing data removed (orientation kept).
   Each answer is appended to the step's `history`; the step's result is the worst entry since the last `supersede`. A milder answer is refused unless `--supersede "why"` is given, and a photo-backed concern/fail can't be superseded without a new photo. Superseded concern/fail entries stay listed in the check detail.
-  The step's check is recomputed: any fail → `fail`; any concern → `warn`; all steps pass and some step `covers: full` → `pass`; else `pending`.
-  **Only worse:** the walkthrough never lifts a warn/fail from the plan-time snapshot or from an outside verdict (the live check differs from what the walkthrough last wrote, e.g. `scorecard set leaks warn` after `plan`); and it leaves an outside `pass` alone when its own result would only be `pending`. It can make a check worse, or move it from pending to pass. A weak-spot step sets its model issue's `this_car` (concern/fail → `yes`, pass → `no_sign`, never over a `yes`).
+  Each superseded concern/fail is labeled with the reason of the first supersede after it. `--supersede` on a `not-checked` answer (or an empty one) is ignored: it can't open a window for a later by-eye pass.
+  **Walkthrough verdict** per check (orphans included): any fail → `fail`; any concern → `warn`; all steps pass, some step full, and the check isn't `brakes` or `electrics_ac` → `pass`; else `pending`.
+  **Base:** at every `plan` and `record`, if the check's `set_by` isn't `walkthrough`, the check as it is now becomes `inspection.base[check]`. A check the walkthrough wrote that no longer matches `applied` was changed by an unstamped writer (a hand edit): also a new base. The walkthrough's own value and its "Walkthrough:" detail segment are dropped from a base. An assumed pass ("Not inspected; …") counts as pending.
+  **Effective** = combine(base, walkthrough), order fail > warn > pass > pending: base pending → the walkthrough's; walkthrough pending → the base's (a hand pass on brakes stays); otherwise the worse. So the walkthrough only makes a check worse, or moves it from pending to pass, and a later hand `set` always counts. Detail = base detail + " · Walkthrough: …", rewritten each time. A weak-spot step sets its model issue's `this_car` (concern/fail → `yes`, pass → `no_sign`, never over a `yes`).
 - `status <dir> [--json]` → every step and the not-checked list. `scorecard status`, `sheet` and `render` show the not-checked steps too; not checked never reads as a pass.
 
 ### tools/nhtsa.py (no vehicle dir; `./diag run nhtsa <cmd>`; stdlib urllib only; prints JSON)

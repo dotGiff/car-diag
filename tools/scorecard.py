@@ -356,8 +356,15 @@ def analyze_log(path):
 
 
 # ----------------------------------------------------------------------------- fill-obd rules
-def setc(ch, status, value=None, detail=None):
+def stamp(ch, by):
+    """Who last wrote this check, and when (`set_by`, `set_at`). `source` is taken: it is the check's category.
+    Writers: obd (fill-obd), manual (scorecard set), listing (init), previsit, drive_notes, walkthrough."""
+    ch["set_by"], ch["set_at"] = by, dt.datetime.now().isoformat(timespec="seconds")
+
+
+def setc(ch, status, value=None, detail=None, by="obd"):
     ch["status"], ch["value"], ch["detail"] = status, value, detail
+    stamp(ch, by)
 
 
 def band(x, ok, warn):
@@ -570,6 +577,7 @@ def apply_log(sc, drive, extra, banks):
                 extra_txt = f"Downstream O2 crossed 0.45 V {n:,} times in {xs['samples']:,} cruise samples"
                 base = (ch["detail"] or "").split(". Downstream O2")[0]
                 ch["detail"] = (base + ". " if base else "") + extra_txt
+                stamp(ch, "obd")
 
 
 def cmd_fill_obd(a):
@@ -645,11 +653,11 @@ def cmd_init(a):
     }
     ts = sc["listing"]["title_status"]
     if ts == "clean":
-        setc(check_map(sc)["title_clean"], "pass", "clean", "Listing says clean title. Confirm on the paper title")
+        setc(check_map(sc)["title_clean"], "pass", "clean", "Listing says clean title. Confirm on the paper title", by="listing")
     elif ts in ("salvage", "rebuilt"):
-        setc(check_map(sc)["title_clean"], "fail", ts, f"{ts.capitalize()} title")
+        setc(check_map(sc)["title_clean"], "fail", ts, f"{ts.capitalize()} title", by="listing")
     elif ts == "lien":
-        setc(check_map(sc)["title_clean"], "warn", "lien", "Lien on the title: pay through the lender")
+        setc(check_map(sc)["title_clean"], "warn", "lien", "Lien on the title: pay through the lender", by="listing")
     save(d, sc)
     print(f"created {sc_path(d)}  ({len(sc['checks'])} checks pending)")
 
@@ -666,6 +674,7 @@ def cmd_set(a):
         ch["value"] = a.value
     if a.detail is not None:
         ch["detail"] = a.detail
+    stamp(ch, "manual")
     save(d, sc)
     print(f"{ch['id']}: {ch['status']}" + (f" ({ch['value']})" if ch["value"] else "") + (f" · {ch['detail']}" if ch["detail"] else ""))
 

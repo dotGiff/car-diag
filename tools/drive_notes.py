@@ -434,6 +434,9 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
         sc["drive"]["notes_file"] = str(Path(notes_path).name)
         checks = {c["id"]: c for c in sc.get("checks", [])}
         changed = []
+
+        def stamp(c):  # who wrote the check (see scorecard.stamp); the walkthrough keys its base on it
+            c["set_by"], c["set_at"] = "drive_notes", dt.datetime.now().isoformat(timespec="seconds")
         for r in results:
             quote = f"{r['wall']} “{r['text']}”"
             for cid in r["checks"]:
@@ -444,15 +447,18 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
                     c["status"], c["value"] = "warn", "driver noticed"
                     c["detail"] = (quote if not c.get("detail") or "assume" in c.get("detail", "") else c["detail"] + "; " + quote)
                     changed.append(f"{cid} → warn")
+                    stamp(c)
                 elif r["polarity"] == "ok" and c["status"] == "pending":
                     c["status"], c["value"], c["detail"] = "pass", "driver: OK", quote
                     changed.append(f"{cid} → pass")
+                    stamp(c)
             if "flare" in " ".join(r["flags"]):
                 c = checks.get("trans_shifts")
                 if c and c["status"] != "fail":
                     c["status"], c["value"] = "warn", "possible flare in data"
                     c["detail"] = "; ".join(x for x in [c.get("detail") if "assume" not in (c.get("detail") or "") else "", r["flags"][0]] if x)
                     changed.append("trans_shifts → warn (data)")
+                    stamp(c)
         sc_path.write_text(json.dumps(sc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print("Scorecard: " + (", ".join(changed) if changed else "notes saved, no check changes"))
     return results

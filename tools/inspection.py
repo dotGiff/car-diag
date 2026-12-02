@@ -18,9 +18,12 @@ Photos are copied to <dir>/inspection/<step>[_N].jpg with EXIF/GPS, XMP and comm
 
 The checklist: standard steps by zone (engine bay, outside, underneath, inside), plus AWD/4WD steps, plus one
 step per model issue that has an explicit `inspect` block (Claude decides in /car-intake which weak spots a
-photo can show; no keyword guessing), placed first in its zone. Rules: the walkthrough can only make a check
-worse or move it from pending to pass, never lift a warn/fail set elsewhere; a step's answer is the worst in
-its history unless replaced with --supersede; partial steps (brake rotor, dash lights) never pass a check. Schema: docs/purchase-check-spec.md §inspection.
+photo can show; no keyword guessing), placed first in its zone. A malformed `inspect` is listed, never planned.
+Rules: every writer stamps a check (`set_by`); whatever another writer left is the base, and the check is
+combine(base, walkthrough): the walkthrough can only make a check worse or move it from pending to pass. A step's
+answer is the worst in its history unless replaced with --supersede. Partial steps (brake rotor, dash lights,
+every weak spot) never pass a check; brakes and electrics_ac never pass from photos. A re-plan never drops an
+answered step. Schema: docs/purchase-check-spec.md §inspection.
 Stdlib only; never touches the adapter.
 """
 import argparse
@@ -97,39 +100,69 @@ AWD_STEPS = [
 ]
 
 # Standard steps that see only part of their check: a rotor photo says nothing about pedal feel or pulsing
-# (brakes), and the dash lights say nothing about A/C, heat or windows (electrics_ac). They can only make
-# their check worse or leave it pending; the rest of the check stays on the manual list.
+# (brakes), and the dash lights say nothing about A/C, heat or windows (electrics_ac). Weak-spot steps are
+# always partial too. Partial steps can only make their check worse or leave it as it was.
 PARTIAL_STEPS = {"brake_rotor", "dash_lights"}
+# Checks a photo can speak to. A weak spot's `inspect.check` must be one of these.
+VISUAL_CHECKS = ("oil_condition", "coolant_condition", "leaks", "tires", "brakes", "body_accident", "rust", "electrics_ac")
+# Checks the walkthrough can never pass: they need the drive or hands (pedal feel, A/C, windows).
+NEVER_PASS = {"brakes", "electrics_ac"}
+FIELDS = ("status", "value", "detail")
+ORDER = {"na": 0, "pending": 0, "pass": 1, "warn": 2, "fail": 3}
+WHO = {"manual": "by hand", "obd": "from the OBD scan", "previsit": "from the seller or history report",
+       "drive_notes": "from the drive notes", "listing": "from the listing", "unstamped": "by an edit"}
 
 
 def slug(s):
     return re.sub(r"[^a-z0-9]+", "_", str(s).lower()).strip("_")[:40] or "issue"
 
 
-def issue_step(issue):
-    """A step for a model weak spot, only when the issue has an explicit `inspect` block (Claude decided in
-    /car-intake that a photo can show it). No keyword guessing. Returns None for `inspect: false` or no block.
-    inspect = {check, zone, ask, look_for, covers?}; covers defaults to partial (a weak spot alone never passes a check)."""
-    ins = issue.get("inspect")
+def unique(sid, taken):
+    """sid, or sid_2, sid_3 … whichever isn't taken yet."""
+    n, out = 1, sid
+    while out in taken:
+        n += 1
+        out = f"{sid}_{n}"
+    return out
+
+
+def issue_step(issue, checks=None):
+    """(step, None) for a model weak spot with a valid explicit `inspect` block (Claude decided in /car-intake that
+    a photo can show it); (None, None) for `inspect: false`; (None, why) for anything else. No defaults, no keyword
+    guessing: a malformed block is reported, never planned on a guess.
+    inspect = {check (one of VISUAL_CHECKS), zone, ask, look_for}. Weak spots are always partial."""
+    if "inspect" not in issue:
+        return None, "no inspect yet: add one, or inspect: false"
+    ins = issue["inspect"]
+    if ins is False:
+        return None, None
     if not isinstance(ins, dict):
-        return None
-    zone = ins.get("zone") if ins.get("zone") in ZONES else "underneath"
-    ask = ins.get("ask") or f"Photo: where this shows on this car. Look for: {issue.get('signs') or issue.get('problem')}."
-    look = ins.get("look_for") or (f"Known problem on this model: {issue.get('problem')}. No sign of it: pass. "
-                                   "Early signs: concern. Clear signs: fail.")
-    return {"id": "issue_" + slug(issue.get("area")), "zone": zone, "check": ins.get("check") or "leaks",
-            "title": f"Weak spot: {issue.get('area')}", "ask": ask, "look_for": look,
-            "covers": "full" if ins.get("covers") == "full" else "partial",
-            "source": "model_issue", "issue": issue.get("area")}
-
-
-def unplanned_issues(sc):
-    """Model issues with no `inspect` key at all: nobody has decided yet whether a photo can show them."""
-    return [m.get("area") for m in sc.get("model_issues") or [] if "inspect" not in m]
+        return None, f"inspect must be an object or false, not {json.dumps(ins)}"
+    why = []
+    chk = ins.get("check")
+    if not chk:
+        why.append("no check")
+    elif chk not in VISUAL_CHECKS:
+        why.append(f"check '{chk}' isn't a photo check (one of {', '.join(VISUAL_CHECKS)})")
+    elif checks is not None and chk not in checks:
+        why.append(f"check '{chk}' isn't in this scorecard")
+    if ins.get("zone") not in ZONES:
+        why.append("zone must be one of: " + ", ".join(ZONES))
+    ask, look = (" ".join(str(ins.get(k) or "").split()) for k in ("ask", "look_for"))
+    if not ask:
+        why.append("no ask")
+    if not look:
+        why.append("no look_for")
+    if why:
+        return None, "; ".join(why)
+    return {"id": "issue_" + slug(issue.get("area")), "zone": ins["zone"], "check": chk,
+            "title": f"Weak spot: {issue.get('area')}", "ask": ask, "look_for": look, "covers": "partial",
+            "source": "model_issue", "issue": issue.get("area")}, None
 
 
 def build_steps(sc):
-    """The ordered checklist for this car: per zone, model weak spots first, then the standard steps."""
+    """The ordered checklist for this car: per zone, model weak spots first, then the standard steps.
+    Returns (steps, invalid) where invalid = [(area, why)] for model issues that weren't planned."""
     v = sc.get("vehicle", {})
     rows = list(STANDARD_STEPS)
     if re.search(r"\b(awd|4wd|4x4|all[- ]wheel|four[- ]wheel)\b", str(v.get("drivetrain") or ""), re.I):
@@ -138,15 +171,20 @@ def build_steps(sc):
     std = [{"id": i, "zone": z, "check": c, "title": t, "ask": a, "look_for": lf,
             "covers": "partial" if i in PARTIAL_STEPS else "full", "source": "standard", "issue": None}
            for i, z, c, t, a, lf in rows if c in checks]
-    weak = [s for s in (issue_step(m) for m in sc.get("model_issues") or []) if s and s["check"] in checks]
-    seen, out = set(), []
+    taken = {s["id"] for s in std}
+    weak, invalid = [], []
+    for m in sc.get("model_issues") or []:
+        s, why = issue_step(m, checks)
+        if why:
+            invalid.append((m.get("area"), why))
+        elif s:
+            s["id"] = unique(s["id"], taken)  # two areas with the same 40-char slug get _2, _3
+            taken.add(s["id"])
+            weak.append(s)
+    out = []
     for zone in ZONES:
-        for s in [w for w in weak if w["zone"] == zone] + [s for s in std if s["zone"] == zone]:
-            if s["id"] in seen:
-                continue
-            seen.add(s["id"])
-            out.append(s)
-    return out
+        out += [w for w in weak if w["zone"] == zone] + [s for s in std if s["zone"] == zone]
+    return out, invalid
 
 
 def blank(step):
@@ -157,7 +195,7 @@ def blank(step):
 def step_line(s):
     mark = {"pass": "✓", "concern": "!", "fail": "✕"}.get(s["status"], "?")
     why = f": {s['reason']}" if s.get("reason") else ""
-    return f"{mark} {s['title']}{why}"
+    return f"{mark} {s['title']}{why}" + (" (kept from an earlier plan)" if s.get("orphaned") else "")
 
 
 SEVERITY = {"not_checked": 0, "pass": 1, "concern": 2, "fail": 3}
@@ -183,81 +221,112 @@ def effective(step):
 
 
 def superseded(step):
-    """Concern/fail entries that a later --supersede replaced (shown in the check detail, never hidden)."""
+    """[(entry, why)]: concern/fail entries a later --supersede replaced, each labeled with the reason of the
+    first supersede after it (shown in the check detail, never hidden)."""
     h = step.get("history") or []
-    st = _start(h)
-    return [e for e in h[:st] if e["result"] in ("concern", "fail")], (h[st].get("supersede") if st else None)
+    out = []
+    for i, e in enumerate(h[:_start(h)]):
+        if e["result"] in ("concern", "fail"):
+            out.append((e, next(x["supersede"] for x in h[i + 1:] if x.get("supersede"))))
+    return out
 
 
-def outside_verdict(sc, check_id):
-    """What the check says when it differs from what the walkthrough last wrote (or, before the walkthrough
-    wrote anything, from the plan-time snapshot): a verdict from elsewhere, e.g. `scorecard set leaks warn`.
-    Remembered in inspection.outside so later recomputes still see it."""
+def strip_walkthrough(detail):
+    """A detail without the walkthrough's own segment (it is rewritten on every record)."""
+    detail = detail or ""
+    i = detail.find("Walkthrough: ")
+    return (detail[:i] if i >= 0 else detail).rstrip(" ·") or None
+
+
+def refresh_base(sc, check_id):
+    """The check as its other writers left it, kept in inspection.base[check]. Taken whenever the check's last
+    writer (`set_by`) isn't the walkthrough: fill-obd, `scorecard set`, previsit, drive_notes, the listing. A check
+    the walkthrough wrote that no longer matches what it wrote was changed by an unstamped writer (a hand edit of
+    the JSON): that is a new base too. The walkthrough's own value and detail segment are dropped from a base."""
     ins = sc["inspection"]
-    ch = scorecard.check_map(sc)[check_id]
-    live = {k: ch.get(k) for k in ("status", "value", "detail")}
-    base = (ins.get("applied") or {}).get(check_id) or (ins.get("prior") or {}).get(check_id)
-    if live != base:
-        ins.setdefault("outside", {})[check_id] = live
-    return (ins.get("outside") or {}).get(check_id)
+    ch = scorecard.check_map(sc).get(check_id)
+    if ch is None:
+        return None
+    live = {k: ch.get(k) for k in FIELDS}
+    wrote = (ins.get("applied") or {}).get(check_id)
+    if ch.get("set_by") == "walkthrough" and (wrote is None or live == wrote):
+        return (ins.get("base") or {}).get(check_id)
+    b = dict(live, set_by=ch.get("set_by") if ch.get("set_by") != "walkthrough" else "unstamped",
+             set_at=ch.get("set_at"))
+    if wrote and b["value"] == wrote.get("value"):
+        b["value"] = None  # `scorecard set leaks warn` keeps the walkthrough's value; it isn't the writer's
+    b["detail"] = strip_walkthrough(b["detail"])
+    ins.setdefault("base", {})[check_id] = b
+    return b
 
 
-def floor(sc, check_id):
-    """The status the walkthrough can't improve on: the worst warn/fail among the plan-time snapshot and any
-    outside verdict (live check changed by someone else after the walkthrough last wrote it)."""
-    out = outside_verdict(sc, check_id) or {}
-    cands = [(sc["inspection"].get("prior") or {}).get(check_id) or {}, out]
-    bad = [c for c in cands if c.get("status") in ("warn", "fail")]
-    return max(bad, key=lambda c: WORSE[c["status"]]) if bad else None
+def combine(base, wt):
+    """Effective status from the base and the walkthrough's own verdict, order fail > warn > pass > pending:
+    base pending (or na) → the walkthrough's; walkthrough pending → the base's; otherwise the worse of the two.
+    So the walkthrough only makes a check worse, or moves it from pending to pass."""
+    if wt == "pending":
+        return base or "pending"
+    if base in (None, "pending", "na"):
+        return wt
+    return max(base, wt, key=lambda x: ORDER[x])
+
+
+def walkthrough_verdict(steps, check_id):
+    """The walkthrough's own status for a check: fail if any step failed, warn if any concern; pass only when every
+    step passed, some step covers the whole check, and the check isn't one photos can't settle; else pending."""
+    res = [s["status"] for s in steps]
+    full = any(s.get("covers") == "full" for s in steps) and check_id not in NEVER_PASS
+    if "fail" in res:
+        return "fail", full
+    if "concern" in res:
+        return "warn", full
+    return ("pass" if full and all(r == "pass" for r in res) else "pending"), full
 
 
 def apply_to_check(sc, check_id):
-    """Recompute one scorecard check from its walkthrough steps. Only checks with an answered step change.
-
-    fail if any step failed, warn if any concern; pass only when every step passed and the steps cover the
-    whole check (some step `covers: full`); otherwise pending. The walkthrough never lifts a warn/fail that
-    came from elsewhere (see floor): it can only make a check worse, or move it from pending to pass."""
+    """Recompute one scorecard check: combine(base, walkthrough). Only checks with an answered step change.
+    Orphaned steps (no longer in the plan) still count toward the check they were answered for."""
     ins = sc["inspection"]
+    ch = scorecard.check_map(sc).get(check_id)
     steps = [s for s in ins["steps"] if s["check"] == check_id]
-    if not any(s["recorded_at"] for s in steps):
+    if ch is None or not any(s["recorded_at"] for s in steps):
         return None
-    ch = scorecard.check_map(sc)[check_id]
-    keep = floor(sc, check_id)
+    base = refresh_base(sc, check_id) or {}
+    wt, full = walkthrough_verdict(steps, check_id)
     res = [s["status"] for s in steps]
-    full = any(s.get("covers", "full") == "full" for s in steps)
-    status = ("fail" if "fail" in res else "warn" if "concern" in res else
-              "pass" if full and all(r == "pass" for r in res) else "pending")
     done = sum(1 for r in res if r != "not_checked")
     flagged = [s for s in steps if s["status"] == "fail"] + [s for s in steps if s["status"] == "concern"]
-    value = scorecard.soft_lower(flagged[0]["title"]) if flagged else f"{done}/{len(steps)} checked"
+    wt_value = scorecard.soft_lower(flagged[0]["title"]) if flagged else f"{done}/{len(steps)} checked"
     shown = flagged or [s for s in steps if s["status"] == "pass"]
     bits = [step_line(s) for s in shown[:3]]
     for s in steps:
-        old, why = superseded(s)
-        for e in old:
+        for e, why in superseded(s):
             bits.append(f"Superseded {MARK[e['result']]} {s['title']}: {e['reason']} (replaced: {why})")
     missing = [s for s in steps if s["status"] == "not_checked"]
     if missing:
         bits.append("Not checked: " + ", ".join(scorecard.soft_lower(s["title"]) + (f" ({s['reason']})" if s["reason"] else "")
                                                for s in missing))
-    if not full and status == "pending" and all(r == "pass" for r in res):
+    if not full and wt == "pending" and all(r == "pass" for r in res):
         bits.append("Photos cover only part of this check; finish it by hand")
     by_eye = [s for s in steps if s["evidence"] == "owner" and s["status"] != "not_checked"]
     if by_eye:
         bits.append("Buyer's word, no photo: " + ", ".join(scorecard.soft_lower(s["title"]) for s in by_eye))
-    detail = "Walkthrough: " + ". ".join(bits)
-    out = (ins.get("outside") or {}).get(check_id) or {}
-    if status == "pending" and out.get("status") == "pass" and not keep:
-        # a pass set by hand after/around the walkthrough (e.g. brakes from the drive) isn't undone by photos
-        # that can't settle the check; record that the walkthrough left it alone
-        ins.setdefault("applied", {})[check_id] = {k: ch.get(k) for k in ("status", "value", "detail")}
-        return ch
-    if keep and WORSE[keep["status"]] >= WORSE[status]:
-        status, value = keep["status"], keep.get("value") or value
-        detail = (keep.get("detail") or "") + (" · " if keep.get("detail") else "") + detail
-    elif keep and keep.get("detail"):
-        detail += " · Earlier: " + keep["detail"]
+    b_status = base.get("status")
+    if scorecard.is_assumed({"status": b_status, "detail": base.get("detail")}):
+        # "Not inspected; assume it passes" is no verdict: the walkthrough is the inspection, so the base is pending
+        # and its detail is dropped (else the check would still read as assumed, or an unanswered step as a pass)
+        b_status, base = "pending", dict(base, detail=None, value=None)
+    status = combine(b_status, wt)
+    wt_wins = wt != "pending" and (b_status in (None, "pending", "na") or ORDER[wt] > ORDER[b_status])
+    who = WHO.get(base.get("set_by"), "elsewhere")
+    if wt_wins or status == "pending":
+        value, lead = wt_value, base.get("detail")
+    else:  # the base decides: say who set it, even when they left no value or detail
+        value = base.get("value") or f"set {who}"
+        lead = base.get("detail") or f"{status.capitalize()} set {who}"
+    detail = ((lead + " · ") if lead else "") + "Walkthrough: " + ". ".join(bits)
     ch["status"], ch["value"], ch["detail"] = status, value, detail
+    scorecard.stamp(ch, "walkthrough")
     ins.setdefault("applied", {})[check_id] = {"status": status, "value": value, "detail": detail}
     return ch
 
@@ -278,19 +347,42 @@ def apply_to_issue(sc, step):
 def cmd_plan(a):
     d = scorecard.resolve_dir(a.dir)
     sc = scorecard.load(d)
-    old = {s["id"]: s for s in (sc.get("inspection") or {}).get("steps", [])}
+    ins = sc.get("inspection") or {}
+    old = {s["id"]: s for s in ins.get("steps", [])}
+    new, invalid = build_steps(sc)
+    by_id = {s["id"]: s for s in new}
+    # An answered step never disappears on a re-plan: if it's no longer planned (inspect: false, area renamed) or now
+    # planned for another check, it stays as an orphan and still counts toward the check it was answered for.
+    orphans = []
+    for o in old.values():
+        if not o.get("history"):
+            continue
+        n = by_id.get(o["id"])
+        if n is None:
+            orphans.append(dict(o, orphaned=True, orphan_why="no longer planned"))
+        elif n["check"] != o["check"]:
+            orphans.append(dict(o, orphaned=True, orphan_why=f"now planned for {n['check']}"))
+    taken = {o["id"] for o in orphans} | set(by_id)
+    for s in new:
+        if s["id"] in {o["id"] for o in orphans}:  # the new step gets a fresh id; the answered one keeps its own
+            s["id"] = unique(s["id"], taken)
+            taken.add(s["id"])
     steps = []
-    for s in build_steps(sc):
+    for s in new:
         prev = old.get(s["id"])
         keep = {k: prev.get(k) for k in ("status", "reason", "photos", "evidence", "recorded_at", "history")} if prev else {}
         steps.append(dict(blank(s), **keep))
-    C = scorecard.check_map(sc)
-    ins = sc.get("inspection") or {}
-    prior = ins.get("prior") or {}
+    ordered = []
+    for zone in ZONES:
+        ordered += [s for s in steps if s["zone"] == zone] + [o for o in orphans if o.get("zone") == zone]
+    ordered += [o for o in orphans if o.get("zone") not in ZONES]
+    steps = ordered
+    for k in ("prior", "outside"):  # round-1 fields, replaced by base/applied
+        ins.pop(k, None)
+    sc["inspection"] = dict(ins, created=ins.get("created") or dt.date.today().isoformat(), steps=steps)
     for cid in dict.fromkeys(s["check"] for s in steps):
-        if cid not in prior:  # snapshot what the check said before the walkthrough first touched it
-            prior[cid] = {k: C[cid].get(k) for k in ("status", "value", "detail")}
-    sc["inspection"] = dict(ins, created=ins.get("created") or dt.date.today().isoformat(), steps=steps, prior=prior)
+        refresh_base(sc, cid)
+        apply_to_check(sc, cid)
     scorecard.save(d, sc)
     v = sc.get("vehicle", {})
     name = " ".join(str(x) for x in (v.get("year"), v.get("make"), v.get("model")) if x)
@@ -303,9 +395,12 @@ def cmd_plan(a):
             print(f"{zone.capitalize()}:")
         mark = {"pass": "✓", "concern": "!", "fail": "✕"}.get(s["status"], " ")
         print(f" {n:2d}. {mark} {s['title']}  [{s['id']} → {s['check']}" + (", partial" if s["covers"] == "partial" else "") + "]")
-    todo = unplanned_issues(sc)
-    if todo:
-        print("Not planned (add inspect to the model issue, or inspect: false): " + "; ".join(str(t) for t in todo))
+    kept = [s for s in steps if s.get("orphaned")]
+    if kept:
+        print("Kept from earlier: " + "; ".join(f"{s['title']} [{s['id']} → {s['check']}, {s['status']}] ({s['orphan_why']})"
+                                                for s in kept))
+    if invalid:
+        print("Not planned / invalid: " + "; ".join(f"{a} ({why})" for a, why in invalid))
 
 
 def need_plan(d):
@@ -406,7 +501,7 @@ def cmd_record(a):
     s, ch = record(d, a.step, a.result, a.reason, a.photo, a.by_eye, a.supersede)
     print(step_line(s) + (f"  (photo {s['photos'][-1]})" if a.photo else ""))
     if ch:
-        print(f"{ch['id']}: {ch['status']} ({ch['value']})")
+        print(f"{ch['id']}: {ch['status']}" + (f" ({ch['value']})" if ch.get("value") else ""))
     sc = scorecard.load(d)
     left = [x for x in sc["inspection"]["steps"] if not x["recorded_at"]]
     print(f"{len(left)} step{'s' * (len(left) != 1)} left" + (f". Next: {left[0]['title']}" if left else ""))
