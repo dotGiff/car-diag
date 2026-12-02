@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Charging system test: battery, alternator, overcharging and wiring verdicts. Guided by spoken cues.
+
+  ./diag <vehicle> charging log [secs] [--wait S]     fast volts logger (background; owns the port)
+  ./diag <vehicle> charging guide [--log GLOB]        spoken steps + step marks (reads the log only)
+  ./diag run charging check <dir> [log.csv] [--marks FILE] [--json]
+  ./diag <vehicle> charging check [log.csv] [--marks FILE] [--json]
+
+log    Battery volts at the OBD port (ATRV, adapter only: works with the key OFF) every loop, plus RPM (0x0C)
+       and control module volts (0x42) whenever the engine computer answers. About 5-10 rows a second, fast
+       enough to catch the cranking dip (obd_log reads volts only every ~2 s). Read-only: ATRV and Mode 01.
+       Writes logs/YYYY-MM-DD_charging.csv (adds _HHMM if it exists): t_s, wall, batt_V, module_V, rpm.
+       --wait S: wait up to S s for the adapter to be plugged in (default: fail at once).
+guide  The sequence, one spoken cue per step (same CUE lines and voice switch as `cue`). It writes each step's
+       start to <log>_marks.txt in the marks format (`label HH:MM:SS`):
+         rest     key off, hands off 30 s           resting volts
+         key_on   key on, engine off                (waits until the computer answers)
+         crank    start the engine                  cranking dip (waits until RPM ≥ 400)
+         idle     idle 60 s, everything off         charging at idle
+         loads    headlights high, blower full, rear defrost: 60 s     loaded idle
+         rpm2000  loads still on, hold 2,000 RPM 30 s                   output at speed
+         end      let go, everything off
+check  Offline verdicts from a saved log (never opens the port). Uses the marks file when there is one
+       (default <log>_marks.txt); without marks it infers rest / crank / idle / ~2,000 RPM from the data
+       (loads can't be inferred). Also reads plain obd_log CSVs (module_V, ~1 read in 4 rows): running volts
+       and overcharging only, since the crank dip falls between reads.
+
+Thresholds (plain, 12 V lead-acid, about 20 °C; tools apply the numbers in THRESHOLDS below):
+  resting    ≥ 12.4 V OK · 12.2–12.4 V low (half charged: charge, retest) · < 12.2 V weak or flat
+             > 12.9 V = surface charge (driven or charged in the last hour): reads high, retest later
+  crank dip  ≥ 10.0 V OK · 9.6–10.0 V borderline · < 9.6 V weak battery (or cables / starter)
+  idle       13.5–14.8 V OK · 13.2–13.5 V low side · < 13.2 V not charging enough
+  loaded     ≥ 13.0 V OK · 12.6–13.0 V barely keeping up · < 12.6 V battery draining = weak alternator/belt
+  2,000 RPM  ≥ 13.5 V OK · 13.0–13.5 V low side · < 13.0 V weak alternator
+  overcharge median of any running step > 15.0 V (or 3+ reads over 15.5 V) = regulator; 14.8–15.0 V high side
+  wiring     port volts vs module volts more than 0.5 V apart while running = a bad ground or connection
+Stdlib only, except `log` (pyserial, via obd_tool).
+"""
+import argparse
+import csv
+import datetime as dt
+import json
+import re
+import statistics
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+THRESHOLDS = {
+    "rest_ok": 12.4, "rest_low": 12.2, "surface": 12.9,
+    "crank_ok": 10.0, "crank_bad": 9.6,
+    "idle_ok": 13.5, "idle_low": 13.2, "idle_high": 14.8,
+    "loaded_ok": 13.0, "loaded_bad": 12.6,
+    "high_ok": 13.5, "high_bad": 13.0,
+    "over_warn": 14.8, "over_bad": 15.0, "over_spike": 15.5,
+    "no_charge_gap": 0.3,   # running volts within this of resting = not charging at all
+    "wiring_gap": 0.5,
+}
+RUNNING = 400        # rpm: engine running
+STEPS = ["rest", "key_on", "crank", "idle", "loads", "rpm2000", "end"]
+SETTLE = {"idle": 10, "loads": 10, "rpm2000": 0}   # s skipped at the start of a step (owner switching things)
+RPM2000 = (1700, 2600)
+LABEL = {"idle": "idle", "loads": "loaded idle", "rpm2000": "2,000 RPM", "running": "running"}
+ALIASES = {"rest": "rest", "resting": "rest", "key_off": "rest", "keyon": "key_on", "key_on": "key_on",
+           "crank": "crank", "start": "crank", "idle": "idle", "loads": "loads", "load": "loads",
+           "loaded": "loads", "rpm2000": "rpm2000", "2000": "rpm2000", "high": "rpm2000", "end": "end",
+           "done": "end", "stop": "end"}
+
+
+# ======================================================================================== log (hardware)
+def log_cmd(secs=600, wait=0.0):
+    from obd_tool import open_adapter, parse_volts, isotp_payloads
+    from platform_util import find_ports
+
+    if wait and not find_ports():
+        print("Waiting for the OBD adapter to be plugged in...", flush=True)
+        end = time.time() + wait
+        while not find_ports():
+            if time.time() > end:
+                sys.exit(f"No adapter after {wait:.0f}s.")
+            time.sleep(1)
+        time.sleep(2)
+    e = open_adapter(verbose=False)
+    e.cmd("ATH1")
+    Path("logs").mkdir(exist_ok=True)
+    path = Path("logs") / f"{dt.date.today()}_charging.csv"
+    if path.exists():  # never overwrite an earlier run
+        path = path.with_name(f"{dt.datetime.now():%Y-%m-%d_%H%M}_charging.csv")
+    print(f"Logging battery volts to {path} for {secs:.0f}s (Ctrl-C stops)", flush=True)
+
+    def ecu():
+        """{'rpm': .., 'module_V': ..} from one 01 0C 42 request, or {} when the computer doesn't answer."""
+        p = isotp_payloads(e.cmd("010C42", wait=1.0)).get("7E8", [])
+        out, i = {}, 1 if p and p[0] == 0x41 else len(p)
+        while i + 2 < len(p):
+            if p[i] == 0x0C:
+                out["rpm"] = (256 * p[i + 1] + p[i + 2]) / 4
+            elif p[i] == 0x42:
+                out["module_V"] = (256 * p[i + 1] + p[i + 2]) / 1000
+            else:
+                break
+            i += 3
+        return out
+
+    t0, n, online, next_try = time.time(), 0, False, 0.0
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["t_s", "wall", "batt_V", "module_V", "rpm"])
+        w.writeheader()
+        try:
+            while time.time() - t0 < secs:
+                row = {"batt_V": parse_volts(e.cmd("ATRV", wait=1.0))}
+                if online or time.time() >= next_try:
+                    if not online:
+                        e.cmd("0100", wait=8)  # protocol search; key off = "UNABLE TO CONNECT", try again in 5 s
+                    got = ecu()
+                    if got and not online:
+                        print("\nEngine computer answered (key on).", flush=True)
+                    online = bool(got)
+                    if not online:
+                        next_try = time.time() + 5
+                    row.update(got)
+                row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
+                w.writerow(row)
+                f.flush()
+                n += 1
+                if n == 1:
+                    print(f"First row saved {row['wall']}.", flush=True)
+                print(f"  {row['t_s']:6.0f}s  battery {row.get('batt_V') or '?'} V  module "
+                      f"{row.get('module_V', '-')} V  rpm {row.get('rpm', '-')}   ", end="\r", flush=True)
+        except KeyboardInterrupt:
+            pass
+    el = time.time() - t0
+    print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / max(el, 1e-6):.1f} Hz)")
+    e.close()
+
+
+# ======================================================================================== guide (cues)
+GUIDE = [
+    # label, cue text, how the step ends
+    ("rest", "Key off. Everything off, doors shut. Hands off for 30 seconds.", {"hold": 30, "then": "Done"}),
+    ("key_on", "Key on. Engine off.", {"until": "rpm>=0", "timeout": 120, "after": 5}),
+    ("crank", "Start the engine now.", {"until": "rpm>=400", "timeout": 60, "after": 3}),
+    ("idle", "Let it idle. Lights, fan and A C off.", {"hold": 60}),
+    ("loads", "Headlights on high beam. Blower on full. Rear defrost on.", {"hold": 60}),
+    ("rpm2000", "Keep them on. Hold 2,000 RPM.", {"confirm": "rpm>=1800", "hold": 30}),
+    ("end", "Let go. Turn everything off. Test done.", {}),
+]
+
+
+def marks_path(log):
+    log = Path(log)
+    return log.with_name(log.stem + "_marks.txt")
+
+
+def guide_cmd(glob="logs/*charging*.csv", speed=1.0, poll=0.5):
+    import cue as cue_mod
+    import diag
+
+    print(f"Waiting for the charging logger ({glob})...", flush=True)
+    if not cue_mod.wait_for(glob, [], True, time.time() + 300 / speed, poll):
+        sys.exit("No charging log being written: start `./diag <vehicle> charging log` first (background).")
+    log = diag.matches(Path.cwd(), glob)[0]
+    mp = marks_path(log)
+    print(f"Log {log.name}; marks → {mp.name}", flush=True)
+
+    def mark(label):
+        with mp.open("a", encoding="utf-8") as f:
+            f.write(f"{label} {dt.datetime.now():%H:%M:%S}\n")
+
+    def wait_cond(cond, timeout):
+        return cue_mod.wait_for(str(log.resolve()), [diag.parse_cond(cond)], False,
+                                time.time() + timeout / speed, poll)
+
+    for label, text, how in GUIDE:
+        mark(label)
+        cue_mod.cue(text)
+        if "until" in how:
+            if not wait_cond(how["until"], how["timeout"]):
+                print(f"STOPPED at {label}: no `{how['until']}` in the log after {how['timeout']} s. "
+                      "Ask the owner what happened (no key-on? no start?).", flush=True)
+                return 1
+            time.sleep(how.get("after", 0) / speed)
+        if "confirm" in how:
+            last = time.time()
+            while not wait_cond(how["confirm"], poll * speed):
+                if time.time() - last >= 10 / speed:
+                    cue_mod.cue(text)
+                    last = time.time()
+        if "hold" in how:
+            cue_mod.countdown(how["hold"] / speed, how.get("then") or "Next")
+    print(f"Marks saved: {mp}", flush=True)
+    return 0
+
+
+# ======================================================================================== check (offline)
+def fnum(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def secs_of_day(hms):
+    m = re.fullmatch(r"(\d{1,2}):(\d\d):(\d\d)", (hms or "").strip())
+    return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) if m else None
+
+
+def load(path):
+    """Rows: t_s, wall, rpm (forward-filled), raw volts columns (not filled: a blank cell = not read)."""
+    with open(path, newline="", encoding="utf-8", errors="replace") as f:
+        rdr = csv.reader(f)
+        cols = next(rdr, [])
+        raw = [r for r in rdr if r]
+    if raw and len(raw[-1]) < len(cols):
+        raw = raw[:-1]  # partly written last line (log still running)
+    rows, rpm, wall = [], None, None
+    for r in raw:
+        d = dict(zip(cols, r))
+        t = fnum(d.get("t_s"))
+        if t is None:
+            continue
+        x = fnum(d.get("rpm"))
+        rpm = x if x is not None else rpm
+        wall = d.get("wall") or wall
+        rows.append({"t_s": t, "wall": wall, "rpm": rpm, "rpm_read": x is not None,
+                     "batt_V": fnum(d.get("batt_V")), "module_V": fnum(d.get("module_V")),
+                     "speed_kph": fnum(d.get("speed_kph"))})
+    return cols, rows
+
+
+def parse_marks(path):
+    """[(label, secs_of_day)] from `label HH:MM:SS [note]` lines or `CUE HH:MM:SS text` lines (guide output)."""
+    out = []
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        m = re.match(r"CUE\s+(\d{1,2}:\d\d:\d\d)\s+(.*)", line)
+        if m:
+            label = next((lab for lab, text, _ in GUIDE if text == m[2].strip()), None)
+            if label:
+                out.append((label, secs_of_day(m[1])))
+            continue
+        m = re.match(r"([A-Za-z0-9_\-]+)\s+(\d{1,2}:\d\d:\d\d)\b", line)
+        if m and m[1].lower() in ALIASES:
+            out.append((ALIASES[m[1].lower()], secs_of_day(m[2])))
+    return sorted(out, key=lambda x: x[1])
+
+
+def t_at(rows, sod):
+    """t_s of the first row at or after a wall-clock time (secs of day)."""
+    for r in rows:
+        w = secs_of_day(r["wall"])
+        if w is not None and w >= sod:
+            return r["t_s"]
+    return rows[-1]["t_s"] + 1 if rows else None
+
+
+def stats(vals):
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return None
+    return {"n": len(vals), "median": round(statistics.median(vals), 2), "min": round(min(vals), 2),
+            "max": round(max(vals), 2)}
+
+
+def windows_from_marks(rows, marks):
+    w = {}
+    for i, (label, sod) in enumerate(marks):
+        t0 = t_at(rows, sod)
+        t1 = t_at(rows, marks[i + 1][1]) if i + 1 < len(marks) else rows[-1]["t_s"] + 1
+        if label != "end":
+            w[label] = (t0, t1)
+    return w
+
+
+def infer_windows(rows):
+    """Steps from the data alone: rest = before the engine computer answers (key off) or rpm 0 before the start;
+    crank = the 3 s before the first running row; idle = running under 1,000 RPM; rpm2000 = 1,700–2,600 RPM."""
+    w = {}
+    i_run = next((i for i, r in enumerate(rows) if (r["rpm"] or 0) >= RUNNING), None)
+    i_on = next((i for i, r in enumerate(rows) if r["rpm_read"] or r["module_V"] is not None), None)
+    if i_on and i_on > 0:
+        w["rest"] = (rows[0]["t_s"], rows[i_on]["t_s"])
+    elif i_run and i_run > 0:
+        w["rest"] = (rows[0]["t_s"], max(rows[0]["t_s"], rows[i_run]["t_s"] - 3))
+    if i_run and i_run > 0:
+        w["crank"] = (rows[i_run]["t_s"] - 3, rows[i_run]["t_s"] + 1)
+    if i_run is not None:
+        w["running"] = (rows[i_run]["t_s"], rows[-1]["t_s"] + 1)
+    return w, i_on is not None and i_on > 0
+
+
+def analyse(path, marks=None):
+    T = THRESHOLDS
+    cols, rows = load(path)
+    r = {"log": str(path), "marks": str(marks) if marks else None, "rows": len(rows), "steps": {},
+         "verdicts": {}, "verdict": [], "notes": [], "thresholds": T}
+    if len(rows) < 3:
+        r["verdict"].append("Too few rows to judge (the logger may still be starting).")
+        return r
+    has_batt = "batt_V" in cols and any(x["batt_V"] is not None for x in rows)
+    has_mod = "module_V" in cols and any(x["module_V"] is not None for x in rows)
+    if not (has_batt or has_mod):
+        r["verdict"].append("No volts in this log (no batt_V or module_V column with values).")
+        return r
+    vcol = "batt_V" if has_batt else "module_V"
+    r["volts_column"] = vcol
+
+    def V(x):
+        return x[vcol] if vcol == "batt_V" or x[vcol] is not None else None
+
+    mk = parse_marks(marks) if marks else []
+    if mk:
+        win, source = windows_from_marks(rows, mk), "marks"
+        key_off_rest = True
+    else:
+        win, key_off_rest = infer_windows(rows)
+        source = "inferred"
+        if marks:
+            r["notes"].append(f"Marks file {Path(marks).name} has no step labels; steps inferred from the data.")
+    r["step_source"] = source
+    i_run = next((i for i, x in enumerate(rows) if (x["rpm"] or 0) >= RUNNING), None)
+    t_run = rows[i_run]["t_s"] if i_run is not None else None
+
+    def in_win(name, settle=0):
+        a, b = win[name]
+        return [x for x in rows if a + settle <= x["t_s"] < b]
+
+    S = r["steps"]
+    # ------------------------------------------------ rest
+    if "rest" in win:
+        S["rest"] = stats(V(x) for x in in_win("rest"))
+    if "key_on" in win:
+        S["key_on"] = stats(V(x) for x in in_win("key_on"))
+    # ------------------------------------------------ crank: from the crank mark to 1 s after the first running row
+    if "crank" in win:
+        a, b = win["crank"]
+        if source == "marks" and t_run is not None and t_run >= a:
+            b = min(b, t_run + 0.5)
+        S["crank"] = stats(V(x) for x in rows if a <= x["t_s"] < b)
+        if S["crank"] is not None:
+            S["crank"]["started"] = t_run is not None and t_run >= a
+    # ------------------------------------------------ running steps
+    if source == "marks":
+        for name in ("idle", "loads", "rpm2000"):
+            if name in win:
+                xs = in_win(name, SETTLE[name])
+                if name == "rpm2000":
+                    xs = [x for x in xs if RPM2000[0] <= (x["rpm"] or 0) <= RPM2000[1]]
+                S[name] = stats(V(x) for x in xs)
+                if S[name]:
+                    S[name]["rpm"] = round(statistics.median([x["rpm"] for x in xs if x["rpm"] is not None]))
+    elif "running" in win:
+        run = [x for x in in_win("running", 10) if (x["rpm"] or 0) >= RUNNING]
+        parked = [x for x in run if not x["speed_kph"]]
+        idle = [x for x in parked if x["rpm"] < 1000]
+        high = [x for x in parked if RPM2000[0] <= x["rpm"] <= RPM2000[1]]
+        S["idle"] = stats(V(x) for x in idle)
+        S["rpm2000"] = stats(V(x) for x in high)
+        for name, xs in (("idle", idle), ("rpm2000", high)):
+            if S[name]:
+                S[name]["rpm"] = round(statistics.median(x["rpm"] for x in xs))
+        S["running"] = stats(V(x) for x in run)
+    S = r["steps"] = {k: v for k, v in S.items() if v}
+    running_rows = [x for x in rows if t_run is not None and x["t_s"] >= t_run + 10 and (x["rpm"] or 0) >= RUNNING]
+
+    verdicts = r["verdicts"]
+    # ------------------------------------------------ battery
+    b_status, b_txt = [], []
+    rest = S.get("rest")
+    if rest:
+        v = rest["median"]
+        kind = "key off" if key_off_rest else "key on, engine off (reads ~0.1–0.2 V lower than key off)"
+        if v > T["surface"]:
+            b_status.append("ok")
+            b_txt.append(f"resting {v:.2f} V ({kind}): surface charge, it was driven or charged recently; "
+                         "it reads high, so retest after an hour parked")
+        elif v >= T["rest_ok"]:
+            b_status.append("ok")
+            b_txt.append(f"resting {v:.2f} V ({kind}): charged")
+        elif v >= T["rest_low"]:
+            b_status.append("warn")
+            b_txt.append(f"resting {v:.2f} V ({kind}): only about half charged. Charge it, then retest")
+        else:
+            b_status.append("bad")
+            b_txt.append(f"resting {v:.2f} V ({kind}): discharged or weak. Charge it and have it load-tested "
+                         "(free at most parts stores)")
+    crank = S.get("crank")
+    if crank and crank["n"] >= 2:
+        v = crank["min"]
+        if not crank.get("started"):
+            b_txt.append(f"cranking dip {v:.2f} V, but the engine didn't start in this window")
+        if v >= T["crank_ok"]:
+            b_status.append("ok")
+            b_txt.append(f"cranking dip {v:.1f} V: strong")
+        elif v >= T["crank_bad"]:
+            b_status.append("warn")
+            b_txt.append(f"cranking dip {v:.1f} V: borderline (healthy stays above {T['crank_ok']:.0f} V)")
+        else:
+            b_status.append("bad")
+            b_txt.append(f"cranking dip {v:.1f} V: too low. The battery sags under the starter's load "
+                         f"(healthy stays above {T['crank_ok']:.0f} V)"
+                         + ("; it rested fine, so also suspect the battery cables or the starter"
+                            if rest and rest["median"] >= T["rest_ok"] else ""))
+    elif "crank" in win or i_run:
+        r["notes"].append("Cranking dip not measured: too few volts reads during the crank "
+                          f"({vcol} {'every ~2 s in obd_log' if vcol == 'module_V' else 'missing'}). "
+                          "Use `charging log` (reads volts ~5-10 times a second).")
+    verdicts["battery"] = worst(b_status, b_txt, "no key-off rest or crank in this log (was the engine already running?)")
+
+    # ------------------------------------------------ alternator
+    a_status, a_txt = [], []
+    idle = S.get("idle") or S.get("running")
+    if idle:
+        v = idle["median"]
+        what = "idle" if S.get("idle") else "running"
+        if rest and v <= rest["median"] + T["no_charge_gap"]:
+            a_status.append("bad")
+            a_txt.append(f"{what} {v:.2f} V, no higher than resting {rest['median']:.2f} V: NOT CHARGING. "
+                         "Check the belt, the alternator fuse and the alternator plug")
+        elif v > T["idle_high"]:
+            a_status.append("warn")
+            a_txt.append(f"{what} {v:.1f} V: charging, but above {T['idle_high']} V (see Overcharging)")
+        elif v >= T["idle_ok"]:
+            a_status.append("ok")
+            a_txt.append(f"{what} {v:.1f} V: charging")
+        elif v >= T["idle_low"]:
+            a_status.append("warn")
+            a_txt.append(f"{what} {v:.1f} V: low side (some cars with smart charging idle here; recheck with loads)")
+        else:
+            a_status.append("bad")
+            a_txt.append(f"{what} {v:.1f} V: not charging enough (healthy {T['idle_ok']}–{T['idle_high']} V)")
+    loads = S.get("loads")
+    if loads:
+        v = loads["median"]
+        if v >= T["loaded_ok"]:
+            a_status.append("ok")
+            a_txt.append(f"loaded idle {v:.1f} V: keeps up")
+        elif v >= T["loaded_bad"]:
+            a_status.append("warn")
+            a_txt.append(f"loaded idle {v:.1f} V: barely keeping up at idle")
+        else:
+            a_status.append("bad")
+            a_txt.append(f"loaded idle {v:.1f} V: the battery is draining with the loads on "
+                         f"(healthy ≥ {T['loaded_ok']:.1f} V)")
+    high = S.get("rpm2000")
+    if high:
+        v = high["median"]
+        lab = f"{high.get('rpm', 2000):,.0f} RPM{' with loads' if loads else ''}"
+        if v >= T["high_ok"]:
+            a_status.append("ok")
+            a_txt.append(f"{lab} {v:.1f} V: good output")
+        elif v >= T["high_bad"]:
+            a_status.append("warn")
+            a_txt.append(f"{lab} {v:.1f} V: low side")
+        else:
+            a_status.append("bad")
+            a_txt.append(f"{lab} {v:.1f} V: low even at speed (healthy ≥ {T['high_ok']:.1f} V)")
+    if "bad" in a_status:
+        a_txt.append("Next: check the belt (tension, glazing, squeal) and the battery and alternator cables; "
+                     "then a free alternator test at a parts store")
+    verdicts["alternator"] = worst(a_status, a_txt, "the engine never ran in this log")
+
+    # ------------------------------------------------ overcharging
+    o_status, o_txt = [], []
+    meds = {k: S[k]["median"] for k in ("idle", "loads", "rpm2000", "running") if S.get(k)}
+    spikes = longest_run([V(x) for x in running_rows], T["over_spike"])
+    if meds or running_rows:
+        top_k = max(meds, key=meds.get) if meds else None
+        top = meds.get(top_k)
+        if (top is not None and top > T["over_bad"]) or spikes >= 3:
+            o_status.append("bad")
+            o_txt.append((f"{LABEL[top_k]} {top:.1f} V" if top and top > T["over_bad"] else
+                          f"{spikes} reads in a row over {T['over_spike']} V")
+                         + f" (healthy under {T['over_warn']} V). The voltage regulator (inside the alternator on "
+                         "most cars) is failing. It cooks the battery and can damage electronics: don't drive far")
+        elif top is not None and top > T["over_warn"]:
+            o_status.append("warn")
+            o_txt.append(f"{LABEL[top_k]} {top:.1f} V: high side. Normal for a few minutes after a start while the "
+                         "battery recharges; recheck after 10 minutes of driving")
+        else:
+            rng = stats(V(x) for x in running_rows)
+            o_status.append("ok")
+            o_txt.append(f"running {rng['min']:.1f}–{rng['max']:.1f} V" if rng else "running volts normal")
+    verdicts["overcharging"] = worst(o_status, o_txt, "the engine never ran in this log")
+
+    # ------------------------------------------------ wiring
+    pairs = [(x["batt_V"], x["module_V"]) for x in running_rows
+             if x["batt_V"] is not None and x["module_V"] is not None]
+    if len(pairs) >= 5:
+        gap = statistics.median(a - b for a, b in pairs)
+        r["steps"]["port_minus_module_V"] = round(gap, 2)
+        if abs(gap) > T["wiring_gap"]:
+            verdicts["wiring"] = {"status": "warn", "text": (
+                f"OBD-port volts and engine-computer volts differ by {gap:+.2f} V while running: suspect a bad "
+                "ground or connection. A voltage-drop test with a multimeter finds it (reference §Wiring)")}
+        else:
+            verdicts["wiring"] = {"status": "ok", "text": f"port and computer volts agree ({gap:+.2f} V)"}
+    else:
+        verdicts["wiring"] = {"status": "na", "text": "not measured (needs both batt_V and module_V while running)"}
+    if verdicts["battery"]["status"] == "bad" and rest and rest["median"] >= T["rest_ok"]:
+        verdicts["wiring"]["text"] += ("; resting volts were fine but the crank dip wasn't: clean and tighten "
+                                       "both battery terminals before buying a battery")
+
+    names = {"battery": "Battery", "alternator": "Alternator", "overcharging": "Overcharging", "wiring": "Wiring"}
+    words = {"ok": "OK", "warn": "CHECK", "bad": "BAD", "na": "not measured"}
+    for k in ("battery", "alternator", "overcharging", "wiring"):
+        v = verdicts[k]
+        if k == "wiring" and v["status"] == "na":
+            continue
+        word = "none" if (k == "overcharging" and v["status"] == "ok") else words[v["status"]]
+        r["verdict"].append(f"{names[k]}: {word}. {v['text'][:1].upper() + v['text'][1:]}.")
+    if source == "inferred":
+        r["notes"].append("No marks file: steps inferred from RPM (no loaded-idle step). For the full test run "
+                          "`charging log` with `charging guide`.")
+    return r
+
+
+def worst(statuses, texts, none="no step for it in this log"):
+    if not statuses:
+        return {"status": "na", "text": "; ".join(texts) or none}
+    s = "bad" if "bad" in statuses else "warn" if "warn" in statuses else "ok"
+    return {"status": s, "text": "; ".join(texts)}
+
+
+def longest_run(vals, above):
+    best = cur = 0
+    for v in vals:
+        if v is None:
+            continue
+        cur = cur + 1 if v > above else 0
+        best = max(best, cur)
+    return best
+
+
+def print_report(r):
+    print(f"Charging check: {Path(r['log']).name}"
+          + (f"  (steps from {Path(r['marks']).name})" if r.get("step_source") == "marks" else ""))
+    for v in r["verdict"]:
+        print(f"• {v}")
+    if r.get("steps"):
+        print("\nDetails")
+        print(f"  {'step':12s} {'reads':>5s} {'median V':>9s} {'min V':>6s} {'max V':>6s} {'rpm':>6s}")
+        for k, s in r["steps"].items():
+            if isinstance(s, dict):
+                print(f"  {k:12s} {s['n']:5d} {s['median']:9.2f} {s['min']:6.2f} {s['max']:6.2f} "
+                      f"{s.get('rpm', ''):>6}")
+        print(f"  volts from {r.get('volts_column')}, steps {r.get('step_source')}")
+    for n in r.get("notes", []):
+        print(f"  Note: {n}")
+
+
+def pick(paths):
+    """[dir] [file] in either order; dir defaults to the current directory. Default log: newest *charging*.csv."""
+    from scorecard import resolve_dir
+    d = f = None
+    for p in paths:
+        q = Path(p).expanduser()
+        if q.is_file() or q.suffix == ".csv":
+            f = q
+        else:
+            d = resolve_dir(p)
+    d = d or (f.resolve().parent.parent if f is not None and f.exists() else Path.cwd())
+    if f is not None and not f.exists() and (d / f).exists():
+        f = d / f
+    if f is None:
+        hits = [p for p in (d / "logs").glob("*charging*.csv") if not p.name.endswith("_annotated.csv")]
+        if not hits:
+            sys.exit(f"no logs/*charging*.csv in {d}: run `./diag <vehicle> charging log` and `charging guide` "
+                     "first (see /charging), or pass a log.csv")
+        f = max(hits, key=lambda p: (p.stat().st_mtime, p.name))
+    if not f.exists():
+        sys.exit(f"no such log: {f}")
+    return f
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="charging", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    lg = sub.add_parser("log", help="fast volts logger (hardware)")
+    lg.add_argument("secs", nargs="?", type=float, default=600)
+    lg.add_argument("--wait", type=float, default=0, metavar="S")
+    lg.add_argument("--port")
+    gd = sub.add_parser("guide", help="spoken steps + marks file")
+    gd.add_argument("--log", default="logs/*charging*.csv", metavar="GLOB")
+    gd.add_argument("--speed", type=float, default=1.0, help=argparse.SUPPRESS)  # tests: run N times faster
+    ck = sub.add_parser("check", help="offline verdicts from a saved log")
+    ck.add_argument("paths", nargs="*", help="[vehicle dir] [log.csv]")
+    ck.add_argument("--marks", metavar="FILE", help="step marks (default <log>_marks.txt beside the log)")
+    ck.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if a.cmd == "log":
+        if a.port:
+            import os
+            os.environ["OBD_PORT"] = a.port
+        return log_cmd(a.secs, a.wait)
+    if a.cmd == "guide":
+        return guide_cmd(a.log, a.speed)
+    f = pick(a.paths)
+    marks = Path(a.marks).expanduser() if a.marks else marks_path(f)
+    if a.marks and not marks.exists():
+        sys.exit(f"no such marks file: {a.marks}")
+    r = analyse(f, marks if marks.exists() else None)
+    if a.json:
+        print(json.dumps(r, indent=2, default=str, ensure_ascii=False))
+    else:
+        print_report(r)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
