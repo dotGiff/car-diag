@@ -31,13 +31,13 @@ car-diag/
 | `obd_tool ports` | List serial ports and mark the adapter candidates (never opens a port). Any `obd_tool`/`obd_log`/`leak_hunt` command takes `--port <port>` to override detection |
 | `obd_tool probe` | Adapter only (key off OK): port, firmware, battery voltage |
 | `obd_tool scan` | Key ON: VIN, stored/pending/permanent DTCs per ECU, readiness, freeze frame, Mode 06 → `scans/scan_*.md` plus a structured twin `scans/scan_*.json` (schema in `tools/scan_data.py`) |
-| `obd_tool raw <cmds…>` | Raw ELM/OBD commands (read-only modes only) |
+| `obd_tool raw <cmds…>` | Raw ELM/OBD commands. Allow-list: read-only modes 01/02/03/05/06/07/09/0A and informational AT/ST commands; anything else (04, Mode 22/UDS, `ATCAF0`, `STPX`…) is refused |
 | `obd_log <test> [secs]` | Fast multi-PID Mode 01 logger (~2 Hz): trims, MAF, λ, O2, etc. → `logs/YYYY-MM-DD_<test>.csv` (adds `_HHMM` if that exists, then `_2`, `_3`…: never overwrites); also logs evap 0x53/0x54 when supported, and loop status 0x03 (`fuel_sys`, 2 = closed loop) and run time 0x1F (`run_s`) every ~4th row. `--watch` for a quick look (holds the port until killed). `--wait [S]`: wait for the adapter (plugged in and powered by the car) and key-on instead of failing; `--cue TEXT`: speak TEXT when the first row is saved (use both for cold starts) |
 | `drive start [--mic [DEV]] / status / stop [--apply] / mics` | One-command drive: logger + spoken alerts (`drive_watch --speak`) + cabin-mic recording in the background; `stop` stops all three and transcribes the recording against the log (no `--start` needed). For no-screen drives (Pi, passenger seat) |
 | `leak_hunt [min]` | Spoken vacuum-leak detector: says "Hit, bank N" when STFT or wideband λ drops while MAF is steady. Ignores idle-up/fan cycles. **Needs two banks with wideband λ (PIDs 06/08/34/38)**; on other cars run `obd_log` and read STFT around each spray |
 | `cue "TEXT" [--when GLOB --until COND] [--delay S] [--for S --then TEXT] [--confirm COND]` | Spoken cue for a hands-on step ("Spray the purge hose now", "Hold 2,500" with a countdown, then "Let go"). Waits on a log condition first if asked; prints `CUE HH:MM:SS text`. Works as `./diag <vehicle> cue` or `./diag run cue` |
 | `cloud plan / mark / car-file / status` | Google Drive copy of the vehicle folder for the car file (see **Car file** below): `plan` lists uploads as JSON with file references, `mark` records Drive ids in `.cloud.json` |
-| `obd_tool clear --yes` | Clears codes (Mode 04). Refuses unless key on, engine off (RPM 0, < 13.0 V); re-reads codes after. **Only with the owner's explicit approval this session, never on a car they don't own.** `raw` refuses write modes |
+| `obd_tool clear --yes` | Clears codes (Mode 04). Refuses unless key on, engine off (RPM 0, < 13.0 V); re-reads codes after. **Only with the owner's explicit approval this session, never on a car they don't own.** `raw` refuses everything off its read-only allow-list |
 
 Tools that take paths instead of a vehicle: run from the repo root with `./diag run <tool> ...`:
 
@@ -93,7 +93,7 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 - At the end of the session, update `devlog/product-insights.md`.
 
 ## Ground rules
-1. **Read-only by default.** Modes 01, 02, 03, 06, 07, 09, 0A and informational `AT`/`ST` commands only. Never clear codes, run actuator tests, or send Mode 22/UDS/programming commands unless the owner explicitly asks in this session. Clearing codes resets the monitors and erases history. Clear once, after a repair, with approval.
+1. **Read-only by default.** Modes 01, 02, 03, 05, 06, 07, 09, 0A and informational `AT`/`ST` commands only. Never clear codes, run actuator tests, or send Mode 22/UDS/programming commands unless the owner explicitly asks in this session. Clearing codes resets the monitors and erases history. Clear once, after a repair, with approval.
 2. **Safety:** nobody operates the laptop while driving. Start the logger before driving and stop it after parking, or let a passenger run it. Run the engine only outdoors or with ventilation. When spraying carb cleaner on a hot engine: short bursts, away from exhaust manifolds and belts.
 3. **Verify the VIN** against the profile every session. Get the **odometer from the owner** (it isn't available over OBD), and never guess it.
 

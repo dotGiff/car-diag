@@ -27,6 +27,8 @@ check   verdict  "none"      no misfire codes, counts under the floor, monitor c
                  "unknown"   no codes, but Mode 06 empty or the misfire monitor missing / not_supported
                                                                              -> not ruled out
                  "clearing"  only a permanent misfire code, counts clean     -> not ruled out until it erases
+                 "codes_unreadable"  no misfire code or counts seen, but the scan couldn't decode a code reply
+                             (scan_data dtc_undecoded)                       -> not ruled out
                  "code_only" stored/pending misfire code, counts zero (cleared, or not this drive)
                  "single"    one cylinder carries the misfires               -> swap test on it
                  "few"       two cylinders carry them (shared coil pack? side by side = head gasket?)
@@ -76,7 +78,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, scan_files  # noqa: E402
+from scan_data import load_scan, scan_files, unreadable, unreadable_text  # noqa: E402
 import clear_check  # noqa: E402  (the one set of recently-cleared thresholds)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -191,6 +193,13 @@ def analyse(rec):
                  next="It erases itself once the misfire monitor passes on later drives. Re-scan after a few "
                       "drives; if counts or a pending code come back, run the swap test.",
                  ruled_out_basis="permanent misfire code not yet erased")
+    elif unreadable(rec):  # code lists unknown: "no misfire codes" can't be said (#39)
+        why = unreadable_text(unreadable(rec))
+        r.update(verdict="codes_unreadable", confidence="low",
+                 summary=f"No misfire counts flagged, but {why}, so misfires can't be ruled out.",
+                 next="Re-scan (key on, engine off); if the code reply still won't decode, read codes with another "
+                      "scan tool.",
+                 ruled_out_basis=why)
     elif recently_cleared:
         sc = rec.get("since_clear") or {}
         since = clear_check._since(sc["distance_km"] * clear_check.MI_PER_KM if sc.get("distance_km") is not None

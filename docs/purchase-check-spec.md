@@ -227,7 +227,7 @@ Forward-fills slow PIDs (speed, coolant, etc.) before analysis.
 ### tools/obd_tool.py changes
 - `scan` adds TIME_SINCE_DTC_CLEARED to the python-obd list (prints `Time since trouble codes cleared <N> minute`), and a raw Mode 09 block printed after the VIN line:
   `Calibration ID: PCM: <ascii>[, <ascii>]` and `CVN: PCM: <8 hex>[, ...]` (or `n/a`).
-- `raw` refuses write/actuator modes (`04`, `08`, `14`, `2E`, `2F`, `31`, `3B`, `10`, `11`, `27`, `28`, `34`–`37`, `3D`) with a message pointing to `clear`.
+- `raw` is an allow-list: read-only modes (`01`, `02`, `03`, `05`, `06`, `07`, `09`, `0A`) and informational AT/ST commands; everything else (write/actuator modes, Mode 22/UDS, `ATCAF0`, `STPX`) is refused with a message pointing to `clear`.
 - new `clear --yes`: requires `--yes`; checks RPM = 0 and voltage < 13.0 V (key on, engine off) else refuses; sends `04` with ATH1, accepts `7F 04 78` pending then `44`; re-reads 03/07/0A/0101 and prints MIL and codes. Never called by a skill without the owner's explicit approval in that session.
 
 ### tools/obd_log.py change

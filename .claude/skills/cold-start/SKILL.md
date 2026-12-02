@@ -11,7 +11,7 @@ Why this skill exists: on 2026-12-01 a fresh agent on the Pi hand-wrote an adapt
 ## Rules for this whole skill
 - **The engine starts only after the logger is recording.** The owner cranks on the spoken cue ("Logging. Start the engine.") or your chat **CRANK NOW**, never before. If it started early, say so plainly (§7); don't call it a cold start.
 - **One process owns the serial port.** Order is fixed: probe → key-on scan (exits, frees the port) → logger. While the logger runs: no probe/scan/raw; answer from `cold_check` or `./diag $V tail`, which only read the CSV.
-- **Read-only.** Modes 01/02/03/06/07/09/0A only. No clears, no actuator tests.
+- **Read-only.** Modes 01/02/03/05/06/07/09/0A only. No clears, no actuator tests.
 - **Safety:** outdoors or garage door wide open, parking brake on, in Park (manual: neutral, clutch in), nobody in front of the car, hands and hair away from the belts and fan. Thick white smoke that smells sweet, a knock that doesn't fade, oil or battery light staying on, or the temperature gauge climbing fast → **engine off**.
 - **Cues are spoken AND written.** The logger speaks its own cue; you also write it in chat. If `./diag voice` says off (or the Pi has no speaker), the chat message is the only cue: tell the owner to keep the phone app open on this chat.
 - **Phone-readable:** `Found:` (≤ 2 lines, °C and °F, "% extra fuel the computer adds"), `Next:` (one action), `After that:` (one line). Handshake every physical step ("say ready"), and confirm it from the data where you can (RPM, volts).

@@ -12,8 +12,9 @@ macOS (tested), Linux and Windows. Windows cmd/PowerShell: `.\\diag.cmd` instead
   ./diag <vehicle> obd_tool clear --yes    # WRITE: Mode 04 clear codes. Key ON, engine OFF.
                                            #   Only with the owner's explicit approval this session.
 
-Read-only by default: `raw` refuses write/actuator/session modes (04, 08, 10, 11, 14, 27, 28, 2E, 2F,
-31, 34-37, 3B, 3D). Clearing codes resets readiness monitors and erases history; use `clear`, once,
+Read-only by default: `raw` sends only read-only modes (01, 02, 03, 05, 06, 07, 09, 0A) and informational /
+display AT/ST commands (allow-list: READ_MODES, ADAPTER_CMDS); everything else (04, 22, UDS, ATCAF0, STPX...)
+is refused. Clearing codes resets readiness monitors and erases history; use `clear`, once,
 after a repair. Output files land in vehicles/<vehicle>/scans/ with a timestamp.
 
 Port: auto-detected (USB VID/PID: FTDI 0403, CH340 1A86, CP210x 10C4, or "OBDLink"/"STN" in the name).
@@ -21,6 +22,7 @@ Override with `--port COM3` / `--port /dev/ttyUSB0` (any command) or the OBD_POR
 """
 import csv
 import datetime as dt
+import re
 import sys
 import time
 from pathlib import Path
@@ -29,7 +31,7 @@ import serial
 
 import scan_data as sd
 from platform_util import find_ports, no_port_help, open_new, port_table, take_port_arg
-from scan_data import ECU_NAMES, decode_dtcs, isotp_payloads  # noqa: F401  (obd_log imports isotp_payloads)
+from scan_data import decode_dtcs, dtc_undecoded, ecu_messages, ecu_name, header_kind
 
 IS_WIN = sys.platform == "win32"
 BAUDS = [115200, 38400, 9600, 230400, 500000, 57600]
@@ -195,17 +197,37 @@ def hexbytes(lines):
 
 
 def mode09_records(lines, infotype, size):
-    """Mode 09 reply (ATH1 lines) -> {ecu_header: [record bytes, ...]}.
+    """Mode 09 reply (ATH1 lines) -> {ecu_header: [record bytes, ...]} (VIN: 17 bytes, CALID: 16-byte ASCII,
+    CVN: 4 bytes).
 
-    CAN reply payload is 49 <infotype> NN then NN records of `size` bytes
-    (CALID: 16-byte ASCII, CVN: 4 bytes)."""
+    CAN: one ISO-TP payload 49 <infotype> NN, then NN records of `size` bytes.
+    Non-CAN (J1850, ISO 9141, KWP): one line per 4 data bytes, 49 <infotype> <seq> d d d d; the data is joined in
+    seq order, and leading pad bytes (the VIN's first line is 00 00 00 '1') are dropped to a multiple of size."""
     out = {}
-    for hdr, p in isotp_payloads(lines).items():
-        if len(p) < 3 or p[0] != 0x49 or p[1] != infotype:
+    for hdr, msgs in ecu_messages(lines).items():
+        mine = [p for p in msgs if len(p) >= 3 and p[0] == 0x49 and p[1] == infotype]
+        if not mine:
             continue
-        body = p[3:] if len(p) - 3 == p[2] * size else p[2:]  # tolerate a missing NN byte
+        if header_kind(hdr) == "noncan":
+            body = [b for p in sorted(mine, key=lambda p: p[2]) for b in p[3:]]
+            body = body[len(body) % size:]
+        else:
+            p = mine[-1]
+            body = p[3:] if len(p) - 3 == p[2] * size else p[2:]  # tolerate a missing NN byte
         out[hdr] = [body[i:i + size] for i in range(0, len(body) - size + 1, size)]
     return out
+
+
+def vin_text(lines):
+    """VIN from a 0902 reply (ATH1, any protocol): the engine ECU's record, else the first ECU's; None if none.
+    Only the 17 record bytes are read, so the 49 02 NN prefix of each line never leaks in as 'I' + junk."""
+    recs = mode09_records(lines, 0x02, 17)
+    for hdr in sorted(recs, key=lambda h: (ecu_name(h) != "PCM", h)):
+        for r in recs[hdr]:
+            t = bytes(b for b in r if 32 < b < 127).decode()
+            if t:
+                return t
+    return None
 
 
 def calid_text(recs):
@@ -218,19 +240,31 @@ def cvn_text(recs):
 
 def format_per_ecu(per_ecu):
     """{hdr: [str]} -> 'PCM: a, b; TCM: c' (or 'n/a')."""
-    parts = [f"{ECU_NAMES.get(h, h)}: {', '.join(v)}" for h, v in sorted(per_ecu.items()) if any(v)]
+    parts = [f"{ecu_name(h)}: {', '.join(v)}" for h, v in sorted(per_ecu.items()) if any(v)]
     return "; ".join(parts) or "n/a"
 
 
 def read_mode09(e):
-    """Calibration ID (0904) and CVN (0906) per ECU header, read with headers on: ({hdr: [str]}, {hdr: [str]})."""
+    """VIN (0902), calibration ID (0904) and CVN (0906), read with headers on so every protocol's frames can be
+    told apart: (vin or None, {hdr: [str]}, {hdr: [str]})."""
     e.cmd("ATH1")
     try:
+        vin = vin_text(e.cmd("0902", wait=5))
         cal = {h: [t for t in calid_text(r) if t] for h, r in mode09_records(e.cmd("0904", wait=5), 0x04, 16).items()}
         cvn = {h: cvn_text(r) for h, r in mode09_records(e.cmd("0906", wait=5), 0x06, 4).items()}
     finally:
         e.cmd("ATH0")
-    return cal, cvn
+    return vin, cal, cvn
+
+
+def dtc_text(lines, per_ecu):
+    """One scan line's worth for a mode 03/07/0A reply: 'PCM: P0420; TCM: none', 'none', or couldn't decode."""
+    txt = "; ".join(f"{ecu_name(h)}: {', '.join(c) or 'none'}" for h, c in sorted(per_ecu.items()))
+    if dtc_undecoded(lines, per_ecu):  # error / truncated / unknown reply: never "none", never a full list
+        if txt:
+            return f"{txt}; {sd.UNDECODED} the rest (reply incomplete, more codes may be missing; see Raw DTC replies)"
+        return f"{sd.UNDECODED} (reply under Raw DTC replies; codes unknown, NOT none)"
+    return txt or "none"
 
 
 EVAP_MIDS = {0x39: 'cap off / 0.150"', 0x3A: '0.090" leak', 0x3B: '0.040" leak', 0x3C: '0.020" leak',
@@ -301,10 +335,9 @@ def scan():
         return
     rec["protocol"] = ' '.join(e.cmd('ATDP'))
     say(f"Protocol: {rec['protocol']}")
-    vin = bytes(b for b in hexbytes(e.cmd("0902"))[3:] if 32 < b < 127).decode()
+    vin, cal, cvn = read_mode09(e)
     sd.set_vin(rec, vin[-17:] if vin else None)
     say(f"VIN: {vin[-17:] if vin else 'n/a'}")
-    cal, cvn = read_mode09(e)
     sd.set_calibration(rec, cal, cvn)
     say(f"Calibration ID: {format_per_ecu(cal)}")
     say(f"CVN: {format_per_ecu(cvn)}")
@@ -315,9 +348,8 @@ def scan():
         lines = e.cmd(mode, wait=5)
         raw[mode] = lines
         per_ecu = decode_dtcs(lines)
-        sd.set_dtcs(rec, mode, per_ecu, lines)
-        txt = "; ".join(f"{ECU_NAMES.get(h, h)}: {', '.join(c) or 'none'}" for h, c in sorted(per_ecu.items()))
-        say(f"{name:20s} {txt or 'none'}")
+        sd.set_dtcs(rec, mode, per_ecu, lines, undecoded=dtc_undecoded(lines, per_ecu))
+        say(f"{name:20s} {dtc_text(lines, per_ecu)}")
     e.cmd("ATH0")
     e.close()
 
@@ -437,64 +469,81 @@ def live(seconds=120):
     print(f"\nSaved {path}")
 
 
-# Service IDs that write, actuate, reprogram or open non-default diagnostic sessions.
-BLOCKED_MODES = {"04": "clear DTCs (use `obd_tool clear --yes`)", "08": "on-board actuator test",
-                 "10": "diagnostic session control", "11": "ECU reset", "14": "clear diagnostic info",
-                 "27": "security access", "28": "communication control", "2E": "write data by ID",
-                 "2F": "I/O control (actuator)", "31": "routine control", "34": "request download",
-                 "35": "request upload", "36": "transfer data", "37": "transfer exit",
-                 "3B": "write data (KWP)", "3D": "write memory by address"}
+# `raw` is an allow-list: anything not named here is refused before the adapter is opened.
+# OBD requests: hex only, first byte a read-only service (SAE J1979): 01 current data, 02 freeze frame,
+# 03 stored codes, 05 O2 sensor tests (non-CAN), 06 on-board test results, 07 pending codes, 09 vehicle info,
+# 0A permanent codes. An odd digit count is allowed (the ELM's trailing "expected replies" digit).
+# Mode 22 / UDS / KWP services are refused even when they only read: ground rule 1 needs the owner's request.
+READ_MODES = {"01", "02", "03", "05", "06", "07", "09", "0A"}
+# Adapter commands that only report, or set how replies are shown / which read is sent. Not here, on purpose:
+# ATCAF0 (formatting off: the next "data" goes out as a raw CAN frame, e.g. 01 04 = clear codes), STPX/STPXR
+# (send any message), ATWM/ATSD/ATPP/ATFC/ATCEA (keep-alive message, EEPROM, flow control, raw addressing),
+# ATMA/STM (bus monitors), ATBRD/STSBR (baud: can lose the port), ATSH (a header turns a "read" into a frame
+# to any CAN ID: ATSH 3B3 then 01 11 22 ...; nothing needs it), and every command not named.
+ADAPTER_CMDS = [r"ATZ", r"ATWS", r"ATD", r"ATI", r"AT@1", r"ATDPN?", r"ATRV", r"ATCS", r"ATIGN", r"ATKW",
+                r"ATPPS", r"ATBD", r"ATE[01]", r"ATL[01]", r"ATS[01]", r"ATH[01]", r"ATCAF1", r"ATAT[0-2]",
+                r"ATST[0-9A-F]{2}", r"ATSPA?[0-9A-C]", r"ATTPA?[1-9A-C]",
+                r"STI", r"STDI", r"STSN", r"STMFR", r"STDICPO"]
+ADAPTER_RE = re.compile("|".join(ADAPTER_CMDS))
+KNOWN_WRITES = {"04": "clear DTCs (use `obd_tool clear --yes`)", "08": "on-board actuator test",
+                "10": "diagnostic session control", "11": "ECU reset", "14": "clear diagnostic info",
+                "22": "manufacturer data (Mode 22: owner request only)", "27": "security access",
+                "28": "communication control", "2C": "define data ID", "2E": "write data by ID",
+                "2F": "I/O control (actuator)", "30": "I/O control (KWP actuator)", "31": "routine control",
+                "34": "request download", "35": "request upload", "36": "transfer data", "37": "transfer exit",
+                "3B": "write data (KWP)", "3D": "write memory by address", "85": "DTC setting control"}
+
+
+def normalize(cmd):
+    """The command as it will be sent: all whitespace removed, upper case (so an embedded CR can't smuggle a
+    second command through)."""
+    return "".join(cmd.split()).upper()
 
 
 def blocked(cmd):
-    """Reason string if a raw command is a write/actuator mode, else None. AT/ST adapter commands pass."""
-    c = cmd.replace(" ", "").upper()
-    if c.startswith(("AT", "ST")) or len(c) < 2:
+    """Reason string if `raw` must refuse this command, else None. Allow-list: read-only OBD services
+    (READ_MODES) and the adapter commands in ADAPTER_CMDS; everything else is refused."""
+    c = normalize(cmd)
+    if c.startswith(("AT", "ST")):
+        return None if ADAPTER_RE.fullmatch(c) else "adapter command not on the read-only list"
+    if len(c) < 2 or any(ch not in "0123456789ABCDEF" for ch in c):
+        return "not a hex OBD request"
+    if c[:2] in READ_MODES:
         return None
-    return BLOCKED_MODES.get(c[:2])
+    return f"mode {c[:2]} = " + KNOWN_WRITES.get(c[:2], "not a read-only OBD mode")
 
 
 def raw(cmds):
     bad = [(c, blocked(c)) for c in cmds if blocked(c)]
     if bad:  # refuse before touching the adapter
         for c, why in bad:
-            print(f"Refused {c}: mode {c.replace(' ', '')[:2].upper()} = {why}. `raw` is read-only.")
-        sys.exit("To clear codes (owner approval required): ./diag <vehicle> obd_tool clear --yes")
+            print(f"Refused {c}: {why}. `raw` is read-only.")
+        sys.exit("Allowed: modes " + ", ".join(sorted(READ_MODES)) + " and informational AT/ST commands. "
+                 "To clear codes (owner approval required): ./diag <vehicle> obd_tool clear --yes")
     e = open_adapter()
     for c in cmds:
-        print(f"{c}: {e.cmd(c, wait=10)}")
+        print(f"{c}: {e.cmd(normalize(c), wait=10)}")
     e.close()
 
 
 def parse_clear_reply(lines):
-    """Mode 04 reply lines (ATH1) -> {ecu_header: 'ok' | 'pending' | 'refused NRC xx'}.
+    """Mode 04 reply lines (ATH1, any protocol) -> {ecu_header: 'ok' | 'pending' | 'refused NRC xx'}.
     Later frames override earlier ones, so '7F 04 78' followed by '44' ends as 'ok'."""
     out = {}
-    for l in lines:
-        parts = l.split()
-        if len(parts) < 3 or len(parts[0]) != 3:
-            continue
-        try:
-            hdr, b = parts[0], [int(x, 16) for x in parts[1:]]
-        except ValueError:
-            continue
-        if b[0] >> 4 != 0:  # replies to 04 are single frames
-            continue
-        p = b[1:1 + (b[0] & 0xF)]
-        if p[:1] == [0x44]:
-            out[hdr] = "ok"
-        elif len(p) >= 3 and p[0] == 0x7F and p[1] == 0x04:
-            out[hdr] = "pending" if p[2] == 0x78 else f"refused NRC {p[2]:02X}"
+    for hdr, msgs in ecu_messages(lines).items():
+        for p in msgs:
+            if p[:1] == [0x44]:
+                out[hdr] = "ok"
+            elif len(p) >= 3 and p[0] == 0x7F and p[1] == 0x04:
+                out[hdr] = "pending" if p[2] == 0x78 else f"refused NRC {p[2]:02X}"
     return out
 
 
 def mil_status(lines):
-    """0101 reply (ATH1) -> (mil_on, dtc_count) from the PCM (or first ECU), or None."""
-    pl = isotp_payloads(lines)
-    for hdr in ["7E8"] + sorted(pl):
-        p = pl.get(hdr, [])
-        if len(p) >= 3 and p[0] == 0x41 and p[1] == 0x01:
-            return bool(p[2] & 0x80), p[2] & 0x7F
+    """0101 reply (ATH1, any protocol) -> (mil_on, dtc_count) from the PCM (or first ECU), or None."""
+    p = sd.pcm_payload(lines, 0x41)
+    if len(p) >= 3 and p[1] == 0x01:
+        return bool(p[2] & 0x80), p[2] & 0x7F
     return None
 
 
@@ -538,13 +587,12 @@ def clear(confirmed):
             lines += [l.strip() for l in more if l.strip()]
             res = parse_clear_reply(lines)
         print(f"Clear reply: {lines}")
-        print("Result: " + ("; ".join(f"{ECU_NAMES.get(h, h)}: {v}" for h, v in sorted(res.items())) or "no reply"))
+        print("Result: " + ("; ".join(f"{ecu_name(h)}: {v}" for h, v in sorted(res.items())) or "no reply"))
         time.sleep(1)
         print("\nVerify:")
         for mode, name in [("03", "Stored (confirmed)"), ("07", "Pending"), ("0A", "Permanent")]:
-            per_ecu = decode_dtcs(e.cmd(mode, wait=5))
-            txt = "; ".join(f"{ECU_NAMES.get(h, h)}: {', '.join(c) or 'none'}" for h, c in sorted(per_ecu.items()))
-            print(f"  {name:20s} {txt or 'none'}")
+            lines = e.cmd(mode, wait=5)
+            print(f"  {name:20s} {dtc_text(lines, decode_dtcs(lines))}")
         ms = mil_status(e.cmd("0101", wait=5))
         print(f"  MIL (check engine light): {'n/a' if ms is None else ('ON' if ms[0] else 'off')}"
               + ("" if ms is None else f"   DTC count: {ms[1]}"))

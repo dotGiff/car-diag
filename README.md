@@ -6,7 +6,7 @@ You plug in, say what's going on ("check engine light came on", "I'm at the sell
 
 It grew out of fixing a 2012 Ford Fusion: two intake vacuum leaks found by spraying carb cleaner while a script called out "hit, bank 1", plus a bad catalyst and an evap leak. A used-car test drive of the same car later turned into a graded purchase report.
 
-> **Read-only by default.** The tools only read data (OBD modes 01/02/03/06/07/09/0A). Clearing codes needs an explicit `--yes` and only runs key-on, engine-off. Nothing writes to the car's computer. This is a helper, not a mechanic. Check safety-critical work with a professional.
+> **Read-only by default.** The tools only read data (OBD modes 01/02/03/05/06/07/09/0A). Clearing codes needs an explicit `--yes` and only runs key-on, engine-off. Nothing writes to the car's computer. This is a helper, not a mechanic. Check safety-critical work with a professional.
 
 ## What you need
 - **An OBD-II adapter.** Built and tested with an **OBDLink EX** (USB, STN2232, ELM327-compatible). Other ELM327/STN USB adapters should work. Bluetooth adapters are untested.

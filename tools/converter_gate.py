@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clear_check  # noqa: E402
 import lean_check  # noqa: E402
 import misfire  # noqa: E402
-from scan_data import load_scans, mode06_tests  # noqa: E402
+from scan_data import load_scans, mode06_tests, unreadable, unreadable_text  # noqa: E402
 
 CAT_FAILS = 2              # catalyst must fail in this many monitor runs after the mixture is proven right
 CAT_MID = {1: 0x21, 2: 0x22, 3: 0x23, 4: 0x24}
@@ -226,6 +226,10 @@ def gate(d, scans=None, trims=None):
     if mc["lean"]:
         _block(lean, "/lean-vacuum", f"lean code {', '.join(mc['lean'])} on the newest scan ({scans[-1]['file']}), "
                                      "newer than test B can vouch for: fix the lean running first (/lean-vacuum)")
+    unread = unreadable(scans[-1]) if scans else set()
+    if unread:  # a lean or rich code there would block: unknown codes can't clear the gate (#39)
+        _block(lean, "/check-engine", f"newest scan ({scans[-1]['file']}): {unreadable_text(unread)}, so lean/rich "
+                                      "codes can't be ruled out: re-scan, or read codes with another tool")
     if mc["rich"]:
         _block(lean, "/check-engine", f"rich code {', '.join(mc['rich'])} on the newest scan ({scans[-1]['file']}): "
                                       "a rich mixture fouls converters, fix it first (/check-engine, rich branch)")

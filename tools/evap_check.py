@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scan_data import mode06_tests  # noqa: E402
-from scorecard import parse_scan, resolve_dir  # noqa: E402  (stdlib-only module, same folder)
+from scorecard import PARTIAL, parse_scan, resolve_dir  # noqa: E402  (stdlib-only module, same folder)
 from cold_check import COLD_MAX, SOAK_GAP  # noqa: E402  (stdlib-only: cold engine ≤ COLD_MAX; soaked = coolant within SOAK_GAP of intake air)
 
 PA_PER_INH2O = 249.089
@@ -335,7 +335,7 @@ def scan_report(d, path):
                                                             "warmups": s["warmups"]}, prev, possible) if t else []
     maybe_later = [c for c in possible if not t or c[0] >= t.date().isoformat()]
     return {"scan": str(path), "scan_time": t.isoformat() if t else None, "vin": s["vin"], "mil": s["mil"],
-            "codes": codes, "all_codes": s["dtcs"],
+            "codes": codes, "all_codes": s["dtcs"], "codes_unreadable": list(s.get("dtcs_undecoded") or []),
             "code_meanings": {c: EVAP_CODES[c] for v in codes.values() for c in v},
             "evap_readiness": evap_mon, "warmups_since_clear": s["warmups"],
             "distance_since_clear_km": s["distance_km"], "mode06_evap": rows, "mode06_evap_rows": raw,
@@ -346,10 +346,16 @@ def scan_report(d, path):
 
 def print_scan(r):
     c = r["codes"]
+    unread = set(r.get("codes_unreadable") or [])
     active = sorted(set(c["stored"]) | set(c["pending"]))
+    none_txt = ("codes unreadable (the scan couldn't decode the reply)" if unread & {"stored", "pending"}
+                else "no evap codes stored/pending")
     print(f"EVAP from {Path(r['scan']).name}")
-    print(f"• Codes: {', '.join(active) or 'no evap codes stored/pending'}"
-          + (f"; permanent {', '.join(c['permanent'])}" if c["permanent"] else ""))
+    part = f" {PARTIAL}"
+    print(f"• Codes: {(', '.join(active) + (part if unread & {'stored', 'pending'} else '')) if active else none_txt}"
+          + (f"; permanent {', '.join(c['permanent'])}" + (part if "permanent" in unread else "")
+             if c["permanent"] else "")
+          + ("; permanent codes unreadable" if "permanent" in unread and not c["permanent"] else ""))
     mon = r["evap_readiness"]
     print(f"• Evap monitor: {mon.upper() if mon else 'not reported'}"
           + (" (normal for days after a clear)" if mon == "incomplete" and (r["warmups_since_clear"] or 0) < 10
@@ -362,7 +368,8 @@ def print_scan(r):
               f"predate it.")
     print("\nDetails")
     for k, label in (("stored", "Stored"), ("pending", "Pending"), ("permanent", "Permanent")):
-        print(f"  {label:10s} {', '.join(r['all_codes'][k]) or 'none'}")
+        got = ", ".join(r["all_codes"][k])
+        print(f"  {label:10s} {(got + (part if k in unread else '')) if got else ('unreadable' if k in unread else 'none')}")
     for code, m in r["code_meanings"].items():
         print(f"  {code}  {m}")
     if r["warmups_since_clear"] is not None:
@@ -571,6 +578,7 @@ def monitor_report(d, now=None):
                       "warmups": s["warmups"], "km": s["distance_km"], "mil": s["mil"],
                       **dict(zip(("rpm", "coolant_C"), scan_engine(p))),
                       "evap_codes": sorted({c for v in s["dtcs"].values() for c in v if c in EVAP_CODES}),
+                      "codes_unreadable": list(s.get("dtcs_undecoded") or []),
                       "gross_090": mid_verdict(rows).get(0x3A),
                       "gross_090_values": [x["value"] for x in rows if x["mid"] == 0x3A and x["status"] != "NOT RUN"]})
     logs = [x for x in (log_span(p) for p in (d / "logs").glob("*.csv") if "annotated" not in p.name) if x]
@@ -672,7 +680,7 @@ def print_monitor(r):
         if s["gross_090_values"]:
             g += f" ({s['gross_090_values'][0]:g} Pa)"
         print(f"  {s['scan']:24s} {'hot' if s['hot'] else 'key-on':6s}  evap {s['evap'] or '?':10s} {wu:14s} "
-              f"0.090\" {g:18s} codes {', '.join(s['evap_codes']) or 'none'}")
+              f"0.090\" {g:18s} codes {(', '.join(s['evap_codes']) + (' + unreadable rest' if s.get('codes_unreadable') else '')) if s['evap_codes'] else ('unreadable' if s.get('codes_unreadable') else 'none')}")
     for x in r["logs"]:
         if x["minutes"] < 15:
             continue
