@@ -120,7 +120,7 @@ Each check: `{ "id", "group", "label", "source", "severity", "dealbreaker", "sta
 Inputs: `market.tiers.good` = [good_lo, good_hi], good_mid = mean. Repairs summed: diy [lo, hi], shop [lo, hi], mids = means.
 - as_is_lo = good_lo − shop_hi; as_is_hi = good_hi − shop_lo; as_is_mid = good_mid − shop_mid (floor at 0).
 - Price ladder (each threshold rounded to nearest $50):
-  - **top** ≤ as_is_mid − 0.10 × good_mid → grade **A** if no `fail` with severity high, else **B+**. Label "Good deal".
+  - **top** ≤ as_is_mid − 0.10 × good_mid, floored at $0 (no negative prices) → grade **A** if no `fail` with severity high, else **B+**. Label "Good deal".
   - **B−** ≤ as_is_hi. Label "Fair price for its condition".
   - **C−** ≤ good_hi − diy_lo (rounded UP to the next $50). Label "Only if you do the repairs yourself".
   - **D** above that. Label "Walk away or negotiate hard".
@@ -143,7 +143,7 @@ Rounding: top and B− thresholds to the nearest $50; the C− threshold UP to t
 - `status <dir>` → phone-readable list: filled / pending (high first), red flags.
 - `grade <dir>` → computes and writes `grade`, prints a short summary (letter, price, ladder, as-is, red flags, provisional).
 - `render <dir> [--out PATH]` → grades, then writes `reports/<YYYY-MM-DD>_purchase-report.html` from `templates/purchase-report.html` (injects scorecard JSON). Prints the path.
-- `sheet <dir> [--out PATH]` → phone offer sheet `reports/<YYYY-MM-DD>_offer-sheet.html` (self-contained, fits 390 px, light/dark) and a text copy on stdout. Numbers come from the same `compute_grade` as the report: opening = top rung max, target = B− max, walk away above C− max (dealbreaker → walk away at any price; no market tiers → no offer numbers). Top 5 red flags in grade order, each with the shop/DIY range of the repair that covers it (codes/MIL fold into those repairs). VIN: last 6 only.
+- `sheet <dir> [--out PATH]` → phone offer sheet `reports/<YYYY-MM-DD>_offer-sheet.html` (self-contained, fits 390 px, light/dark) and a text copy on stdout. Numbers come from the same `compute_grade` as the report: opening = top rung max, target = B− max, walk away above C− max (dealbreaker → walk away at any price; top rung $0 or as-is mid $0 → "Repairs cost more than the car is worth: walk away, or parts-car price only", no numbers; no market tiers → no offer numbers). One line per repair, in red-flag order (a repair covering several flags is listed once; several repairs on one flag each get a line; codes/MIL fold into those repairs), then repairs tied to no red flag as "Other repair"; first 5 shown, the rest as "+N more" with their summed ranges, so the lines add up to the total. DIY-only repairs show "DIY $x, shop ?". VIN: last 6 only.
 
 ### tools/nhtsa.py (no vehicle dir; `./diag run nhtsa <cmd>`; stdlib urllib only; prints JSON)
 - `decode <VIN>` → vPIC DecodeVinValues: year, make, model, trim, engine (displacement, cylinders), transmission, drive, plant.

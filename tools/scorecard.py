@@ -711,7 +711,7 @@ def compute_grade(sc):
         smid = (shop[0] + shop[1]) / 2
         g["as_is"] = [max(0, glo - shop[1]), max(0, ghi - shop[0])]
         g["as_is_mid"] = max(0, round(gmid - smid))
-        top = round50(g["as_is_mid"] - 0.10 * gmid)
+        top = max(0, round50(g["as_is_mid"] - 0.10 * gmid))  # never a negative price
         bminus = max(top, round50(g["as_is"][1]))
         cminus = max(bminus, ceil50(ghi - diy[0]))
         topg = "B+" if high_fail else "A"
@@ -899,38 +899,59 @@ def negotiation(g):
 
     opening = the top rung (good deal), target = B− (fair for its condition), walk_away = C− (above it: D).
     None when there is no ladder (no market prices). A dealbreaker means walk away at any price.
+    upside_down: the opening is $0 or the shop repairs eat the whole good-condition value (as-is mid $0).
     """
     if g.get("dealbreakers"):
-        return {"walk_away_any_price": True, "opening": None, "target": None, "walk_away": None}
+        return {"walk_away_any_price": True, "upside_down": False, "opening": None, "target": None, "walk_away": None}
     lad = g.get("ladder") or []
     if not lad:
         return None
     by = {r["grade"]: r["max"] for r in lad}
-    return {"walk_away_any_price": False, "opening": lad[0]["max"], "target": by.get("B-"), "walk_away": by.get("C-")}
+    upside_down = lad[0]["max"] <= 0 or not g.get("as_is_mid")
+    return {"walk_away_any_price": False, "upside_down": upside_down,
+            "opening": lad[0]["max"], "target": by.get("B-"), "walk_away": by.get("C-")}
 
 
 def sheet_flags(sc, g, limit=SHEET_FLAGS):
-    """Top red flags in grade order, each with the repair (and its ranges) that fixes it. Returns (flags, hidden)."""
+    """Red flags in grade order, one entry per repair (each listed once, with its own ranges), then repairs that
+    cover no red flag ("other"), then nothing else. Returns (shown, hidden) where hidden = {count, shop, diy},
+    so the shown ranges plus the hidden sums add up to the grade's repair totals."""
     C = check_map(sc)
     repairs = sc.get("repairs") or []
-    fix_for = {cid: i for i, r in enumerate(repairs) for cid in r.get("check_ids") or []}
-    flags, used = [], set()
+    fixes = {}
+    for i, r in enumerate(repairs):
+        for cid in r.get("check_ids") or []:
+            fixes.setdefault(cid, []).append(i)
+    entries, used = [], set()
     for cid in g.get("red_flags") or []:
         c = C.get(cid, {"id": cid, "label": cid, "value": None})
-        i = fix_for.get(cid)
-        if i is not None:
-            if i in used:
-                continue
-            used.add(i)
-            r = repairs[i]
-            flags.append({"id": cid, "title": FLAG_TITLES.get(cid, c["label"]), "value": c.get("value"),
-                          "repair": r.get("item"), "shop": r.get("shop"), "diy": r.get("diy")})
-        elif cid in SYMPTOMS and repairs:
-            continue
-        else:
-            flags.append({"id": cid, "title": FLAG_TITLES.get(cid, c["label"]), "value": c.get("value"),
-                          "repair": None, "shop": None, "diy": None})
-    return flags[:limit], max(0, len(flags) - limit)
+        title = FLAG_TITLES.get(cid, c["label"])
+        idx = fixes.get(cid) or []
+        if idx:
+            for i in idx:
+                if i not in used:
+                    used.add(i)
+                    r = repairs[i]
+                    entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": r.get("item"),
+                                    "shop": r.get("shop"), "diy": r.get("diy"), "other": False})
+        elif not (cid in SYMPTOMS and repairs):
+            entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": None,
+                            "shop": None, "diy": None, "other": False})
+    for i, r in enumerate(repairs):
+        if i not in used:
+            entries.append({"id": None, "title": "Other repair", "value": None, "repair": r.get("item"),
+                            "shop": r.get("shop"), "diy": r.get("diy"), "other": True})
+    shown, rest = entries[:limit], entries[limit:]
+    return shown, {"count": len(rest), "shop": sum_ranges(rest, "shop"), "diy": sum_ranges(rest, "diy")}
+
+
+def cost_text(f):
+    """Shop range first; DIY-only repairs still show their cost; 'not priced yet' only when neither is known."""
+    if f["shop"]:
+        return f"shop {mrange(f['shop'])}, DIY {mrange(f['diy']) if f['diy'] else '?'}"
+    if f["diy"]:
+        return f"DIY {mrange(f['diy'])}, shop ?"
+    return "not priced yet"
 
 
 def sheet_data(sc, g=None):
@@ -947,8 +968,16 @@ def sheet_data(sc, g=None):
             "price": g["price"], "price_is_assumed": g["price_is_assumed"], "provisional": g["provisional"],
             "pending_high": [C[i]["label"] if i in C else i for i in g["pending_high"]], "pre_drive": g.get("pre_drive"),
             "dealbreakers": [C[i]["label"] if i in C else i for i in g["dealbreakers"]],
-            "negotiation": negotiation(g), "flags": flags, "flags_hidden": hidden,
+            "negotiation": negotiation(g), "flags": flags, "hidden": hidden,
             "repairs": g["repairs"], "as_is": g["as_is"], "codes": codes[0] if codes else None}
+
+
+UPSIDE_DOWN = "Repairs cost more than the car is worth: walk away, or parts-car price only."
+
+
+def hidden_text(h):
+    cost = f": shop {mrange(h['shop'])}, DIY {mrange(h['diy'])}" if h["shop"][1] or h["diy"][1] else ""
+    return f"+ {h['count']} more in the full report{cost}"
 
 
 def sheet_text(s):
@@ -958,15 +987,17 @@ def sheet_text(s):
     n = s["negotiation"]
     if n and n["walk_away_any_price"]:
         lines.append("WALK AWAY at any price: " + ", ".join(x.lower() for x in s["dealbreakers"]) + " failed.")
+    elif n and n["upside_down"]:
+        lines.append(UPSIDE_DOWN)
     elif n:
         lines.append(f"Open {money(n['opening'])} · Target {money(n['target'])} · Walk away above {money(n['walk_away'])}")
     else:
         lines.append("No market prices yet: no offer numbers.")
     for i, f in enumerate(s["flags"], 1):
-        cost = f"shop {mrange(f['shop'])}, DIY {mrange(f['diy'])}" if f["shop"] else "not priced"
-        lines.append(f"{i}. {f['title']}" + (f" ({f['value']})" if f["value"] else "") + f": {cost}")
-    if s["flags_hidden"]:
-        lines.append(f"+ {s['flags_hidden']} more in the full report")
+        what = f" ({f['value']})" if f["value"] else (f" ({f['repair']})" if f["other"] else "")
+        lines.append(f"{i}. {f['title']}{what}: {cost_text(f)}")
+    if s["hidden"]["count"]:
+        lines.append(hidden_text(s["hidden"]))
     sh, dy = s["repairs"]["shop"], s["repairs"]["diy"]
     if sh[1]:
         lines.append(f"Repairs total: shop {mrange(sh)} · DIY {mrange(dy)}")
@@ -1017,6 +1048,8 @@ def sheet_html(s, title):
     out.append(f'<p class="grade">Grade {e(pretty(s["letter"]) or "–")}{e(p)}: {e((s["label"] or "no price").lower())}</p>')
     if n and n["walk_away_any_price"]:
         out.append(f'<div class="card stop">Walk away at any price: {e(", ".join(x.lower() for x in s["dealbreakers"]))} failed.</div>')
+    elif n and n["upside_down"]:
+        out.append(f'<div class="card stop">{e(UPSIDE_DOWN)}</div>')
     elif n:
         out.append('<section class="card nums" aria-label="Offer numbers">'
                    f'<div class="num open"><span>Open at</span><b>{money(n["opening"])}</b></div>'
@@ -1029,13 +1062,16 @@ def sheet_html(s, title):
         items = []
         for f in s["flags"]:
             head = f"<b>{e(f['title'])}</b>" + (f' <span class="muted">{e(f["value"])}</span>' if f["value"] else "")
+            what = f' · {e(f["repair"])}' if f["repair"] else ""
             if f["shop"]:
                 body = (f'<div class="cost">{e(mrange(f["shop"]))}</div>'
-                        f'<p class="muted">shop · DIY {e(mrange(f["diy"]))} · {e(f["repair"])}</p>')
+                        f'<p class="muted">shop · DIY {e(mrange(f["diy"]) if f["diy"] else "?")}{what}</p>')
+            elif f["diy"]:
+                body = f'<div class="cost">DIY {e(mrange(f["diy"]))}</div><p class="muted">shop ?{what}</p>'
             else:
-                body = '<p class="muted">not priced yet</p>'
+                body = f'<p class="muted">not priced yet{what}</p>'
             items.append(f"<li>{head}{body}</li>")
-        more = f'<p class="muted">+ {s["flags_hidden"]} more in the full report</p>' if s["flags_hidden"] else ""
+        more = f'<p class="muted">{e(hidden_text(s["hidden"]))}</p>' if s["hidden"]["count"] else ""
         out.append(f'<section class="card"><p class="muted">Red flags</p><ol>{"".join(items)}</ol>{more}</section>')
     sh, dy = s["repairs"]["shop"], s["repairs"]["diy"]
     if sh[1]:
