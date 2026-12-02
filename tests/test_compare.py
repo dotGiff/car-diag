@@ -90,6 +90,15 @@ class TestFusionVsFixture(unittest.TestCase):
         self.assertEqual(sum_errors(v["line"]), [])
         self.assertEqual(len(self.by["2012 Ford Fusion"]["flags"]), 3)
 
+    def test_fusion_codes_and_issues_are_priced(self):
+        # its repairs name P0430 / P0455 / P0457, and its confirmed model issues link to them by check_ids
+        f = self.by["2012 Ford Fusion"]
+        self.assertEqual(compare.uncovered_codes(self.fusion), ([], []))
+        self.assertEqual(compare.admitted_unpriced(self.fusion), [])
+        self.assertFalse([p for p in f["pending"] if "admitted" in p or "not priced" in p or "no repair priced" in p])
+        self.assertEqual(f["pending"], ["Clean title not checked", "Mileage consistent with history not checked",
+                                        "no asking price (assumed $2,860)"])
+
     def test_cli_table_and_html(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
@@ -220,6 +229,79 @@ class TestRanking(unittest.TestCase):
         leaky = next(c for c in r["cars"] if c["name"] == "2011 Toyota Leaky")
         self.assertEqual(leaky["status"], "provisional")
         self.assertIn("No fluid leaks: no repair priced", leaky["pending"])
+
+    def test_null_ranges_are_unpriced_not_a_crash(self):
+        sc = variant(self.base, "Leaky", price=1000, leaks="fail")
+        sc["repairs"].append({"item": "Reseal", "shop": [None, None], "diy": [None, None], "check_ids": ["leaks"]})
+        g = scorecard.compute_grade(sc)  # used to raise TypeError in sum_ranges
+        self.assertEqual(g["repairs"]["shop"], [650, 1000])
+        self.assertIn("not priced yet", scorecard.sheet_text(scorecard.sheet_data(sc, g)))
+        leaky = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Leaky")
+        self.assertEqual(leaky["status"], "provisional")
+        self.assertIn("No fluid leaks: no repair priced", leaky["pending"])
+
+    def code_car(self, **checks):
+        """A $3,000 Corolla with only the brakes and tires repairs priced, plus code/MIL check results."""
+        sc = variant(self.base, "Code", price=3000)
+        for cid, (st, val) in checks.items():
+            next(c for c in sc["checks"] if c["id"] == cid).update(status=st, value=val)
+        return sc
+
+    def test_codes_with_no_repair_are_provisional(self):
+        sc = self.code_car(stored_codes=("fail", "P0171, P0700"), mil_off=("fail", "ON"))
+        r = self.cmp(variant(self.base, "Checked", price=3300), sc)  # its low $3,950 < the code car's top $4,000
+        c = next(c for c in r["cars"] if c["name"] == "2011 Toyota Code")
+        self.assertEqual(c["status"], "provisional")
+        self.assertIn("codes with no repair priced: P0171, P0700", c["pending"])
+        self.assertTrue(any(f.startswith("Codes with no repair priced: P0171, P0700") for f in c["flags"]))
+        self.assertEqual(r["verdict"]["kind"], "cant_call")  # was "fully checked" and the pick before
+        # a priced repair that names P0171 only still leaves P0700
+        sc["repairs"].append({"item": "Vacuum leak", "fixes": "P0171 lean", "shop": [200, 300], "diy": [50, 80], "check_ids": []})
+        c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Code")
+        self.assertIn("codes with no repair priced: P0700", c["pending"])
+        # a priced repair linked by check_ids covers the whole check (and the light with it)
+        sc["repairs"].append({"item": "Trans diagnosis", "shop": [150, 300], "diy": [0, 50], "check_ids": ["stored_codes"]})
+        c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Code")
+        self.assertFalse([p for p in c["pending"] if "no repair priced" in p])
+
+    def test_mil_only_is_provisional(self):
+        c = next(c for c in self.cmp(variant(self.base, "Checked"), self.code_car(mil_off=("fail", "ON")))["cars"]
+                 if c["name"] == "2011 Toyota Code")
+        self.assertEqual(c["status"], "provisional")
+        self.assertIn("Check engine light on: no repair priced", c["pending"])
+
+    def test_permanent_only_is_provisional(self):
+        c = next(c for c in self.cmp(variant(self.base, "Checked"), self.code_car(permanent_codes=("warn", "P0300")))["cars"]
+                 if c["name"] == "2011 Toyota Code")
+        self.assertEqual(c["status"], "provisional")
+        self.assertIn("codes with no repair priced: P0300", c["pending"])
+
+    def admitted(self, repair):
+        sc = variant(self.base, "Adm")
+        mi = {"area": "Transmission", "this_car": "yes", "this_car_note": "Seller: slips 2–3"}
+        if repair is not None:
+            mi["repair"] = repair
+        sc["model_issues"] = [mi]
+        sc["repairs"].append({"shop": [50, 60], "diy": [10, 20], "check_ids": []})  # priced, but no item
+        return next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
+
+    def test_admitted_issue_without_repair_or_item_is_unmatched(self):
+        for rep in (None, {"fixes": "slipping", "shop": [1500, 3000]}):
+            c = self.admitted(rep)
+            self.assertEqual(c["status"], "provisional", rep)
+            self.assertIn("Transmission: admitted by seller, not priced", c["pending"])
+
+    def test_admitted_issue_wording_and_check_link(self):
+        sc = variant(self.base, "Adm")
+        sc["model_issues"] = [{"area": "Brake pulsation", "this_car": "yes", "this_car_note": "Report: rotor work",
+                               "check_ids": ["brakes"]},
+                              {"area": "Water pump", "this_car": "yes"}]
+        c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
+        self.assertNotIn("Brake pulsation: per report, not priced", c["pending"])  # linked via brakes repair
+        self.assertIn("Water pump: confirmed on the drive, not priced", c["pending"])
+        sc["model_issues"][0]["check_ids"] = ["leaks"]
+        c = next(c for c in self.cmp(variant(self.base, "Checked"), sc)["cars"] if c["name"] == "2011 Toyota Adm")
+        self.assertIn("Brake pulsation: per report, not priced", c["pending"])
 
     def test_tie(self):
         a = variant(self.base, "Alpha", price=3400)

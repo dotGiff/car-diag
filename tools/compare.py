@@ -16,9 +16,10 @@ Rules (dangerous direction first: never recommend a car on missing data; anythin
 - No price at all → "no price", listed after the priced cars, never the pick.
 - Provisional = anything uncertain: a high-severity check still pending (scorecard's own definition: no scan,
   no drive, title not seen ...), a failed or warned check with no priced repair (no repair, or its repairs have
-  neither a shop nor a DIY range: the sheet's "not priced yet"), a model issue confirmed on this car
-  (this_car == "yes", e.g. admitted to previsit) with no priced repair matching its repair item, a repair with no
-  shop price ("shop price unknown"), or an assumed price ("no asking price"). A provisional car wins only when the top of its true cost is below the low end of every fully checked
+  neither a shop nor a DIY range, or the range is null: the sheet's "not priced yet"), codes or the check engine
+  light no priced repair explains (see uncovered_codes), a model issue confirmed on this car (this_car == "yes")
+  with no priced repair structurally linked to it (see admitted_unpriced), a repair with no shop price ("shop
+  price unknown"), or an assumed price ("no asking price"). A provisional car wins only when the top of its true cost is below the low end of every fully checked
   car (so with no fully checked car it never wins). Otherwise: "can't call it yet".
 - Top two within TIE_USD by midpoint → "too close to call".
 - Two cars with the same year/make/model get a distinguishing label: mileage, else trim, else the folder.
@@ -26,6 +27,7 @@ Rules (dangerous direction first: never recommend a car on missing data; anythin
 import argparse
 import copy
 import json
+import re
 import sys
 import textwrap
 from html import escape as html_escape
@@ -47,39 +49,95 @@ def short_name(sc):
     return " ".join(str(x) for x in (v.get("year"), v.get("make"), v.get("model")) if x) or "car"
 
 
+def has_cost(r, key):
+    rng = S.range_of(r, key)
+    return bool(rng and any(rng))
+
+
 def priced(r):
-    return any(r.get("shop") or []) or any(r.get("diy") or [])
+    """A repair (or a sheet_flags entry) with a real shop or DIY range: not missing, not null, not all zero."""
+    return has_cost(r, "shop") or has_cost(r, "diy")
+
+
+CODE_RE = re.compile(r"\b[PCBU][0-9A-F]{4}\b")
+
+
+def codes_in(text):
+    return CODE_RE.findall(str(text or "").upper())
+
+
+def uncovered_codes(sc):
+    """Codes and the check engine light (scorecard.SYMPTOMS), read strictly. A code check (fail or warn) is covered
+    when a priced repair lists it in check_ids, or every code in its value (e.g. "P0430, P0457") appears as a token
+    in some priced repair's item or fixes. One with no code text (MIL "ON", "3 permanent") is covered by a
+    check_ids link, or when the car's stored codes all are (the light and the permanent codes are those codes).
+    Returns (missing code tokens, check dicts with no code text left unexplained)."""
+    repairs = [r for r in sc.get("repairs") or [] if priced(r)]
+    linked = {cid for r in repairs for cid in r.get("check_ids") or []}
+    named = {c for r in repairs for c in codes_in(f"{r.get('item') or ''} {r.get('fixes') or ''}")}
+    bad = [c for c in sc.get("checks", []) if c["id"] in S.SYMPTOMS and c["status"] in ("fail", "warn")]
+    missing, unexplained = [], []
+    stored = next((c for c in bad if c["id"] == "stored_codes"), None)
+    stored_ok = bool(stored and (stored["id"] in linked
+                                 or (codes_in(stored.get("value")) and set(codes_in(stored.get("value"))) <= named)))
+    for c in bad:
+        if c["id"] in linked:
+            continue
+        codes = codes_in(c.get("value"))
+        if codes:
+            missing += [x for x in codes if x not in named and x not in missing]
+        elif not (c["id"] != "stored_codes" and stored_ok):
+            unexplained.append(c)
+    return missing, unexplained
 
 
 def unpriced_flags(sc, g):
     """Red flags (fail or warn) with no priced repair: none covers them, or one that does has neither a shop nor
-    a DIY range (what the sheet shows as "not priced yet"). Codes/MIL fold into the repairs that fix them (as in
-    scorecard.explain) when any repair is priced. Returns check dicts, in red-flag order, each once."""
+    a DIY range (what the sheet shows as "not priced yet"). Codes and the light are left to uncovered_codes.
+    Returns check dicts, in red-flag order, each once."""
     repairs = sc.get("repairs") or []
-    any_priced = any(priced(r) for r in repairs)
     C = S.check_map(sc)
     shown, _ = S.sheet_flags(sc, g, limit=10 ** 6)
     ids = [f["id"] for f in shown if not f["other"] and not priced(f)]
     covered = {cid for r in repairs if priced(r) for cid in r.get("check_ids") or []}
-    ids += [c["id"] for c in sc.get("checks", []) if c["status"] in ("fail", "warn") and c["id"] not in covered
-            and not (c["id"] in S.SYMPTOMS and any_priced)]
+    ids += [c["id"] for c in sc.get("checks", []) if c["status"] in ("fail", "warn") and c["id"] not in covered]
     out = []
     for cid in ids:
-        if cid in C and C[cid] not in out:
+        if cid in C and cid not in S.SYMPTOMS and C[cid] not in out:
             out.append(C[cid])
     return out
 
 
+def issue_source(mi):
+    note = str(mi.get("this_car_note") or "")
+    if note.startswith("Seller:"):
+        return "admitted by seller"
+    if note.startswith("Report:"):
+        return "per report"
+    return "confirmed on the drive"
+
+
 def admitted_unpriced(sc):
-    """Model issues the seller (or the drive) confirmed on this car (this_car == "yes") with no priced repair
-    in repairs[] matching the issue's repair item (previsit records these as "admitted, not priced yet")."""
-    items = {r.get("item") for r in sc.get("repairs") or [] if priced(r)}
-    return [mi for mi in sc.get("model_issues") or []
-            if mi.get("this_car") == "yes" and not ((mi.get("repair") or {}).get("item") in items)]
+    """Model issues confirmed on this car (this_car == "yes") with no priced repair linked to them. Links are
+    structural only: a priced repair with the same non-empty item as the issue's `repair.item`, or one sharing a
+    check id with the issue's `repair.check_ids` or the issue's own `check_ids` (the checks it maps to)."""
+    repairs = [r for r in sc.get("repairs") or [] if priced(r)]
+    items = {r["item"] for r in repairs if r.get("item")}
+    linked = {cid for r in repairs for cid in r.get("check_ids") or []}
+    out = []
+    for mi in sc.get("model_issues") or []:
+        if mi.get("this_car") != "yes":
+            continue
+        rep = mi.get("repair") if isinstance(mi.get("repair"), dict) else {}
+        cids = set(rep.get("check_ids") or []) | set(mi.get("check_ids") or [])
+        if (rep.get("item") and rep["item"] in items) or (cids & linked):
+            continue
+        out.append(mi)
+    return out
 
 
 def diy_only(sc):
-    return [r for r in sc.get("repairs") or [] if not any(r.get("shop") or []) and any(r.get("diy") or [])]
+    return [r for r in sc.get("repairs") or [] if not has_cost(r, "shop") and has_cost(r, "diy")]
 
 
 def car(d, sc, offer=None, label=None):
@@ -102,9 +160,13 @@ def car(d, sc, offer=None, label=None):
     extra = S.sum_ranges(dly, "diy")
     price = g["price"]
     true = None if price is None else [price + shop[0] + extra[0], price + shop[1] + extra[1]]
+    missing, unexplained = uncovered_codes(sc)
+    code_why = ((["codes with no repair priced: " + ", ".join(missing)] if missing else [])
+                + [S.FLAG_TITLES.get(c["id"], c["label"]) + ": no repair priced" for c in unexplained])
     why = ([lab(i) + " not checked" for i in g["pending_high"]]
+           + code_why
            + [c["label"] + ": no repair priced" for c in unpriced_flags(sc, g)]
-           + [str(mi.get("area") or mi.get("id") or "model issue") + ": admitted by seller, not priced"
+           + [f"{mi.get('area') or mi.get('id') or 'model issue'}: {issue_source(mi)}, not priced"
               for mi in admitted_unpriced(sc)]
            + ["shop price unknown for " + str(r.get("item") or "a repair").lower() for r in dly]
            + ([f"no asking price (assumed {S.money(price)})"] if basis == "assumed" else []))
@@ -118,8 +180,9 @@ def car(d, sc, offer=None, label=None):
         status = "checked"
     shown, _ = S.sheet_flags(sc, g, limit=TOP_FLAGS + len(g["dealbreakers"]))
     flags = ["Dealbreaker: " + lab(i).lower() + " failed" for i in g["dealbreakers"]]
+    flags += [w[:1].upper() + w[1:] for w in code_why]  # the sheet folds codes into repairs; these have none
     for f in shown:
-        if f["id"] in g["dealbreakers"]:
+        if f["id"] in g["dealbreakers"] or (f["id"] in S.SYMPTOMS and code_why):
             continue
         what = f" ({f['value']})" if f["value"] else ""
         if f["other"] and f["repair"]:

@@ -121,7 +121,10 @@
       "signs": "High fuel trims at idle",
       "this_car": "yes",
       "watch_on_drive": "Idle fuel trims",
-      "source": null
+      "source": null,
+      "check_ids": [
+        "idle_trims"
+      ]
     },
     {
       "area": "Evap: purge valve and capless filler",
@@ -129,7 +132,10 @@
       "signs": "P0455 / P0456 / P0457",
       "this_car": "yes",
       "watch_on_drive": "Evap codes, Mode 06 evap",
-      "source": null
+      "source": null,
+      "check_ids": [
+        "evap"
+      ]
     },
     {
       "area": "Converters in the exhaust manifolds",
@@ -138,7 +144,11 @@
       "this_car": "yes",
       "this_car_note": "Bank 2",
       "watch_on_drive": "Mode 06 catalyst, downstream O2",
-      "source": null
+      "source": null,
+      "check_ids": [
+        "catalyst_b1",
+        "catalyst_b2"
+      ]
     },
     {
       "area": "Electric power steering",

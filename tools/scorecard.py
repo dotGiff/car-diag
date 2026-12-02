@@ -672,10 +672,18 @@ def cmd_set(a):
 
 
 # ----------------------------------------------------------------------------- grading
+def range_of(r, key):
+    """A repair's [lo, hi] for `key`, or None when missing or not two numbers (e.g. [null, null] = not priced)."""
+    v = r.get(key)
+    if isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
+        return [v[0], v[1]]
+    return None
+
+
 def sum_ranges(repairs, key):
-    lo = sum((r.get(key) or [0, 0])[0] for r in repairs)
-    hi = sum((r.get(key) or [0, 0])[1] for r in repairs)
-    return [lo, hi]
+    """Sum of the repairs' [lo, hi] ranges; a missing or null range counts as unpriced ($0), never a crash."""
+    rs = [range_of(r, key) or [0, 0] for r in repairs]
+    return [sum(x[0] for x in rs), sum(x[1] for x in rs)]
 
 
 def is_assumed(c):
@@ -936,14 +944,14 @@ def sheet_flags(sc, g, limit=SHEET_FLAGS):
                     used.add(i)
                     r = repairs[i]
                     entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": r.get("item"),
-                                    "shop": r.get("shop"), "diy": r.get("diy"), "other": False})
+                                    "shop": range_of(r, "shop"), "diy": range_of(r, "diy"), "other": False})
         elif not (cid in SYMPTOMS and repairs):
             entries.append({"id": cid, "title": title, "value": c.get("value"), "repair": None,
                             "shop": None, "diy": None, "other": False})
     for i, r in enumerate(repairs):
         if i not in used:
             entries.append({"id": None, "title": "Other repair", "value": None, "repair": r.get("item"),
-                            "shop": r.get("shop"), "diy": r.get("diy"), "other": True})
+                            "shop": range_of(r, "shop"), "diy": range_of(r, "diy"), "other": True})
     shown, rest = entries[:limit], entries[limit:]
     return shown, {"count": len(rest), "shop": sum_ranges(rest, "shop"), "diy": sum_ranges(rest, "diy")}
 
