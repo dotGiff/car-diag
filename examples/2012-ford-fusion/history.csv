@@ -1,0 +1,5 @@
+date,measure,value,min,max,source,note
+2026-10-24,mode06:0x22,0.379,0,0.449,BlueDriver,before this workspace; see profile.md Baselines
+2026-10-28,mode06:0x22,0.453,0,0.449,BlueDriver,after the MAP sensor bolt
+2026-10-24,idle_trim_b1,44,,,BlueDriver live data,about +44% total at warm idle (before the MAP bolt)
+2026-10-24,idle_trim_b2,44,,,BlueDriver live data,about +44% total at warm idle (before the MAP bolt)
