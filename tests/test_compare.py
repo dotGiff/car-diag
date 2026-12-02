@@ -86,6 +86,8 @@ class TestFusionVsFixture(unittest.TestCase):
         self.assertEqual((v["kind"], v["pick"]), ("win", "2011 Toyota Corolla"))
         self.assertIn("$185 less", v["line"])
         self.assertEqual(self.by["2012 Ford Fusion"]["status"], "provisional")
+        self.assertIn("no asking price (assumed $2,860)", self.by["2012 Ford Fusion"]["pending"])
+        self.assertEqual(sum_errors(v["line"]), [])
         self.assertEqual(len(self.by["2012 Ford Fusion"]["flags"]), 3)
 
     def test_cli_table_and_html(self):
@@ -131,7 +133,7 @@ class TestRanking(unittest.TestCase):
         self.assertEqual((r["verdict"]["kind"], r["verdict"]["pick"]), ("none", None))
 
     def test_provisional_cant_call_it_yet(self):
-        # unscanned car $300 cheaper by midpoint, but its top ($4,400 - 300 + 350 = $4,450) isn't below $4,225
+        # unscanned car $300 cheaper by midpoint, but its top ($4,450) isn't below the checked car's low ($4,050)
         prov = variant(self.base, "Unscanned", price=3100, shop=[650, 1350], diy=[380, 550], misfires="pending")
         checked = variant(self.base, "Checked")
         r = self.cmp(checked, prov)
@@ -140,25 +142,50 @@ class TestRanking(unittest.TestCase):
         v = r["verdict"]
         self.assertEqual((v["kind"], v["pick"]), ("cant_call", None))
         self.assertTrue(v["line"].startswith("Can't call it yet"))
-        self.assertIn("2011 Toyota Checked is the cheapest fully checked car", v["line"])
+        self.assertIn("its top must be under $4,050, the lowest low end of the fully checked cars (2011 Toyota Checked", v["line"])
+
+    def test_provisional_top_between_checked_low_and_mid_cant_call(self):
+        # top $4,100: under the checked car's midpoint ($4,225) but not under its low end ($4,050)
+        prov = variant(self.base, "Unscanned", price=3100, misfires="pending")
+        r = self.cmp(variant(self.base, "Checked"), prov)
+        self.assertEqual(r["cars"][0]["true_cost"], [3750, 4100])
+        self.assertEqual(r["verdict"]["kind"], "cant_call")
+
+    def test_provisional_must_beat_every_checked_low(self):
+        # top $4,000 beats one checked car's low ($4,050) but not the cheaper-at-the-low-end one ($3,950)
+        prov = variant(self.base, "Unscanned", price=3000, shop=[650, 1000], misfires="pending")  # 3650–4000
+        wide = variant(self.base, "Wide", price=3300, shop=[650, 1500])                          # 3950–4800
+        r = self.cmp(variant(self.base, "Checked"), wide, prov)
+        self.assertEqual(r["verdict"]["kind"], "cant_call")
+        self.assertIn("under $3,950", r["verdict"]["line"])
 
     def test_provisional_wins_when_cheaper_at_top_of_range(self):
-        prov = variant(self.base, "Unscanned", price=2000, misfires="pending")  # top $3,000 < $4,225
+        prov = variant(self.base, "Unscanned", price=2000, misfires="pending")  # top $3,000 < $4,050
         r = self.cmp(variant(self.base, "Checked"), prov)
         v = r["verdict"]
         self.assertEqual((v["kind"], v["pick"]), ("win", "2011 Toyota Unscanned"))
-        self.assertIn("provisional, but cheaper even at the top", v["line"])
+        self.assertIn("its top, $3,000, is under $4,050, the lowest low end of the fully checked cars", v["line"])
 
     def test_only_provisional_cars_cant_call(self):
         r = self.cmp(variant(self.base, "A", misfires="pending"), variant(self.base, "B", price=9000, rust="pending"))
         self.assertEqual(r["verdict"]["kind"], "cant_call")
+        self.assertIn("no car is fully checked", r["verdict"]["line"])
 
     def test_unpriced_fail_is_provisional(self):
         sc = variant(self.base, "Leaky", price=1000, leaks="fail")  # no repair covers "leaks"
         r = self.cmp(variant(self.base, "Checked"), sc)
         leaky = next(c for c in r["cars"] if c["name"] == "2011 Toyota Leaky")
         self.assertEqual(leaky["status"], "provisional")
-        self.assertIn("No fluid leaks (no repair priced)", leaky["pending"])
+        self.assertIn("No fluid leaks: no repair priced", leaky["pending"])
+
+    def test_fail_with_rangeless_repair_is_provisional(self):
+        sc = variant(self.base, "Leaky", price=1000, leaks="fail")
+        sc["repairs"].append({"item": "Find the leak", "fixes": "Oil leak", "check_ids": ["leaks"]})  # no shop, no DIY
+        sc["repairs"].append({"item": "Reseal", "shop": [0, 0], "diy": [0, 0], "check_ids": ["leaks"]})
+        r = self.cmp(variant(self.base, "Checked"), sc)
+        leaky = next(c for c in r["cars"] if c["name"] == "2011 Toyota Leaky")
+        self.assertEqual(leaky["status"], "provisional")
+        self.assertIn("No fluid leaks: no repair priced", leaky["pending"])
 
     def test_tie(self):
         a = variant(self.base, "Alpha", price=3400)
@@ -168,16 +195,24 @@ class TestRanking(unittest.TestCase):
         self.assertTrue(v["line"].startswith("Too close to call"))
 
     def test_price_bases(self):
-        asking = variant(self.base, "Asking", price=3600)            # mid $4,425
-        assumed = variant(self.base, "Assumed", assumed=3300)        # mid $4,125
+        asking = variant(self.base, "Asking", price=3600)            # 4,250–4,600, mid 4,425
+        assumed = variant(self.base, "Assumed", assumed=3300)        # 3,950–4,300, mid 4,125
         r = self.cmp(asking, assumed)
         self.assertEqual([c["basis"] for c in r["cars"]], ["assumed", "asking"])
-        self.assertIn("price assumed", r["verdict"]["line"])
+        self.assertEqual(r["cars"][0]["status"], "provisional")
+        self.assertIn("no asking price (assumed $3,300)", r["cars"][0]["pending"])
+        self.assertEqual(r["verdict"]["kind"], "cant_call")  # top $4,300 isn't under $4,250
+        self.assertIn("no asking price", r["verdict"]["line"])
         self.assertTrue(any(n.startswith("Prices:") for n in r["notes"]))
+        # an assumed price low enough to beat the checked car's low end even at its top wins, flagged
+        r1 = self.cmp(asking, variant(self.base, "Assumed", assumed=2500))  # top $3,500 < $4,250
+        self.assertEqual((r1["verdict"]["kind"], r1["verdict"]["pick"]), ("win", "2011 Toyota Assumed"))
+        self.assertIn("no asking price (assumed $2,500)", r1["verdict"]["line"])
         # an offer on the asking car flips the order, and the grade is re-computed at the offer
         r2 = self.cmp(asking, assumed, offers={0: 2800})
         top = r2["cars"][0]
         self.assertEqual((top["name"], top["basis"], top["price"]), ("2011 Toyota Asking", "offered", 2800))
+        self.assertEqual(r2["verdict"]["pick"], "2011 Toyota Asking")
         sc = copy.deepcopy(asking)
         sc["listing"]["asking_price"] = 2800
         self.assertEqual(top["letter"], scorecard.compute_grade(sc)["letter"])
@@ -191,14 +226,48 @@ class TestRanking(unittest.TestCase):
         self.assertEqual(r["verdict"]["kind"], "win")
         self.assertIn("only car with a price", r["verdict"]["line"])
 
-    def test_diy_only_said_out_loud(self):
-        diy = variant(self.base, "Diy", shop=[0, 0], diy=[100, 200])
-        r = self.cmp(diy, variant(self.base, "Shop", price=5000))
+    def test_diy_only_is_provisional_and_adds_up(self):
+        diy = variant(self.base, "Diy", shop=[0, 0], diy=[300, 500])
+        r = self.cmp(diy, variant(self.base, "Shop", price=5000))  # 5,650–6,000
         c = r["cars"][0]
         self.assertEqual(c["diy_only"], ["Synthetic repair"])
-        self.assertEqual(c["true_cost"], [3500, 3600])
-        self.assertIn("DIY-only pricing", r["verdict"]["line"])
+        self.assertEqual(c["status"], "provisional")
+        self.assertIn("shop price unknown for synthetic repair", c["pending"])
+        self.assertEqual(c["true_cost"], [3700, 3900])
+        line = r["verdict"]["line"]
+        self.assertEqual(r["verdict"]["kind"], "win")  # top $3,900 < $5,650
+        self.assertIn("+ DIY-only $300–500, shop ?", line)
+        self.assertEqual(sum_errors(line), [])
         self.assertTrue(any("DIY-only pricing" in n for n in r["notes"]))
+        self.assertIn("+ DIY-only $300–500, shop ?", compare.text(r))
+
+    def test_all_in_lines_add_up(self):
+        mixed = variant(self.base, "Mixed", price=2000)
+        mixed["repairs"].append({"item": "Window regulator", "diy": [60, 90], "check_ids": ["electrics_ac"]})
+        r = self.cmp(mixed, variant(self.base, "Checked", price=6000))
+        line = r["verdict"]["line"]
+        self.assertIn("+ DIY-only $60–90, shop ?", line)
+        self.assertEqual(sum_errors(line), [])
+        self.assertEqual(sum_errors(self.cmp(variant(self.base, "A"), variant(self.base, "B", price=6000))["verdict"]["line"]), [])
+
+    def test_same_name_gets_a_label(self):
+        a = copy.deepcopy(self.base)
+        b = variant(self.base, price=2500)
+        b["vehicle"]["mileage"] = 120000
+        r = self.cmp(a, b)
+        names = [c["name"] for c in r["cars"]]
+        self.assertEqual(names, ["2011 Toyota Corolla (120,000 mi)", "2011 Toyota Corolla (148,000 mi)"])
+        self.assertTrue(r["verdict"]["line"].startswith("2011 Toyota Corolla (120,000 mi) wins"))
+        self.assertIn("less than the 2011 Toyota Corolla (148,000 mi)", r["verdict"]["line"])
+        h = compare.html(r)
+        self.assertEqual(h.count('class="card pick"'), 1)
+        self.assertLess(h.index('class="card pick"'), h.index("148,000 mi)</h2>"))
+        # same mileage → trim; same trim too → folder label
+        b["vehicle"]["mileage"], b["vehicle"]["trim"] = 148000, "S"
+        self.assertIn("2011 Toyota Corolla (S)", [c["name"] for c in self.cmp(a, b)["cars"]])
+        b["vehicle"]["trim"] = "LE"
+        self.assertEqual(sorted(c["name"] for c in self.cmp(a, b)["cars"]),
+                         ["2011 Toyota Corolla (d0)", "2011 Toyota Corolla (d1)"])
 
     def test_offer_cli_and_unknown_offer(self):
         out = run_cli(["compare", str(FUSION), str(COROLLA), "--offer", f"{COROLLA}=4000", "--json"])
@@ -207,6 +276,24 @@ class TestRanking(unittest.TestCase):
         self.assertEqual((cor["basis"], cor["price"]), ("offered", 4000))
         with self.assertRaises(SystemExit):
             run_cli(["compare", str(FUSION), str(COROLLA), "--offer", "nope=1"])
+
+
+MONEY = r"\$([\d,]+)(?:–([\d,]+))?"
+
+
+def sum_errors(line):
+    """Parse '<true> all-in (<basis> $P + shop repairs $a–b[ + DIY-only $c–d, shop ?])' and check it adds up."""
+    import re
+    m = re.search(MONEY + r" all-in \(\w+ " + MONEY + r" \+ shop repairs " + MONEY
+                  + r"(?: \+ DIY-only " + MONEY + r", shop \?)?\)", line)
+    if not m:
+        return [f"no all-in breakdown in: {line}"]
+    n = lambda x: int(x.replace(",", "")) if x else None
+    g = [n(x) for x in m.groups()]
+    rng = lambda lo, hi: [lo, hi if hi is not None else lo] if lo is not None else [0, 0]
+    true, price, shop, diy = rng(g[0], g[1]), g[2], rng(g[4], g[5]), rng(g[6], g[7])
+    want = [price + shop[0] + diy[0], price + shop[1] + diy[1]]
+    return [] if true == want else [f"{true} != {price} + {shop} + {diy}"]
 
 
 if __name__ == "__main__":

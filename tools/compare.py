@@ -7,17 +7,20 @@
 Every number comes from scorecard.compute_grade (grade, repair ranges, ladder) and scorecard.sheet_flags (red
 flags with their repair costs). Nothing is re-derived here, and no scorecard is written.
 
-Rules (dangerous direction first: never recommend a car on missing data):
+Rules (dangerous direction first: never recommend a car on missing data; anything uncertain → provisional):
 - true cost = price + shop repairs, a range [price + shop_lo, price + shop_hi]. Price = --offer, else asking,
-  else assumed. A repair priced DIY-only (no shop range) is counted at its DIY range and the car is marked
-  "DIY-only pricing" (its real shop cost is higher).
+  else assumed. A repair priced DIY-only (no shop range) is added at its DIY range and shown as
+  "+ DIY-only $a–b, shop ?", so every all-in figure adds up.
 - Rank by the midpoint of true cost, lowest first (ties: lower top of range, then better grade).
 - A failed dealbreaker → "walk away", always listed last, never the pick.
 - No price at all → "no price", listed after the priced cars, never the pick.
-- Provisional = a high-severity check still pending (scorecard's own definition: no scan, no drive, title not
-  seen ...) or a failed check with no repair priced. A provisional car wins outright only when it's cheaper even
-  at the top of its range than the best fully checked car's midpoint. Otherwise: "can't call it yet".
+- Provisional = anything uncertain: a high-severity check still pending (scorecard's own definition: no scan,
+  no drive, title not seen ...), a failed check with no priced repair (no repair, or its repairs have neither a
+  shop nor a DIY range), a repair with no shop price ("shop price unknown"), or an assumed price ("no asking
+  price"). A provisional car wins only when the top of its true cost is below the low end of every fully checked
+  car (so with no fully checked car it never wins). Otherwise: "can't call it yet".
 - Top two within TIE_USD by midpoint → "too close to call".
+- Two cars with the same year/make/model get a distinguishing label: mileage, else trim, else the folder.
 """
 import argparse
 import copy
@@ -34,7 +37,8 @@ TIE_USD = 100  # midpoints this close are a tie
 TOP_FLAGS = 3
 GRADE_ORDER = ["A", "B+", "B", "B-", "C", "C-", "D", "F"]
 RULE = ("Ranked by true cost = price + shop repairs, lowest midpoint first. Walk-aways last. A provisional car "
-        "can't win over a fully checked car unless it's cheaper even at the top of its repair range.")
+        "(anything unchecked, unpriced or assumed) wins only if the top of its range is below the low end of "
+        "every fully checked car.")
 
 
 def short_name(sc):
@@ -42,12 +46,18 @@ def short_name(sc):
     return " ".join(str(x) for x in (v.get("year"), v.get("make"), v.get("model")) if x) or "car"
 
 
+def priced(r):
+    return any(r.get("shop") or []) or any(r.get("diy") or [])
+
+
 def unpriced_fails(sc):
-    """Failed checks no repair covers (codes/MIL fold into the repairs that fix them), as in scorecard.explain."""
-    covered = {cid for r in sc.get("repairs") or [] for cid in r.get("check_ids") or []}
+    """Failed checks with no priced repair: none covers them, or the ones that do have neither a shop nor a DIY
+    range. Codes/MIL fold into the repairs that fix them (as in scorecard.explain) when any repair is priced."""
     repairs = sc.get("repairs") or []
+    covered = {cid for r in repairs if priced(r) for cid in r.get("check_ids") or []}
+    any_priced = any(priced(r) for r in repairs)
     return [c for c in sc.get("checks", []) if c["status"] == "fail" and c["id"] not in covered
-            and not (c["id"] in S.SYMPTOMS and repairs)]
+            and not (c["id"] in S.SYMPTOMS and any_priced)]
 
 
 def diy_only(sc):
@@ -74,8 +84,10 @@ def car(d, sc, offer=None, label=None):
     extra = S.sum_ranges(dly, "diy")
     price = g["price"]
     true = None if price is None else [price + shop[0] + extra[0], price + shop[1] + extra[1]]
-    unpriced = unpriced_fails(sc)
-    why = [lab(i) for i in g["pending_high"]] + [c["label"] + " (no repair priced)" for c in unpriced]
+    why = ([lab(i) + " not checked" for i in g["pending_high"]]
+           + [c["label"] + ": no repair priced" for c in unpriced_fails(sc)]
+           + ["shop price unknown for " + str(r.get("item") or "a repair").lower() for r in dly]
+           + ([f"no asking price (assumed {S.money(price)})"] if basis == "assumed" else []))
     if g["dealbreakers"]:
         status = "walk_away"
     elif true is None:
@@ -93,12 +105,36 @@ def car(d, sc, offer=None, label=None):
         if f["other"] and f["repair"]:
             what += f" ({f['repair']})"
         flags.append(f"{f['title']}{what}: {S.cost_text(f)}")
-    return {"dir": str(d), "label": label or str(d), "name": short_name(sc), "letter": g["letter"], "grade_label": g["label"],
+    v = sc.get("vehicle", {})
+    return {"dir": str(d), "label": label or str(d), "name": short_name(sc), "base_name": short_name(sc),
+            "mileage": v.get("mileage"), "trim": v.get("trim"), "letter": g["letter"], "grade_label": g["label"],
             "price": price, "basis": basis, "price_note": lst.get("price_note") if basis == "assumed" else None,
-            "repairs": g["repairs"], "diy_only": [r.get("item") for r in dly], "true_cost": true,
-            "true_mid": None if true is None else (true[0] + true[1]) / 2,
+            "repairs": g["repairs"], "diy_only": [r.get("item") for r in dly], "diy_only_cost": extra,
+            "true_cost": true, "true_mid": None if true is None else (true[0] + true[1]) / 2,
             "status": status, "pending": why, "flags": flags[:TOP_FLAGS],
             "dealbreakers": [lab(i) for i in g["dealbreakers"]], "rank": None}
+
+
+def disambiguate(cars):
+    """Same year/make/model twice → add mileage, else trim, else the folder name, so every line names one car."""
+    groups = {}
+    for c in cars:
+        groups.setdefault(c["base_name"], []).append(c)
+    keys = (("mileage", lambda x: f"{x:,} mi"), ("trim", str),
+            ("label", lambda x: Path(str(x).rstrip("/")).name or str(x)))
+    for same in groups.values():
+        if len(same) < 2:
+            continue
+        for key, fmt in keys:
+            vals = [fmt(c[key]) if c.get(key) else None for c in same]
+            if all(vals) and len(set(vals)) == len(vals):
+                for c, val in zip(same, vals):
+                    c["name"] = f"{c['base_name']} ({val})"
+                break
+        else:
+            for i, c in enumerate(same, 1):
+                c["name"] = f"{c['base_name']} (#{i})"
+    return cars
 
 
 def grade_rank(letter):
@@ -107,10 +143,10 @@ def grade_rank(letter):
 
 def rank(cars):
     """Priced cars by true-cost midpoint, then no-price cars, then walk-aways. Sets each car's rank."""
-    priced = sorted((c for c in cars if c["status"] in ("checked", "provisional")),
-                    key=lambda c: (c["true_mid"], c["true_cost"][1], grade_rank(c["letter"])))
+    priced_cars = sorted((c for c in cars if c["status"] in ("checked", "provisional")),
+                         key=lambda c: (c["true_mid"], c["true_cost"][1], grade_rank(c["letter"])))
     rest = [c for c in cars if c["status"] == "no_price"] + [c for c in cars if c["status"] == "walk_away"]
-    out = priced + rest
+    out = priced_cars + rest
     for i, c in enumerate(out, 1):
         c["rank"] = i
     return out
@@ -126,8 +162,16 @@ def price_text(c):
     return f"{c['basis']} {S.money(c['price'])}"
 
 
+def repairs_text(c):
+    """Shop range, plus the DIY-only part when there is one, so price + this = true cost."""
+    t = "shop repairs " + S.mrange(c["repairs"]["shop"])
+    if c["diy_only"]:
+        t += " + DIY-only " + S.mrange(c["diy_only_cost"]) + ", shop ?"
+    return t
+
+
 def verdict(ranked):
-    """One line: who wins and why, or why nobody can be called yet. Returns (kind, pick_name or None, line)."""
+    """One line: who wins and why, or why nobody can be called yet. Returns (kind, pick rank or None, line)."""
     elig = [c for c in ranked if c["status"] in ("checked", "provisional")]
     if not elig:
         return "none", None, "No pick: every car is a walk-away or has no price yet."
@@ -140,29 +184,26 @@ def verdict(ranked):
                 f"({tc(top)} vs {tc(nxt)}). Decide on condition: {top['name']} grades {S.pretty(top['letter'])}, "
                 f"{nxt['name']} {S.pretty(nxt['letter'])}.")
         if pend:
-            line += " Still unchecked on " + " and ".join(pend) + "."
+            line += " Provisional: " + " and ".join(pend) + "."
         return "tie", None, line
     if top["status"] == "provisional":
-        best = checked[0] if checked else None
-        if not best or top["true_cost"][1] >= best["true_mid"]:
-            line = (f"Can't call it yet: {top['name']} is cheapest at {tc(top)} all-in, but "
-                    + ", ".join(x.lower() for x in top["pending"][:3]) + " not checked")
-            line += (f"; {best['name']} is the cheapest fully checked car at {tc(best)}." if best else ".")
+        floor = min(checked, key=lambda c: c["true_cost"][0]) if checked else None
+        if not floor or top["true_cost"][1] >= floor["true_cost"][0]:
+            line = (f"Can't call it yet: {top['name']} is cheapest at {tc(top)} all-in, but it's provisional ("
+                    + "; ".join(top["pending"][:3]) + ")")
+            line += (f". To win, its top must be under {S.money(floor['true_cost'][0])}, the lowest low end of the "
+                     f"fully checked cars ({floor['name']}, {tc(floor)})." if floor else ", and no car is fully checked.")
             return "cant_call", None, line
-    line = f"{top['name']} wins: {tc(top)} all-in ({price_text(top)} + shop repairs {S.mrange(top['repairs']['shop'])})"
+    line = f"{top['name']} wins: {tc(top)} all-in ({price_text(top)} + {repairs_text(top)})"
     if nxt:
         line += f", {S.money(nxt['true_mid'] - top['true_mid'])} less than the {nxt['name']} by midpoint"
     else:
         line += ", the only car with a price and no dealbreaker"
-    caveats = []
     if top["status"] == "provisional":
-        caveats.append("provisional, but cheaper even at the top of its range than any fully checked car")
-    if top["basis"] == "assumed":
-        caveats.append("price assumed")
-    if top["diy_only"]:
-        caveats.append("DIY-only pricing for " + ", ".join(x.lower() for x in top["diy_only"]))
-    line += (" (" + "; ".join(caveats) + ")" if caveats else "") + "."
-    return "win", top["name"], line
+        floor = min(c["true_cost"][0] for c in checked)
+        line += (f" (provisional: {'; '.join(top['pending'][:3])}; it still wins because its top, "
+                 f"{S.money(top['true_cost'][1])}, is under {S.money(floor)}, the lowest low end of the fully checked cars)")
+    return "win", top["rank"], line + "."
 
 
 STATUS_TEXT = {"checked": "fully checked", "provisional": "PROVISIONAL", "no_price": "NO PRICE", "walk_away": "WALK AWAY"}
@@ -170,7 +211,7 @@ STATUS_TEXT = {"checked": "fully checked", "provisional": "PROVISIONAL", "no_pri
 
 def compare(entries):
     """entries: list of (dir, scorecard, offer or None, label). Returns the full comparison dict."""
-    ranked = rank([car(d, sc, offer, label) for d, sc, offer, label in entries])
+    ranked = rank(disambiguate([car(d, sc, offer, label) for d, sc, offer, label in entries]))
     kind, pick, line = verdict(ranked)
     bases = {c["basis"] for c in ranked if c["basis"]}
     notes = []
@@ -180,11 +221,12 @@ def compare(entries):
     for c in ranked:
         if c["diy_only"]:
             notes.append(f"{c['name']}: DIY-only pricing for " + ", ".join(x.lower() for x in c["diy_only"])
-                         + " (no shop price yet; counted at DIY cost, so its true cost is low).")
+                         + " (shop price unknown; counted at DIY cost, so its true cost reads low).")
         if c["status"] == "provisional":
-            notes.append(f"{c['name']} is provisional: " + ", ".join(x.lower() for x in c["pending"]) + " not checked.")
-    return {"rule": RULE, "tie_usd": TIE_USD, "cars": ranked, "verdict": {"kind": kind, "pick": pick, "line": line},
-            "notes": notes}
+            notes.append(f"{c['name']} is provisional: " + "; ".join(c["pending"]) + ".")
+    pick_name = next((c["name"] for c in ranked if c["rank"] == pick), None)
+    return {"rule": RULE, "tie_usd": TIE_USD, "cars": ranked,
+            "verdict": {"kind": kind, "pick": pick_name, "pick_rank": pick, "line": line}, "notes": notes}
 
 
 # ----------------------------------------------------------------------------- text
@@ -194,8 +236,7 @@ def rows(cmp):
            ("Status", [STATUS_TEXT[c["status"]] for c in cars]),
            ("Grade", [(S.pretty(c["letter"]) or "–") + (f" ({c['grade_label'].lower()})" if c["grade_label"] else "") for c in cars]),
            ("Price", [price_text(c) for c in cars]),
-           ("Repairs", [("shop " + S.mrange(c["repairs"]["shop"]) + ", DIY " + S.mrange(c["repairs"]["diy"]))
-                        + (" + DIY-only" if c["diy_only"] else "") for c in cars]),
+           ("Repairs", [repairs_text(c) + " (all DIY " + S.mrange(c["repairs"]["diy"]) + ")" for c in cars]),
            ("True cost", [(tc(c) + f" (mid {S.money(c['true_mid'])})") if c["true_cost"] else "–" for c in cars])]
     for i in range(TOP_FLAGS):
         out.append((f"Flag {i + 1}", [c["flags"][i] if i < len(c["flags"]) else "" for c in cars]))
@@ -236,14 +277,14 @@ def html(cmp, title="Compare cars"):
            f"<style>{S.SHEET_CSS}{COMPARE_CSS}</style>", "</head>", "<body>", "<main>",
            f"<header><h1>{e(title)}</h1></header>", f'<p class="card verdict">{e(cmp["verdict"]["line"])}</p>']
     for c in cmp["cars"]:
-        pick = " pick" if cmp["verdict"]["pick"] == c["name"] and c["rank"] == 1 else ""
+        pick = " pick" if cmp["verdict"]["pick_rank"] == c["rank"] else ""
         grade = (S.pretty(c["letter"]) or "–") + (f" · {c['grade_label'].lower()}" if c["grade_label"] else "")
         flags = "".join(f"<li>{e(f)}</li>" for f in c["flags"])
         out.append(f'<section class="card{pick}"><p class="tag {c["status"]}">#{c["rank"]} · {e(STATUS_TEXT[c["status"]])}</p>'
                    f'<h2 class="grade">{e(c["name"])}</h2>'
                    + (f'<p class="true">{e(tc(c))} all-in</p>' if c["true_cost"] else "")
                    + f'<dl><dt>Grade</dt><dd>{e(grade)}</dd><dt>Price</dt><dd>{e(price_text(c))}</dd>'
-                   f'<dt>Repairs</dt><dd>shop {e(S.mrange(c["repairs"]["shop"]))} · DIY {e(S.mrange(c["repairs"]["diy"]))}</dd></dl>'
+                   f'<dt>Repairs</dt><dd>{e(repairs_text(c))} · all DIY {e(S.mrange(c["repairs"]["diy"]))}</dd></dl>'
                    + (f'<ol>{flags}</ol>' if flags else "") + "</section>")
     for t in cmp["notes"] + ["Rule: " + cmp["rule"]]:
         out.append(f'<p class="muted">{e(t)}</p>')
