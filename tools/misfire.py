@@ -443,7 +443,9 @@ def swap_verdict(plan, rec):
       old cylinder HELD   not quiet and after >= HELD x before (kept half or more)
       destination HIT     after >= floor + its before count, and at least twice its before count
     Hits below SHARE x the strongest hit are dropped (analyse's share rule). A hit is STRONG at >= SHARE x the old
-    cylinder's before count; 2+ hits with none strong are noise and count as 0 hits.
+    cylinder's before count, never when the plan was built on the 10-drive average or the old cylinder's before
+    count is under the floor (then any hit asks for a confirming drive); 2+ hits with none strong are noise and
+    count as 0 hits.
     Ladder: 2+ hits -> both_moved; quiet + 1 hit -> that part (confirm: true when the hit isn't strong: drive
     once more before buying); quiet + 0 hits -> gone (other when a cylinder outside the swap newly misfires);
     not quiet + 1 hit -> mixed (held) or partly; not quiet + 0 hits -> stayed.
@@ -508,8 +510,13 @@ def swap_verdict(plan, rec):
             v.update(verdict=part, confirm=False, text=f"The misfire followed the {part} to {at(part)}; cylinder "
                      f"{cyl} is now {now:g} (was {was:g}). The {part} is bad.", next=NEXT[part])
         else:   # moved, but a small count next to the old one (or no last-drive count to compare): confirm first
-            why = ("the swap was planned from the 10-drive average, so there's no last-drive count to compare"
-                   if weak_before else "that's a small count for one drive")
+            if plan.get("basis") != "current":
+                why = "the swap was planned from the 10-drive average, so there's no last-drive count to compare"
+            elif was < floor:
+                why = (f"cylinder {cyl} had only {was:g} misfires before the swap, under the floor of {floor:g}, "
+                       "so there's nothing to compare")
+            else:
+                why = "that's a small count for one drive"
             v.update(verdict=part, confirm=True, text=f"It looks like the {part}: the misfire moved to {at(part)} "
                      f"and cylinder {cyl} is now {now:g} (was {was:g}), but {why}.",
                      next=f"Drive the same route once more and re-scan to confirm before buying it. If cylinder "

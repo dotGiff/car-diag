@@ -418,6 +418,8 @@ class Swap(unittest.TestCase):
         # a last-drive plan whose old cylinder was under the floor (e.g. --cyl on a quiet cylinder) is weak too
         v = misfire.swap_verdict(self.plan(before=3), self.after({1: 40}))
         self.assertEqual((v["verdict"], v["confirm"]), ("coil", True))
+        self.assertNotIn("10-drive average", v["text"])
+        self.assertIn("under the floor", v["text"])
 
     def test_distributorless_is_not_a_distributor(self):
         # #61: "distributorless ignition (DIS)" said nothing about the coils: unknown, not distributor
