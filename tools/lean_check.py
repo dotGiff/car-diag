@@ -20,16 +20,22 @@ trims   Test B (warm idle → ~2,500 RPM → idle, from `obd_log warm_idle_2500`
         A log with no parked hold but 30+ rows of steady driving (≥ 60 km/h, a test C cruise or test drive)
         uses the cruise as the load phase (verdict.load_phase = "cruise").
         scope: both_banks / bank_1 / bank_2 (one bank ≥ 10 points leaner) / one_bank_engine.
-        Idle before/after the hold each need 20+ rows to be pooled or compared.
-        `verdict.lean`: true (lean at idle or under load), false (warm, with a load phase, no lean), null (can't
-        tell). Consumers (/catalyst) must check `pattern` and `confidence` too, never `lean` alone.
+        Idle rows below 80 °C coolant are left out when a side (before/after the hold) has 20+ warm rows;
+        each side needs 20+ rows to be pooled or compared. No side warm → cold → inconclusive.
+        `verdict.warm`: true / false / null (no coolant reading). `verdict.lean`: true (a warm log lean at idle
+        or under load), false (warm, with a load phase, no lean), null (can't tell: cold log, warmth unknown
+        and not lean, borderline, or no load phase with idle not lean). Consumers (/catalyst) must check
+        `pattern` and `confidence` too, never `lean` alone.
 
 spray   Carb-cleaner spray test at warm idle. Default log: the newest logs/*leak_hunt*.csv or
         logs/*spray*.csv. Works on leak_hunt logs and plain obd_log logs (e.g. `obd_log spray_hunt`).
         A hit = the mixture goes rich (wideband λ drops ≥ 0.035, or with no wideband on that bank,
         short-term trim drops ≥ 8 points) for 2+ rows in a row, starting from its normal level, while MAF
         holds steady (no fan or idle-up cycle in the 3 s before). Bad λ readings (0, adapter dropouts) are
-        skipped. With marks (`HH:MM:SS label` per line, any order; default: logs/<log date>_*marks*.txt),
+        skipped, and after a dropout, an STFT reset to 0 or a gap (and, without wideband, a fan cycle) the bank
+        sits out until its λ and STFT are back at their earlier level. A λ dip while an unpinned STFT rises is
+        that recovery, not a hit. Each event belongs to one mark: a hit after the mark first, else an unclaimed
+        hit up to 30 s before it. With marks (`HH:MM:SS label` per line, any order; default: logs/<log date>_*marks*.txt),
         each spray gets HIT / no response / MASKED (an airflow jump covered it: spray again).
 
 mark    Appends `HH:MM:SS LABEL` to logs/YYYY-MM-DD_spray_marks.txt (now, or --at). Run it right after
@@ -77,6 +83,7 @@ MERGE_S = 4.0         # hit rows closer than this are one event
 RECOVER_S = 25.0      # s after a hit row kept out of the baseline (the trim overshoots lean while it recovers)
 MAX_HIT_S = 12.0      # a "drop" longer than this is the level moving, not a spray
 GAP_S = 1.5           # s without a bank's STFT reading = a gap (obd_log reads it every ~0.5 s)
+RECOVER_MAX_S = 30.0  # s a bank may take to come back to its level after a dropout/reset before the baseline restarts
 MIN_BASE = 16       # rows needed to form a baseline
 MASK_OK = 0.8         # a mark's window needs this share of usable rows, else MASKED
 MARK_S = 30.0         # an event within this many seconds of a mark belongs to it
@@ -213,7 +220,7 @@ def analyse_trims(path):
     r = {"kind": "lean_check.trims", "version": 1, "log": str(path), "rows": len(rows), "lines": [], "notes": []}
     L = r["lines"]
     v = r["verdict"] = {"pattern": "inconclusive", "scope": None, "lean": None, "lean_at_idle": None,
-                        "lean_at_load": None, "load_phase": None, "confidence": "low", "summary": ""}
+                        "lean_at_load": None, "load_phase": None, "warm": None, "confidence": "low", "summary": ""}
     stationary = [x for x in rows if (x["speed"] or 0) < 2]
     idle = [x for x in stationary if x["rpm"] is not None and IDLE_RPM[0] <= x["rpm"] < IDLE_RPM[1]]
     hold = [x for x in stationary if x["rpm"] is not None and HOLD_RPM[0] <= x["rpm"] < HOLD_RPM[1]]
@@ -230,10 +237,21 @@ def analyse_trims(path):
         hold = trim_edges(hold) if load_key == "hold_2500" else hold
     else:
         before, after = trim_edges(idle), []
+    # idle rows below WARM_C carry cold enrichment: leave them out when a side has enough warm rows (a test
+    # drive's first idle is often still warming up). Coolant is forward-filled by load_rows.
+    has_cool = any(x["coolant"] is not None for x in rows)
+    dropped = 0
+    if has_cool:
+        warm = [[x for x in s if x["coolant"] is not None and x["coolant"] >= WARM_C] for s in (before, after)]
+        if any(len(w) >= MIN_IDLE for w in warm):      # else the log is cold: keep it all and say so below
+            dropped = len(before) + len(after) - len(warm[0]) - len(warm[1])
+            before, after = warm
     # a few idle rows at the very end (a cruise log that stops in the driveway) aren't a stable idle: pool or
     # compare only sides with MIN_IDLE rows, unless no side has that many
     full = [s for s in (before, after) if len(s) >= MIN_IDLE]
     idle_all = [x for s in full for x in s] if full else before + after
+    if dropped:
+        r["notes"].append(f"Left out {dropped} idle rows below {WARM_C} °C (engine still warming up).")
     ph = r["phases"] = {"idle_before": phase_stats(before), load_key: phase_stats(hold),
                         "idle_after": phase_stats(after), "idle": phase_stats(idle_all)}
     v["load_phase"] = load_key
@@ -246,6 +264,10 @@ def analyse_trims(path):
         return r
     cool = ph["idle"].get("coolant_C")
     cold = cool is not None and cool < WARM_C
+    v["warm"] = None if cool is None else not cold
+    if cool is None:
+        r["notes"].append("No coolant temperature in this log: can't confirm the engine was warm, so a normal "
+                          "result is not trusted (log coolant_C, or run obd_log warm_idle_2500).")
     if cold:
         r["notes"].append(f"Coolant only {cool:.0f} °C at idle (test B wants ≥ 85 °C): cold enrichment may hide "
                           "a lean condition. Warm it up and run it again.")
@@ -386,9 +408,16 @@ def analyse_trims(path):
     if cold:
         found = v["pattern"]
         v["pattern"], v["confidence"] = "inconclusive", "low"
-        v["lean"] = True if v["lean"] else None
+        v["lean"] = None          # a cold log decides nothing, lean or not; the summary says what it read
         v["summary"] = (f"Engine not warm (coolant {cool:.0f} °C at idle, needs ≥ {WARM_C} °C): no verdict. "
-                        f"The trims read as '{found}', but cold enrichment hides lean running. Re-run test B warm.")
+                        f"The trims read as '{found}', but cold enrichment changes the trims. Re-run test B warm.")
+    elif cool is None and v["pattern"] != "inconclusive":
+        # warmth unknown: a lean reading still stands (cold enrichment only hides lean), "not lean" doesn't
+        if v["lean"] is False or v["pattern"] in ("normal", "borderline"):
+            v["lean"], v["confidence"] = None, "low"
+        elif v["confidence"] == "high":
+            v["confidence"] = "medium"
+        v["summary"] += " (No coolant reading: warmth not confirmed.)"
     if ph["idle_before"]["rows"] >= MIN_IDLE and ph["idle_after"]["rows"] >= MIN_IDLE:
         for b in banks:
             a, c = ph["idle_before"][f"B{b}"]["total_pct"], ph["idle_after"][f"B{b}"]["total_pct"]
@@ -426,20 +455,52 @@ def detect(rows, banks, wide):
     recent = {k: deque() for k in base}          # clean rows in the last ONSET_S s: (t, drop)
     dist_until = last_dist = recover_until = -1e9
     run = {b: [] for b in banks}                 # rows of the current drop, per bank
-    gap_until = {b: -1e9 for b in banks}         # STFT-only: a bank's rows after a missing reading don't count yet
+    # A bank "recovers" after a dropout (λ ≤ 0.5 or an STFT reset to 0, both blanked by normalize), a gap in
+    # its readings, or (STFT-only) a fan/idle-up cycle: the trim restarts away from its level and drifts back
+    # over ~10–15 s, which looks like a spray. The bank sits out until λ and STFT are back at (or cross) the
+    # baseline they had before, or RECOVER_MAX_S passes (then the baseline starts over).
+    rec = {b: None for b in banks}
+    last_base = {b: {} for b in banks}
     seen = {b: None for b in banks}
+
+    def start_rec(b, t):
+        if rec[b] is None:
+            rec[b] = {"t": t, "base": dict(last_base[b]), "sign": {}}
+        else:
+            rec[b]["t"] = t
+
+    def recovered(b, x):
+        st = rec[b]
+        if x["t"] - st["t"] > RECOVER_MAX_S or not st["base"]:
+            for k in (f"lam{b}", f"stft{b}"):
+                base[k].clear()
+            return True
+        seen_any, ok = False, True
+        for k, bk in st["base"].items():
+            if x[k] is None:
+                continue
+            seen_any = True
+            d = x[k] - bk
+            sg = 1 if d > 0 else -1
+            st["sign"].setdefault(k, sg)
+            if abs(d) > (LDROP if k.startswith("lam") else SDROP) / 2 and sg == st["sign"][k]:
+                ok = False
+        return seen_any and ok
+
     for x in rows:
         t = x["t"]
         x["clean"] = False
         x["hit"] = []
         for b in banks:
-            if not wide[b]:
-                if x[f"stft{b}"] is None or (seen[b] is not None and t - seen[b] > GAP_S):
-                    gap_until[b] = t + SETTLE_S      # missing reading(s): see below
-                if x[f"stft{b}"] is not None:
-                    seen[b] = t
+            if x[f"stft{b}"] is None or (seen[b] is not None and t - seen[b] > GAP_S):
+                start_rec(b, t)
+            if x[f"stft{b}"] is not None:
+                seen[b] = t
         if x["rpm"] is None or x["rpm"] > MAX_RPM or x["maf"] is None:
             dist_until, last_dist = t + SETTLE_S, t
+            for b in banks:
+                if not wide[b]:
+                    start_rec(b, t)
             continue
         while maf_hist and maf_hist[0][0] < t - 20:
             maf_hist.popleft()
@@ -447,20 +508,24 @@ def detect(rows, banks, wide):
         maf_hist.append((t, x["maf"]))
         if ref is not None and abs(x["maf"] - ref) > MAF_JUMP * ref:
             dist_until, last_dist = t + SETTLE_S, t
+            for b in banks:
+                if not wide[b]:
+                    start_rec(b, t)      # wideband banks use the onset check below instead
         x["maf_ref"] = ref
         if t < dist_until or ref is None:
             run = {b: [] for b in banks}
             continue
         x["clean"] = True
         x["base"] = {}
+        resting = 0
         for b in banks:
             key = f"lam{b}" if wide[b] else f"stft{b}"
             thr = LDROP if wide[b] else SDROP
-            if not wide[b] and (x[key] is None or t < gap_until[b]):
-                # STFT-only: after a missing reading the trim can come back reset to ~0 and climb for a few
-                # seconds; without λ that looks like a spray, so the bank sits out SETTLE_S after a gap
+            if x[key] is None or (rec[b] is not None and not recovered(b, x)):
                 run[b] = []
+                resting += 1
                 continue
+            rec[b] = None
             for k in (f"lam{b}", f"stft{b}"):
                 q = base[k]
                 while q and q[0][0] < t - 4 * BASE_S:
@@ -468,6 +533,8 @@ def detect(rows, banks, wide):
                 near = [v for tt, v in q if tt >= t - BASE_S]
                 use = near if len(near) >= MIN_BASE else [v for _, v in q]
                 x["base"][k] = statistics.median(use) if len(use) >= MIN_BASE else None
+                if x["base"][k] is not None and not run[b]:
+                    last_base[b][k] = x["base"][k]
             bv, val = x["base"][key], x[key]
             drop = (bv - val) if bv is not None and val is not None else None
             rq = recent[key]
@@ -500,6 +567,8 @@ def detect(rows, banks, wide):
                 for k in (f"lam{b}", f"stft{b}"):
                     if x[k] is not None:
                         base[k].append((t, x[k]))
+        if resting == len(banks):
+            x["clean"] = False                       # every bank is recovering: nothing could show here
     hit_rows = [x for x in rows if x["hit"]]
     # group hit rows into events
     events, cur = [], None
@@ -510,8 +579,9 @@ def detect(rows, banks, wide):
             cur = {"rows": [x]}
             events.append(cur)
     out = [summarize(e["rows"], rows, banks, wide) for e in events]
-    # a small λ dip that the short-term trim didn't answer is sensor noise, not cleaner being drawn in
-    return [e for e in out if e["grade"] != "small" or e["corroborated"]]
+    # a small λ dip that the short-term trim didn't answer is sensor noise, not cleaner being drawn in;
+    # λ falling while an unpinned STFT rises is the trim recovering, not a spray
+    return [e for e in out if (e["grade"] != "small" or e["corroborated"]) and not e["contradicted"]]
 
 
 def summarize(hits, rows, banks, wide):
@@ -542,15 +612,14 @@ def summarize(hits, rows, banks, wide):
     ev["peak_wall"] = deep["wall"]
     ev["strength"] = round(strength, 1)
     # the controller answers a real rich dip by pulling short-term trim down on a bank that dipped
-    def answered(b):
-        if wide[b]:
-            return ev[f"B{b}"].get("stft", {}).get("drop", 0) >= SDROP / 2
-        # STFT-only: a pinned trim (≥ +45%) twitches 8–10 points on its own, so a dip there needs the other
-        # bank to make a full drop too
-        base = ev[f"B{b}"].get("stft", {}).get("base")
-        return base is None or base < STFT_PINNED or any(
-            ev.get(f"B{o}", {}).get("stft", {}).get("drop", 0) >= SDROP for o in banks if o != b)
-    ev["corroborated"] = any(answered(b) for b in ev["banks"])
+    # (STFT-only banks: the hit itself is the trim's answer)
+    ev["corroborated"] = any(not wide[b] or ev[f"B{b}"].get("stft", {}).get("drop", 0) >= SDROP / 2
+                             for b in ev["banks"])
+
+    def rising(b):
+        s = ev[f"B{b}"].get("stft")
+        return bool(wide[b] and s and s["base"] < STFT_PINNED and s["min"] >= s["base"] + 2)
+    ev["contradicted"] = all(rising(b) for b in ev["banks"])
     ev["grade"] = "strong" if strength >= 2.5 else "clear" if strength >= 1.5 else "small"
     return ev
 
@@ -624,24 +693,40 @@ def analyse_spray(path, mark_files=None):
     if mark_files and not inside:
         r["notes"].append(f"{len(marks)} marks in {', '.join(Path(f).name for f in files)}, none inside this "
                           "log's time range.")
-    r["marks"] = []
-    for m in inside:
-        res = {"wall": m["wall"], "label": m["label"]}
-        # 1. a hit a few seconds after the spray; 2. else was the window covered by a fan cycle?
-        # 3. else a hit up to 30 s before (hand-written marks are often late); 4. else no response
-        after = [e for e in events if e.get("s") is not None and m["s"] - 3 <= e["s"] <= m["s"] + MARK_AFTER_S + 5]
-        before = [e for e in events if e.get("s") is not None and m["s"] - MARK_S <= e["s"] < m["s"] - 3]
+    # Each event belongs to at most one mark, so an aim-away / neighbor spray can't borrow the hit of the spray
+    # before it. Pass 1: hits a few seconds after a mark (in mark order). Pass 2, for marks still empty and not
+    # masked by a fan cycle: an unclaimed hit up to 30 s before (hand-written marks are often late).
+    def pick(cands, i):
+        ev = next((e for e in cands if "mark_i" not in e), None)
+        if ev:
+            ev["mark_i"] = i
+        return ev
+
+    res_l, chosen = [], {}
+    for i, m in enumerate(inside):
         win = [x for x in rows if x.get("s") is not None and m["s"] <= x["s"] <= m["s"] + MARK_AFTER_S]
         used = sum(1 for x in win if x.get("clean"))
-        masked = not win or used < len(win) * MASK_OK
-        ev = after[0] if after else None if masked else before[-1] if before else None
+        res_l.append({"wall": m["wall"], "label": m["label"], "_masked": not win or used < len(win) * MASK_OK,
+                      "_used": f"{used}/{len(win)}"})
+        chosen[i] = pick([e for e in events if e.get("s") is not None
+                          and m["s"] - 3 <= e["s"] <= m["s"] + MARK_AFTER_S + 5], i)
+    for i, m in enumerate(inside):
+        if chosen[i] is None and not res_l[i]["_masked"]:
+            chosen[i] = pick([e for e in reversed(events) if e.get("s") is not None
+                              and m["s"] - MARK_S <= e["s"] < m["s"] - 3], i)
+    r["marks"] = []
+    for i, m in enumerate(inside):
+        res, ev = res_l[i], chosen[i]
+        masked, used = res.pop("_masked"), res.pop("_used")
         if ev:
-            ev.setdefault("mark", m["label"])
+            ev["mark"] = m["label"]
             res.update(result="hit", grade=ev["grade"], event_wall=ev["wall"], lag_s=ev["s"] - m["s"])
         else:
             res["result"] = "masked" if masked else "no_response"
-            res["usable_rows"] = f"{used}/{len(win)}"
+            res["usable_rows"] = used
         r["marks"].append(res)
+    for e in events:
+        e.pop("mark_i", None)
 
     for ev in events:
         L.append(ev_text(ev, banks, wide) + (f" [mark: {ev['mark']}]" if ev.get("mark") else ""))

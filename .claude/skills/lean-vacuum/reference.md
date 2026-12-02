@@ -17,8 +17,10 @@ Supports `SKILL.md`. CLAUDE.md "Analysis rules" is the source of truth; if this 
 | Spray hit (wideband) | λ 0.035+ below its baseline for 2+ rows | leak_hunt's own threshold |
 | Spray hit (no wideband) | STFT 8+ points below its baseline for 2+ rows | |
 | Airflow jump | MAF 20%+ off its 20 s median | fan or idle-up cycle, throttle: rows skipped, plus 3 s to settle |
-| Grades | small < 1.5×, clear 1.5–2.5×, strong ≥ 2.5× the threshold | small hits only count when the short-term trim also fell (the controller answered); without wideband, a small hit on a pinned bank (STFT ≥ +45%) needs the other bank to drop 8+ points too |
-| STFT gap (no wideband) | a missing STFT reading, or 1.5 s+ without one | the bank sits out 3 s: the trim can come back reset to ~0 and climb, which looks like a spray |
+| Grades | small < 1.5×, clear 1.5–2.5×, strong ≥ 2.5× the threshold | small hits only count when the short-term trim also fell (the controller answered) |
+| Trim recovery | after a λ ≤ 0.5 dropout, an STFT reset to 0, 1.5 s+ without an STFT reading, or (no wideband) a fan/idle-up cycle | the trim restarts away from its level and drifts back over ~10–15 s, which looks like a spray: the bank sits out until λ and STFT are back within half a threshold of (or cross) their earlier baseline, max 30 s |
+| Recovery, not spray (wideband) | λ falls while an unpinned STFT rises 2+ points | dropped (taped log 14:55:21) |
+| Marks | one event per mark | a hit after the mark first; the 30 s "written late" fallback only takes hits no other mark claimed (aim-away sprays stay honest) |
 | Level shift | a "drop" lasting over 12 s | λ wandering, not a spray: baseline restarts |
 Baselines are the median of the last 15 s of usable rows. Rows within 25 s after a hit stay out of it, because the trim overshoots lean while it recovers.
 
@@ -53,7 +55,7 @@ Write each check in the spray table with its result.
 1. Background: `./diag $V obd_log spray_hunt 1200` (~2 rows/s; STFT, MAF and RPM every row).
 2. For each spot: `./diag $V cue "Spray <spot> now"`, then `./diag $V lean_check mark "<spot>"` right after.
 3. 10–15 s later: `./diag run lean_check spray $D`. It lines each mark up with the log: HIT (grade, STFT before → after), no response, or MASKED (an airflow jump covered more than 20% of the 15 s after the mark: spray again).
-4. A pinned STFT (near +50%) can't rise and barely falls: it twitches 8–10 points on its own, so a small drop on that bank alone isn't reported (Fusion booster log without λ: 2 strong hits kept, 3 pinned-bank twitches dropped). Watch the other bank, and repeat the spray on a spot whose mark shows no response.
+4. A pinned STFT (near +50%) can't rise and barely falls: a real hit may show only on the other bank, or not at all (Fusion bolt corner without λ: no hit; booster without λ: the 2 strong sprays, not the smaller hose-top dip). Dips right after a fan cycle are the trim climbing back, and are skipped. Repeat the spray on a spot whose mark shows no response, and wait out fan cycles.
 Marks are `HH:MM:SS label` lines; `--marks FILE` reads another file. Hand-written marks may be late: a hit up to 30 s before a mark still counts, flagged "mark written late?".
 
 ## Worked case: 2012 Ford Fusion SE 3.0 V6 (2026-11-28)

@@ -74,5 +74,6 @@ if __name__ == "__main__":
     test_b("borderline12.csv", idle=((6, 6), (6, 6)), hold=((6, 6), (6, 6)))          # +12% everywhere
     test_b("rich_at_load.csv", idle=((0, 0), (0, 0)), hold=((-10, -8), (-10, -8)))    # −18% at 2,500 only
     test_b("cold_normal.csv", idle=((1, 0), (0, 0)), hold=((1, 0), (0, 0)), coolant=60)
+    test_b("cold_lean.csv", idle=((1, 20), (0, 20)), hold=((1, 20), (0, 20)), coolant=60)    # LTFT +20, cold
     spray_inline4()
     print("fixtures written to", HERE)
