@@ -380,5 +380,41 @@ class WaitForAdapter(unittest.TestCase):
         self.assertIn("busy", msg)
 
 
+    def test_unplugged_mid_probe_keeps_waiting(self):
+        import serial
+        clock, elm = FakeClock(), FakeElm()
+        state = {"n": 0}
+
+        class GoneElm:  # the port opens, then the device vanishes (unplug / USB re-enumeration)
+            def __init__(self, port, baud):
+                self.s = mock.Mock()
+                if state["n"] == 1:
+                    self.s.write.side_effect = OSError(6, "Device not configured")
+
+            def cmd(self, c, wait=5.0):
+                raise serial.SerialException("device reports readiness to read but returned no data")
+
+            def close(self):
+                raise OSError("already gone")
+
+        real_open = obd_tool.open_adapter
+
+        def flaky_open(verbose=True, give_up=True, errors=None):
+            state["n"] += 1
+            clock.t += 5
+            if state["n"] <= 2:
+                with mock.patch("obd_tool.Elm", GoneElm):
+                    return real_open(verbose, give_up, errors)
+            return elm
+
+        out = io.StringIO()
+        with mock.patch("obd_tool.find_ports", return_value=["/dev/cu.usbserial-TEST"]), \
+                mock.patch("obd_tool.open_adapter", flaky_open), mock.patch("obd_tool.time", clock), \
+                mock.patch("obd_log.time", clock), contextlib.redirect_stdout(out):
+            self.assertIs(obd_log.wait_for_car(300), elm)
+        self.assertEqual(state["n"], 3)
+        self.assertNotIn("Another program", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

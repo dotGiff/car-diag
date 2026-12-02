@@ -76,19 +76,32 @@ def open_adapter(verbose=True, give_up=True, errors=None):
                 if verbose or give_up:  # wait_for_adapter reports it itself
                     print(f"  {port}: can't open ({ex})")
                 break
-            e.s.write(b"\r\r")
-            time.sleep(0.2)
-            r = e.cmd("ATI", wait=1.5)
-            if any("ELM" in l or "STN" in l for l in r):
-                if verbose:
-                    print(f"Adapter answered on {port} @ {baud}: {r}")
-                for c in ["ATZ", "ATE0", "ATL0", "ATS1", "ATH0", "ATSP0"]:
-                    e.cmd(c, wait=3)
-                return e
+            try:
+                e.s.write(b"\r\r")
+                time.sleep(0.2)
+                r = e.cmd("ATI", wait=1.5)
+                if any("ELM" in l or "STN" in l for l in r):
+                    if verbose:
+                        print(f"Adapter answered on {port} @ {baud}: {r}")
+                    for c in ["ATZ", "ATE0", "ATL0", "ATS1", "ATH0", "ATSP0"]:
+                        e.cmd(c, wait=3)
+                    return e
+            except (OSError, serial.SerialException) as ex:  # unplugged / re-enumerated mid-probe
+                _close_quietly(e)
+                if verbose or give_up:
+                    print(f"  {port}: went away while probing ({ex})")
+                break  # this port is gone for now; a waiting caller tries again
             e.close()
     if not give_up:
         return None
     sys.exit(f"Port(s) {ports} opened but nothing answered ATI at any baud rate.")
+
+
+def _close_quietly(e):
+    try:
+        e.close()
+    except Exception:  # noqa: BLE001  (the device is already gone)
+        pass
 
 
 def open_error_help(port, ex):
@@ -107,7 +120,8 @@ def wait_for_adapter(limit, poll=2.0):
     """Like open_adapter, but keeps trying for up to `limit` seconds instead of exiting: waits for the port
     to appear AND for the adapter to answer. With the laptop's USB plugged in first, the port exists while
     the adapter itself has no power until its OBD plug goes into the car. A port that can't be opened is
-    reported once (busy: keeps waiting; permission denied: stops now, waiting won't fix it)."""
+    reported once (busy: keeps waiting; permission denied: stops now, waiting won't fix it). An adapter
+    unplugged or re-enumerating mid-probe just means "keep waiting"."""
     end = time.time() + limit
     said_port = said_power = said_open = False
     while True:
@@ -120,7 +134,10 @@ def wait_for_adapter(limit, poll=2.0):
             if said_port and not said_power:
                 time.sleep(2)  # let the port settle after it appears
             errors = []
-            e = open_adapter(verbose=False, give_up=False, errors=errors)
+            try:
+                e = open_adapter(verbose=False, give_up=False, errors=errors)
+            except (OSError, serial.SerialException):  # unplugged mid-probe: keep waiting until the deadline
+                e = None
             if e:
                 return e
             if errors:
