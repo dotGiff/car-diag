@@ -36,7 +36,10 @@ from cold_check import CRANKING, HOT, NORMAL, RUNNING, SOAK_GAP, WARM, cf, load_
 OVERHEAT = 110        # °C: overheating, stop (P0217 territory on many cars)
 FAN_DROP = 2.0        # °C fall at parked idle = the fan switched on
 FAN_SUSPECT = HOT     # °C reached at parked idle with no fall = fan not cycling
-FAN_ON_LOW = 100      # °C: below this most fans haven't been asked to run yet
+FAN_ON_LOW = 100      # °C: below this most fans haven't been asked to run yet (a fall from a lower peak is
+                      #     the thermostat hunting, not the fan)
+HOT_SPEED_S = 30      # s over HOT at speed = running hot
+HOT_IDLE_S = 60       # s over HOT parked, with no fan cycle seen = running hot
 IDLE_RPM = 1200       # rpm: idle ceiling
 PARKED_KPH = 2
 MIN_IDLE_S = 120      # s of warm parked idle needed to judge the fan
@@ -99,7 +102,7 @@ def default_log(d):
 
 # ------------------------------------------------------------------------------------------- sensor
 def sensor_check(rows, run, soak_hours=None, ambient=None):
-    """Is the coolant reading believable? verdict ok / implausible / unknown, with reasons."""
+    """Is the coolant reading believable? verdict ok / check / implausible, with reasons."""
     s = {"verdict": "ok", "reasons": [], "notes": []}
     cool = [(x["t_s"], x["coolant_C"]) for x in rows if x.get("coolant_C") is not None]
     lo, hi = min(c for _, c in cool), max(c for _, c in cool)
@@ -135,7 +138,12 @@ def sensor_check(rows, run, soak_hours=None, ambient=None):
         if ambient is not None and abs(gap) > SOAK_GAP:
             off = "coolant" if abs(c0 - ambient) > abs(a0 - ambient) else "intake-air"
             which = (f" Outside air was about {ambient:.0f} °C, so the {off} sensor is the one that's off.")
-        if gap < -SOAK_GAP:
+        if gap < -SOAK_GAP and not soaked and ambient is None:
+            s["checks"] = [f"after sitting it read {c0:.0f} °C, {-gap:.0f} °C colder than the intake air "
+                           f"({a0:.0f} °C). Either the coolant sensor reads cold, or the intake air was heated (sun "
+                           "on the car, a hot afternoon). Rerun with --soak-hours and --ambient, or read it again "
+                           "at key-on after a cool night"]
+        elif gap < -SOAK_GAP:
             s["reasons"].append(f"after sitting it read {c0:.0f} °C, {-gap:.0f} °C colder than the intake air "
                                 f"({a0:.0f} °C). A parked engine can't be colder than the air around it: the "
                                 f"coolant sensor reads cold (or the intake-air sensor reads hot).{which}")
@@ -158,6 +166,9 @@ def sensor_check(rows, run, soak_hours=None, ambient=None):
         why = "; ".join(x.rstrip(".") for x in s["reasons"])
         s["text"] = ("COOLANT SENSOR SUSPECT: " + why + ". The thermostat, fan and overheat "
                      "readings below use this number, so check the sensor before believing them.")
+    elif s.get("checks"):
+        s["verdict"] = "check"
+        s["text"] = "CHECK the coolant sensor: " + s["checks"][0] + "."
     else:
         s["text"] = "Coolant sensor plausible. " + " ".join(s["notes"])
     return s
@@ -232,6 +243,11 @@ def thermostat_check(curve, start_kind, run, has_speed):
         t["verdict"], t["confirmed"] = "stuck_open", True
         t["text"] = (f"THERMOSTAT STUCK OPEN: never reached 80 °C in {span / 60:.0f} min including "
                      f"{cruise_s / 60:.0f} min at 40+ mph (peak {curve['max_C']:.0f} °C).")
+    elif curve["thermostat"] == "too_hot" and curve["max_C"] <= OVERHEAT and len(held) >= 10 \
+            and min(held) >= WARM:
+        lo, hi = t["held_C"]
+        t["verdict"] = "ok"
+        t["text"] = f"Thermostat OK: {how}, then held {crange(lo, hi)}."
     elif curve["thermostat"] == "too_hot":
         if len(held_speed) >= 10 and WARM <= min(held_speed) and max(held_speed) <= HOT:
             lo, hi = t["held_at_speed_C"]
@@ -271,7 +287,7 @@ def fan_check(run, has_speed):
             c = x["coolant_C"]
             if state == "rising":
                 peak = max(peak, c)
-                if c <= peak - FAN_DROP and peak >= 90:
+                if c <= peak - FAN_DROP and peak >= FAN_ON_LOW:
                     cycles.append({"peak_C": peak, "low_C": c, "t_s": x["t_s"], "wall": x.get("wall")})
                     state, trough = "falling", c
             else:
@@ -325,8 +341,10 @@ def fan_check(run, has_speed):
 
 
 # ------------------------------------------------------------------------------------------- load
-def load_check(run, has_speed):
-    """Temperature at speed / under load and overheating thresholds: ok / hot / overheating / no_drive."""
+def load_check(run, has_speed, fan=None):
+    """Temperature at speed / under load and overheating thresholds: ok / hot / overheating / no_drive.
+    `hot` needs time over 105 °C: 30 s at speed, or 60 s parked with no fan cycle seen (some fans switch on
+    at 105–108 °C, so a parked peak there with the fan cycling is normal). 110 °C is always the stop line."""
     L = {"verdict": "no_drive"}
     cl = [x for x in run if x.get("coolant_C") is not None]
     if not cl:
@@ -336,8 +354,8 @@ def load_check(run, has_speed):
     pk = peak["coolant_C"]
     dt = [b["t_s"] - a["t_s"] for a, b in zip(cl, cl[1:])]
 
-    def secs_over(th):
-        return round(sum(d for d, x in zip(dt, cl[1:]) if x["coolant_C"] > th and d < 10))
+    def secs_over(th, keep=lambda x: True):
+        return round(sum(d for d, x in zip(dt, cl[1:]) if x["coolant_C"] > th and d < 10 and keep(x)))
 
     moving = [x for x in cl if (x.get("speed_kph") or 0) >= SPEED_KPH] if has_speed else []
     loaded = [x for x in moving if (x.get("load_pct") or 0) >= LOAD_PCT]
@@ -349,22 +367,28 @@ def load_check(run, has_speed):
               "peak_at_speed_C": pk_speed, "peak_under_load_C": max((x["coolant_C"] for x in loaded), default=None),
               "peak_parked_idle_C": pk_idle, "moving_s": round(len(moving) / max(len(cl), 1) *
                                                                 (cl[-1]["t_s"] - cl[0]["t_s"]))})
+    fan_cycles = (fan or {}).get("verdict") == "cycles"
+    L["over_105_speed_s"] = secs_over(HOT, lambda x: (x.get("speed_kph") or 0) >= SPEED_KPH) if has_speed else 0
+    L["over_105_parked_s"] = secs_over(HOT, lambda x: parked(x, has_speed) and (x.get("rpm") or 0) < IDLE_RPM)
+    hot_speed = L["over_105_speed_s"] >= HOT_SPEED_S
+    hot_idle = L["over_105_parked_s"] >= HOT_IDLE_S and not fan_cycles
     where = ""
-    if pk_speed is not None and pk_idle is not None:
-        if pk_idle > HOT >= pk_speed:
-            where = (f" Hot only parked at idle (at speed it peaked {pk_speed:.0f} °C): airflow is missing when "
-                     "stopped, so think fan first.")
-            L["where"] = "idle"
-        elif pk_speed > HOT >= pk_idle:
-            where = (f" Hot only at speed (idle peaked {pk_idle:.0f} °C): think low coolant, a clogged radiator "
-                     "or a weak water pump.")
-            L["where"] = "speed"
+    if pk > OVERHEAT and pk_speed is not None and pk_idle is not None:
+        hot_idle, hot_speed = pk_idle > OVERHEAT or hot_idle, pk_speed > OVERHEAT or hot_speed
+    if hot_idle and not hot_speed and pk_speed is not None:
+        where = (f" Hot only parked at idle (at speed it peaked {pk_speed:.0f} °C): airflow is missing when "
+                 "stopped, so think fan first.")
+        L["where"] = "idle"
+    elif hot_speed and not hot_idle and pk_idle is not None:
+        where = (f" Hot only at speed (idle peaked {pk_idle:.0f} °C): think low coolant, a clogged radiator "
+                 "or a weak water pump.")
+        L["where"] = "speed"
     if pk > OVERHEAT:
         L["verdict"] = "overheating"
         L["text"] = (f"OVERHEATING: coolant reached {pk:.0f} °C ({f_(pk)}) at {peak.get('wall') or ''}, over "
                      f"{OVERHEAT} °C for {L['over_110_s']} s. Stop and let it cool; never open a hot cap. Check the "
                      "coolant level cold before driving again." + where)
-    elif pk > HOT:
+    elif hot_speed or hot_idle:
         L["verdict"] = "hot"
         L["text"] = (f"Running hot: peaked {pk:.0f} °C ({f_(pk)}), over {HOT} °C for {L['over_105_s']} s. Not "
                      f"boiling yet, but more than this engine should need." + where)
@@ -378,6 +402,10 @@ def load_check(run, has_speed):
                      f"{HOT} °C.")
         if hi < WARM:
             L["text"] += " It runs cool at speed, though: see the thermostat."
+    if L["verdict"] in ("ok", "no_drive") and pk > HOT:
+        L["brief_over_105"] = True
+        L["text"] += (f" It touched {pk:.0f} °C parked" + (" while the fan cycled" if fan_cycles else " briefly")
+                      + f": normal on engines whose fan switches on at 105–108 °C (stop line {OVERHEAT} °C).")
     return L
 
 
@@ -399,6 +427,9 @@ def overall(r):
                     "coolant level cold first.")
         return ("Running hot: check the coolant level cold first (and for leaks), then the fan at idle and the "
                 "upper/lower hose temperatures (shop: pressure test).")
+    if s["verdict"] == "check":
+        return ("Coolant sensor may read cold (colder than the intake air at key-on). Confirm it first (key-on "
+                "after a cool night, --soak-hours/--ambient); until then treat a cool-running verdict below with care.")
     if t["verdict"] == "stuck_open" and not t.get("confirmed"):
         return ("Thermostat likely stuck open (levelled off too cool at idle). Confirm with 10 min at 40+ mph "
                 "before buying one: a stuck-open thermostat drops further at cruise.")
@@ -436,7 +467,7 @@ def analyse(path, soak_hours=None, ambient=None):
     r["sensor"] = sensor_check(rows, run, soak_hours, ambient)
     r["thermostat"] = thermostat_check(base.get("coolant"), (base.get("start") or {}).get("kind"), run, has_speed)
     r["fan"] = fan_check(run, has_speed)
-    r["load"] = load_check(run, has_speed)
+    r["load"] = load_check(run, has_speed, r["fan"])
     r["overall"] = overall(r)
     r["verdict"] = [r["overall"], r["sensor"]["text"], r["thermostat"]["text"], r["fan"]["text"], r["load"]["text"]]
     kind = (base.get("start") or {}).get("kind")

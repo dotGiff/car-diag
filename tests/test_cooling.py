@@ -129,10 +129,20 @@ class Synthetic(unittest.TestCase):
         self.assertIn("fan", r["overall"])
 
     def test_bad_sensor_reads_cold_after_soak(self):
-        r = cc.analyse(FIX / "bad_sensor_synthetic.csv")
+        r = cc.analyse(FIX / "bad_sensor_synthetic.csv", soak_hours=10)
         self.assertEqual(r["sensor"]["verdict"], "implausible")
         self.assertIn("colder than the intake air", r["sensor"]["text"])
         self.assertTrue(r["overall"].startswith("Coolant sensor first"))
+        r = cc.analyse(FIX / "bad_sensor_synthetic.csv", ambient=13)
+        self.assertEqual(r["sensor"]["verdict"], "implausible")
+        self.assertIn("coolant sensor is the one", r["sensor"]["text"])
+
+    def test_reads_cold_without_known_soak_is_only_a_check(self):
+        # a sun-heated afternoon can make intake air read hot: no soak/ambient given → "check", not a verdict
+        r = cc.analyse(FIX / "bad_sensor_synthetic.csv")
+        self.assertEqual(r["sensor"]["verdict"], "check")
+        self.assertIn("--soak-hours", r["sensor"]["text"])
+        self.assertTrue(r["overall"].startswith("Coolant sensor may read cold"))
 
 
 class SensorChecks(Tmp):
@@ -172,6 +182,34 @@ class FanAndLoad(Tmp):
     def test_fan_not_needed_below_100(self):
         r = cc.analyse(self.log(series([94] * 200)))
         self.assertEqual(r["fan"]["verdict"], "not_needed")
+
+    def test_thermostat_hunting_below_100_is_not_a_fan_cycle(self):
+        hunt = ([93, 93, 92, 92, 91, 91, 92, 92, 93, 93] * 20)      # 93 ↔ 91 °C at parked idle
+        r = cc.analyse(self.log(series([90] * 10 + hunt)))
+        self.assertEqual(r["fan"]["cycles"], [])
+        self.assertEqual(r["fan"]["verdict"], "not_needed")
+
+    def test_fan_cycles_at_107_is_not_hot(self):
+        # fan switches on at ~107.5 °C (some engines do): cycles 102 ↔ 107.5 parked, 95 °C at speed
+        drive = series([95] * 150, rpm=2200, kph=100)
+        cyc = []
+        for _ in range(3):
+            cyc += [102 + i * 0.25 for i in range(23)] + [107.5 - i * 0.5 for i in range(12)]
+        rows = drive + series(cyc, t0=drive[-1]["t_s"] + 2)
+        r = cc.analyse(self.log(rows))
+        self.assertEqual(r["fan"]["verdict"], "cycles")
+        self.assertEqual(r["load"]["verdict"], "ok")
+        self.assertIn("fan cycled", r["load"]["text"])
+        self.assertEqual(r["thermostat"]["verdict"], "ok")
+        self.assertTrue(r["overall"].startswith("Cooling system looks healthy"))
+
+    def test_sustained_over_105_parked_without_fan_is_hot(self):
+        drive = series([94] * 150, rpm=2200, kph=100)
+        rows = drive + series([96 + i * 0.08 for i in range(150)], t0=drive[-1]["t_s"] + 2)  # to 108 °C
+        r = cc.analyse(self.log(rows))
+        self.assertEqual(r["load"]["verdict"], "hot")
+        self.assertEqual(r["load"]["where"], "idle")
+        self.assertEqual(r["fan"]["verdict"], "not_cycling")
 
     def test_fan_still_rising(self):
         r = cc.analyse(self.log(series([95 + i * 0.05 for i in range(150)])))

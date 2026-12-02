@@ -8,13 +8,13 @@ Supports `SKILL.md`. CLAUDE.md "Analysis rules" is the source of truth; if this 
 ## Thresholds
 | Item | Normal | Flag |
 |---|---|---|
-| Sensor at key-on after 6+ h* | coolant within 8 °C of intake air | coolant more than 8 °C **colder** than intake air (any soak) = reads cold; more than 8 °C warmer after a known 6+ h soak (`--soak-hours`) = reads hot; with `--ambient` it names which sensor is off |
+| Sensor at key-on after 6+ h* | coolant within 8 °C of intake air | coolant more than 8 °C **colder** than intake air: a **check** only, unless `--soak-hours` (6+) or `--ambient` is given, because sun on the car or a hot afternoon can make intake air read high; with either it's a sensor verdict (reads cold). More than 8 °C warmer after a known 6+ h soak = reads hot. `--ambient` names which sensor is off |
 | Sensor values* | moves smoothly | −40 °C = open circuit; 130 °C+ = shorted; a 10 °C+ jump within 3 s = connector/wiring; no change over 5+ min of running below 80 °C = stuck |
 | Warm-up rate* at idle | about 3–8 °C/min early | under 1.5 °C/min with no plateau yet = cold day or thermostat opening early |
 | Thermostat plateau* | reaches 85 °C, then holds 85–105 °C (185–221 °F) | levels off under 80 °C after 8+ min parked = likely stuck open; falls 3 °C+ to under 80 °C at 40+ mph for 2+ min, or never reaches 80 °C in 10 min including 2 min at 40+ mph = stuck open (confirmed) |
-| Fan at parked warm idle* (2+ min at 85 °C+) | rises to ~100–105 °C, falls back 2 °C+ (fan on), repeats | reaches 105 °C+ with no fall = fan not cycling; held under 100 °C = fan not needed yet (can't judge) |
+| Fan at parked warm idle* (2+ min at 85 °C+) | rises to 100 °C+ (most fans switch at ~100–108 °C), falls back 2 °C+ (fan on), repeats | reaches 105 °C+ with no fall = fan not cycling; held under 100 °C = fan not needed yet (can't judge). Small swings below 100 °C (e.g. 93 ↔ 91) are the thermostat hunting, not the fan |
 | Idle-ups* | MAF up 25%+ for a few seconds (fan or A/C load), as in `leak_hunt`'s `fan-cycle` | supporting evidence only: none at all while hot fits a dead fan |
-| Under load* (30+ mph; 40%+ load) | under 105 °C | 105–110 °C = running hot; over 110 °C (230 °F) = overheating, stop |
+| Under load* (30+ mph; 40%+ load) and parked | under 105 °C; parked peaks of 105–110 °C while the fan cycles are normal on engines whose fan switches at 105–108 °C | running hot = 30+ s over 105 °C at speed, or 60+ s over 105 °C parked with no fan cycle; over 110 °C (230 °F) = overheating, stop (always) |
 | Where it's hot* | — | hot parked only = airflow at a stop (fan, blocked radiator fins); hot at speed only = coolant level, radiator flow, water pump |
 | `drive_watch` alert | — | 108 °C live during the drive |
 
