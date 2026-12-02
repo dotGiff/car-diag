@@ -28,9 +28,10 @@ from pathlib import Path
 import serial
 
 import scan_data as sd
-from platform_util import find_ports, no_port_help, port_table, take_port_arg
+from platform_util import find_ports, no_port_help, open_new, port_table, take_port_arg
 from scan_data import ECU_NAMES, decode_dtcs, isotp_payloads  # noqa: F401  (obd_log imports isotp_payloads)
 
+IS_WIN = sys.platform == "win32"
 BAUDS = [115200, 38400, 9600, 230400, 500000, 57600]
 OUT = Path.cwd() / "scans"  # run from the vehicle directory (see ./diag)
 
@@ -56,28 +57,107 @@ class Elm:
         self.s.close()
 
 
-def open_adapter(verbose=True):
+def open_adapter(verbose=True, give_up=True, errors=None):
+    """Find the adapter and initialise it. give_up=False: return None instead of exiting when there's no port
+    or nothing answers (wait_for_adapter retries). errors: a list that gets (port, SerialException) for each
+    port that couldn't be opened."""
     ports = find_ports()
     if not ports:
+        if not give_up:
+            return None
         sys.exit(no_port_help())
     for port in ports:
         for baud in BAUDS:
             try:
                 e = Elm(port, baud)
             except serial.SerialException as ex:
-                print(f"  {port}: can't open ({ex})")
+                if errors is not None:
+                    errors.append((port, ex))
+                if verbose or give_up:  # wait_for_adapter reports it itself
+                    print(f"  {port}: can't open ({ex})")
                 break
-            e.s.write(b"\r\r")
-            time.sleep(0.2)
-            r = e.cmd("ATI", wait=1.5)
-            if any("ELM" in l or "STN" in l for l in r):
-                if verbose:
-                    print(f"Adapter answered on {port} @ {baud}: {r}")
-                for c in ["ATZ", "ATE0", "ATL0", "ATS1", "ATH0", "ATSP0"]:
-                    e.cmd(c, wait=3)
-                return e
+            try:
+                e.s.write(b"\r\r")
+                time.sleep(0.2)
+                r = e.cmd("ATI", wait=1.5)
+                if any("ELM" in l or "STN" in l for l in r):
+                    if verbose:
+                        print(f"Adapter answered on {port} @ {baud}: {r}")
+                    for c in ["ATZ", "ATE0", "ATL0", "ATS1", "ATH0", "ATSP0"]:
+                        e.cmd(c, wait=3)
+                    return e
+            except (OSError, serial.SerialException) as ex:  # unplugged / re-enumerated mid-probe
+                _close_quietly(e)
+                if verbose or give_up:
+                    print(f"  {port}: went away while probing ({ex})")
+                break  # this port is gone for now; a waiting caller tries again
             e.close()
+    if not give_up:
+        return None
     sys.exit(f"Port(s) {ports} opened but nothing answered ATI at any baud rate.")
+
+
+def _close_quietly(e):
+    try:
+        e.close()
+    except Exception:  # noqa: BLE001  (the device is already gone)
+        pass
+
+
+def open_error_help(port, ex):
+    """Plain words for a port that exists but won't open, and whether waiting can fix it."""
+    txt = str(ex)
+    denied = getattr(ex, "errno", None) == 13 or "Permission denied" in txt
+    if denied and not IS_WIN:  # (on Windows "Access is denied" usually means another program has the port)
+        hint = ("permission denied. Add yourself to the dialout group: sudo usermod -aG dialout $USER, then "
+                "log out and in" if sys.platform.startswith("linux") else "permission denied for this user")
+        return f"{port}: can't open ({txt}): {hint}.", False
+    return (f"{port}: can't open ({txt}). Another program may hold the port (a logger, `drive`, a scan, or "
+            "another app): one process owns the port. Still waiting...", True)
+
+
+def wait_for_adapter(limit, poll=2.0):
+    """Like open_adapter, but keeps trying for up to `limit` seconds instead of exiting: waits for the port
+    to appear AND for the adapter to answer. With the laptop's USB plugged in first, the port exists while
+    the adapter itself has no power until its OBD plug goes into the car. A port that can't be opened is
+    reported once (busy: keeps waiting; permission denied: stops now, waiting won't fix it). An adapter
+    unplugged or re-enumerating mid-probe just means "keep waiting"."""
+    end = time.time() + limit
+    said_port = said_power = said_open = False
+    while True:
+        busy = False
+        if not find_ports():
+            if not said_port:
+                print("Waiting for the OBD adapter to be plugged in...", flush=True)
+                said_port = True
+        else:
+            if said_port and not said_power:
+                time.sleep(2)  # let the port settle after it appears
+            errors = []
+            try:
+                e = open_adapter(verbose=False, give_up=False, errors=errors)
+            except (OSError, serial.SerialException):  # unplugged mid-probe: keep waiting until the deadline
+                e = None
+            if e:
+                return e
+            if errors:
+                busy = True
+                msg, can_wait = open_error_help(*errors[0])
+                if not can_wait:
+                    sys.exit(msg)
+                if not said_open:
+                    print(msg, flush=True)
+                    said_open = True
+            elif not said_power:
+                print("Adapter port found but the adapter isn't answering: is its plug in the car's OBD port? "
+                      "Waiting...", flush=True)
+                said_power = True
+        if time.time() > end:
+            if busy:
+                sys.exit(f"The adapter port stayed busy for {limit:.0f}s: close whatever holds it, then retry.")
+            sys.exit(f"No answering adapter after {limit:.0f}s." if find_ports()
+                     else f"No adapter after {limit:.0f}s.")
+        time.sleep(poll)
 
 
 def ports():
@@ -336,9 +416,9 @@ def live(seconds=120):
             C.COMMANDED_EQUIV_RATIO]
     cmds = [x for x in want if c.supports(x)]
     OUT.mkdir(exist_ok=True)
-    path = OUT / f"live_{dt.datetime.now():%Y-%m-%d_%H%M}.csv"
+    f, path = open_new(OUT / f"live_{dt.datetime.now():%Y-%m-%d_%H%M}.csv", newline="")  # never overwrite
     print(f"Logging {len(cmds)} PIDs for {seconds}s to {path}  (Ctrl-C to stop early)")
-    with path.open("w", newline="", encoding="utf-8") as f:
+    with f:
         w = csv.writer(f)
         w.writerow(["t_s"] + [x.name for x in cmds])
         t0 = time.time()
