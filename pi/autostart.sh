@@ -6,7 +6,7 @@
 #   pi/autostart.sh uninstall   remove it
 #   pi/autostart.sh status      is it installed, is the session running
 #   pi/autostart.sh run         what the service runs (also fine by hand): wait for internet, git pull --ff-only
-#                               the repo (log: ~/.cache/car-diag-autostart.log), start the session
+#                               the repo (log: ~/.cache/car-diag-autostart.log), start the session, say "Car diag ready."
 #
 # Attach any time: tmux attach -t car   (leave without stopping Claude: Ctrl-b, then d)
 set -euo pipefail
@@ -23,8 +23,9 @@ run() {
   fi
   # No battery clock and maybe no hotspot yet: wait up to 3 min for internet. Start anyway after that
   # (Claude still runs in tmux; restart it once you're online if Remote Control didn't connect).
+  local online=no
   for _ in $(seq 1 90); do
-    getent hosts api.anthropic.com >/dev/null 2>&1 && break
+    getent hosts api.anthropic.com >/dev/null 2>&1 && { online=yes; break; }
     sleep 2
   done
   update_repo
@@ -32,6 +33,13 @@ run() {
   # When Claude exits, the window drops to a shell instead of closing, so the session stays attachable.
   tmux new-session -d -s car -c "$REPO" "claude --remote-control '$NAME'; echo; echo 'Claude exited. Start again: claude --remote-control $NAME'; exec bash -l"
   echo "started tmux session 'car' with Claude Remote Control ($NAME)"
+  # Headless box: say it's up (follows `./diag voice on|off`; silent without a speaker).
+  sleep 5  # give Remote Control a moment to connect
+  if [ "$online" = yes ]; then announce "Car diag ready."; else announce "Car diag ready, but no internet. Turn on the hotspot."; fi
+}
+
+announce() {
+  (cd "$REPO" && timeout 30 ./diag run cue "$1" >/dev/null 2>&1) || true
 }
 
 update_repo() {
