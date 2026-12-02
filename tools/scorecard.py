@@ -657,7 +657,10 @@ def cmd_fill_obd(a):
         apply_log(sc, drive, extra, banks)
         for k in ("idle_samples", "cruise_samples"):
             drive.pop(k, None)
-        sc["drive"] = {"log": rel(log_p), "scan": rel(scan_p) if scan_p else None, **drive}
+        # rebuild the log-derived keys (no stale values from an earlier log), but keep what drive_notes --apply
+        # wrote: the driver's remarks are not in the log and can't be re-derived from it
+        kept = {k: v for k, v in (sc.get("drive") or {}).items() if k.startswith("notes")}
+        sc["drive"] = {"log": rel(log_p), "scan": rel(scan_p) if scan_p else None, **drive, **kept}
     elif scan:
         sc.setdefault("drive", {})["scan"] = rel(scan_p)
     if banks == 1:

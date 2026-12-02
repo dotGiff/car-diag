@@ -19,7 +19,8 @@ events the log can see (idle, hard accelerate, hard brake) refine the offset by 
 
 Outputs: notes CSV (transcribe); <vehicle>/reports/<date>_drive-notes.md, an annotated copy of the log
 (<log>_annotated.csv with a `note` column), and with --apply: scorecard.json drive.notes + inspection
-checks set from what the driver said (an issue → warn, an all-good remark on a pending check → pass).
+checks set from what the driver said (an issue → warn, a plainly all-good remark on a pending check → pass;
+an unclear one, e.g. "not sure about the brakes", changes nothing).
 Read-only with respect to the car: this tool never talks to the adapter.
 """
 import argparse
@@ -55,16 +56,44 @@ OBS = [  # (check_id, regex for the topic)
     ("leaks", r"smell|smoke|burning|steam|drip"),
     ("electrics_ac", r"\ba/?c\b|air condition|heater|\bheat\b|window|radio|light(s)? (out|on)|warning light|dash light"),
 ]
-NEG_WORDS = r"clunk|knock|rattle|slip|flare|harsh|hard shift|delay|hesitat|shudder|lurch|squeal|squeak|grind|puls|soft|spongy|wander|pulls?\b|vibrat|wobble|shimmy|whine|hum|noise|smell|smoke|burning|steam|drip|weird|strange|bad|rough|stall|miss|surg|bog|jerk|doesn't work|not work|broken|warning"
-POS_WORDS = r"smooth|fine|good|great|clean|solid|quiet|normal|no (problem|issue)s?|nothing|perfect|tight|crisp|works"
+# Word stems, matched from a word start (so "miss" never fires inside "transmission", "hum" inside "human").
+# Stems may take an ending ("slipping", "vibration"); the short ones that would hit other words are whole words.
+NEG_WORDS = (r"\b(clunk|knock|rattl|slip|flare|harsh|hard shift|delay|hesitat|shudder|lurch|squeal|squeak|grind|puls"
+             r"|soft|spongy|wander|pull(s|ing|ed)?\b|vibrat|wobbl|shimmy|whin(e|ing)|hum(s|ming)?\b|nois|smell|smok"
+             r"|burn|steam|drip|weird|strange|bad\b|rough|stall|miss(es|ing|ed)?\b|misfir|surg|bog(s|ging|ged)?\b"
+             r"|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking)")
+POS_WORDS = (r"\b(smooth|fine|good|great|clean|solid|quiet|normal|perfect|tight|crisp|works?\b|working|okay\b"
+             r"|responsive)")
+# Only praise when negated: "not right", "doesn't track straight" are complaints, but "turn right" is not praise.
+NEGATED_POS = POS_WORDS[:-1] + r"|ok\b|right\b|straight|strong|firm|correct|happy|great|work(ed)?\b)"
+# A negator, an optional verb ("doesn't feel", "didn't hear") and an optional filler ("any", "a", "too"),
+# then the word it negates.
+NEGATED = re.compile(r"\b(no|not|never|without|zero|nothing|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|"
+                     r"won't|can't|cannot|hasn't|haven't)\s+((feel|seem|sound|look|hear|notice|see|smell|get|have|"
+                     r"seen|heard|felt|noticed)(s|ed|ing)?\s+)?((any|a|an|too|very|really|quite|so|that|all|much)\s+)?"
+                     r"(?P<word>[\w'-]+(\s+shift)?)")
 
 
 def polarity(text):
-    t = text.lower()
-    t_wo_negated = re.sub(r"\b(no|not|without|zero|didn't hear|don't hear|didn't feel|don't feel)\s+(any\s+|a\s+)?\w+", " ", t)
-    if re.search(NEG_WORDS, t_wo_negated):
+    """'issue', 'ok' or 'neutral' for one remark. Safe direction: 'ok' only when the remark says so plainly.
+    "no clunk" (negated complaint) → ok; "not smooth", "AC not working" (negated praise) → issue; a negation
+    of anything else ("not sure") makes an otherwise good remark neutral, never ok."""
+    t = text.lower().replace("’", "'")
+    neg_of_neg = neg_of_pos = unclear = False
+    for m in NEGATED.finditer(t):
+        word = m["word"]
+        if re.match(NEG_WORDS, word):
+            neg_of_neg = True
+        elif re.match(NEGATED_POS, word):
+            neg_of_pos = True
+        else:
+            unclear = True
+    rest = NEGATED.sub(" ", t)
+    if neg_of_pos or re.search(NEG_WORDS, rest):
         return "issue"
-    if re.search(POS_WORDS, t) or t_wo_negated != t:
+    if unclear:
+        return "neutral"
+    if neg_of_neg or re.search(POS_WORDS, rest):
         return "ok"
     return "neutral"
 
@@ -78,10 +107,40 @@ def classify(text):
     return label or "", checks, pol, kind
 
 
+def safe_polarity(note):
+    """Polarity for --apply: the notes file's (it may be hand-corrected) and today's reading of the text must
+    agree on 'ok' before a check can pass; either one saying 'issue' wins. Notes files written before the
+    polarity fix ("AC not working" → ok) can't turn a check green."""
+    pols = {(note.get("polarity") or "neutral").strip(), polarity(note.get("text") or "")}
+    if "issue" in pols:
+        return "issue"
+    return "ok" if pols == {"ok"} else "neutral"
+
+
 # ---------- time helpers ----------
 def hms_to_s(s):
     h, m, sec = (s.split(":") + ["0"])[:3]
     return int(h) * 3600 + int(m) * 60 + float(sec)
+
+
+class Unwrap:
+    """Clock times (seconds of day) in file order → a monotonic timeline: a time that jumps back by more than
+    12 h crossed midnight, so it and everything after it gets +24 h (drives logged 23:58 → 00:03)."""
+    def __init__(self):
+        self.prev, self.days = None, 0
+
+    def __call__(self, sod):
+        if self.prev is not None and sod + self.days * 86400 < self.prev - 43200:
+            self.days += 1
+        self.prev = sod + self.days * 86400
+        return self.prev
+
+
+def near_log(sod, log_a, log_b):
+    """A remark's clock time (seconds of day) on the log's timeline: the day (−1, 0, +1) that puts it in or
+    nearest the log, so a remark at 00:01 lands in a 23:58 → 00:03 log, not 24 h before it."""
+    dist = lambda t: max(log_a - t, t - log_b, 0)  # noqa: E731
+    return min((sod + k * 86400 for k in (0, 1, -1)), key=dist)
 
 
 def s_to_hms(s):
@@ -172,10 +231,10 @@ def transcribe(audio, out, start=None, model="small.en"):
 
 # ---------- log ----------
 def load_log(path):
-    rows, last = [], {}
+    rows, last, unwrap = [], {}, Unwrap()
     with open(path, encoding="utf-8") as f:
         for r in csv.DictReader(f):
-            d = {"wall": r["wall"], "w": hms_to_s(r["wall"])}
+            d = {"wall": r["wall"], "w": unwrap(hms_to_s(r["wall"]))}
             for k, v in r.items():
                 if k in ("wall",):
                     continue
@@ -323,7 +382,8 @@ def align_score(label, rows, t):
 
 
 def best_offset(notes, rows, span=120):
-    ev = [(n["label"], hms_to_s(n["wall"])) for n in notes if n["label"] in ALIGNABLE]
+    ev = [(n["label"], near_log(hms_to_s(n["wall"]), rows[0]["w"], rows[-1]["w"])) for n in notes
+          if n["label"] in ALIGNABLE]
     if len(ev) < 2:
         return 0, None
     score = lambda off: sum(align_score(l, rows, t + off) for l, t in ev)  # noqa: E731
@@ -348,11 +408,13 @@ def newest(d, pattern):
 def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
     vdir = resolve_dir(vdir)
     log_path = Path(log_path) if log_path else newest(vdir / "logs", "*test_drive*.csv")
+    if log_path and not log_path.is_absolute() and not log_path.exists():
+        log_path = vdir / log_path  # --log relative to the vehicle dir
     if not log_path or not log_path.exists():
         sys.exit("No drive log found (pass --log).")
-    if not Path(log_path).is_absolute() and not log_path.exists():
-        log_path = vdir / log_path
     rows = load_log(log_path)
+    if not rows:
+        sys.exit(f"No rows in {log_path}.")
     with open(notes_path, encoding="utf-8") as f:
         notes = list(csv.DictReader(f))
     if not notes:
@@ -364,9 +426,9 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
     log_a, log_b = rows[0]["w"], rows[-1]["w"]
     results = []
     for n in notes:
-        t = hms_to_s(n["wall"]) + off
-        r = {"wall": s_to_hms(t), "text": n["text"], "label": n["label"], "checks": n["checks"].split(),
-             "polarity": n["polarity"], "kind": n["kind"], "in_log": log_a <= t <= log_b}
+        t = near_log(hms_to_s(n["wall"]), log_a, log_b) + off
+        r = {"wall": s_to_hms(t), "t": t, "text": n["text"], "label": n["label"], "checks": n["checks"].split(),
+             "polarity": safe_polarity(n), "kind": n["kind"], "in_log": log_a <= t <= log_b}
         if n["label"] in ("idle", "hard_accel", "hard_brake", "reverse", "cruise") and r["in_log"]:
             r["data"], r["flags"] = check_event(n["label"], rows, t)
         else:
@@ -379,18 +441,17 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
         rd = csv.DictReader(f_in)
         w = csv.DictWriter(f_out, fieldnames=rd.fieldnames + ["note"])
         w.writeheader()
-        pending = sorted(results, key=lambda r: hms_to_s(r["wall"]))
+        pending = sorted(results, key=lambda r: r["t"])
         i = 0
-        prev = None
+        unwrap = Unwrap()
         for raw in rd:
-            ws = hms_to_s(raw["wall"])
+            ws = unwrap(hms_to_s(raw["wall"]))
             note = []
-            while i < len(pending) and hms_to_s(pending[i]["wall"]) <= ws:
+            while i < len(pending) and round(pending[i]["t"]) <= ws:
                 note.append(pending[i]["text"])
                 i += 1
             raw["note"] = " | ".join(note)
             w.writerow(raw)
-            prev = ws
 
     # report
     day = log_path.name[:10] if re.match(r"\d{4}-\d{2}-\d{2}", log_path.name) else dt.date.today().isoformat()

@@ -317,11 +317,35 @@ def parse_marks(path):
     return sorted(out, key=lambda x: x[1])
 
 
-def t_at(rows, sod):
-    """t_s of the first row at or after a wall-clock time (secs of day)."""
+def unwrapped_walls(rows):
+    """Each row's wall clock as seconds on one timeline (None where unreadable): a clock that jumps back by
+    more than 12 h crossed midnight, so +24 h from there on (a log from 23:59 → 00:03)."""
+    out, days, prev = [], 0, None
     for r in rows:
         w = secs_of_day(r["wall"])
-        if w is not None and w >= sod:
+        if w is not None:
+            if prev is not None and w + days * 86400 < prev - 43200:
+                days += 1
+            w = prev = w + days * 86400
+        out.append(w)
+    return out
+
+
+def mark_time(sod, walls):
+    """A mark's clock time (secs of day) on the log's timeline: the day (−1, 0, +1) that puts it in or nearest
+    the log, so a mark at 00:00:50 lands in a log that started at 23:59:00."""
+    known = [w for w in walls if w is not None]
+    if not known:
+        return sod
+    a, b = known[0], known[-1]
+    return min((sod + k * 86400 for k in (0, 1, -1)), key=lambda t: max(a - t, t - b, 0))
+
+
+def t_at(rows, t, walls=None):
+    """t_s of the first row at or after a wall-clock time (on the unwrapped_walls timeline)."""
+    walls = unwrapped_walls(rows) if walls is None else walls
+    for r, w in zip(rows, walls):
+        if w is not None and w >= t:
             return r["t_s"]
     return rows[-1]["t_s"] + 1 if rows else None
 
@@ -335,10 +359,12 @@ def stats(vals):
 
 
 def windows_from_marks(rows, marks):
+    walls = unwrapped_walls(rows)
+    marks = sorted(((label, mark_time(sod, walls)) for label, sod in marks), key=lambda x: x[1])
     w = {}
-    for i, (label, sod) in enumerate(marks):
-        t0 = t_at(rows, sod)
-        t1 = t_at(rows, marks[i + 1][1]) if i + 1 < len(marks) else rows[-1]["t_s"] + 1
+    for i, (label, t) in enumerate(marks):
+        t0 = t_at(rows, t, walls)
+        t1 = t_at(rows, marks[i + 1][1], walls) if i + 1 < len(marks) else rows[-1]["t_s"] + 1
         if label != "end":
             w[label] = (t0, t1)
     return w
@@ -590,6 +616,11 @@ def analyse(path, marks=None):
                 S[name]["rpm"] = round(statistics.median(x["rpm"] for x in xs))
         S["running"] = stats(V(x) for x in run)
     S = r["steps"] = {k: v for k, v in S.items() if v}
+    if source == "marks":  # a marked step with no readings must not vanish from the verdict silently
+        empty = [n for n in win if n not in S]
+        if empty:
+            r["notes"].append("Marked step(s) with no volts read in their window: " + ", ".join(empty)
+                              + ". Check the marks' times against the log; those steps aren't judged.")
     running_rows = [x for x in rows if t_run is not None and x["t_s"] >= t_run + 10 and (x["rpm"] or 0) >= RUNNING]
     if no_rpm and source == "marks":
         running_rows = [x for n in run_steps for x in in_win(n, SETTLE[n])]

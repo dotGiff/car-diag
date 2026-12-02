@@ -1,0 +1,174 @@
+"""tools/drive_notes.py: remark polarity (what --apply may write), midnight-crossing drives, --log paths,
+and scorecard fill-obd keeping the drive notes. All offline: synthetic notes/logs, no audio, no adapter."""
+import contextlib
+import csv
+import io
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import drive_notes as dn  # noqa: E402
+import scorecard  # noqa: E402
+
+FUSION = ROOT / "examples" / "2012-ford-fusion"
+FIELDS = ["wall", "audio_s", "end_s", "text", "label", "checks", "polarity", "kind"]
+
+
+def quiet(fn, *a, **k):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*a, **k)
+
+
+def write_notes(path, remarks, polarity_from_csv=None):
+    """remarks: [(wall, text)] classified the way transcribe does (or with a forced CSV polarity)."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS)
+        w.writeheader()
+        for wall, text in remarks:
+            label, checks, pol, kind = dn.classify(text)
+            w.writerow({"wall": wall, "audio_s": 0, "end_s": 0, "text": text, "label": label,
+                        "checks": " ".join(checks), "polarity": polarity_from_csv or pol, "kind": kind})
+    return path
+
+
+def write_log(path, start_sod, secs, mph=0.0):
+    """A plain drive log, one row a second from start_sod (wraps past midnight like the real logger)."""
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        f.write("t_s,wall,rpm,speed_kph,throttle_pct\n")
+        for i in range(secs):
+            f.write(f"{i}.0,{dn.s_to_hms(start_sod + i)},750,{mph / dn.MPH:.1f},15\n")
+    return path
+
+
+def card(statuses):
+    sc = {"vehicle": {}, "listing": {}, "checks": [scorecard.new_check(r) for r in scorecard.STANDARD_CHECKS]}
+    for c in sc["checks"]:
+        if c["id"] in statuses:
+            c["status"], c["value"], c["detail"] = statuses[c["id"]], None, ""
+    return sc
+
+
+class Polarity(unittest.TestCase):
+    """#46: word boundaries and negation. Unclear must never come out 'ok'."""
+
+    def test_issue_words_need_a_word_start(self):
+        self.assertEqual(dn.polarity("Transmission feels smooth"), "ok")   # "miss" inside "transmission"
+        self.assertEqual(dn.polarity("human voice on the radio, sounds good"), "ok")  # "hum" inside "human"
+
+    def test_negated_praise_is_an_issue(self):
+        for t in ("AC not working", "shifts are not smooth", "steering not right", "Steering doesn't feel right",
+                  "radio doesn't work", "the brakes aren't great"):
+            self.assertEqual(dn.polarity(t), "issue", t)
+
+    def test_negated_complaint_is_ok(self):
+        for t in ("no clunk", "didn't hear any clunk over the bump", "Brakes good, no pulsing", "no problems",
+                  "never stalled", "without any hesitation"):
+            self.assertEqual(dn.polarity(t), "ok", t)
+
+    def test_complaints_stay_issues(self):
+        for t in ("clunk over that bump", "pulls left", "idle feels rough", "it's missing at idle", "slipping"):
+            self.assertEqual(dn.polarity(t), "issue", t)
+
+    def test_unclear_negation_is_never_ok(self):
+        for t in ("not sure about the brakes", "brakes feel fine, not sure about the steering",
+                  "AC isn't blowing cold", "heater doesn't blow hot"):
+            self.assertNotEqual(dn.polarity(t), "ok", t)
+
+    def test_csv_and_text_must_agree_before_ok(self):
+        self.assertEqual(dn.safe_polarity({"text": "AC not working", "polarity": "ok"}), "issue")  # old notes file
+        self.assertEqual(dn.safe_polarity({"text": "AC works", "polarity": "neutral"}), "neutral")  # hand-set
+        self.assertEqual(dn.safe_polarity({"text": "AC works", "polarity": "ok"}), "ok")
+
+
+class ApplyAndMidnight(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "logs").mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def run_apply(self, remarks, start_sod=10 * 3600, secs=300, statuses=None, csv_pol=None, log_arg=None):
+        log = write_log(self.tmp / "logs" / "2026-12-01_test_drive.csv", start_sod, secs)
+        notes = write_notes(self.tmp / "logs" / "notes.csv", remarks, csv_pol)
+        (self.tmp / "scorecard.json").write_text(json.dumps(card(statuses or {})), encoding="utf-8")
+        res = quiet(dn.analyze, str(self.tmp), str(notes), log_arg, "none", True)
+        sc = json.loads((self.tmp / "scorecard.json").read_text(encoding="utf-8"))
+        return res, scorecard.check_map(sc), sc, log
+
+    def test_apply_never_passes_a_negated_praise(self):
+        """#46: "AC not working" (even from an old notes file that says ok) → warn, never pass."""
+        _, C, _, _ = self.run_apply([("10:01:00", "AC not working")], statuses={"electrics_ac": "pending"},
+                                    csv_pol="ok")
+        self.assertEqual(C["electrics_ac"]["status"], "warn")
+
+    def test_apply_smooth_transmission_is_not_a_warning(self):
+        _, C, _, _ = self.run_apply([("10:01:00", "Transmission feels smooth")],
+                                    statuses={"trans_shifts": "pending"})
+        self.assertEqual((C["trans_shifts"]["status"], C["trans_shifts"]["value"]), ("pass", "driver: OK"))
+
+    def test_apply_unclear_remark_leaves_pending(self):
+        _, C, _, _ = self.run_apply([("10:01:00", "brakes feel fine, not sure about the steering")],
+                                    statuses={"steering_suspension": "pending"})
+        self.assertEqual(C["steering_suspension"]["status"], "pending")
+
+    def test_note_after_midnight_is_in_the_log(self):
+        """#51: log 23:58 → 00:03, remark at 00:01:00 is inside the log and annotates the 00:01:00 row."""
+        res, _, _, log = self.run_apply([("23:59:00", "idle"), ("00:01:00", "clunk over that bump")],
+                                        start_sod=23 * 3600 + 58 * 60, secs=300)
+        self.assertTrue(all(r["in_log"] for r in res), res)
+        self.assertEqual([r["wall"] for r in res], ["23:59:00", "00:01:00"])
+        with open(log.with_name(log.stem + "_annotated.csv"), encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        noted = {r["wall"]: r["note"] for r in rows if r["note"]}
+        self.assertEqual(noted, {"23:59:00": "idle", "00:01:00": "clunk over that bump"})
+
+    def test_midnight_log_times_are_monotonic_without_t_s(self):
+        p = self.tmp / "old.csv"
+        p.write_text("wall,rpm\n23:59:59,700\n00:00:00,700\n00:00:01,700\n", encoding="utf-8")
+        w = [r["w"] for r in dn.load_log(p)]
+        self.assertEqual(w, sorted(w))
+        self.assertEqual(w[-1] - w[0], 2)
+
+    def test_log_relative_to_vehicle_dir(self):
+        """#52: --log logs/<file> from another cwd resolves against the vehicle dir."""
+        res, _, _, _ = self.run_apply([("10:01:00", "idle")], log_arg="logs/2026-12-01_test_drive.csv")
+        self.assertTrue(res[0]["in_log"])
+
+    def test_missing_log_still_exits(self):
+        notes = write_notes(self.tmp / "n.csv", [("10:00:00", "idle")])
+        with self.assertRaises(SystemExit):
+            quiet(dn.analyze, str(self.tmp), str(notes), "logs/nope.csv", "none", False)
+
+
+class FillObdKeepsNotes(unittest.TestCase):
+    """#45: fill-obd --log rebuilds the log-derived drive keys but keeps drive_notes' remarks."""
+
+    def test_notes_survive_fill_obd(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            shutil.copytree(FUSION / "scans", tmp / "scans")
+            shutil.copytree(FUSION / "logs", tmp / "logs", ignore=shutil.ignore_patterns("*leak*", "*cruise*"))
+            sc = card({})
+            notes = [{"wall": "16:40:00", "text": "clunk over that bump", "polarity": "issue"}]
+            sc["drive"] = {"notes": notes, "notes_file": "n.csv", "lambda_cruise": [9.9, 9.9]}  # stale log key
+            (tmp / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+            args = mock.Mock(dir=str(tmp), scan=None, log=str(tmp / "logs" / "2026-12-01_test_drive.csv"))
+            quiet(scorecard.cmd_fill_obd, args)
+            d = json.loads((tmp / "scorecard.json").read_text(encoding="utf-8"))["drive"]
+            self.assertEqual(d["notes"], notes)
+            self.assertEqual(d["notes_file"], "n.csv")
+            self.assertEqual(d["log"], "logs/2026-12-01_test_drive.csv")
+            self.assertNotEqual(d.get("lambda_cruise"), [9.9, 9.9])  # log keys come from the new log only
+        finally:
+            shutil.rmtree(tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()
