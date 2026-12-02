@@ -222,6 +222,14 @@ class EdgeCases(unittest.TestCase):
         self.assertEqual(total_of(s), (s["repairs"]["shop"], s["repairs"]["diy"]))
         self.assertIn("Front brake pads", scorecard.sheet_html(s, "t"))
 
+    def test_unlinked_repair_keeps_code_flags(self):
+        """Only a repair linked to a code-family flag folds the MIL / code flags; an unrelated one must not hide them."""
+        self.sc["repairs"] = [{"item": "Brake pads", "diy": [60, 100], "shop": [200, 300], "check_ids": []}]
+        g = scorecard.compute_grade(self.sc)
+        entries, _ = scorecard.sheet_flags(self.sc, g, limit=99)
+        ids = [f["id"] for f in entries]
+        self.assertEqual(ids, ["mil_off", "stored_codes", "permanent_codes", "catalyst_b2", "idle_trims", "evap", None])
+
     def test_hidden_repairs_still_add_up(self):
         checks(self.sc, brakes="fail", tires="fail", leaks="fail")
         for cid, lo in (("brakes", 200), ("tires", 400), ("leaks", 100)):
