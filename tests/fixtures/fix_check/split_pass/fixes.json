@@ -1,0 +1,22 @@
+{
+ "schema": 1,
+ "fixes": [
+  {
+   "id": "2026-12-02_1",
+   "date": "2026-12-02",
+   "odometer": 162300,
+   "work": "Replaced filler neck (synthetic)",
+   "codes": [
+    "P0455",
+    "P0457"
+   ],
+   "baseline_scan": "scan_2026-12-01_1714",
+   "cleared": true,
+   "cleared_at": null,
+   "parts_cost": 0.0,
+   "created_at": "2026-12-02T10:00:00",
+   "status": "open",
+   "checks": []
+  }
+ ]
+}

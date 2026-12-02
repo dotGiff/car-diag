@@ -1,0 +1,217 @@
+{
+ "schema": 1,
+ "source": "synthetic",
+ "file": "scan_2026-12-06_0800",
+ "taken_at": "2026-12-06T08:00",
+ "battery_v": 14.4,
+ "protocol": "AUTO, ISO 15765-4 (CAN 11/500)",
+ "vin": "3FAHP0HG5CR******",
+ "vin_last6": null,
+ "calibration": {
+  "calid": {},
+  "cvn": {}
+ },
+ "ecus": {
+  "PCM": {
+   "header": "7E8",
+   "stored": [
+    "P0430"
+   ],
+   "pending": [
+    "P0430"
+   ],
+   "permanent": [
+    "P0430",
+    "P0455"
+   ]
+  }
+ },
+ "codes": {
+  "stored": [
+   "P0430"
+  ],
+  "pending": [
+   "P0430"
+  ],
+  "permanent": [
+   "P0430",
+   "P0455"
+  ]
+ },
+ "mil": true,
+ "dtc_count": 1,
+ "ignition": "spark",
+ "readiness": {
+  "MISFIRE_MONITORING": "complete",
+  "FUEL_SYSTEM_MONITORING": "complete",
+  "COMPONENT_MONITORING": "complete",
+  "CATALYST_MONITORING": "complete",
+  "EVAPORATIVE_SYSTEM_MONITORING": "complete",
+  "OXYGEN_SENSOR_MONITORING": "complete",
+  "OXYGEN_SENSOR_HEATER_MONITORING": "complete",
+  "EGR_VVT_SYSTEM_MONITORING": "complete",
+  "HEATED_CATALYST_MONITORING": "not_supported",
+  "SECONDARY_AIR_SYSTEM_MONITORING": "not_supported"
+ },
+ "since_clear": {
+  "distance_km": 180.0,
+  "warmups": 6,
+  "minutes": null
+ },
+ "mil_on": {
+  "distance_km": 5.0,
+  "minutes": null
+ },
+ "pids": {},
+ "freeze_frame": {
+  "dtc": null,
+  "pids": {}
+ },
+ "mode06": [
+  {
+   "mid": 33,
+   "mid_name": "Catalyst Monitor Bank 1",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.12109375,
+   "min": 0.0,
+   "max": 0.44921875,
+   "units": "ratio",
+   "status": "PASS"
+  },
+  {
+   "mid": 34,
+   "mid_name": "Catalyst Monitor Bank 2",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 0.546875,
+   "min": 0.0,
+   "max": 0.44921875,
+   "units": "ratio",
+   "status": "FAIL"
+  },
+  {
+   "mid": 58,
+   "mid_name": "EVAP Monitor (0.090\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": -2400.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal",
+   "status": "PASS"
+  },
+  {
+   "mid": 58,
+   "mid_name": "EVAP Monitor (0.090\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 1,
+   "value": -2400.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal",
+   "status": "PASS"
+  },
+  {
+   "mid": 58,
+   "mid_name": "EVAP Monitor (0.090\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 2,
+   "value": -2400.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal",
+   "status": "PASS"
+  },
+  {
+   "mid": 60,
+   "mid_name": "EVAP Monitor (0.020\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": -2400.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal",
+   "status": "PASS"
+  },
+  {
+   "mid": 60,
+   "mid_name": "EVAP Monitor (0.020\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 1,
+   "value": -2400.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal",
+   "status": "PASS"
+  },
+  {
+   "mid": 60,
+   "mid_name": "EVAP Monitor (0.020\")",
+   "tid": null,
+   "tid_name": null,
+   "index": 2,
+   "value": 1.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "count",
+   "status": "PASS"
+  },
+  {
+   "mid": 61,
+   "mid_name": "Purge Flow Monitor",
+   "tid": null,
+   "tid_name": null,
+   "index": 0,
+   "value": 1.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal / second",
+   "status": "PASS"
+  },
+  {
+   "mid": 61,
+   "mid_name": "Purge Flow Monitor",
+   "tid": null,
+   "tid_name": null,
+   "index": 1,
+   "value": -2400.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal",
+   "status": "PASS"
+  },
+  {
+   "mid": 61,
+   "mid_name": "Purge Flow Monitor",
+   "tid": null,
+   "tid_name": null,
+   "index": 2,
+   "value": -2400.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal",
+   "status": "PASS"
+  },
+  {
+   "mid": 61,
+   "mid_name": "Purge Flow Monitor",
+   "tid": null,
+   "tid_name": null,
+   "index": 3,
+   "value": -2400.0,
+   "min": -8192.0,
+   "max": 8191.75,
+   "units": "pascal",
+   "status": "PASS"
+  }
+ ],
+ "raw_dtc": {}
+}
