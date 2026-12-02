@@ -82,6 +82,28 @@ class Check(unittest.TestCase):
         r = misfire.analyse(rec)
         self.assertEqual((r["verdict"], r["misfires_ruled_out"], r["confidence"]), ("no_data", True, "low"))
 
+    def test_empty_scan_is_not_ruled_out(self):
+        r = misfire.analyse({"file": "x", "mode06": [], "codes": {}, "readiness": {}})
+        self.assertEqual((r["verdict"], r["misfires_ruled_out"]), ("unknown", False))
+
+    def test_monitor_missing_or_not_supported_is_not_ruled_out(self):
+        for state in (None, "not_supported"):
+            rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+            if state is None:
+                del rec["readiness"]["MISFIRE_MONITORING"]
+            else:
+                rec["readiness"]["MISFIRE_MONITORING"] = state
+            r = misfire.analyse(rec)
+            self.assertEqual((r["verdict"], r["misfires_ruled_out"]), ("unknown", False), state)
+            rec["mode06"] = [x for x in rec["mode06"] if not 0xA1 <= (x["mid"] or 0) <= 0xAD]
+            self.assertFalse(misfire.analyse(rec)["misfires_ruled_out"], state)
+
+    def test_monitor_incomplete_has_its_own_verdict(self):
+        rec = load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
+        rec["readiness"]["MISFIRE_MONITORING"] = "incomplete"
+        r = misfire.analyse(rec)
+        self.assertEqual((r["verdict"], r["misfires_ruled_out"]), ("monitor_incomplete", False))
+
     def test_json_contract(self):
         r = json.loads(run("check", str(FIX / "one_cylinder"), BEFORE, "--json"))
         for k in ("schema", "verdict", "misfires_ruled_out", "ruled_out_basis", "worst_cylinders", "cylinders",
@@ -114,7 +136,7 @@ class Swap(unittest.TestCase):
 
     def copy(self, case):
         d = self.tmp / case
-        shutil.copytree(FIX / case, d)
+        shutil.copytree(FIX / case, d, dirs_exist_ok=True)
         return d
 
     def test_one_cylinder_swap_guidance(self):
@@ -158,6 +180,70 @@ class Swap(unittest.TestCase):
         self.assertEqual(misfire.swap_verdict(plan, load_scan(FUSION / "scans" / "scan_2026-12-01_1714.json")
                                               | {"file": "scan_2026-12-06_0000"})["verdict"], "gone")
         self.assertEqual(misfire.swap_verdict(plan, load_scan(d / "scans" / BEFORE))["verdict"], "no_new_scan")
+
+    def after(self, counts, stamp="scan_2026-12-05_1200"):
+        """The before scan with new last-drive counts {cyl: n} (others 0), as a later scan."""
+        rec = scan("one_cylinder", BEFORE)
+        rec["file"] = stamp
+        for r in rec["mode06"]:
+            if r.get("cylinder") and r["tid"] == 0x0C:
+                r["value"] = float(counts.get(r["cylinder"], 0))
+        return rec
+
+    def plan(self, before=20):
+        d = self.copy("one_cylinder")
+        p = misfire.make_plan(d, d / "scans" / BEFORE, coil_type="cop")
+        self.assertEqual(p["moves"], {"coil": 1, "plug": 3})
+        p["before_counts"]["2"]["current"] = before
+        return p
+
+    def test_partly_followed_coil(self):
+        v = misfire.swap_verdict(self.plan(), self.after({1: 30, 2: 8}))
+        self.assertEqual((v["verdict"], v["part"]), ("partly", "coil"))
+        self.assertIn("mostly followed the coil", v["text"])
+
+    def test_both_destinations_misfiring(self):
+        v = misfire.swap_verdict(self.plan(), self.after({1: 30, 3: 25}))
+        self.assertEqual(v["verdict"], "both_moved")
+        self.assertNotIn("wasn't part of the swap", v["text"])
+
+    def test_mixed_and_other(self):
+        self.assertEqual(misfire.swap_verdict(self.plan(), self.after({1: 30, 2: 25}))["verdict"], "mixed")
+        self.assertEqual(misfire.swap_verdict(self.plan(), self.after({5: 30}))["verdict"], "other")
+
+    def test_rescan_step_names_the_vehicle(self):
+        d = self.copy("one_cylinder")
+        p = misfire.make_plan(d, d / "scans" / BEFORE)
+        last = p["steps"][-1]["text"]
+        self.assertNotIn("$V", last)
+        self.assertNotIn("$D", last)
+        self.assertIn(f"./diag {d.resolve().as_posix()} misfire verdict", last)
+        self.assertEqual(misfire.vehicle_arg(FUSION), "examples/2012-ford-fusion")
+
+    def test_coil_type_unknown_does_not_claim_cop(self):
+        d = self.copy("one_cylinder")
+        p = misfire.make_plan(d, d / "scans" / BEFORE)
+        self.assertEqual(p["coil_type"], "unknown")
+        coil = next(s["text"] for s in p["steps"] if s["cue"].startswith("Swap coil"))
+        self.assertIn("stop and tell me", coil)
+        self.assertNotIn("one bolt", coil)
+        cop = misfire.make_plan(d, d / "scans" / BEFORE, coil_type="cop")
+        self.assertIn("one bolt", next(s["text"] for s in cop["steps"] if s["cue"].startswith("Swap coil")))
+
+    def test_waste_spark_swaps_plug_and_wire(self):
+        d = self.copy("one_cylinder")
+        (d / "profile.md").write_text((d / "profile.md").read_text() + "- Ignition: waste spark coil pack.\n")
+        p = misfire.make_plan(d, d / "scans" / BEFORE)
+        self.assertEqual((p["coil_type"], p["moves"]), ("waste", {"plug": 1, "wire": 3}))
+        self.assertFalse(any(s["cue"].startswith("Swap coil") for s in p["steps"]))
+        with self.assertRaises(SystemExit):
+            misfire.make_plan(d, d / "scans" / BEFORE, parts=["coil", "plug"])
+        with self.assertRaises(SystemExit):
+            run("swap", str(d), BEFORE, "--coil-type", "distributor", "--parts", "coil")
+        out = run("swap", str(d), BEFORE, "--coil-type", "distributor")
+        self.assertIn("plug wire", out)
+        v = misfire.swap_verdict(json.loads((d / misfire.PLAN).read_text()), self.after({3: 30}))
+        self.assertEqual(v["verdict"], "wire")
 
     def test_say_prints_cue_with_voice_off(self):
         d = self.copy("one_cylinder")

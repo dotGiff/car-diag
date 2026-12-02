@@ -31,12 +31,15 @@ Verdict rules, the data format and a worked case are in `reference.md` beside th
    - **spread**: 3+ cylinders → `/lean-vacuum`. Stop here.
    - **code_only**: a code but zero counts (cleared, or this drive didn't misfire): drive the drive that sets it, re-scan. A P0301–P0312 code names the cylinder, so the swap can start from it.
    - **clearing**: only a permanent code with clean counts: it erases itself after more drives.
-   - **none / no_data**: misfires ruled out (`misfires_ruled_out: true`).
+   - **monitor_incomplete**: no codes or counts, but the misfire monitor hasn't finished: drive 10–15 min, re-scan.
+   - **unknown**: no codes, but Mode 06 didn't answer or the misfire monitor is missing/not supported: re-scan after a drive.
+   - **none / no_data**: misfires ruled out (`misfires_ruled_out: true`). Both need Mode 06 rows and the misfire monitor `complete`; `no_data` (no per-cylinder counts on this car) rests on codes only.
 3. Tell the owner the worst cylinder, where it sits (bank, front/rear from the profile), and the plan.
 
 ## 3. Guided swap
 1. `./diag run misfire swap $D` (worst cylinder of the newest scan; `--cyl N` to choose). It picks the nearest cylinders on the same bank that aren't misfiring, swaps the **coil with one and the plug with another**, so one drive tells them apart. It writes `$D/misfire_swap.json` and prints numbered steps with their spoken cue.
    - Layout comes from the profile's `Bank N ... cylinders 1–3` line. No line → it assumes one bank and says so: look up the engine's numbering, add it to the profile, or pass `--banks "1-3/4-6"` (GM V6/V8: `"1,3,5/2,4,6"`).
+   - **Coil type first.** Coil-on-plug (one coil per cylinder): coil + plug, the default. **Waste-spark pack, coil rail/cassette or a distributor: one coil fires several cylinders, so never swap coils**: `--coil-type waste` (or `distributor`) moves the plug and its plug wire instead, and the tool refuses a coil swap. Move a whole pack only between positions the manual shows aren't companions. The type comes from `--coil-type` or the profile ("coil-on-plug", "waste spark", "coil pack", "distributor"); unknown → the coil step says to stop if one pack feeds several cylinders. Write the type in the profile's engine facts.
    - Rear bank under the intake (transverse V6)? Move the parts to the front bank instead: `--coil-to 5 --plug-to 4`. Coil only (plugs hard to reach): `--parts coil`.
 2. Post all the steps in chat. Then, one step at a time, speak it (`./diag $V misfire say 2`), wait for "done", next step.
 3. Before the drive: start it and check the light isn't flashing. **Drive the drive that set the misfire**, 15–20 min (the plan's step). Optional: log it with `obd_log misfire_drive` + `drive_watch` to see trims and load at the time.
@@ -47,10 +50,13 @@ Verdict rules, the data format and a worked case are in `reference.md` beside th
 |---|---|---|
 | `coil` | the misfire moved to where the coil went | that coil. Match the part number; plugs too if they're old |
 | `plug` | moved with the plug | plugs (all of them if old), gapped and torqued to spec |
+| `wire` | moved with the plug wire | plug wires, as a set if old |
+| `partly` | moved with one part, but the old cylinder still misfires some | likely that part: drive the same route again and re-scan before buying |
+| `both_moved` | on both destinations (coil and plug) | both parts bad, or a shared cause (connector, wiring, that bank's trims): swap one back, drive, re-scan |
 | `stayed` | still on the same cylinder | **injector** next (swap with `--parts injector` if reachable, else stethoscope/noid light), then **compression** |
 | `injector` | moved with the injector | that injector (connector first, then clean/flow-test or replace) |
 | `gone` | no misfires on the drive | reseating fixed a connection, or the drive didn't trigger it: drive the same route again and re-scan |
-| `mixed` / `other` | on both, or on a cylinder not in the swap | recheck every connector and boot touched, drive again |
+| `mixed` / `other` | on the old cylinder and a destination, or only on a cylinder no part went to | recheck every connector and boot touched, drive again |
 | `spread` | 3+ cylinders now | `/lean-vacuum` |
 Each verdict is appended to `misfire_swap.json` (`results`) for the write-up.
 

@@ -2,8 +2,9 @@
 """Misfire verdicts and a guided coil/plug/injector swap, from saved scans. Never talks to the adapter.
 
   ./diag run misfire check   <dir> [scan] [--json]          per-cylinder counts, worst cylinder(s), next step
-  ./diag run misfire swap    <dir> [--cyl N] [--parts coil,plug] [--coil-to A] [--plug-to B]
-                                   [--injector-to C] [--banks "1,2,3/4,5,6"] [--json]
+  ./diag run misfire swap    <dir> [--cyl N] [--parts coil,plug|plug,wire|injector] [--coil-type cop|waste|
+                                   distributor] [--coil-to A] [--plug-to B] [--wire-to W] [--injector-to C]
+                                   [--banks "1,2,3/4,5,6"] [--json]
   ./diag run misfire verdict <dir> [after_scan] [--json]    did the misfire follow the part?
   ./diag <vehicle> misfire say <step>                       speak one step of the saved swap plan
   (./diag <vehicle> misfire check|swap|verdict ... works too: <dir> defaults to the current dir)
@@ -15,8 +16,13 @@ Data: Mode 06 MID 0xA1 (general) and 0xA2+ (cylinder 1, 2, ...). Per cylinder, T
 over the last 10 drives, TID 0x0C = count for the last/current drive. The swap compares 0x0C before and after
 one drive, so no code clear is needed. Misfire codes P0300-P0316 from stored, pending and permanent.
 
-check   verdict  "none"      no misfire codes, counts under the floor       -> misfires_ruled_out true
-                 "no_data"   no per-cylinder counts on this car, no codes    -> ruled out on codes only (low)
+check   verdict  "none"      no misfire codes, counts under the floor, monitor complete
+                                                                             -> misfires_ruled_out true
+                 "no_data"   Mode 06 answered and the monitor is complete, but this car has no per-cylinder
+                             counts; no codes                                -> ruled out on codes only (low)
+                 "monitor_incomplete"  no codes or counts, misfire monitor incomplete -> not ruled out
+                 "unknown"   no codes, but Mode 06 empty or the misfire monitor missing / not_supported
+                                                                             -> not ruled out
                  "clearing"  only a permanent misfire code, counts clean     -> not ruled out until it erases
                  "code_only" stored/pending misfire code, counts zero (cleared, or not this drive)
                  "single"    one cylinder carries the misfires               -> swap test on it
@@ -28,12 +34,16 @@ check   verdict  "none"      no misfire codes, counts under the floor       -> m
 swap    Picks where each part goes: the nearest cylinders on the same bank that aren't misfiring (layout from
         --banks, else the profile's "Bank N ... cylinders 1-3" line, else one bank numbered 1..n, flagged as
         assumed). Writes <dir>/misfire_swap.json: the plan, the before counts and the steps with short spoken
-        cues. --cyl defaults to the worst cylinder of the newest scan.
-verdict Reads the newest scan taken after the plan's before-scan. verdict: "coil" | "plug" | "injector" (the
-        misfire moved to where that part went) | "stayed" (next: injector, then compression) | "gone" (no
-        misfires on the drive: reseating fixed it, or the drive didn't trigger it) | "mixed" (on both the old
-        and the new cylinder) | "other" (a cylinder not in the swap) | "spread". Appends it to the plan's
-        results.
+        cues. --cyl defaults to the worst cylinder of the newest scan. Coil type (--coil-type, else profile.md
+        words "coil-on-plug" / "waste spark" / "coil pack" / "distributor", else unknown): cop and unknown move
+        coil + plug (unknown says to stop if one pack feeds several cylinders); waste and distributor move plug +
+        plug wire and refuse a coil swap (one coil fires several cylinders).
+verdict Reads the newest scan taken after the plan's before-scan. verdict: "coil" | "plug" | "wire" |
+        "injector" (the misfire moved to where that part went, the old cylinder quiet) | "partly" (moved, but
+        the old cylinder isn't quiet yet: re-drive to confirm) | "both_moved" (on two destinations: both parts,
+        or a shared cause) | "mixed" (flagged on the old cylinder and a destination) | "stayed" (next: injector,
+        then compression) | "gone" (no misfires on the drive) | "other" (no flagged cylinder is a destination)
+        | "spread". Appends it to the plan's results.
 say     Speaks step N's cue (follows ./diag voice; prints `CUE HH:MM:SS text` either way).
 
 --json (check) schema 1, for /catalyst and other skills:
@@ -43,7 +53,8 @@ say     Speaks step N's cue (follows ./diag voice; prints `CUE HH:MM:SS text` ei
    "codes": {"stored": [...], "pending": [...], "permanent": [...]} (misfire codes only),
    "code_cylinders": [int], "monitor": "complete"|"incomplete"|"not_supported"|null,
    "summary": str, "next": str, "route": "/misfire swap" | "/lean-vacuum" | null}
-  misfires_ruled_out is true only for "none" and "no_data". /catalyst should wait while it is false.
+  misfires_ruled_out is true only for "none" and "no_data", which both need Mode 06 rows in the scan and
+  MISFIRE_MONITORING "complete". /catalyst should wait while it is false.
 Stdlib only.
 """
 import argparse
@@ -63,7 +74,7 @@ SHARE = 0.5          # a cylinder counts when it has at least this share of the 
 QUIET = 0.25         # after a swap, the old cylinder is "quiet" under this share of its before count
 PLAN = "misfire_swap.json"
 MISFIRE_CODE = re.compile(r"^P03(0\d|1[0-6])$")
-PARTS = ("coil", "plug", "injector")
+PARTS = ("coil", "plug", "wire", "injector")
 
 COMPRESSION = ("Compression test next. It needs a screw-in compression gauge: free loaner at most parts stores "
                "(AutoZone, O'Reilly, Advance), or about $30-40 to buy; a shop charges about $100-150. Simplest: "
@@ -165,10 +176,17 @@ def analyse(rec):
                       "drives; if counts or a pending code come back, run the swap test.",
                  ruled_out_basis="permanent misfire code not yet erased")
     elif monitor == "incomplete":
-        r.update(verdict="none", confidence="low",
+        r.update(verdict="monitor_incomplete", confidence="low",
                  summary="No misfire codes or counts, but the misfire monitor hasn't completed.",
                  next="Drive 10-15 min and re-scan before calling misfires clean.",
                  ruled_out_basis="misfire monitor incomplete")
+    elif not rec.get("mode06") or monitor != "complete":
+        why = ("Mode 06 didn't answer in this scan" if not rec.get("mode06") else
+               f"the misfire monitor is {monitor or 'missing from the scan'}")
+        r.update(verdict="unknown", confidence="low",
+                 summary=f"No misfire codes, but {why}, so misfires can't be ruled out.",
+                 next="Re-scan after a drive (key on, engine off) so readiness and Mode 06 are read.",
+                 ruled_out_basis=why)
     elif not cyls:
         r.update(verdict="no_data", misfires_ruled_out=True, confidence="low",
                  summary="No misfire codes. This car doesn't report per-cylinder misfire counts in Mode 06.",
@@ -259,16 +277,57 @@ def pick_targets(cyl, layout, avoid, n):
     return pool[:n]
 
 
-def build_steps(cyl, moves, layout):
+COIL_TYPES = ("cop", "waste", "distributor", "unknown")
+DEFAULT_PARTS = {"cop": ("coil", "plug"), "unknown": ("coil", "plug"), "waste": ("plug", "wire"),
+                 "distributor": ("plug", "wire")}
+NEXT = {"coil": "Replace that coil (match the part number on it; check fitment and stock first). Plugs are cheap: "
+                "if they're old, do all of them.",
+        "plug": "Replace the plugs (all of them if they're old), gapped and torqued to spec.",
+        "wire": "Replace the plug wires (as a set if they're old); check the boots for cracks and carbon tracks.",
+        "injector": "Replace or have that injector cleaned/flow-tested; check its connector first."}
+
+
+def profile_coil_type(d):
+    """cop / waste / distributor from profile.md words, else unknown."""
+    p = Path(d) / "profile.md"
+    t = p.read_text(encoding="utf-8", errors="replace").lower() if p.exists() else ""
+    if re.search(r"coil[- ]on[- ]plug|\bcop\b|coil per cylinder", t):
+        return "cop"
+    if re.search(r"waste[- ]spark|coil pack|coil cassette|coil rail", t):
+        return "waste"
+    if "distributor" in t:
+        return "distributor"
+    return "unknown"
+
+
+def vehicle_arg(d):
+    """How to name dir d to ./diag: the slug under vehicles/, else the path from the repo root, else absolute."""
+    d = Path(d).resolve()
+    for base in (ROOT / "vehicles", ROOT):
+        try:
+            return d.relative_to(base.resolve()).as_posix()
+        except ValueError:
+            pass
+    return d.as_posix()
+
+
+def build_steps(cyl, moves, layout, coil_type="unknown", veh="<vehicle>"):
     steps = [{"text": "Engine off, key out. If it's been running, let it cool 30 min (spark plugs in a hot "
                       "aluminum head can strip threads). Photo the coil and plug wiring before you start.",
               "cue": "Engine off. Let it cool."}]
     if "coil" in moves:
         a = moves["coil"]
-        steps.append({"text": f"Swap the ignition coils of cylinder {cyl} and cylinder {a} (unplug each connector, "
-                              f"one bolt each on most coil-on-plug engines). Cylinder {cyl}'s coil goes on {a}, "
-                              f"{a}'s goes on {cyl}. Connectors click home.",
+        how = ("unplug each connector, usually one bolt each" if coil_type == "cop" else
+               "only if each cylinder has its own coil sitting on its plug. If one coil pack, rail or a distributor "
+               "feeds several cylinders, stop and tell me: we'll swap plugs and plug wires instead")
+        steps.append({"text": f"Swap the ignition coils of cylinder {cyl} and cylinder {a} ({how}). Cylinder {cyl}'s "
+                              f"coil goes on {a}, {a}'s goes on {cyl}. Connectors click home.",
                       "cue": f"Swap coil {cyl} and {a}."})
+    if "wire" in moves:
+        w = moves["wire"]
+        steps.append({"text": f"Swap the spark plug wires of cylinder {cyl} and cylinder {w} at the plug end (if they "
+                              "won't reach, swap the wires end to end). One wire at a time; boots click onto the plug.",
+                      "cue": f"Swap plug wire {cyl} and {w}."})
     if "plug" in moves:
         b = moves["plug"]
         steps.append({"text": f"Swap the spark plugs of cylinder {cyl} and cylinder {b}. Thread them by hand first, "
@@ -289,7 +348,8 @@ def build_steps(cyl, moves, layout):
                  "a few gentle accelerations (if it misfired at idle or when cold, include that). Nobody touches "
                  "the laptop while driving.",
          "cue": "Drive now. About fifteen minutes."},
-        {"text": "Park, engine off, key ON. Re-scan: ./diag $V obd_tool scan, then ./diag run misfire verdict $D.",
+        {"text": f"Park, engine off, key ON. Re-scan: ./diag {veh} obd_tool scan, then "
+                 f"./diag {veh} misfire verdict.",
          "cue": "Park. Key on, engine off. Scan."},
     ]
     for i, s in enumerate(steps, 1):
@@ -297,15 +357,21 @@ def build_steps(cyl, moves, layout):
     return steps
 
 
-def make_plan(d, scan_path, cyl=None, parts=("coil", "plug"), dest=None, banks=None):
+def make_plan(d, scan_path, cyl=None, parts=None, dest=None, banks=None, coil_type=None):
     rec = load_scan(scan_path)
     a = analyse(rec)
+    coil_type = coil_type or profile_coil_type(d)
+    parts = list(parts or DEFAULT_PARTS[coil_type])
+    if "coil" in parts and coil_type in ("waste", "distributor"):
+        sys.exit(f"coil type {coil_type}: one coil fires several cylinders, so a coil swap can't single one out. "
+                 "Use --parts plug,wire (swap the plug and its wire), or move the whole pack only if your manual "
+                 "shows the positions aren't companions.")
     if cyl is None:
         if not a["worst_cylinders"]:
             sys.exit(f"{a['summary']} No cylinder to swap-test; pass --cyl N if a code or symptom names one.")
         cyl = a["worst_cylinders"][0]
     layout = engine_layout(d, rec, banks)
-    dest = {k: v for k, v in (dest or {}).items() if v}
+    dest = {k: v for k, v in (dest or {}).items() if v and k in parts}
     want = [p for p in parts if p not in dest]
     picks = iter(pick_targets(cyl, layout, set(a["worst_cylinders"]) | set(dest.values()) | {cyl}, len(want)))
     moves = {p: dest.get(p) or next(picks, None) for p in parts}
@@ -315,9 +381,10 @@ def make_plan(d, scan_path, cyl=None, parts=("coil", "plug"), dest=None, banks=N
         sys.exit(f"each part needs its own destination cylinder: {moves}")
     cyls = {c["cylinder"]: c for c in a["cylinders"]}
     plan = {"schema": SCHEMA, "created": dt.datetime.now().strftime("%Y-%m-%dT%H:%M"), "cylinder": cyl,
-            "before_scan": rec.get("file"), "basis": a["basis"],
+            "before_scan": rec.get("file"), "basis": a["basis"], "coil_type": coil_type,
             "before_counts": {str(n): {"current": c["current"], "avg10": c["avg10"]} for n, c in cyls.items()},
-            "moves": moves, "layout": layout, "steps": build_steps(cyl, moves, layout), "results": []}
+            "moves": moves, "layout": layout,
+            "steps": build_steps(cyl, moves, layout, coil_type, vehicle_arg(d)), "results": []}
     if a["verdict"] == "spread":
         plan["warning"] = "Misfires are spread over 3+ cylinders: a swap test rarely helps. Go to /lean-vacuum first."
     return plan
@@ -334,10 +401,13 @@ def swap_verdict(plan, rec):
     now = (cyls.get(cyl) or {}).get("current") or 0
     old_quiet = cyl not in worst and (now < MIN_COUNT["current"] or (before and now < QUIET * before))
     moved = [where[c] for c in worst if c in where]
+
+    def at(p):
+        return f"cylinder {moves[p]} ({cyls[moves[p]]['current']:g})"
     v = {"schema": SCHEMA, "after_scan": rec.get("file"), "taken_at": rec.get("taken_at"), "cylinder": cyl,
          "moves": moves, "worst_after": worst,
          "counts_after": {str(n): c["current"] for n, c in cyls.items()}}
-    later_parts = [p for p in PARTS if p not in moves]
+    injector_left = "injector" not in moves
     if rec.get("file") and plan.get("before_scan") and rec["file"] <= plan["before_scan"]:
         v.update(verdict="no_new_scan", text="This scan isn't newer than the swap. Drive, then re-scan.")
     elif len(worst) >= 3:
@@ -347,24 +417,30 @@ def swap_verdict(plan, rec):
         v.update(verdict="gone", text=f"No misfires on the drive after the swap (cylinder {cyl}: {now:g}). Either "
                  "reseating fixed a bad connection, or this drive didn't trigger it. Drive the same route once more "
                  "and re-scan; if it stays clean, it was the connection. Leave the parts where they are.")
-    elif moved and old_quiet and len(moved) == 1:
+    elif len(moved) >= 2:
+        v.update(verdict="both_moved", text=f"Misfires on {' and '.join(at(p) for p in moved)}, where the "
+                 f"{' and the '.join(moved)} went (cylinder {cyl} now {now:g}). Both parts are bad, or something "
+                 "they share is (connector, wiring, that bank's mixture).",
+                 next=f"Swap the {moved[1]} back to cylinder {cyl}, drive and re-scan: whichever cylinder still "
+                      "misfires names the part. Check that bank's trims (test B) too.")
+    elif moved and cyl in worst:
+        v.update(verdict="mixed", part=moved[0], text=f"Misfires on cylinder {cyl} ({now:g}) and on {at(moved[0])}, "
+                 f"where the {moved[0]} went. Two faults, or the drive was too short. Drive once more and re-scan "
+                 "before buying anything.")
+    elif moved and old_quiet:
         part = moved[0]
-        to = moves[part]
-        v.update(verdict=part, text=f"The misfire followed the {part} to cylinder {to} "
-                 f"({cyls[to]['current']:g} counts; cylinder {cyl} now {now:g}). The {part} is bad.",
-                 next=("Replace that coil (match the part number on it; check fitment and stock first). "
-                       "Plugs are cheap: if they're old, do all of them." if part == "coil" else
-                       "Replace the plugs (all of them if they're old), gapped and torqued to spec." if part == "plug"
-                       else "Replace or have that injector cleaned/flow-tested; check its connector first."))
-    elif cyl in worst and not moved:
-        nxt = INJECTOR if "injector" in later_parts else COMPRESSION
+        v.update(verdict=part, text=f"The misfire followed the {part} to {at(part)}; cylinder {cyl} is now "
+                 f"{now:g}. The {part} is bad.", next=NEXT[part])
+    elif moved:
+        part = moved[0]
+        v.update(verdict="partly", part=part, text=f"The misfire mostly followed the {part} to {at(part)}, but "
+                 f"cylinder {cyl} still has {now:g} (was {before:g}).",
+                 next=f"Likely the {part}. Drive the same route once more and re-scan to confirm before buying it.")
+    elif cyl in worst:
         v.update(verdict="stayed", text=f"The misfire stayed on cylinder {cyl} ({now:g} counts); the "
                  f"{' and '.join(moves)} moved without it, so {'they are' if len(moves) > 1 else 'it is'} not the "
-                 "cause.", next=nxt, next_step="injector" if "injector" in later_parts else "compression")
-    elif cyl in worst and moved:
-        v.update(verdict="mixed", text=f"Misfires on cylinder {cyl} and on cylinder "
-                 f"{', '.join(str(moves[p]) for p in moved)} (where the {', '.join(moved)} went). Two faults, or the "
-                 "drive was too short. Drive once more and re-scan before buying anything.")
+                 "cause.", next=INJECTOR if injector_left else COMPRESSION,
+                 next_step="injector" if injector_left else "compression")
     else:
         v.update(verdict="other", text=f"The misfire is now on cylinder {', '.join(map(str, worst))}, which wasn't "
                  "part of the swap. Recheck every connector and boot you touched, then drive and re-scan.")
@@ -411,7 +487,10 @@ def main(argv=None):
     ap.add_argument("paths", nargs="*", help="[vehicle dir] [scan] (say: the step number)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--cyl", type=int)
-    ap.add_argument("--parts", default="coil,plug", help="parts to move: coil,plug (default), coil, plug, injector")
+    ap.add_argument("--parts", help="parts to move: coil, plug, wire, injector (default: coil,plug; plug,wire for "
+                                    "waste-spark or distributor ignition)")
+    ap.add_argument("--coil-type", choices=COIL_TYPES, help="cop (coil on plug), waste (coil pack/rail), "
+                                                             "distributor; default from profile.md, else unknown")
     for p in PARTS:
         ap.add_argument(f"--{p}-to", type=int, dest=f"{p}_to")
     ap.add_argument("--banks", help="cylinders per bank, e.g. '1-3/4-6' or '1,3,5/2,4,6'")
@@ -460,11 +539,11 @@ def main(argv=None):
         r = analyse(load_scan(f))
         jdump(r) if a.json else print_check(r)
         return
-    parts = [p.strip() for p in a.parts.split(",") if p.strip()]
-    bad = [p for p in parts if p not in PARTS]
-    if bad or not parts:
+    parts = [p.strip() for p in a.parts.split(",") if p.strip()] if a.parts else None
+    bad = [p for p in parts or [] if p not in PARTS]
+    if bad or parts == []:
         sys.exit(f"--parts: choose from {', '.join(PARTS)}")
-    plan = make_plan(d, f, a.cyl, parts, {p: getattr(a, f"{p}_to") for p in PARTS}, a.banks)
+    plan = make_plan(d, f, a.cyl, parts, {p: getattr(a, f"{p}_to") for p in PARTS}, a.banks, a.coil_type)
     path = d / PLAN
     path.write_text(json.dumps(plan, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     jdump(plan) if a.json else print_plan(plan, path)
