@@ -537,5 +537,26 @@ class Guide(unittest.TestCase):
         self.assertIn("STOPPED at rpm2000: the log stopped updating", out)
 
 
+
+class ReviewPR20(unittest.TestCase):
+    """Fixes from the PR #20 review (SYNTHETIC data)."""
+
+    def test_terminal_advice_shows_without_module_v(self):  # review comment 4773167355
+        # Good rest, bad crank dip, no module_V: wiring is "na" and not printed, so the advice must sit on Battery.
+        with tempfile.TemporaryDirectory() as d:
+            crank = [(20 + i / 10, v, None, 200) for i, v in enumerate([11.0, 8.6, 8.7, 8.8, 9.0, 11.5])]
+            run = [(21 + i / 2, 14.3, None, 750) for i in range(60)]
+            r = charging.analyse(write_log(d, key_off(v=12.6) + crank + run))
+        self.assertEqual(r["verdicts"]["battery"]["status"], "bad")
+        self.assertEqual(r["verdicts"]["wiring"]["status"], "na")
+        self.assertIn("clean and tighten both battery terminals", r["verdicts"]["battery"]["text"])
+        self.assertTrue(any("clean and tighten" in line for line in r["verdict"]))
+
+    def test_alternator_next_step_is_its_own_sentence(self):  # review comment 4773167360
+        alt = check("weak_alternator")["verdicts"]["alternator"]["text"]
+        self.assertIn("Next: check the belt", alt)
+        self.assertNotIn("; Next:", alt)
+        self.assertIn(". Next: check the belt", alt)
+
 if __name__ == "__main__":
     unittest.main()
