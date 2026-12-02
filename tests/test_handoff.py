@@ -351,5 +351,171 @@ class OnePage(unittest.TestCase):
             self.assertEqual(pages, 1)
 
 
+class KnownShapesOnly(unittest.TestCase):
+    """Round 2: print only what matches a known shape; drop the rest (probe cases p1 A, A2, B, C, D, E)."""
+
+    def test_values_known_shapes(self):
+        good = ["1,212 mi · 68 warm-ups", "7/8 complete", "0 / 0 / 0 / 0 / 0 / 0", "+5.1% / -0.5%",
+                "λ 1.010 / 1.007", "0.3–0.4° error", "3,620 rpm · 76 mph", "peak 103 °C", "14.3–14.7 V",
+                "0.121 / 0.449", '0.090" fail', "P0430, P0457", "3 permanent", "ON", "1850", "12.5 g/s", "35 psi"]
+        bad = ["555.0100", "(801) 555 0100", "+1 801 555 0100", "801-555-0100", "123 N 400 W", "1,850", "4500 obo",
+               "j@x.co", "2 k", "3FAHP 0HG5C R123456", "3FAHP-0HG5C-R123456", "1 850", "UT 84101", "8015550100",
+               "Bob says 0", "$900", "1,850 dollars"]
+        for v in good:
+            self.assertEqual(handoff.trusted_value(v), v, v)
+        for v in bad:
+            self.assertIsNone(handoff.trusted_value(v), v)
+
+    def test_bad_values_never_reach_the_page(self):
+        sc = fusion()
+        C = scorecard.check_map(sc)
+        C["charging"].update(status="pass", value="(801) 555 0100")
+        C["misfires"].update(status="pass", value="123 N 400 W")
+        C["idle_trims"].update(value="+1 801 555 0100")
+        h, out = build(sc)
+        for s in ("555 0100", "400 W", "801 555"):
+            self.assertNotIn(s, out, s)
+        self.assertIn("No misfires (Mode 06, 12-01 scan)", out)  # still cleared, just without the value
+
+    def test_vehicle_fields_reduced_to_vocabulary(self):
+        sc = fusion()
+        v = sc["vehicle"]
+        v.update(trim="SE call Dwight 801.555.0100", engine="3.0L V6 $4,500 obo",
+                 transmission="auto, see jdoe@mail.com", drivetrain="FWD 123 N 400 W")
+        h, out = build(sc)
+        for s in ("Dwight", "555.0100", "$4,500", "obo", "jdoe@mail.com", "400 W"):
+            self.assertNotIn(s, out, s)
+        self.assertEqual(h["name"], "2012 Ford Fusion")  # trim with a phone: omitted
+        self.assertEqual(h["spec"], "3.0L V6 · automatic · FWD")
+        name, spec = handoff.vehicle_lines({"year": 2020, "make": "Ford", "model": "Escape", "trim": "SE Sport",
+                                            "engine": "1.5L EcoBoost I-3 turbo hybrid", "transmission": "CVT",
+                                            "drivetrain": "Intelligent 4WD"})
+        self.assertEqual((name, spec), ("2020 Ford Escape SE Sport", "1.5L I3 turbo hybrid · CVT · 4WD"))
+        self.assertEqual(handoff.vehicle_lines({"trim": "Platinum Reserve Hybrid Long", "transmission": "10-speed"}),
+                         ("", ""))
+
+    def test_model_issue_sentences_dropped_whole(self):
+        sc = fusion()
+        mi = sc["model_issues"][1]  # 6F35, not_checked: printed on the lift list
+        mi["problem"] = ("Leak. Repair runs $1,500–2,500 or about 2,000 dollars; USD 1800; 1.2k. Call (801) 555 0100 or "
+                         "555.0100 or +1 801 555 0100, jdoe@mail.com, 123 N Main St. Seal weeps at the axle")
+        mi["signs"] = ("VIN 3FAHP 0HG5C R123456 and 3FAHP-0HG5C-R123456 and 3FAHP0HG5CR123456, Dwight Schrute said. "
+                       "Red drips under the driver side")
+        mi["area"] = "Trans (Dwight's car)"
+        h, out = build(sc)
+        for s in ("2,500", "dollars", "USD", "1.2k", "555 0100", "555.0100", "jdoe", "Main St", "0HG5C", "R123456",
+                  "Dwight", "Repair runs"):
+            self.assertNotIn(s, out, s)
+        self.assertIn("Leak: Seal weeps at the axle. Look for: Red drips under the driver side.", out)
+        self.assertEqual(handoff.sentences("It costs a lot. Price varies. Fine."), ["Fine."])
+        self.assertEqual(handoff.sentences("TSB 16-0043 / 14-0056. Harsh shifts"), ["TSB 16-0043 / 14-0056.", "Harsh shifts"])
+
+    def test_empty_area_falls_back(self):
+        self.assertEqual(handoff.issue_area({"area": "", "problem": "Call 555-0100. Pump weeps. More."}), "Pump weeps")
+        self.assertEqual(handoff.issue_area({"problem": "Call 555-0100"}), "Unnamed weak spot")
+        sc = fusion()
+        sc["model_issues"] = [{"area": "", "problem": "NoAreaProblemYes", "this_car": "yes", "this_car_note": "Seller: yes"},
+                              {"problem": "NoAreaProblemOpen", "this_car": "not_checked"},
+                              {"area": "AreaWeird", "problem": "p", "this_car": "Yes "},
+                              {"area": "AreaNull", "problem": "p", "this_car": None},
+                              {"area": "AreaVin", "problem": "p", "this_car": "check_by_vin"},
+                              {"area": "AreaNoSign", "problem": "p", "this_car": "no_sign"}]
+        out = build(sc)[1]
+        for s in ("NoAreaProblemYes (seller says yes)", "NoAreaProblemOpen", "AreaWeird", "AreaNull",
+                  "Recall/TSB check by VIN: AreaVin"):
+            self.assertIn(s, out, s)
+        self.assertNotIn("AreaNoSign", out)
+
+    def test_unread_stored_codes_are_shown(self):
+        sc = fusion()
+        C = scorecard.check_map(sc)
+        C["stored_codes"].update(status="warn", value="1 pending", detail="One pending code (unreadable)")
+        C["permanent_codes"].update(status="pass")
+        self.assertIn("Stored/pending codes present (not read)", handoff.codes_line(sc))
+
+    def test_other_sources_pending_are_listed(self):
+        sc = fusion()
+        sc["checks"].append({"id": "custom_x", "group": "x", "label": "Custom history check", "source": "history",
+                             "severity": "medium", "dealbreaker": False, "status": "pending"})
+        self.assertIn("Custom history check", build(sc)[1])
+
+
+class ScanProvesTheCar(unittest.TestCase):
+    """Probe p2: evidence files must be this car's scans/logs, and the scan VIN must match vehicle.vin."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp())
+        cls.d = cls.tmp / "prospect"
+        shutil.copytree(FUSION, cls.d)
+        (cls.tmp / "othercar" / "scans").mkdir(parents=True)
+        shutil.copy(FUSION / "scans" / "scan_2026-11-28_1127.md", cls.tmp / "othercar" / "scans" / "scan_2019-01-01_0900.md")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def h(self, **drive):
+        sc = fusion()
+        sc["drive"].update(drive)
+        return handoff.handoff_data(sc, self.d)
+
+    def test_only_this_cars_scan_and_log_files(self):
+        for scan in ("../othercar/scans/scan_2019-01-01_0900.md", "/etc/hosts", "profile.md", "scans",
+                     str(self.tmp / "othercar" / "scans" / "scan_2019-01-01_0900.md")):
+            h = self.h(scan=scan)
+            self.assertFalse([c for c in h["cleared"] if "scan" in c["evidence"]], scan)
+            self.assertTrue(h["source"].startswith("No OBD scan yet"), scan)
+        h = self.h(scan="profile.md", log="repair-log.csv")
+        self.assertEqual(h["cleared"], [])
+        h = self.h(scan="scans/scan_2026-11-28_1127.md")  # an older scan of the same car is fine
+        self.assertIn("Mode 06, 11-28 scan", [c["evidence"] for c in h["cleared"]])
+
+    def test_scan_vin_must_match(self):
+        sc = fusion()
+        sc["vehicle"]["vin"] = VIN  # the scan says 3FAHP0HG5CR******
+        h = handoff.handoff_data(sc, self.d)
+        self.assertEqual(h["cleared"], [])
+        self.assertIn("re-check everything", h["vin_warning"])
+        self.assertTrue(handoff.vins_agree("3FAHP0HG5CR******", "3FAHP0HG5CR******"))
+        self.assertTrue(handoff.vins_agree("***********004352", VIN))
+        self.assertFalse(handoff.vins_agree("***********004352", "3FAHP0HG5CR******"))  # nothing to compare
+        self.assertFalse(handoff.vins_agree(VIN, None))
+
+    def test_vin_match_not_pass_warns(self):
+        for st in ("fail", "pending", "na", "warn", None):
+            sc = fusion()
+            c = scorecard.check_map(sc)["vin_match"]
+            if st is None:
+                sc["checks"].remove(c)
+            else:
+                c["status"] = st
+            h = handoff.handoff_data(sc, self.d)
+            self.assertEqual(h["cleared"], [], st)
+            self.assertIn("re-check everything", h["vin_warning"], st)
+
+
+class RealisticPrint(unittest.TestCase):
+    @unittest.skipUnless(pdf_pages("<p>x</p>"), "Chrome not installed")
+    def test_p4_realistic_case_prints_on_one_page(self):
+        sc = fusion()
+        sc["model_issues"] += [{"area": f"Intake manifold runner {i}", "problem": "The intake manifold runner control "
+                                "sticks and the coolant crossover leaks into the valley, causing coolant loss",
+                                "signs": "Sweet smell, coolant level dropping between oil changes, white crust at the "
+                                "rear of the intake", "this_car": "not_checked"} for i in range(8)]
+        sc["model_issues"] += [{"area": f"Rear main seal {i}", "problem": "Oil seeps at the bell housing",
+                                "signs": "Oil drip under the bell housing after parking overnight", "this_car": "yes",
+                                "this_car_note": "Seller: yes"} for i in range(3)]
+        C = scorecard.check_map(sc)
+        C["misfires"].update(status="fail", value="0 / 0 / 31 / 0 / 0 / 2")
+        C["cooling"].update(status="warn", value="peak 108 °C")
+        for c in sc["checks"]:
+            if c["source"] == "inspection":
+                c["status"] = "pending"
+        html = handoff.handoff_html(handoff.handoff_data(sc, FUSION), "t")
+        self.assertIn('class="np"', html)
+        self.assertEqual(pdf_pages(html), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
