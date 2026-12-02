@@ -575,6 +575,21 @@ class TestRanking(unittest.TestCase):
             run_cli(["compare", str(FUSION), str(COROLLA), "--offer", "nope=1"])
 
 
+class TestReviewFixes(unittest.TestCase):
+    def test_mixed_list_and_string_code_fields(self):
+        # A hand edit can leave one field a list and the other a string: the string must not split into letters.
+        c = {"codes": ["P0420"], "pending_codes": "P0171", "value": "", "detail": ""}
+        self.assertEqual(compare.check_codes(c), ["P0420", "P0171"])
+        c = {"codes": "P0420 P0430", "pending_codes": ["P0171"], "value": "", "detail": ""}
+        self.assertEqual(compare.check_codes(c), ["P0420", "P0430", "P0171"])
+
+    def test_offer_infinite_price_exits_cleanly(self):
+        for bad in ("a=inf", "a=1e999", "a=-inf"):
+            with self.assertRaises(SystemExit) as cm:
+                compare.parse_offers([bad])
+            self.assertIn("isn't a number", str(cm.exception.code))
+
+
 MONEY = r"\$([\d,]+)(?:–([\d,]+))?"
 
 

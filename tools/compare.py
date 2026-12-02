@@ -72,8 +72,9 @@ def check_codes(c):
     """Every code a code check carries: the union of the `codes` / `pending_codes` lists fill-obd writes from the
     scan and the code tokens in its value and detail (older scorecards, and `scorecard set` edits after fill-obd,
     keep codes only there; fill-obd puts permanent and pending codes in the text too)."""
-    raw = list(c.get("codes") or []) + list(c.get("pending_codes") or []) if (
-        isinstance(c.get("codes"), list) or isinstance(c.get("pending_codes"), list)) else []
+    # Each field on its own: a hand edit can leave one a list and the other a string (never split it into letters).
+    raw = [x for f in ("codes", "pending_codes")
+           for x in (c.get(f) if isinstance(c.get(f), list) else codes_in(c.get(f)))]
     out = [x for t in raw for x in (codes_in(t) or [str(t).upper()])]
     out += codes_in(c.get("value")) + codes_in(c.get("detail"))
     return list(dict.fromkeys(out))
@@ -412,7 +413,7 @@ def parse_offers(items):
             sys.exit(f"--offer wants DIR=PRICE, got {it!r}")
         try:
             offers[k] = int(float(v.replace(",", "").lstrip("$")))
-        except ValueError:
+        except (ValueError, OverflowError):  # "inf" / "1e999" → int() overflows
             sys.exit(f"--offer price isn't a number: {it!r}")
     return offers
 
