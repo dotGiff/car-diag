@@ -49,7 +49,7 @@ Work from the top and take the **first row that applies**. Fix root causes befor
 | 12 | **No codes, symptom only** | Check pending codes (Mode 07) and near-limit Mode 06 rows, then reference §Symptoms |
 
 ## 4. Narrow it down, easiest test first, and branch on the result
-Tests (exact commands in reference §Tests): **B** = warm idle → 2,500 → idle, **C** = cruise with `drive_watch`, **A** = cold start, **LH** = `leak_hunt` with carb cleaner, **M6** = re-scan after a drive, **RAW** = extra read-only PIDs.
+Tests (exact commands in reference §Tests): **B** = warm idle → 2,500 → idle, **C** = cruise with `drive_watch`, **A** = cold start (run it with **`/cold-start`**), **LH** = `leak_hunt` with carb cleaner, **M6** = re-scan after a drive, **RAW** = extra read-only PIDs.
 - **B: trims above +15% at warm idle, near normal (±10%) at 2,500** → vacuum leak → **LH**. Both banks equal → a shared cause (plenum gasket, PCV, brake booster, MAP seal). One bank leaner → that bank (runner, injector, exhaust leak ahead of the upstream sensor).
 - **B/C: lean at idle and at 2,500, or worse under load** → fuel delivery or MAF under-reading. Run the MAF sanity check (reference §MAF). Fuel pressure needs a gauge on most cars (loaner tool or shop).
 - **Short-term trim pinned near +50%** → it can't move any further, so judge by λ instead. λ above 1.05 means the engine really is lean.
@@ -79,6 +79,7 @@ Re-run **the same test** that found the fault and compare it with that baseline.
 | Skill | Status | Takes over at |
 |---|---|---|
 | `/evap-leak` | **exists** | row 10, P0440–P0457 |
+| `/cold-start` | **exists** | test A: rows 1 and 7 (P0128/P0125, cold misfire P0316), cold-only symptoms (hard start, rough or stalling when cold, startup rattle or smoke) |
 | `/test-drive`, `/car-intake`, `/car-grade` | **exist** | the car is being bought, not owned |
 | `/lean-leak` (vacuum leak, lean/rich) | planned | row 4, after test B |
 | `/misfire` | planned | row 5 |

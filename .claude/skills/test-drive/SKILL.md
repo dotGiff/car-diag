@@ -33,10 +33,11 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 5. Compare against the seller's claims (e.g. "no check engine light").
 
 ## 3. Cold start (only if the engine is cold)
-1. Start the logger first, in the background: `./diag $V obd_log cold_start 180 --wait --cue "Logging. Start the engine."` (`run_in_background: true`). It waits for the adapter and key-on by itself.
-2. Only after the spoken cue (or the CSV's first row: `./diag $V wait "logs/*cold_start*.csv" --until 't_s>=0' --timeout 120`): "Start the engine now. Listen for rattles in the first 2 seconds, watch the tailpipe for blue or white smoke."
-3. Ask what they heard and saw. `$SC set $D cold_start pass|warn|fail --detail "..."`. Brief chain rattle that stops in 1–2 s: warn. Blue smoke: fail. Thick white sweet-smelling smoke: fail (coolant), and check `oil_condition` carefully later.
-4. Let the logger finish (or TaskStop it) before starting the drive logger.
+Follow **`/cold-start` §3–§6** (`.claude/skills/cold-start/SKILL.md`) with these purchase settings; don't improvise the timing:
+1. The key-on scan from §2 above is its scan; key stays ON. Logger: `./diag $V obd_log cold_start 180 --wait 300 --cue "Logging. Start the engine."` (`run_in_background: true`), then its `wait ... --active` step, and **CRANK NOW** only once the first row is saved (`cold_check` then confirms "Start captured").
+2. Ask its first-seconds questions (rattle, smoke, long crank, rough idle, lights). `$SC set $D cold_start pass|warn|fail --detail "..."` from its §Observations table: brief chain rattle that stops in 1–2 s: warn. Blue smoke: fail. Thick white sweet-smelling smoke: fail (coolant), and check `oil_condition` carefully later. Add the `cold_check` start/closed-loop/trim lines to the detail.
+3. Seller warmed it (coolant 60 °C+ at key-on, or the first row already running)? Not a cold start: say so, note it in `notes` and the `cold_start` detail (a mild yellow flag), and skip to §4.
+4. Let the logger finish (or TaskStop it; never `pkill -f`) before starting the drive logger.
 
 ## 4. The drive
 **No-screen option** (Pi in the footwell, or nobody to watch the chat): `./diag $V drive start --mic [DEVICE]` instead of steps 1–3. It starts the logger, spoken alerts and the cabin-mic recording in one go, and `./diag $V drive stop --apply` after parking replaces the TaskStop and the `drive_notes` step in §5. You can still Monitor the alerts: `tail -n 0 -F <the _watch.txt path it printed>`. Otherwise:

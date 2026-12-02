@@ -14,7 +14,8 @@ Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv. Read-only: only sends mode 01 r
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
 
 Priority PIDs (rpm, MAF, trims, wideband, downstream O2, coolant, MAP) are read every row (~2 Hz).
-Secondary PIDs (speed, load, volts, IAT, throttle, evap 0x32/0x53/0x54, cat temps, ...) are read every 4th row and
+Secondary PIDs (speed, load, volts, IAT, throttle, loop status 0x03, run time 0x1F, evap 0x32/0x53/0x54,
+cat temps, ...) are read every 4th row and
 forward-filled: rows in between carry the last value read, so every row has speed/volts/etc.
 Test names containing "drive" (e.g. test_drive) also read speed and throttle every row, so hard
 accelerations and stops (and spoken drive notes, tools/drive_notes.py) line up to ~0.5 s.
@@ -91,6 +92,9 @@ def wr(d):  # wideband: lambda, current mA
 
 # pid: (name, nbytes, decoder -> value or dict)
 PIDS = {
+    # 0x03 fuel system status, bank 1 (byte A): 1 open loop (cold), 2 closed loop, 4 open (load/decel),
+    # 8 open (fault), 16 closed (fault). Byte B is bank 2 on some cars; bank 1 is enough to time closed loop.
+    0x03: ("fuel_sys", 2, lambda d: d[0]),
     0x04: ("load_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
     0x05: ("coolant_C", 1, lambda d: d[0] - 40),
     0x06: ("stft1_pct", 1, lambda d: round((d[0] - 128) * 100 / 128, 1)),
@@ -106,6 +110,7 @@ PIDS = {
     0x11: ("throttle_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
     0x15: ("o2_b1s2_V", 2, lambda d: d[0] / 200),
     0x19: ("o2_b2s2_V", 2, lambda d: d[0] / 200),
+    0x1F: ("run_s", 2, lambda d: u16(*d)),  # seconds since engine start (0 key-on engine off)
     0x2E: ("purge_cmd_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
     0x2F: ("fuel_level_pct", 1, lambda d: round(d[0] * 100 / 255, 1)),
     0x32: ("evap_Pa", 2, lambda d: (u16(*d) - 65536 if d[0] & 0x80 else u16(*d)) / 4),
@@ -122,7 +127,7 @@ PIDS = {
     0x54: ("evap_wide_Pa", 2, lambda d: u16(*d) - 65536 if d[0] & 0x80 else u16(*d)),
 }
 PRIORITY = [0x0C, 0x10, 0x06, 0x07, 0x08, 0x09, 0x34, 0x38, 0x15, 0x19, 0x05, 0x0B]
-SECONDARY = [0x04, 0x0D, 0x0E, 0x0F, 0x11, 0x2E, 0x2F, 0x32, 0x33, 0x3C, 0x3D, 0x42, 0x44, 0x53, 0x54]
+SECONDARY = [0x03, 0x1F, 0x04, 0x0D, 0x0E, 0x0F, 0x11, 0x2E, 0x2F, 0x32, 0x33, 0x3C, 0x3D, 0x42, 0x44, 0x53, 0x54]
 
 
 def supported(e):

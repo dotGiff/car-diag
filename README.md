@@ -27,6 +27,7 @@ Then just talk to it: *"New car: 2015 Honda Civic, check engine light is on, ada
 | Skill | When | What it does |
 |---|---|---|
 | **`/check-engine`** | The light came on, or the car runs badly | Starting point for diagnosis. Intake and safety stops, key-on scan, sorts the codes into families (safety first, root causes before symptoms), then runs the easiest test that separates the suspects and follows its "if X → Y" branch until the data names a cause, a specialized skill, or a shop. |
+| **`/cold-start`** | After the car sat 6+ h; hard start, rough or smoky when cold, slow warm-up (P0128) | Key-on scan first, then a logger that waits for the car and says "start the engine" once it's recording, so the start is never missed. Asks what you heard and saw in the first seconds, then reads the warm-up curve, thermostat, time to closed loop, cold-idle trims per bank and charging. |
 | **`/evap-leak`** | P0455/P0456/P0442/P0457, gas smell, "gas cap code" | Evap tests from Mode 06, tank pressure during purge, a check of whether the evap monitor could run, then physical checks from cheapest up (cap → hoses → tank side → smoke test). |
 | **`/car-intake`** | Before seeing a used car | Turns a marketplace listing into a scorecard: known problems for that model, NHTSA recalls and complaints, market value, questions for the seller, and a price ladder for the drive. |
 | **`/test-drive`** | At the seller's car | Key-on scan for recently cleared codes, cold start, a logged drive watched live (alerts only), optional voice narration, hot scan, and a guided inspection. |
@@ -37,7 +38,7 @@ More specialized diagnostic skills are planned: lean/vacuum leak, misfire, catal
 ## Tools (`tools/`)
 One runner, `diag`, for everything (`diag.py`; `./diag` on macOS/Linux/Git Bash, `.\diag.cmd` in Windows cmd/PowerShell, or `python diag.py` anywhere):
 - `./diag <vehicle> <tool> [args]`: car-facing tools, run inside `vehicles/<vehicle>/` so output lands there. `<vehicle>` can also be a path, e.g. `examples/2012-ford-fusion`.
-- `./diag run <tool> [args]`: tools that take paths (scorecard, evap_check, nhtsa, drive_watch, drive_notes, photo), run from the repo root.
+- `./diag run <tool> [args]`: tools that take paths (scorecard, evap_check, cold_check, nhtsa, drive_watch, drive_notes, photo), run from the repo root.
 - `./diag list`; and file helpers `./diag <vehicle> latest|wait|tail "<glob>"` (see `./diag help`).
 
 It uses the venv's Python, and keeps the computer awake while `obd_log` and `leak_hunt` run.
@@ -52,6 +53,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log` and `lea
 | `drive start / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` transcribes and lines the notes up with the log |
 | `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, and logger stopped. `--speak` says them out loud |
 | `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
+| `cold_check` | Cold-start verdict from a saved log: start captured or missed, soak, crank, flare, warm-up and thermostat, closed loop, cold vs warm trims, volts |
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
 | `scorecard` | Purchase-check scorecard: init, fill from OBD, set checks, grade, render HTML |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |

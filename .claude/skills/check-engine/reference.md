@@ -60,9 +60,7 @@ Read: idle vs 2,500 trims and λ per bank, MAF at idle, MAP at idle vs baro (0x3
 `./diag $V obd_log cruise_drive 1500` (a name containing "drive" reads speed and throttle every row), plus the Monitor tool running `./diag run drive_watch <csv>`. Alerts only in chat. Re-arm Monitor at 30 min.
 Read: cruise trims and λ, downstream O2 0.45 V crossings vs upstream activity per bank, coolant holding steady, volts. Optional, driver's choice and only where it's safe and legal: one firm full-throttle pull from about 20 to 50 mph for the MAF check.
 
-**A. Cold start** (after a 6+ h soak; start the logger key-on before cranking):
-`./diag $V obd_log cold_start 600 --wait --cue "Logging. Start the engine."` (background). Crank only after the cue or the first row; never tell the owner to start before then.
-Read: coolant rise (it should climb steadily to about 85–95 °C and level off; stalling in the 70s °C = thermostat stuck open), cold-idle trims and λ, when the trims start moving (closed loop), and roughness or a P0316-type misfire (re-scan M6 after). Volts are read every 4th row, so the cranking dip is usually missed.
+**A. Cold start** (after a 6+ h soak): use the **`/cold-start`** skill. It fixes the order (probe → key-on scan → `obd_log cold_start 900 --wait 300 --cue "Logging. Start the engine."` in the background → crank only after the first row) and reads the log with `./diag run cold_check <log> [--warm <warm idle log>]`: start captured?, soak, crank, flare, coolant curve and thermostat, time to closed loop, cold vs warm trims and λ per bank, volts.
 
 **LH. leak_hunt** (warm idle, one spot per spray): `./diag $V leak_hunt 20`.
 Cue SPRAY only when the latest row has no `fan-cycle` event (`./diag $V wait <csv> --until 'event!=fan-cycle'`), about 3 s after the cycle ends. A real hit = λ or STFT drops while MAF stays steady. Confirm with a second spray, then rule out drift (tape the joint, press/wiggle, aim away, proximity photo).
@@ -107,9 +105,9 @@ Check Mode 07 pending codes and near-limit Mode 06 rows first. They often show t
 
 ## Tool gaps (as of 2026-12-01)
 1. `leak_hunt` needs wideband λ and STFT on both banks; on single-bank or narrowband cars it logs nothing.
-2. `obd_log` doesn't log narrowband upstream O2 (0x14/0x18), loop status (0x03), fuel pressure (0x0A/0x22/0x23), EGR (0x2C/0x2D), ambient (0x46) or run time (0x1F). Volts come every 4th row, so there's no cranking-voltage test.
+2. `obd_log` doesn't log narrowband upstream O2 (0x14/0x18), fuel pressure (0x0A/0x22/0x23), EGR (0x2C/0x2D) or ambient (0x46). Loop status (0x03 `fuel_sys`) and run time (0x1F `run_s`) are logged every 4th row since 2026-12-01. Volts come every 4th row, so there's no cranking-voltage test.
 3. `obd_tool scan`'s freeze-frame section uses python-OBD and prints `None`. Mode 02 has to be read and decoded by hand.
-4. No analyzer for test B or test A phases (idle / 2,500 / idle medians, warm-up curve). `drive_watch` covers drives only.
+4. No analyzer for test B phases (idle / 2,500 / idle medians). Test A has `cold_check`; `drive_watch` covers drives.
 5. No tool diffs codes against the last scan.
 6. No live per-cylinder misfire or relative compression: those need Mode 22 or a scope. Mode 06 updates once per drive.
 7. `obd_log --watch` loops until it's killed and holds the port.
