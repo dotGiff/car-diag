@@ -51,6 +51,12 @@ ENABLEABLE = {"22": 6,      # read data by identifier: 22 + one 2-byte DID
               "3E00": 4}    # tester present, no sub-function bits
 BUS_CMDS = {"STP33", "STP53", "STPR"}  # OBDLink FRPM 8.6: HS-CAN ISO 15765 11/500, MS-CAN ISO 15765 11/125, query
 DEFAULT_HEADER = "7DF"  # SAE J1979 functional request ID, CAN 11-bit: what every other tool sends to
+# Module IDs a profile may use (CAN 11-bit diagnostic range). Requests: 700-7F7 minus the functional broadcast and
+# the J1979 response IDs (OBD_RESPONSE_IDS); responses: 700-7FF minus the broadcast, never equal to a request. Anything else
+# (e.g. 3B3, a normal network message) could be a frame some module acts on, so no profile can name it.
+REQUEST_ID_RANGE = (0x700, 0x7F7)
+RESPONSE_ID_RANGE = (0x700, 0x7FF)
+OBD_RESPONSE_IDS = range(0x7E8, 0x7F0)
 PENDING_WAIT = 5.0      # seconds to keep listening after 7F xx 78 (UDS P2* extended timing)
 SUPPORT_FILE = "module_support.json"  # per vehicle: which identifiers answered, with the date checked
 
@@ -77,7 +83,8 @@ class BusError(RuntimeError):
 class Bus:
     """name: e.g. "HS-CAN". protocol: ATDPN number this bus reads as (6 = ISO 15765-4 CAN 11/500).
     default: the bus OBD-II itself uses (no switch). enter/leave: adapter commands to switch to it and back
-    (BUS_CMDS only); confirm: (command, expected text) sent after `leave` to prove the adapter is back."""
+    (BUS_CMDS only; each must answer OK); confirm: (command, expected reply line) sent after `leave` to prove
+    the adapter is back, e.g. ("STPR", "33")."""
     name: str
     protocol: str
     default: bool = False
@@ -88,8 +95,10 @@ class Bus:
 
 @dataclass(frozen=True)
 class Module:
-    """One module: request_id / response_id (CAN 11-bit, 3 hex), bus name, confidence (checked / seen /
-    reported / unknown), source. presence_did: an identifier that any present module answers (discovery)."""
+    """One module: request_id / response_id (CAN 11-bit, 3 hex, inside core's REQUEST_ID_RANGE /
+    RESPONSE_ID_RANGE), bus name, confidence (checked / seen / reported / unknown), source. presence_did: an
+    identifier that any present module answers (discovery). Names are unique in a profile: a module on two
+    buses (e.g. a gateway cluster) needs two entries with two names, such as IPC-HS and IPC-MS."""
     name: str
     request_id: str
     response_id: str
@@ -189,12 +198,28 @@ def validate(p):
             bad(f"default bus {b.name} can't have switch commands")
         if not b.default and not (b.enter and b.leave):
             bad(f"bus {b.name} needs enter and leave commands")
-    seen = set()
+    seen, names = set(), set()
+    responses = {m.response_id for m in p.modules}
     for m in p.modules:
+        if m.name in names:
+            bad(f"module name {m.name} used twice (a module on two buses needs two names, e.g. {m.name}-HS)")
+        names.add(m.name)
         if not (_hex(m.request_id, 3) and _hex(m.response_id, 3)):
-            bad(f"module {m.name}: request/response IDs must be CAN 11-bit (3 hex digits)")
-        if m.request_id == DEFAULT_HEADER:
+            bad(f"module {m.name}: request/response IDs must be CAN 11-bit (3 upper-case hex digits)")
+        q, r = int(m.request_id, 16), int(m.response_id, 16)
+        if m.request_id == DEFAULT_HEADER or m.response_id == DEFAULT_HEADER:
             bad(f"module {m.name}: {DEFAULT_HEADER} is the functional broadcast ID, not a module")
+        if not REQUEST_ID_RANGE[0] <= q <= REQUEST_ID_RANGE[1] or q in OBD_RESPONSE_IDS:
+            bad(f"module {m.name}: request ID {m.request_id} is outside core's diagnostic request range "
+                f"({REQUEST_ID_RANGE[0]:X}-{REQUEST_ID_RANGE[1]:X}, not the OBD response IDs "
+                f"{OBD_RESPONSE_IDS[0]:X}-{OBD_RESPONSE_IDS[-1]:X})")
+        if not RESPONSE_ID_RANGE[0] <= r <= RESPONSE_ID_RANGE[1]:
+            bad(f"module {m.name}: response ID {m.response_id} is outside core's diagnostic range "
+                f"({RESPONSE_ID_RANGE[0]:X}-{RESPONSE_ID_RANGE[1]:X})")
+        if q == r:
+            bad(f"module {m.name}: request and response ID are the same")
+        if m.request_id in responses:
+            bad(f"module {m.name}: request ID {m.request_id} is another module's response ID")
         if not p.bus(m.bus):
             bad(f"module {m.name}: unknown bus {m.bus}")
         if (m.bus, m.request_id) in seen:
@@ -355,7 +380,10 @@ class ModuleLink:
     adapter's automatic ISO-TP flow control then goes to response ID - 8 (OBDLink FRPM section 12). On a module
     on another bus it first sends that bus's `enter` commands. On exit (normal, error, Ctrl-C) it sends ATCRA,
     ATSH 7DF, ATH0 and, if it switched, the bus's `leave` + `confirm`. `restored` is True only when all of that
-    went through."""
+    went through (each restore command answered OK, the bus confirm answered as expected).
+
+    A caller that shares the adapter with its own setup (obd_log runs with ATH1 on) must re-send that setup
+    after the link closes: restore leaves headers off, receive filter off and header 7DF."""
 
     def __init__(self, elm, profile, wait=2.0):
         self.elm, self.profile, self.wait = elm, validate(profile), wait
@@ -385,14 +413,21 @@ class ModuleLink:
                                    "adapter or firmware")
         self._target = None
 
+    def _leave_steps(self):
+        return [(c, "OK") for c in self._bus.leave] + ([tuple(self._bus.confirm)] if self._bus.confirm else [])
+
+    def _step(self, cmd, want):
+        """Send one adapter command; None when its reply has the expected line, else what went wrong."""
+        r = self.elm.cmd(cmd, wait=self.wait)
+        if any(l.strip().upper() == want for l in r):
+            return None
+        return f"{cmd}: expected {want}, got {' | '.join(r) if r else 'no reply'}"
+
     def _leave(self):
-        for c in self._bus.leave:
-            self.elm.cmd(c, wait=self.wait)
-        if self._bus.confirm:
-            cmd, want = self._bus.confirm
-            r = self.elm.cmd(cmd, wait=self.wait)
-            if not any(want in l for l in r):
-                raise BusError(f"couldn't confirm the adapter is back on {self.default.name}: {cmd} -> {r}")
+        for cmd, want in self._leave_steps():
+            why = self._step(cmd, want)
+            if why:
+                raise BusError(f"couldn't get back to {self.default.name}: {why}")
         self._bus = self.default
 
     def request(self, module, request):
@@ -429,20 +464,27 @@ class ModuleLink:
         return rep
 
     def restore(self):
-        """Put the adapter back the way the other tools expect. Every step is tried even if one fails."""
+        """Put the adapter back the way the other tools expect. Every step is sent even if an earlier one
+        failed or a second Ctrl-C arrives; each failing step is named in restore_problems ("ATSH 7DF: expected
+        OK, got ?"). A Ctrl-C during restore is re-raised after the last step."""
         self.restore_problems = []
-        steps = [lambda: self.elm.cmd("ATCRA", wait=self.wait),
-                 lambda: self.elm.cmd(f"ATSH {DEFAULT_HEADER}", wait=self.wait),
-                 lambda: self.elm.cmd("ATH0", wait=self.wait)]
+        steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK"), ("ATH0", "OK")]
         if not self._bus.default:
-            steps.append(self._leave)
-        for step in steps:
+            steps += self._leave_steps()
+        stop = None
+        for cmd, want in steps:
             try:
-                step()
-            except Exception as ex:  # noqa: BLE001  (report it; keep restoring)
-                self.restore_problems.append(str(ex) or type(ex).__name__)
-        self._target, self._h1 = None, False
+                why = self._step(cmd, want)
+            except KeyboardInterrupt as ex:
+                why, stop = f"{cmd}: interrupted during restore", stop or ex
+            except BaseException as ex:  # noqa: BLE001  (report it; keep restoring)
+                why = f"{cmd}: {ex or type(ex).__name__}"
+            if why:
+                self.restore_problems.append(why)
+        self._bus, self._target, self._h1 = self.default, None, False
         self.restored = not self.restore_problems
+        if stop:
+            raise stop
         return self.restored
 
 

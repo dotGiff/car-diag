@@ -479,6 +479,118 @@ class ElmLateReply(unittest.TestCase):
         self.assertEqual(e.more(0.05), [])
 
 
+class ReviewRound1(unittest.TestCase):
+    """#78 review round 1: restore checks replies, survives a second Ctrl-C; core limits module IDs and names."""
+
+    PCM = FORD.module("PCM")
+
+    def two_bus(self):
+        prof = dummy_profile(buses=(mp.Bus(name="BUS-A", protocol="6", default=True),
+                                    mp.Bus(name="BUS-B", protocol="6", enter=("STP 53",), leave=("STP 33",),
+                                           confirm=("STPR", "33"))))
+        prof = mp.MakeProfile(**dict(prof.__dict__, modules=(
+            mp.Module(name="BODY", request_id="726", response_id="72E", bus="BUS-B", confidence="reported",
+                      source="t"),), dids=(mp.Did(did="ABCD", name="x", module="BODY", nbytes=1, unit="",
+                                                  confidence="reported", source="t"),)))
+        return mp.validate(prof)
+
+    def test_restore_needs_ok_replies(self):
+        for bad, shown in ((["?"], "?"), ([], "no reply"), (["NO DATA"], "NO DATA")):
+            for step in ("ATCRA", "ATSH 7DF", "ATH0"):
+                with self.subTest(step=step, reply=bad):
+                    e = FakeElm({"22 1E1C": ["7E8 05 62 1E 1C 05 1B"], step: bad})
+                    with mp.ModuleLink(e, FORD) as link:
+                        link.request(self.PCM, "22 1E1C")
+                    self.assertFalse(link.restored)
+                    self.assertEqual(len(link.restore_problems), 1)
+                    self.assertIn(step, link.restore_problems[0])
+                    self.assertIn(shown, link.restore_problems[0])
+                    self.assertEqual(e.sent[-3:], RESTORE)
+
+    def test_bus_leave_and_confirm_checked(self):
+        prof = self.two_bus()
+        for replies, step in (({"STP 33": ["?"], "STPR": ["33"]}, "STP 33"), ({"STPR": ["53"]}, "STPR")):
+            with self.subTest(step):
+                e = FakeElm(dict(replies, **{"22 ABCD": ["72E 04 62 AB CD 01"]}))
+                with mp.ModuleLink(e, prof) as link:
+                    link.request(prof.module("BODY"), "22 ABCD")
+                self.assertFalse(link.restored)
+                self.assertIn(step, " ".join(link.restore_problems))
+
+    def test_second_ctrl_c_during_restore_still_runs_every_step(self):
+        prof = self.two_bus()
+        e = FakeElm({"22 ABCD": KeyboardInterrupt, "ATSH 7DF": KeyboardInterrupt, "STPR": ["33"]})
+        with self.assertRaises(KeyboardInterrupt):
+            with mp.ModuleLink(e, prof) as link:
+                link.request(prof.module("BODY"), "22 ABCD")
+        self.assertEqual(e.sent[-5:], ["ATCRA", "ATSH 7DF", "ATH0", "STP 33", "STPR"])
+        self.assertFalse(link.restored)
+        self.assertIn("ATSH 7DF: interrupted during restore", link.restore_problems)
+
+    def test_report_says_not_restored_with_step(self):
+        for reply, why in ((["?"], "?"), ([], "no reply")):
+            with self.subTest(reply), tempfile.TemporaryDirectory() as d, mock.patch("sys.stdout"):
+                e = FakeElm({"0100": ["7E8 06 41 00 BE 3F A8 13"], "ATDPN": ["A6"],
+                             "22 1E1C": ["7E8 05 62 1E 1C 05 1B"], "ATSH 7DF": reply})
+                md, js = modcmd.run(e, FORD, d, "read", dids=["1E1C"], today="2026-12-02", stamp="2026-12-02_1000")
+                text = md.read_text()
+                self.assertIn("Adapter restored: NO (ATSH 7DF", text)
+                self.assertIn(why, text)
+                self.assertFalse(json.loads(js.read_text())["adapter_restored"])
+
+    def test_ctrl_c_during_restore_in_the_report(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("sys.stdout"):
+            e = FakeElm({"0100": ["7E8 06 41 00 BE 3F A8 13"], "ATDPN": ["A6"],
+                         "22 1E1C": ["7E8 05 62 1E 1C 05 1B"], "ATSH 7DF": KeyboardInterrupt})
+            md, js = modcmd.run(e, FORD, d, "read", dids=["1E1C"], today="2026-12-02", stamp="2026-12-02_1000")
+            self.assertEqual(e.sent[-1], "ATH0")
+            rec = json.loads(js.read_text())
+            self.assertTrue(rec["interrupted"])
+            self.assertIn("ATSH 7DF: interrupted during restore", md.read_text())
+
+    def module_ids(self, *pairs):
+        mods = tuple(mp.Module(name=f"M{i}", request_id=q, response_id=r, bus="BUS-A", confidence="reported",
+                               source="t") for i, (q, r) in enumerate(pairs))
+        return mp.MakeProfile(**dict(dummy_profile().__dict__, modules=mods,
+                                     dids=(dataclasses_replace(dummy_profile().dids[0], module="M0"),)))
+
+    def test_core_limits_module_ids(self):
+        bad = [("3B3", "3BB"),            # a normal network message ID
+               ("7E8", "7E0"), ("7EF", "7F7"),  # OBD response IDs as requests
+               ("7DF", "7E8"),            # functional broadcast
+               ("7F8", "7FF"),            # above the request range
+               ("6FF", "707"),            # below it
+               ("7E0", "7E0"),            # request == response
+               ("7E0", "7DF"),            # response = broadcast
+               ("7E0", "6F8"),            # response outside 700-7FF
+               ("7e0", "7e8")]            # not upper-case hex
+        for q, r in bad:
+            with self.subTest(q=q, r=r):
+                with self.assertRaises(mp.ProfileError):
+                    mp.validate(self.module_ids((q, r)))
+        with self.assertRaises(mp.ProfileError):  # one module's request is another's response
+            mp.validate(self.module_ids(("720", "728"), ("728", "730")))
+        mp.validate(self.module_ids(("7E0", "7E8"), ("720", "728"), ("7D0", "7D8"), ("701", "709")))
+
+    def test_duplicate_module_names_refused(self):
+        p = mp.MakeProfile(**dict(dummy_profile().__dict__, modules=(
+            mp.Module(name="ENG", request_id="701", response_id="709", bus="BUS-A", confidence="r", source="t"),
+            mp.Module(name="ENG", request_id="702", response_id="70A", bus="BUS-A", confidence="r", source="t"))))
+        with self.assertRaises(mp.ProfileError) as cm:
+            mp.validate(p)
+        self.assertIn("ENG", str(cm.exception))
+
+    def test_ford_wmis_from_the_public_list(self):
+        for w in ("2FB", "2FC", "2FD", "3FB", "3FD"):
+            self.assertNotIn(w, FORD.wmis)
+        self.assertIn("3FA", FORD.wmis)
+
+
+def dataclasses_replace(obj, **kw):
+    import dataclasses
+    return dataclasses.replace(obj, **kw)
+
+
 class Docs(unittest.TestCase):
     def test_docs_describe_the_command(self):
         root = TOOLS.parent

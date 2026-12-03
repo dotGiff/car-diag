@@ -153,8 +153,8 @@ def write_report(vehicle_dir, profile, kind, stamp, results, before, link, inter
     if error:
         lines.append(f"**Stopped:** {error}")
     lines.append("Adapter restored: " + ("yes" if link.restored else
-                                         "**NO: unplug and replug the adapter before the next tool** ("
-                                         + "; ".join(link.restore_problems) + ")"))
+                                         f"NO ({'; '.join(link.restore_problems) or 'unknown'}). "
+                                         "**Unplug and replug the adapter before the next tool.**"))
     lines += ["", f"Decode tables: {profile.attribution}. Values marked “checked on this car” answered here; "
               "others are only known from that source. “not supported on this car” = 7F 22 31; "
               "“no answer” = silence. Neither is a zero."]

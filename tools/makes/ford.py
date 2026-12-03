@@ -55,10 +55,11 @@ DIDS = (  # CC BY-SA 4.0, from OBDb Ford-Fusion (see module docstring)
 PROFILE = MakeProfile(
     make="Ford",
     names=("Ford",),
-    # Ford-brand WMIs (NHTSA manufacturer identifiers: 1F*/2F*/3F* = Ford in the US, Canada, Mexico; 1ZV =
-    # AutoAlliance). Lincoln and Mercury are left out until one is checked.
-    wmis=("1FA", "1FB", "1FC", "1FD", "1FM", "1FT", "1ZV", "2FA", "2FB", "2FC", "2FD", "2FM", "2FT",
-          "3FA", "3FB", "3FC", "3FD", "3FE", "3FM", "3FT"),
+    # Ford-brand WMIs from the public list (Wikibooks, Vehicle Identification Numbers (VIN codes)/World
+    # Manufacturer Identifier (WMI): https://en.wikibooks.org/wiki/Vehicle_Identification_Numbers_(VIN_codes)/
+    # World_Manufacturer_Identifier_(WMI)). Lincoln and Mercury are left out until one is checked.
+    wmis=("1FA", "1FB", "1FC", "1FD", "1FM", "1FT", "1ZV", "2FA", "2FM", "2FT",
+          "3FA", "3FE", "3FM", "3FT"),
     buses=(Bus(name="HS-CAN", protocol="6", default=True),),  # OBD pins 6/14, ISO 15765-4 CAN 11/500 (STP 33)
     modules=(Module(name="PCM", request_id="7E0", response_id="7E8", bus="HS-CAN", confidence="checked",
                     source="answers Mode 01-0A on the 2012 Fusion's scans; OBDb 2010 test data for Mode 22"),),
