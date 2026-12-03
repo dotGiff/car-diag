@@ -655,7 +655,7 @@ class MidnightOrder(unittest.TestCase):  # finding 6
             base = _dt.datetime(2026, 12, 2, 23, 59, 30)
             ev = {"reasons": ["new pending code P0171"], "new_codes": ["P0171"], "before": {}, "after": {}}
             fol = {"reasons": ["check engine light came on"], "new_codes": [], "before": {}, "after": {},
-                   "followup": True}
+                   "action": "followup"}
             with open(log, "w", newline="") as f:
                 w = _csv.DictWriter(f, ["t_s", "wall", "rpm"])
                 w.writeheader()
@@ -702,6 +702,131 @@ class CaptureNeverStopsTheLog(unittest.TestCase):  # finding 7
             rows = log.read_text(encoding="utf-8").splitlines()
         self.assertGreater(float(rows[-1].split(",")[0]), 295)
         self.assertEqual(car.out.count("captures off"), 1)
+
+
+# ------------------------------------------------------------------------------------------ review round 2
+def R(d):
+    return lambda kinds: {k: d.get(k) for k in kinds}
+
+
+def watch_drive(d, codes_at, secs=700):
+    """CodeWatch + Recorder driven like obd_log's loop (PID 01 + poll on every 4th row, rows every 0.5 s).
+    codes_at(t) -> (mil, count, {"pending": ..., "stored": ...}). Returns capture records, start order."""
+    log = Path(d) / "2026-12-02_test_drive.csv"
+    w, rec = capture.CodeWatch(), capture.Recorder(log)
+    with open(log, "w", encoding="utf-8") as f:
+        f.write("t_s,wall,rpm\n")
+        for i in range(int(secs * 2)):
+            t = i * 0.5
+            ev = None
+            if i % 4 == 0:
+                mil, count, c = codes_at(t)
+                ev = w.pid01(mil, count, t, R(c)) or w.poll(t, R(c))
+            wall = f"12:{int(t) // 60:02d}:{int(t) % 60:02d}"
+            f.write(f"{t},{wall},800\n")
+            f.flush()
+            row = {"t_s": t, "wall": wall}
+            if ev:
+                rec.code_event(ev, row)
+            rec.row(row)
+    rec.close()
+    return [json.loads(p.read_text(encoding="utf-8")) for p in capture.captures_for(log)]
+
+
+class AmendOnlyInsideTheWindow(unittest.TestCase):  # round 2, finding 1 (p4)
+    def test_later_new_code_after_an_unreadable_capture_gets_its_own_file(self):
+        def at(t):
+            pend = ["P0171", "P0300"] if t >= 610 else ["P0171"] if t >= 70 else []
+            return True, 1, {"pending": pend, "stored": None}
+        with tempfile.TemporaryDirectory() as d:
+            cs = watch_drive(d, at)
+        self.assertEqual([c["new_codes"] for c in cs], [["P0171"], ["P0300"]])
+        self.assertGreater(cs[1]["t_s"], 609)
+        self.assertNotIn("P0300", cs[0]["reason"])
+        self.assertTrue(all(c["status"] == "complete" for c in cs))
+
+    def test_codewatch_expires_the_wait_when_the_window_closes(self):
+        w = capture.CodeWatch()
+        w.pid01(True, 1, 0, R({"pending": [], "stored": None}))
+        for t in range(5, 40, 5):
+            w.pid01(True, 1, t, R({"pending": [], "stored": None}))
+        self.assertEqual(w.poll(70, R({"pending": ["P0171"], "stored": None}))["action"], "new")
+        self.assertEqual(w.poll(610, R({"pending": ["P0171", "P0300"], "stored": None}))["action"], "new")
+
+
+class NoGuessedFollowup(unittest.TestCase):  # round 2, finding 2 (p2 case 4c)
+    def test_light_with_unreadable_codes_then_a_different_code_is_one_new_capture(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, R({"pending": [], "stored": []}))
+        self.assertEqual(w.poll(31, R({"pending": ["P0301"]}))["action"], "new")
+        self.assertEqual(w.pid01(True, 1, 50, R({"pending": None, "stored": None}))["action"], "hold")
+        ev = w.pid01(True, 1, 55, R({"pending": ["P0301"], "stored": ["P0171"]}))
+        self.assertEqual(ev["action"], "new")
+        self.assertTrue(ev.get("from_hold"))
+        self.assertEqual(ev["new_codes"], ["P0171"])
+        self.assertIn("check engine light came on", ev["reasons"])
+
+    def test_in_a_drive_nothing_is_attached_to_the_old_capture(self):
+        def at(t):
+            if t >= 50:
+                return True, 1, {"pending": ["P0301"], "stored": None if t < 55 else ["P0171"]}
+            return False, 0, {"pending": ["P0301"] if t >= 20 else [], "stored": []}
+        with tempfile.TemporaryDirectory() as d:
+            cs = watch_drive(d, at, secs=200)
+        self.assertEqual(len(cs), 2, [c["reason"] for c in cs])
+        self.assertFalse(cs[0].get("followups"))
+        self.assertEqual(cs[1]["new_codes"], ["P0171"])
+        self.assertIn("check engine light came on", cs[1]["reason"])
+        self.assertLess(abs(cs[1]["t_s"] - 50), 2.5)   # anchored at the light, not at the re-read
+
+    def test_readable_reread_of_the_same_code_is_the_followup(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 1, 0, R({"pending": [], "stored": ["P0456"]}))
+        w.poll(31, R({"pending": ["P0301"]}))
+        self.assertEqual(w.pid01(True, 2, 50, R({"pending": None, "stored": None}))["action"], "hold")
+        ev = w.pid01(True, 2, 55, R({"pending": ["P0301"], "stored": ["P0301", "P0456"]}))
+        self.assertEqual(ev["action"], "followup")
+        self.assertTrue(ev.get("from_hold"))
+
+    def test_never_readable_is_its_own_unresolved_capture(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, R({"pending": [], "stored": []}))
+        w.poll(31, R({"pending": ["P0301"]}))
+        evs = [w.pid01(True, 1, 50, R({"pending": None, "stored": None}))]
+        for t in range(55, 120, 5):
+            evs.append(w.pid01(True, 1, t, R({"pending": None, "stored": None})))
+        evs = [e for e in evs if e]
+        self.assertEqual([e["action"] for e in evs], ["hold", "new"])
+        self.assertTrue(evs[1].get("from_hold"))
+        self.assertIn("unreadable", evs[1]["note"])
+        self.assertIsNone(evs[1]["after"]["stored"])
+
+
+class OneCodeOneCapture(unittest.TestCase):  # round 2, finding 3 (p3 C1/C2)
+    def test_count_rise_then_light_with_the_code_fills_the_first_capture(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, R({"pending": [], "stored": []}))
+        self.assertEqual(w.pid01(False, 1, 10, R({"pending": None, "stored": None}))["action"], "new")
+        ev = w.pid01(True, 1, 15, R({"pending": [], "stored": ["P0300"]}))
+        self.assertEqual(ev["action"], "update")
+        self.assertEqual(ev["new_codes"], ["P0300"])
+        self.assertIn("check engine light came on", ev["reasons"])
+
+    def test_in_a_drive_it_is_one_file(self):
+        def at(t):
+            if t >= 15:
+                return True, 1, {"pending": [], "stored": ["P0300"]}
+            if t >= 10:
+                return False, 1, {"pending": None, "stored": None}
+            return False, 0, {"pending": [], "stored": []}
+        with tempfile.TemporaryDirectory() as d:
+            cs = watch_drive(d, at, secs=200)
+        self.assertEqual(len(cs), 1, [c["reason"] for c in cs])
+        c = cs[0]
+        self.assertEqual(c["new_codes"], ["P0300"])
+        self.assertIn("check engine light came on", c["reason"])
+        self.assertIn("count rose 0 → 1", c["reason"])
+        self.assertEqual(c["codes_after"]["stored"], ["P0300"])
 
 
 if __name__ == "__main__":

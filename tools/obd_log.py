@@ -321,7 +321,7 @@ def main():
                 row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
                 w.writerow(row)
                 f.flush()
-                if ev and ev["reasons"]:
+                if ev and ev.get("reasons"):
                     print(f"\nCAPTURE {row['wall']} {'; '.join(ev['reasons'])}", flush=True)
                 if ev:
                     guarded(lambda: rec.code_event(ev, row))
