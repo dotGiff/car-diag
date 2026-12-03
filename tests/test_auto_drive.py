@@ -23,6 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import auto_drive as ad  # noqa: E402
 import drive  # noqa: E402
+import obd_log  # noqa: E402
+import obd_tool  # noqa: E402
+import serial  # noqa: E402
 
 
 # ------------------------------------------------------------------------------------------- fakes
@@ -179,7 +182,7 @@ class Sequences(unittest.TestCase):
         self.assertIn("Pi booted after engine start", start[4])
         self.assertTrue(any("Pi booted after engine start" in l for l in r.lines))
         self.assertLess(start[1], 10)
-        self.assertNotIn("0100", [c for _, c, _ in r.sent])  # volts alone were enough
+        self.assertEqual([c for _, c, _ in r.sent].count("0100"), 1)  # one 0100 confirms it's the engine
 
     def test_short_key_on_with_no_start_stops_after_the_timeout(self):
         r = Rig([seg(30, OFF), seg(400, ON), seg(10**6, OFF)])
@@ -372,6 +375,349 @@ class DriveMarks(unittest.TestCase):
         self.assertNotIn("--apply", stop)
 
 
+# ------------------------------------------------------------------------------------------- review round 1
+def probes_with_key_off(r):
+    return [t for t, c in r.obd_requests_with_key_off() if c == "0100"]
+
+
+class ReviewFindings(unittest.TestCase):
+    # 1. battery maintainer on a parked car: 13.6 V with the key off
+    def test_battery_charger_never_starts_a_drive_and_probes_rarely(self):
+        segs, t = [], 0
+        while t < 6 * 3600:
+            segs += [(t + 1200, 13.6, False, 0), (t + 1800, 12.7, False, 0)]
+            t += 1800
+        r = Rig(segs)
+        r.run_until(6 * 3600)
+        self.assertEqual(r.events, [])
+        self.assertLessEqual(len(probes_with_key_off(r)), 6 * 4)
+        self.assertTrue(any("battery charger" in l for l in r.lines))
+
+    def test_charger_at_boot_is_not_booted_running(self):
+        r = Rig([seg(10**6, (13.6, False, 0))])
+        r.run_until(600)
+        self.assertEqual(r.events, [])
+        self.assertEqual(len(probes_with_key_off(r)), 1)  # then backs off for charger_backoff_s
+
+    # 2. the logger stalls while the engine keeps running
+    def test_stalled_log_with_engine_running_restarts_a_limited_number_of_times(self):
+        class Hang(Rig):
+            def latest_row(self):
+                if self.clock.t > 200 and self.running:
+                    return {"t_s": "frozen", "rpm": "760", "module_V": "14.2"}
+                return super().latest_row()
+
+        r = Hang([seg(60, OFF), seg(75, ON), seg(3000, RUN), seg(10**6, OFF)])
+        r.run_until(3000)
+        starts = r.starts()
+        self.assertEqual(len(starts), 1 + r.w.s["max_restarts"])
+        self.assertIn("stopped updating", starts[1][4])
+        self.assertFalse(r.w.armed)  # gave up until the engine is off
+        r.run_until(3300)  # engine off: armed again
+        self.assertTrue(r.w.armed)
+
+    def test_one_stall_then_the_log_recovers(self):
+        class Once(Rig):
+            def latest_row(self):
+                if 200 < self.clock.t < 300 and self.running:
+                    return {"t_s": "frozen", "rpm": "760", "module_V": "14.2"}
+                return super().latest_row()
+
+        r = Once([seg(60, OFF), seg(75, ON), seg(1000, RUN), seg(10**6, OFF)])
+        r.run_until(1200)
+        self.assertEqual([e[2] for e in r.starts()], ["key_on", "engine_running"])
+        self.assertEqual(len(r.stops()), 2)
+        self.assertEqual(r.w.restarts, 0)  # engine off seen: counter reset
+
+    # 5. adapter errors mid-poll, and memory across a service restart
+    def test_adapter_io_error_mid_poll_is_survived_and_the_port_closed(self):
+        class Gone(FakeAdapter):
+            def cmd(self, c, wait=5.0):
+                raise OSError(5, "Input/output error")
+
+        class R(Rig):
+            def open_adapter(self):
+                a = Gone(self.car, self.sent)
+                self.adapters.append(a)
+                return a
+
+        r = R([seg(10**6, OFF)])
+        r.run_until(30)
+        self.assertTrue(r.adapters and all(not a.open for a in r.adapters))
+        self.assertTrue(any("mid-poll" in l for l in r.lines))
+
+    def test_serial_exception_on_open_and_mid_probe_are_survived(self):
+        class Flaky(FakeAdapter):
+            def cmd(self, c, wait=5.0):
+                if c == "0100":
+                    raise serial.SerialException("device reports readiness to read but returned no data")
+                return super().cmd(c, wait)
+
+        class R(Rig):
+            n = 0
+
+            def open_adapter(self):
+                R.n += 1
+                if R.n == 1:
+                    raise serial.SerialException("Could not exclusively lock port")
+                a = Flaky(self.car, self.sent)
+                self.adapters.append(a)
+                return a
+
+        r = R([seg(30, OFF), seg(10**6, ON)])
+        r.run_until(120)
+        self.assertEqual(r.events, [])
+        self.assertTrue(all(not a.open for a in r.adapters))
+
+    def test_restart_after_a_hand_stop_with_engine_running_starts_nothing(self):
+        r = Rig([seg(10**6, RUN)], drive_running=True)
+        r.run_until(30)
+        r.running = False  # owner: `drive stop`, engine still running
+        r.run_until(60)
+        saved = r.w.status()
+        self.assertFalse(saved["armed"])
+        r2 = Rig([seg(10**6, RUN)])  # service restart, same boot
+        r2.clock.t = r.clock.t
+        r2.w = ad.Watcher(r2.w.s, open_adapter=r2.open_adapter, drive=r2, now=r2.clock.now, wall=r2.clock.wall,
+                          sleep=r2.clock.sleep, log=r2.lines.append, saved=saved)
+        r2.run_until(600)
+        self.assertEqual(r2.events, [])
+
+    def test_restart_with_engine_running_is_not_relabelled_booted(self):
+        r = Rig([seg(10**6, OFF)])
+        r.run_until(30)
+        saved = r.w.status()
+        r2 = Rig([seg(10**6, RUN)])
+        r2.w = ad.Watcher(r2.w.s, open_adapter=r2.open_adapter, drive=r2, now=r2.clock.now, wall=r2.clock.wall,
+                          sleep=r2.clock.sleep, log=r2.lines.append, saved=saved)
+        r2.run_until(20)
+        self.assertEqual([e[2] for e in r2.starts()], ["engine_running"])
+
+    def test_saved_backoffs_and_probe_count_survive_a_restart(self):
+        r = Rig([seg(10**6, (13.6, False, 0))])  # charger: backs off
+        r.run_until(60)
+        saved = json.loads(json.dumps(r.w.status()))  # as written to logs/.auto_drive.json
+        r2 = Rig([seg(10**6, (13.6, False, 0))])
+        r2.clock.t = r.clock.t
+        r2.w = ad.Watcher(r2.w.s, open_adapter=r2.open_adapter, drive=r2, now=r2.clock.now, wall=r2.clock.wall,
+                          sleep=r2.clock.sleep, log=r2.lines.append, saved=saved)
+        r2.run_until(1800)
+        self.assertEqual(probes_with_key_off(r2), [])
+
+    def test_saved_state_from_another_boot_is_ignored(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / ".auto_drive.json"):
+            ad.STATE.write_text(json.dumps({"armed": False, "boot_id": "old"}))
+            self.assertIsNone(ad.saved_state("new"))
+            self.assertEqual(ad.saved_state("old")["armed"], False)
+            ad.STATE.write_text("[1]")
+            self.assertIsNone(ad.saved_state("old"))
+
+    # 6. key-off voltage dips
+    def test_dome_light_dips_send_at_most_4_probes_an_hour(self):
+        segs, t = [], 0
+        while t < 7200:
+            segs += [(t + 540, 12.6, False, 0), (t + 600, 12.3, False, 0)]
+            t += 600
+        r = Rig(segs)
+        r.run_until(7200)
+        probes = probes_with_key_off(r)
+        for h in range(2):
+            self.assertLessEqual(len([p for p in probes if h * 3600 <= p < (h + 1) * 3600]), 4)
+        self.assertLessEqual(len(probes), 4)  # capped until the voltage reaches start_v
+        self.assertEqual(r.events, [])
+
+    def test_a_one_poll_dip_never_probes(self):
+        segs, t = [], 0
+        while t < 3600:
+            segs += [(t + 295, 12.6, False, 0), (t + 300, 12.2, False, 0)]  # 5 s dip every 5 min
+            t += 300
+        r = Rig(segs)
+        r.run_until(3600)
+        self.assertEqual(probes_with_key_off(r), [])
+
+    def test_cap_lifts_when_the_engine_runs(self):
+        segs, t = [], 0
+        while t < 3600:
+            segs += [(t + 540, 12.6, False, 0), (t + 600, 12.3, False, 0)]
+            t += 600
+        segs += [(3700, 12.6, False, 0), (3705, 12.3, True, 0), (3707, CRANK[0], True, 220), (4000, *RUN),
+                 (10**6, *OFF)]
+        r = Rig(segs)
+        r.run_until(3600)
+        self.assertTrue(r.w.capped)
+        r.run_until(4200)
+        self.assertEqual([e[2] for e in r.starts()], ["engine_running"])
+        self.assertFalse(r.w.capped)
+
+
+class SettingsValidation(unittest.TestCase):
+    def test_bad_values_are_refused(self):
+        for k, v in [("poll_s", "abc"), ("poll_s", "nan"), ("poll_s", "inf"), ("stop_after_s", "inf"),
+                     ("probe_gap_s", -1), ("settle_s", -5), ("probe_tries", 0.5), ("probe_tries", 0),
+                     ("start_v", 99), ("stop_v", 5), ("poll_s", 0), ("wake_drop_v", 0), ("max_restarts", -1),
+                     ("probe_cap_per_h", True)]:
+            with self.subTest(k=k, v=v), self.assertRaises(ValueError):
+                ad.load_settings({k: v})
+        s = ad.load_settings({"probe_gap_s": 0, "settle_s": 0, "probe_every_s": 0, "max_restarts": 0})
+        self.assertEqual(s["max_restarts"], 0)
+
+    def test_auto_drive_must_be_an_object(self):
+        for bad in ([1, 2], "x", 5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as cm:
+                ad.load_settings(bad)
+            self.assertIn("must be an object", str(cm.exception))
+
+    def _cli(self, cfg_obj, *pairs):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / ".car-diag.json"
+            cfg.write_text(json.dumps(cfg_obj))
+            with mock.patch.object(ad.pu, "CONFIG", cfg), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    ad.cmd_settings(list(pairs))
+                    return None, json.loads(cfg.read_text())
+                except SystemExit as ex:
+                    return str(ex.code), json.loads(cfg.read_text())
+
+    def test_settings_command_prints_one_line_and_saves_nothing(self):
+        for p in ("poll_s=abc", "poll_s=nan", "probe_gap_s=-1", "probe_tries=0.5", "start_v=99", "stop_v=13.5",
+                  "pol_s=5", "nokey"):
+            with self.subTest(p=p):
+                err, saved = self._cli({}, p)
+                self.assertTrue(err and err.startswith("Not saved:") and "\n" not in err, err)
+                self.assertEqual(saved, {})
+
+    def test_settings_command_with_a_broken_saved_block(self):
+        err, _ = self._cli({"auto_drive": [1, 2]})
+        self.assertIn("not a set of settings", err)
+
+    def test_run_with_bad_saved_settings_exits_with_the_no_restart_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / ".car-diag.json"
+            cfg.write_text(json.dumps({"auto_drive": {"start_v": 99}}))
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                with mock.patch.object(ad.pu, "CONFIG", cfg), contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaises(SystemExit) as cm:
+                    ad.cmd_run()
+                self.assertEqual(cm.exception.code, ad.BAD_CONFIG)
+                self.assertIn("start_v", (Path(d) / "logs" / "auto_drive.log").read_text())
+            finally:
+                os.chdir(old)
+        unit = (ROOT / "pi" / "autodrive.sh").read_text()
+        self.assertIn(f"RestartPreventExitStatus={ad.BAD_CONFIG}", unit)
+
+
+class PortSafety(unittest.TestCase):
+    def test_elm_opens_the_port_exclusively(self):
+        with mock.patch.object(obd_tool.serial, "Serial") as S:
+            obd_tool.Elm("/dev/ttyUSB0", 38400)
+        self.assertTrue(S.call_args.kwargs.get("exclusive"))
+
+    def test_open_adapter_reports_a_locked_port_cleanly(self):
+        ex = serial.SerialException(11, "Could not exclusively lock port /dev/ttyUSB0: [Errno 11] busy")
+        errs = []
+        with mock.patch.object(obd_tool, "find_ports", return_value=["/dev/ttyUSB0"]), \
+                mock.patch.object(obd_tool, "Elm", side_effect=ex), contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(obd_tool.open_adapter(verbose=False, give_up=False, errors=errs))
+        self.assertEqual(errs[0][0], "/dev/ttyUSB0")
+        msg, can_wait = obd_tool.open_error_help(*errs[0])
+        self.assertTrue(can_wait)
+        self.assertIn("Another program may hold the port", msg)
+
+    def test_port_busy_without_lsof_is_busy(self):
+        self.assertTrue(ad.port_busy("/dev/x", which=lambda _: None, linux=False, windows=False))
+
+    def test_port_busy_lsof_timeout_or_error_is_busy(self):
+        def timeout(*a, **k):
+            raise subprocess.TimeoutExpired("lsof", 10)
+
+        def oserr(*a, **k):
+            raise OSError("exec failed")
+
+        for run in (timeout, oserr, lambda *a, **k: types.SimpleNamespace(returncode=2, stdout="")):
+            with self.subTest(run=run):
+                self.assertTrue(ad.port_busy("/dev/x", which=lambda _: "/usr/sbin/lsof", run=run, linux=False,
+                                             windows=False))
+
+    def test_port_busy_lsof_answers(self):
+        free = lambda *a, **k: types.SimpleNamespace(returncode=1, stdout="")  # noqa: E731
+        held = lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="4242\n")  # noqa: E731
+        kw = dict(which=lambda _: "/usr/sbin/lsof", linux=False, windows=False)
+        self.assertFalse(ad.port_busy("/dev/x", run=free, **kw))
+        self.assertTrue(ad.port_busy("/dev/x", run=held, **kw))
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permissions, not root")
+    def test_port_busy_linux_proc(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc, port = Path(d) / "proc", Path(d) / "ttyUSB0"
+            port.write_text("")
+            (proc / "100" / "fd").mkdir(parents=True)
+            self.assertFalse(ad.port_busy(str(port), linux=True, windows=False, proc=proc))
+            (proc / "100" / "fd" / "3").symlink_to(port)
+            self.assertTrue(ad.port_busy(str(port), linux=True, windows=False, proc=proc))
+            (proc / "100" / "fd" / "3").unlink()
+            (proc / "100" / "fd").chmod(0)  # this user's process, fd list unreadable: can't rule it out
+            try:
+                self.assertTrue(ad.port_busy(str(port), linux=True, windows=False, proc=proc))
+            finally:
+                (proc / "100" / "fd").chmod(0o755)
+            self.assertTrue(ad.port_busy(str(port), linux=True, windows=False, proc=Path(d) / "no-proc"))
+
+    def test_port_busy_windows_relies_on_exclusive_ports(self):
+        self.assertFalse(ad.port_busy("COM3", windows=True))
+
+
+class LoggerSafety(unittest.TestCase):
+    """obd_log with the key off (no supported PIDs) and with a clock step: the #85 review's runaway log."""
+
+    class KeyOff:
+        def cmd(self, c, wait=5.0):
+            return ["OK"] if c.startswith("AT") else ["NO DATA"]
+
+        def close(self):
+            pass
+
+    def setUp(self):
+        self._old = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        os.chdir(self._tmp.name)
+
+    def tearDown(self):
+        os.chdir(self._old)
+        self._tmp.cleanup()
+
+    def test_refuses_to_log_with_no_supported_pids(self):
+        out = Path(self._tmp.name) / "k.csv"
+        with mock.patch.object(obd_log, "open_adapter", lambda verbose=False: self.KeyOff()), \
+                mock.patch.object(sys, "argv", ["obd_log", "test_drive_x", "2", "--out", str(out)]), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            obd_log.main()
+        self.assertNotIn(cm.exception.code, (0, None))
+        self.assertIn("no supported PIDs", str(cm.exception.code))
+        self.assertFalse(out.exists())
+
+    def test_rows_without_answers_are_paced_and_a_clock_step_does_not_end_the_log(self):
+        class Silent(self.KeyOff):  # supports RPM, then the engine stops answering
+            def cmd(self, c, wait=5.0):
+                if c == "0100":
+                    return ["7E8 06 41 00 00 10 00 00"]  # 0x0C supported
+                return super().cmd(c, wait)
+
+        clock = {"mono": 0.0, "wall": 1e9}
+        fake = types.SimpleNamespace(
+            monotonic=lambda: clock["mono"], time=lambda: clock["wall"],
+            sleep=lambda s: clock.update(mono=clock["mono"] + s, wall=clock["wall"] + s + 86400))  # NTP jumps
+        out = Path(self._tmp.name) / "s.csv"
+        with mock.patch.object(obd_log, "open_adapter", lambda verbose=False: Silent()), \
+                mock.patch.object(obd_log, "time", fake), \
+                mock.patch.object(sys, "argv", ["obd_log", "test_drive_x", "10", "--out", str(out)]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            obd_log.main()
+        rows = out.read_text().splitlines()[1:]
+        self.assertTrue(15 <= len(rows) <= 21, len(rows))  # ~2 rows/s for 10 s, not 165k, not cut short
+
+
 # ------------------------------------------------------------------------------------------- service script
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "bash service script")
 class ServiceScript(unittest.TestCase):
@@ -408,7 +754,8 @@ class ServiceScript(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         txt = self.unit().read_text()
         self.assertIn(f"ExecStart={ROOT}/diag examples/2012-ford-fusion auto_drive run", txt)
-        self.assertIn("KillMode=process", txt)  # a watcher restart never kills a running drive log
+        self.assertIn("KillMode=process", txt)
+        self.assertIn("RestartPreventExitStatus=78", txt)  # a watcher restart never kills a running drive log
         self.assertIn("Restart=", txt)
         calls = self.calls.read_text()
         self.assertIn("systemctl --user daemon-reload", calls)

@@ -37,6 +37,7 @@ ExecStart=$REPO/diag $v auto_drive run
 Restart=on-failure
 RestartSec=10
 KillMode=process
+RestartPreventExitStatus=78
 Environment=PYTHONUNBUFFERED=1
 
 [Install]

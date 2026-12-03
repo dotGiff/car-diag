@@ -14,6 +14,8 @@
 Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv (YYYY-MM-DD_HHMM_<test>.csv if that exists, then _2, _3 ...:
 a restart never overwrites a log). Read-only: only sends mode 01 requests.
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
+Exits with an error (nothing logged) when the car answers no supported PIDs (key off). The duration uses a
+monotonic clock, so a clock sync mid-log (a Pi with no RTC) can't end it early.
 
 Priority PIDs (rpm, MAF, trims, wideband, narrowband upstream O2 0x14/0x18 on cars without wideband,
 downstream O2, coolant, MAP) are read every row (~2 Hz). Only PIDs the car supports are asked for.
@@ -231,6 +233,10 @@ def main():
         e.cmd("ATH1")
         e.cmd("0100", wait=10)  # first request triggers protocol search; absorb it here
     sup = supported(e)
+    if not sup and not (args and args[0] == "--watch"):
+        e.close()
+        sys.exit("The car answered no supported PIDs (key off, or the engine computer isn't answering): "
+                 "nothing to log. Turn the key on and retry.")
     per = pids_per_request(e.cmd("0100", wait=2))
     fast = [0x0D, 0x11] if args and "drive" in args[0] else []  # speed, throttle every row on drives
     pri = [p for p in PRIORITY + fast if p in sup]
@@ -255,23 +261,25 @@ def main():
     f, path = log_path(test, out)  # never overwrites an earlier run
     cols = ["t_s", "wall"] + columns(pri) + columns(sec)
     print(f"Logging {len(pri) + len(sec)} PIDs to {path} for {secs:.0f}s (Ctrl-C stops)")
-    t0, n = time.time(), 0
+    t0, n = time.monotonic(), 0  # monotonic: an NTP clock step (a Pi has no RTC) can't end the log early
     sec_cols, last_sec = set(columns(sec)), {}
     with f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         try:
-            while time.time() - t0 < secs:
+            while time.monotonic() - t0 < secs:
                 vals = {}
                 for c in chunks(pri, per):
                     vals.update(query(e, c))
                 if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
                     for c in chunks(sec, per):
                         vals.update(query(e, c))
+                if not vals:  # no answer this row (engine just shut off, bus busy): never a tight loop
+                    time.sleep(0.5)
                 row = flatten(vals)
                 last_sec.update({k: v for k, v in row.items() if k in sec_cols})
                 row = {**last_sec, **row}  # forward-fill secondary PIDs between reads
-                row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
+                row.update(t_s=round(time.monotonic() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
                 w.writerow(row)
                 f.flush()
                 n += 1
@@ -287,7 +295,7 @@ def main():
                       f"cool {row.get('coolant_C', '?')}°C   ", end="\r")
         except KeyboardInterrupt:
             pass
-    el = time.time() - t0
+    el = max(time.monotonic() - t0, 1e-6)
     print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / el:.1f} Hz)")
     e.close()
 

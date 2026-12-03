@@ -40,7 +40,9 @@ OUT = Path.cwd() / "scans"  # run from the vehicle directory (see ./diag)
 
 class Elm:
     def __init__(self, port, baud):
-        self.s = serial.Serial(port, baud, timeout=0.2)
+        # exclusive: a second car-diag process (logger, scan, auto_drive watcher) gets "busy" instead of sharing
+        # the port and garbling both conversations (POSIX flock; Windows ports are always exclusive)
+        self.s = serial.Serial(port, baud, timeout=0.2, exclusive=True)
         self.port, self.baud = port, baud
 
     def cmd(self, c, wait=5.0):
