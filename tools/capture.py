@@ -11,7 +11,8 @@ Used by obd_log (drive logs only: test names containing "drive"), drive_watch (s
                            first reading and each change it reads Modes 07 and 03, and again every PENDING_EVERY_S
                            (30 s) on a slow row (pending codes, non-lamp codes and other ECUs' codes show only
                            there). A code is ECU header + DTC ("7E8:U0100"). Pending and stored are each judged
-                           against their own start-of-drive list; codes present at the start never trigger. An
+                           against their own start-of-drive list: a code stored at the start never triggers, a
+                           code pending at the start that goes stored does (once: "confirmed: now stored"). An
                            unreadable or cut-short reply (scan_data.dtc_undecoded, or fewer codes than PID 01
                            counts), and NO DATA on CAN, is never "codes went away" and never a new code. On other
                            buses NO DATA counts as "none" only after PENDING_EVERY_S of it, never over a known list.
@@ -154,7 +155,8 @@ class CodeWatch:
     Codes are keys: ECU header + DTC (key_of), so the same DTC set by a second ECU is a new code.
 
     Baselines: each kind (pending, stored) is judged against its own start-of-drive list, set by its first clean
-    read; codes there at the start never trigger. A kind unreadable at the start is the documented limit: codes
+    read; codes there at the start never trigger for that kind (a start-pending code going stored is a new stored
+    code, see _matures). A kind unreadable at the start is the documented limit: codes
     that appear before its first clean read count as start codes (captures say so in codes_note). An
     unreadable/NO DATA reply never makes a code "gone" or "new". On non-CAN buses NO DATA may mean "none" or a
     lost reply: it becomes a baseline only after NO DATA for PENDING_EVERY_S (stored: and PID 01 count 0), and
@@ -204,6 +206,7 @@ class CodeWatch:
         self.first_t = {}                          # code -> when it was first read
         self.stale = set()                         # stored codes that may have been cleared (count drop, unread)
         self.seen = set()                          # every code read this drive (start codes and captured ones)
+        self.matured = set()                       # start-pending codes captured when first read as stored
         self.owner = {}                            # code -> id of the item that captured it as new
         self.items = {}                            # id -> item (see _item)
         self._ids = 0
@@ -344,7 +347,9 @@ class CodeWatch:
                         self.late_ecu |= {c for c in a if ecu(c) in late and c not in seen0}
                 elif hs:
                     self.heard[k] |= hs
-                fresh = [c for c in a if c not in self.seen and c not in self.base[k] and c not in new]
+                fresh = [c for c in a if c not in self.base[k] and c not in new and
+                         (c not in self.seen or self._matures(k, c))]
+                self.matured |= {c for c in fresh if c in self.seen}
                 if fresh and self.weak[k]:
                     self.weak_codes |= set(fresh)
                 new += fresh
@@ -417,10 +422,18 @@ class CodeWatch:
         return (f"codes unreadable{long}: can't tell whether this is a new code or {what}" if what
                 else NOTE_UNREAD)
 
-    @staticmethod
-    def _code_reasons(codes, acc):
+    def _matures(self, k, c):
+        """A code pending at the start read as stored for the first time: a new stored code (judged against the
+        stored start list), the usual way the light comes on (two-trip logic). Codes stored at the start, and
+        codes already captured this drive (their later steps are followups), never count."""
+        return k == "stored" and c in (self.base["pending"] or ()) and c not in self.owner
+
+    def _code_reasons(self, codes, acc):
         out = []
         for c in codes:
+            if c in self.matured:
+                out.append(f"pending code {_name(c)} confirmed: now stored")
+                continue
             kinds = [k for k in KINDS if c in (acc.get(k) or [])]
             out.append(f"new {' and '.join(kinds) or 'stored'} code {_name(c)}")
         return out
