@@ -55,6 +55,16 @@ class Elm:
         lines = [l.strip() for l in txt.split("\n") if l.strip() and l.strip() != c]
         return lines
 
+    def more(self, wait=1.0):
+        """Reply lines still arriving after cmd() returned (a module's late answer after 7F xx 78); [] if none."""
+        buf, end = b"", time.time() + wait
+        while time.time() < end:
+            buf += self.s.read(256)
+            if buf.rstrip().endswith(b">"):
+                break
+        txt = buf.decode(errors="replace").replace("\r", "\n").replace(">", "")
+        return [l.strip() for l in txt.split("\n") if l.strip()]
+
     def close(self):
         self.s.close()
 
