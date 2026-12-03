@@ -55,6 +55,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | Tool | What it does |
 |---|---|
 | `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report plus a JSON twin for other tools. Raw read-only commands. Guarded code clear. |
+| `module info / probe / read` | Manufacturer-enhanced values (Mode 22) from the engine computer through the car's make profile (Ford first: transmission temp, per-cylinder misfire, head temp, cam timing, generator command). Read-only: a core allow-list guard refuses writes, clears, sessions, security access and actuation, and no make profile can widen it. `probe` records which values this car answers; `read` saves a markdown report plus a JSON twin. Cars without a make profile stay generic OBD-II |
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
 | `drive start / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` transcribes and lines the notes up with the log |

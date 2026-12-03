@@ -37,7 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / "tools"
 HELPERS = ("latest", "wait", "tail")
-LIBS = {"platform_util", "converter_gate", "handoff"}  # modules in tools/ that aren't tools
+LIBS = {"platform_util", "converter_gate", "handoff", "make_profile"}  # modules in tools/ that aren't tools
 
 
 def die(msg, code=1):
