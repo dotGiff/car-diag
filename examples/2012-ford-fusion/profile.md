@@ -61,6 +61,7 @@
 4. **Test A (cold start)** is still not done.
 5. Evap: clean the capless filler. If P0457 returns, get a smoke test (shop, about $100–150, intake and evap in one visit).
 6. ABS B1676: check with FORScan (Windows) if it matters.
+7. Catalyst temps: `cat_b1_C` = `cat_b2_C` in every log (#83). The logger keeps them apart in tests; the car's own replies aren't captured yet. At the next warm-engine session run `./diag <vehicle> cat_temp_capture` (steps in `tests/fixtures/cat_temp/README.md`). On a "car" verdict, add an Engine facts line with the marker `[cat_temp:shared checked YYYY-MM-DD]`. Until then, no conclusion from them.
 
 ## Files
 - `docs/fusion-obd-diagnostic-runbook.md`: original runbook (source for this profile)

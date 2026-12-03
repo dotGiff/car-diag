@@ -406,7 +406,7 @@ def guard(profile, bus, request_id, request):
 @dataclass
 class Reply:
     status: str                 # ok | not_supported | service_not_supported | refused | no_answer | unreadable
-    data: list = field(default_factory=list)  # positive reply bytes after the echo (22: after the DID)
+    data: list = field(default_factory=list)  # positive reply bytes after the service byte (22: after the DID)
     nrc: int = None
     lines: list = field(default_factory=list)
 
@@ -431,10 +431,13 @@ def classify(lines, module, request):
         return Reply(st.get(m[2], "refused"), nrc=m[2], lines=list(lines))
     if not m or m[0] != sid + 0x40:
         return Reply("unreadable", lines=list(lines))
-    echo = bytes.fromhex(c[2:6]) if c[:2] == "22" else b""
+    # The positive reply echoes what was asked: 22 -> the DID, 19 01/19 02 -> the sub-function, 3E 00 -> 00.
+    # Anything else (e.g. 59 04 for a 19 02 request) is an answer to another question: unreadable, never ok.
+    echo = bytes.fromhex(c[2:6]) if c[:2] == "22" else bytes.fromhex(c[2:4]) if c[:2] in ("19", "3E") else b""
     if bytes(m[1:1 + len(echo)]) != echo:
         return Reply("unreadable", lines=list(lines))
-    return Reply("ok", data=list(m[1 + len(echo):]), lines=list(lines))
+    skip = len(echo) if c[:2] == "22" else 0  # data: 22 after the DID; 19/3E after the service byte (as before)
+    return Reply("ok", data=list(m[1 + skip:]), lines=list(lines))
 
 
 # ----------------------------------------------------------------------------------------------- transport
@@ -514,15 +517,23 @@ class ModuleLink:
         self._bus = self.default
 
     def request(self, module, request):
-        """Send one guarded request to `module` (a Module or its name) -> Reply. Refused raises Refused."""
-        mod = module if isinstance(module, Module) else self.profile.module(module)
+        """Send one guarded request to `module` (the profile's own Module, or its name) -> Reply. Every request is
+        resolved through the profile by name; an unknown name or a Module that differs from the profile's entry
+        (another response ID, bus or request ID) raises Refused before anything is written."""
+        name = module.name if isinstance(module, Module) else module
+        mod = self.profile.module(name) if isinstance(name, str) else None
         if mod is None:
-            raise Refused(f"module {module} is not in the {self.profile.make} profile")
+            raise Refused(f"module {name} is not in the {self.profile.make} profile")
+        if isinstance(module, Module) and module != mod:
+            # Only the profile's own entry: a caller's copy with another response ID, bus or request ID
+            # would steer ATCRA / flow control or the bus switch outside what validate() checked.
+            raise Refused(f"module {name} doesn't match the {self.profile.make} profile's entry "
+                          "(pass the profile's own Module or its name)")
         why = guard(self.profile, mod.bus, mod.request_id, request)
         if why:
             raise Refused(why)
         self._switch(self.profile.bus(mod.bus))
-        if self._target != mod.name:
+        if self._target != mod:  # keyed on the resolved entry, not just its name
             self._target = None  # until every setup step answered OK
             steps = ([] if self._h1 else [("ATH1", "OK")]) + [(f"ATSH {mod.request_id}", "OK"),
                                                               (f"ATCRA {mod.response_id}", "OK")]
@@ -532,7 +543,7 @@ class ModuleLink:
                     raise LinkError(f"adapter setup for the {mod.name} failed ({why}); nothing was asked")
                 if cmd == "ATH1":
                     self._h1 = True
-            self._target = mod.name
+            self._target = mod
         c = norm(request)
         lines = self._send(f"{c[:2]} {c[2:]}".strip())
         rep = classify(lines, mod, c)

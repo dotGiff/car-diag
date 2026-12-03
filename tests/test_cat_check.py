@@ -617,6 +617,141 @@ class AgreesWithParts(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+SHARED_NOTE = ("- **Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks** "
+               "[cat_temp:shared checked 2026-12-05] (013C3D replies identical; fixture tests/fixtures/cat_temp/).")
+
+
+class CatTempNote(unittest.TestCase):
+    """#83: the Fusion logs cat_b1_C = cat_b2_C in every row. Until the car shows why, and after a profile note
+    says it's one shared PCM value, cat_check never treats a bank difference (or none) as evidence."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def with_line(self, line):
+        d = self.tmp / "car"
+        if d.exists():
+            shutil.rmtree(d)
+        shutil.copytree(FUSION, d)
+        prof = d / "profile.md"
+        txt = prof.read_text(encoding="utf-8").replace("## Engine facts\n", "## Engine facts\n" + line + "\n", 1)
+        prof.write_text(txt, encoding="utf-8")
+        return d, txt
+
+    def test_profile_note_says_one_shared_value(self):
+        d, txt = self.with_line(SHARED_NOTE)
+        r = cc.analyse(d)
+        ct = r["cat_temp"]
+        self.assertIs(ct["shared"], True)
+        self.assertEqual(ct["source"], "profile")
+        self.assertEqual(ct["checked"], "2026-12-05")
+        self.assertIn("one shared", ct["note"])
+        self.assertIn("not evidence", ct["note"])
+        out = cc.render(r)
+        self.assertIn("Catalyst temp: ", out)
+        self.assertIn("one shared PCM value", out)
+        # the note is not a converter location line
+        self.assertFalse(any("3C/3D" in s for s in cc.converter_lines(txt)))
+        self.assertEqual(r["converter"]["location_kind"], cc.analyse(FUSION)["converter"]["location_kind"])
+
+    def test_marker_kept_intact_in_profile_line(self):
+        d, _ = self.with_line(SHARED_NOTE)
+        self.assertIn("[cat_temp:shared checked 2026-12-05]", cc.analyse(d)["cat_temp"]["profile_line"])
+
+    def test_log_that_clearly_differs_contradicts_the_marker(self):
+        """Review r2: marker present but the analysed log's banks clearly differ -> a conflict, not shared."""
+        d, _ = self.with_line(SHARED_NOTE)
+        src = d / "logs" / "2026-11-28_cruise.csv"
+        with src.open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        cols = list(rows[0].keys())
+        for r in rows:
+            if r["cat_b2_C"]:
+                r["cat_b2_C"] = str(round(float(r["cat_b2_C"]) + cc.CAT_TEMP_DIFF_C + 5, 1))
+        diff = self.tmp / "diff.csv"
+        with diff.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        ct = cc.analyse(d, diff)["cat_temp"]
+        self.assertIsNone(ct["shared"])
+        self.assertEqual(ct["source"], "conflict")
+        self.assertIn("contradicts", ct["note"])
+        self.assertIn("[cat_temp:shared checked 2026-12-05]", ct["note"])
+        self.assertIn("cat_temp_capture", ct["note"])
+        # a small difference (under the threshold) doesn't overturn a checked marker
+        for r in rows:
+            if r["cat_b2_C"]:
+                r["cat_b2_C"] = str(round(float(r["cat_b2_C"]) - cc.CAT_TEMP_DIFF_C - 5 + 1.0, 1))
+        with diff.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        self.assertIs(cc.analyse(d, diff)["cat_temp"]["shared"], True)
+
+    def test_prose_never_sets_shared(self):
+        """Only the typed marker says shared. Prose about catalyst temps (any wording) stays unexplained (None)."""
+        probes = [
+            "- Catalyst temps (PIDs 3C/3D) are NOT shared: separate per bank.",
+            "- Catalyst temps: shared or logger? not checked yet.",
+            "- Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks (checked on this car 2026-12-05).",
+            "- Catalyst temp marker without a date [cat_temp:shared checked]",
+            "- Catalyst temp marker with a bad date [cat_temp:shared checked 2026-13-45]",
+            "- Catalyst temp marker misspelled [cat_temp:shared 2026-12-05]",
+        ]
+        for line in probes:
+            with self.subTest(line):
+                d, _ = self.with_line(line)
+                ct = cc.analyse(d, d / "logs" / "2026-11-28_cruise.csv")["cat_temp"]
+                self.assertIsNone(ct["shared"])
+                self.assertEqual(ct["source"], "log")
+
+    def test_location_line_mentioning_shared_still_a_location(self):
+        """A converter location line that says "shared" is still read as a location (parts.category uses it)."""
+        line = "- The rear catalyst sits in the shared exhaust Y-pipe, underbody, behind the flex joint."
+        d, txt = self.with_line(line)
+        self.assertIn(cc.plain(line).lstrip("-• ").strip(), cc.converter_lines(txt))
+        self.assertIsNone(cc.analyse(d, d / "logs" / "2026-11-28_cruise.csv")["cat_temp"]["shared"])
+
+    def test_identical_columns_without_note_are_unexplained_not_evidence(self):
+        r = cc.analyse(FUSION, FUSION / "logs" / "2026-11-28_cruise.csv")
+        ct = r["cat_temp"]
+        self.assertIsNone(ct["shared"])  # not checked on the car: no answer either way
+        self.assertEqual(ct["source"], "log")
+        self.assertIn("identical", ct["note"])
+        self.assertIn("not evidence", ct["note"])
+        self.assertIn("Catalyst temp: ", cc.render(r))
+
+    def test_differing_columns_and_no_columns(self):
+        src = FUSION / "logs" / "2026-11-28_cruise.csv"
+        with src.open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        cols = list(rows[0].keys())
+        for r in rows:
+            if r["cat_b2_C"]:
+                r["cat_b2_C"] = str(round(float(r["cat_b2_C"]) + 12.5, 1))
+        diff = self.tmp / "2026-11-28_cruise_diff.csv"
+        with diff.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        ct = cc.analyse(FUSION, diff)["cat_temp"]
+        self.assertIs(ct["shared"], False)
+        self.assertIsNone(ct["note"])
+        nocat = self.tmp / "2026-11-28_cruise_nocat.csv"
+        keep = [c for c in cols if not c.startswith("cat_")]
+        with nocat.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=keep, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+        r = cc.analyse(FUSION, nocat)
+        self.assertIsNone(r["cat_temp"])
+        self.assertNotIn("Catalyst temp: ", cc.render(r))
+
+
 class Cli(unittest.TestCase):
     def test_json_cli(self):
         env = dict(os.environ, CAR_DIAG_VOICE="0")

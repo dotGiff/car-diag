@@ -9,7 +9,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. The code tables, test recip
 Worked example: `examples/2012-ford-fusion/reports/2026-11-28_report.md`. Trims pointed to a leak, `leak_hunt` found two intake leaks, and the catalyst and evap work waited.
 
 ## Rules for this whole skill
-- **Read-only.** Modes 01/02/03/05/06/07/09/0A and informational AT/ST commands only. No clears, actuator tests, Mode 22/UDS or programming unless the owner asks for one this session. `raw` already refuses anything else (allow-list).
+- **Read-only.** Modes 01/02/03/05/06/07/09/0A and informational AT/ST commands only. No clears, actuator tests or programming unless the owner asks for one this session, and no writes. Mode 22/UDS only through the make-profile `module` tools: read-only, declared in the profile (CLAUDE.md ground rule 1). `raw` already refuses anything else (allow-list).
 - **One process owns the serial port.** While `obd_log` or `leak_hunt` runs, no probe, scan or raw: answer from the CSV tail. Run loggers in the background through `./diag` (it keeps the computer awake), with the lid open.
 - **Safety.** Nobody touches the laptop while driving: start the logs while parked, and a passenger or nobody handles the laptop. Run the engine outdoors or with ventilation. Carb cleaner goes in short bursts, away from exhaust manifolds and belts.
 - **Handshake every physical step** ("say ready") and confirm it from the data (RPM, volts). For timed steps, speak each cue (PRESS / LET GO / SPRAY) with a background `./diag $V cue`, e.g. `./diag $V cue "Raise to 2,500" --when <csv> --until 't_s>=120'` or `cue "Hold 2,500" --for 60 --then "Let go"`, and repeat it in chat (voice may be off: `./diag voice`) (reference §Tests), as in `.claude/handoffs/2026-12-01_connect-to-car.md`.
@@ -67,7 +67,7 @@ After every test, post `Found / Next / After that`, then run the next test this 
 ## 5. Stop and escalate
 - **A likely cause is named** when two independent pieces of evidence agree (a trim pattern plus a confirmed spray hit; a misfire that follows the swap) or a physical check shows it. State your confidence (high, medium, low).
 - **Needs a shop or a scope:** compression or leak-down tests, fuel pressure with no gauge, smoke tests, crank/cam waveforms, intermittent wiring faults, internal transmission faults, airbags (never probe SRS wiring).
-- **Needs OEM software** (FORScan for Ford, others in reference §Escalation): B, C and U codes in modules `scan --modules` couldn't read or doesn't list, Mode 22 data (VCT actual vs desired, transmission temperature, live per-cylinder misfire), relearns after a part swap. Ask the owner to export the report and read it. Actuator tests run only at the owner's explicit request.
+- **Needs OEM software** (FORScan for Ford, others in reference §Escalation): B, C and U codes in modules `scan --modules` couldn't read or doesn't list, Mode 22 data the car's make profile doesn't declare (`./diag <v> module info`; VCT actual vs desired, transmission temperature, live per-cylinder misfire), relearns after a part swap. Ask the owner to export the report and read it. Actuator tests run only at the owner's explicit request.
 
 ## 6. Before any part
 Get the exact part for this VIN and engine, check fitment and stock near the owner, and say plainly if it's likely dealer-only or discontinued. State the price, the difficulty, and whether it needs special tools or a helper. Give the cheapest check that would prove the part wrong first.
