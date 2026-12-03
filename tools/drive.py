@@ -17,7 +17,7 @@ start  Checks the adapter is plugged in, then starts (in the background, so they
            (Matroska audio: still readable if power is cut mid-drive). Narrate as you drive.
        Returns right away; nobody needs to touch the computer until you park.
        Why and when it started goes in logs/<date>_test_drive_<HHMM>_start.json and `drive status`:
-       --trigger key_on / engine_running / booted_running come from auto_drive (the Pi's key-on watcher);
+       --trigger key_on / engine_running / booted_running / car_on come from auto_drive (the Pi's key-on watcher);
        without --trigger the drive is marked "manual".
 stop   Stops all three cleanly (the logger saves its file), says "Drive stopped", prints a short summary,
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
@@ -504,7 +504,7 @@ def main():
     s.add_argument("--hours", type=float, default=4)
     s.add_argument("--no-watch", action="store_true", help="no spoken alerts (e.g. Claude is watching instead)")
     s.add_argument("--evap", action="store_true", help="also warn when fuel leaves 25–75%%")
-    s.add_argument("--trigger", help="why it started (auto_drive: key_on, engine_running, booted_running)")
+    s.add_argument("--trigger", help="why it started (auto_drive: key_on, engine_running, booted_running, car_on)")
     s.add_argument("--trigger-at", help="when the trigger happened, YYYY-MM-DD HH:MM:SS")
     s.add_argument("--trigger-note", help="the reason in words, for the report")
     sub.add_parser("status")

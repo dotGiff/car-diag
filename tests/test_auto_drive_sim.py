@@ -1,22 +1,30 @@
-"""auto_drive: randomized whole-day scenarios with an oracle (#85 review round 2).
+"""auto_drive: randomized whole-day scenarios with an oracle (#85 review rounds 2 and 3).
 
-Each seed builds one deterministic "day" for a parked car with a Pi watching it: a battery resting at
-12.4-13.1 V with surface charge that decays after every drive or charge, errands (key-on dips of 0.05-0.4 V,
-held 2-20 s before the crank, at random offsets from the 5 s poll), key-on-and-no-start, a battery charger,
-dome-light dips, hand `drive stop`s mid-drive, logger stalls, adapter I/O errors and service restarts. The
-watcher runs against it through the same fakes as test_auto_drive.py, and the oracle checks:
+Each seed builds one deterministic "day" for a parked car with a Pi watching it:
+  - a battery resting at 12.1-13.1 V with surface charge that decays after every drive or charge;
+  - errands: key-on dips of 0.05-0.4 V held 2-20 s, cranks dipping to 9-10 V for 1-4 s, key on and no start;
+  - per-run voltage traces: a conventional alternator stepping +-0.5 V between 13.5 and 14.8 V, or a smart
+    alternator alternating low (12.6-13.1 V) and high (14.0-14.8 V) phases; start-stop cars auto-stop at
+    lights for 10-120 s (key on, RPM 0, 12.0-12.5 V);
+  - steady chargers, cycling maintainers (7-20 climbs an hour), bulk chargers ramping up 0.2-0.3 V every
+    3-6 min, and a charger left on through a key on;
+  - dome-light dips, hand `drive stop`s mid-drive, logger stalls, adapter I/O errors and service restarts.
+Smart-alternator days run with probe_every_s = 300 (what `auto_drive status` advises for such a car).
 
-  - every engine run gets a drive started by the crank + START_BOUND_S (and started while the key was on);
+The watcher runs against it through the same fakes as test_auto_drive.py, and the oracle checks:
+  - every engine run gets a drive by the crank + START_BOUND_S (smart-alternator days: + probe_every_s; a
+    charger pushing at key on: from the first second the voltage is 0.2 V over its level, or it's unplugged);
   - no drive starts with the key off, and never again in a run the owner stopped by hand;
   - labels match the truth: key_on before the crank finished, engine_running with the engine turning,
     "restarted" only after a real logger stall in that run, never "Pi booted after engine start" (same boot);
+  - a run with no stall or hand stop is one drive: no split at a start-stop light or a voltage step;
   - every drive is stopped by key off + no_answer_s + STOP_SLACK_S;
-  - key-off 0100 requests per clock hour stay within the documented caps: probe_cap_per_h (4) on voltage
-    drops, plus one per episode of key-off voltage at or above start_v (charger, surface charge), at most
-    confirm_cap_per_h (6);
+  - silent PCM checks (0100s asking whether the car is on, unanswered) stay within confirm_cap_per_h in any
+    hour, key-off 0100s within probe_cap_per_h + confirm_cap_per_h (+ probe_every_s's own rate when it's
+    set), and answered 0100s while parked (checking whether the engine is off) about one per offcheck_every_s;
   - the watcher is never left disarmed: the day ends with a quiet hour and one more errand that must log.
 
-  python tests/test_auto_drive_sim.py [first_seed] [count] [hours]   more seeds by hand (default 0 500 8)
+  python tests/test_auto_drive_sim.py [first_seed] [count] [hours]   more seeds by hand (default 0 500 6)
 """
 import json
 import math
@@ -36,6 +44,7 @@ START_BOUND_S = 30   # crank -> drive running (key-on start, else the first >= s
 STOP_SLACK_S = 30
 SEEDS = int(os.environ.get("AUTO_DRIVE_SIM_SEEDS", "300"))
 HOURS = float(os.environ.get("AUTO_DRIVE_SIM_HOURS", "6"))
+SMART_PROBE_EVERY_S = 300
 
 
 class Day:
@@ -44,19 +53,31 @@ class Day:
     def __init__(self, seed, hours=HOURS):
         rng = self.rng = random.Random(seed)
         self.seed = seed
-        self.rest = rng.uniform(12.4, 13.1)
+        self.rest = rng.uniform(12.1, 13.1)
         self.tau = rng.uniform(120, 1500)        # surface-charge decay time constant
         self.surface = rng.uniform(13.1, 13.4)   # right after a drive / charge
+        self.smart = rng.random() < 0.3          # smart alternator: running volts often under 13.2
+        self.start_stop = rng.random() < 0.3
+        self.settings = {"probe_every_s": SMART_PROBE_EVERY_S} if self.smart else {}
         self.errands, self.chargers, self.domes, self.restarts = [], [], [], []
         self.err_p = rng.choice([0.0, 0.0, 0.01, 0.03])
         end = hours * 3600
         t = rng.uniform(120, 1500)
         while t < end:
-            kind = rng.choices(["errand", "nostart", "charger"], [6, 1, 1])[0]
-            if kind == "charger":
-                c = (t, t + rng.uniform(600, 3 * 3600), rng.uniform(13.5, 13.8))
+            kind = rng.choices(["errand", "nostart", "charger", "maintainer", "ramp"], [6, 1, 1, 1, 0.5])[0]
+            if kind in ("charger", "maintainer", "ramp"):
+                c = {"a": t, "b": t + rng.uniform(600, 3 * 3600), "v": rng.uniform(13.5, 13.8)}
+                if kind == "maintainer":  # 7-20 climbs an hour
+                    c["period"] = rng.uniform(180, 500)
+                    c["duty"] = rng.uniform(0.2, 0.6)
+                if kind == "ramp":  # a bulk-stage charger: a new level 0.2-0.3 V higher every 3-6 min, up to v
+                    c["v"] = rng.uniform(14.2, 14.7)
+                    c["ramp"] = (rng.uniform(13.2, 13.4), rng.uniform(0.2, 0.3), rng.uniform(180, 360))
                 self.chargers.append(c)
-                t = c[1] + rng.uniform(600, 2400)
+                if rng.random() < 0.3:  # the owner drives off with it still plugged in (it stays on)
+                    self._errand(rng.uniform(c["a"] + 300, c["b"] - 100) if c["b"] - c["a"] > 500 else c["a"] + 300)
+                    c["b"] = max(c["b"], self.errands[-1]["key_off"] + 60)
+                t = c["b"] + rng.uniform(600, 2400)
             else:
                 t = self._errand(t, start=kind == "errand") + rng.uniform(300, 3600)
         for _ in range(rng.randint(0, 12)):
@@ -72,8 +93,10 @@ class Day:
         e = {"key_on": t, "dip": rng.uniform(0.05, 0.4), "pre": rng.uniform(2, 20)}
         if start:
             e["crank"] = t + e["pre"]
-            e["run_end"] = e["crank"] + 2 + rng.uniform(120, 2400)
-            e["run_v"] = rng.uniform(13.7, 14.5)
+            e["crank_v"] = rng.uniform(9.0, 10.0)
+            e["crank_end"] = e["crank"] + rng.uniform(1, 4)
+            e["run_end"] = e["crank_end"] + rng.uniform(120, 2400)
+            e["trace"] = self._trace(e["crank_end"], e["run_end"])
             e["key_off"] = e["run_end"] + (0 if rng.random() < 0.7 else rng.uniform(5, 120))
             run = e["run_end"] - e["crank"]
             if not plain and rng.random() < 0.15 and run > 200:
@@ -86,10 +109,34 @@ class Day:
         self.errands.append(e)
         return e["key_off"]
 
+    def _trace(self, a, b):
+        """[(t0, t1, volts, rpm)] for one run: alternator steps or phases, plus start-stop auto-stops."""
+        rng, out, t = self.rng, [], a
+        if self.smart:
+            low = rng.random() < 0.5
+            while t < b:
+                d = rng.uniform(30, 400)
+                out.append((t, min(b, t + d), rng.uniform(12.6, 13.1) if low else rng.uniform(14.0, 14.8), 760))
+                t, low = t + d, not low
+        else:
+            v = rng.uniform(13.7, 14.6)
+            while t < b:
+                d = rng.uniform(30, 300)
+                out.append((t, min(b, t + d), v, 760))
+                t, v = t + d, min(14.8, max(13.5, v + rng.choice([-0.5, -0.2, 0.2, 0.5])))
+        if self.start_stop:  # auto-stops at lights, at least 60 s after the crank
+            stops, t = [], a + rng.uniform(60, 300)
+            while t + 10 < b:
+                d = min(rng.uniform(10, 120), b - t)
+                stops.append((t, t + d, rng.uniform(12.0, 12.5), 0))
+                t += d + rng.uniform(120, 600)
+            out = stops + out  # looked up first
+        return out
+
     # ------------------------------------------------------------------ truth
     def _last_high_end(self, t):
         ends = [e["run_end"] for e in self.errands if "crank" in e and e["run_end"] <= t]
-        ends += [c[1] for c in self.chargers if c[1] <= t]
+        ends += [c["b"] for c in self.chargers if c["b"] <= t]
         return max(ends) if ends else None
 
     def resting(self, t):
@@ -99,19 +146,41 @@ class Day:
             v += (self.surface - self.rest) * math.exp(-(t - h) / self.tau)
         return v
 
+    def charger_v(self, t):
+        """The charger's level at t while one is plugged in and pushing, else None."""
+        for c in self.chargers:
+            if c["a"] <= t < c["b"]:
+                if "ramp" in c:
+                    v0, step, every = c["ramp"]
+                    return min(c["v"], v0 + step * ((t - c["a"]) // every))
+                if "period" not in c or (t - c["a"]) % c["period"] < c["duty"] * c["period"]:
+                    return c["v"]
+        return None
+
+    def base(self, t):
+        """Key-off battery voltage without dome lights: charger, maintainer off phase, or rest."""
+        c = self.charger_v(t)
+        if c is not None:
+            return c
+        for m in self.chargers:  # maintainer off phase: surface charge decaying (60 s) toward rest
+            if m["a"] <= t < m["b"] and "period" in m:
+                off = (t - m["a"]) % m["period"] - m["duty"] * m["period"]
+                return self.rest + (self.surface - self.rest) * math.exp(-off / 60)
+        return self.resting(t)
+
     def at(self, t):
         """(volts, key_on, rpm)."""
         for e in self.errands:
             if e["key_on"] <= t < e["key_off"]:
-                if "crank" in e and e["crank"] <= t < e["crank"] + 2:
-                    return 10.5, True, 220
-                if "crank" in e and e["crank"] + 2 <= t < e["run_end"]:
-                    return e["run_v"], True, 760
-                return self.resting(t) - e["dip"], True, 0
-        for a, b, v in self.chargers:
-            if a <= t < b:
-                return v, False, 0
-        v = self.resting(t)
+                if "crank" in e and e["crank"] <= t < e["crank_end"]:
+                    return e["crank_v"], True, 220
+                if "crank" in e and e["crank_end"] <= t < e["run_end"]:
+                    for a, b, v, rpm in e["trace"]:
+                        if a <= t < b:
+                            c = self.charger_v(t)
+                            return (v if c is None else max(v, c)), True, rpm
+                return self.base(t) - e["dip"], True, 0
+        v = self.base(t)
         for a, b, d in self.domes:
             if a <= t < b:
                 v -= d
@@ -136,8 +205,10 @@ class SimCar(T.Car):
 
 class SimRig(T.Rig):
     def __init__(self, day):
-        super().__init__([T.seg(1, T.OFF)])
+        super().__init__([T.seg(1, T.OFF)], settings=day.settings)
         self.day = day
+        self.confirms = []        # times of silent PCM checks (Watcher._confirm), across service restarts
+        self._watch_confirms()
         self.car = SimCar(self.clock, day)
         self.rng = random.Random(day.seed * 7919 + 1)
         self.drive_run = None     # the errand the current drive belongs to
@@ -161,6 +232,17 @@ class SimRig(T.Rig):
         self.w = ad.Watcher(self.w.s, open_adapter=self.open_adapter, drive=self, now=self.clock.now,
                             wall=self.clock.wall, sleep=self.clock.sleep, log=self.lines.append,
                             port_busy=lambda: False, saved=saved)
+        self._watch_confirms()
+
+    def _watch_confirms(self):
+        orig = self.w._confirm
+
+        def confirm(g, v):
+            on = orig(g, v)
+            if not on:  # silent checks: the key-off exposure the cap bounds
+                self.confirms.append(self.clock.t)
+            return on
+        self.w._confirm = confirm
 
 
 class FlakyAdapter(T.FakeAdapter):
@@ -200,13 +282,18 @@ def run_day(seed, hours=HOURS):
             if not key:
                 bad.append(f"start at {ts:.0f} with the key off ({reason})")
             elif run is None:
-                if reason != "key_on":
+                if reason not in ("key_on", "car_on"):
                     bad.append(f"{reason} start at {ts:.0f} on a key-on-no-start")
             else:
                 if id(run) in r.hand_stopped:
                     bad.append(f"start at {ts:.0f} in a run the owner stopped by hand")
-                if reason == "key_on" and ts >= run["crank"] + 2:
-                    bad.append(f"key_on label at {ts:.0f}, engine already running since {run['crank'] + 2:.0f}")
+                # a 2-poll drop that began before the crank can be answered just after it; on a smart alternator a
+                # later drop (low phase, auto-stop) looks the same as key on: the documented labelling limit
+                late = run["crank_end"] + (s["wake_polls"] + 1) * s["poll_s"]
+                if reason == "key_on" and ts >= late and not day.smart:
+                    bad.append(f"key_on label at {ts:.0f}, engine already running since {run['crank_end']:.0f} "
+                               f"({'smart' if day.smart else 'conventional'}{', start-stop' if day.start_stop else ''})")
+                # car_on (periodic probe, or a drop under a charger) claims only that the car was on
                 if reason == "engine_running" and ts < run["crank"]:
                     bad.append(f"engine_running label at {ts:.0f} before the crank at {run['crank']:.0f}")
                 if "stopped updating" in note and not ("stall" in run and ts >= run["stall"][0]):
@@ -220,31 +307,50 @@ def run_day(seed, hours=HOURS):
                     and day.run_of(t) is None:
                 bad.append(f"drive still running at {t:.0f}, key off since {last_off:.0f}")
                 r.running = False
-    # every run got a drive by crank + bound
+    # every run got a drive by crank + bound (smart alternator: the periodic probe's interval too)
     starts = [x[1] for x in r.starts()]
+    stops = [x[1] for x in r.stops()]
+    bound = START_BOUND_S + s["probe_every_s"]
     for e in day.errands:
         if "crank" not in e:
             continue
-        ok = any(e["key_on"] <= ts <= e["crank"] + START_BOUND_S for ts in starts)
+        # a charger still pushing at key on can hide the key-on drop and match the alternator's level (a documented
+        # limit): then the start waits for the first alternator step 0.2 V above the charger, or the charger's unplug
+        t0, b = e["crank"], bound
+        on = [c for c in day.chargers if c["a"] <= e["key_on"] < c["b"]]
+        if on:
+            b += 30
+            top = max(c["v"] for c in on) + 0.2
+            cb = min(c["b"] for c in on)  # the first second the voltage is off the charger's levels (or unplugged)
+            t0 = next((t for t in range(int(e["crank_end"]), int(e["run_end"]))
+                       if t >= cb or day.at(t)[0] >= top), e["run_end"])
+        ok = any(e["key_on"] <= ts <= t0 + b for ts in starts)
+        if not ok and e["run_end"] - t0 < b:  # shorter than the bound: only if the key on / crank was seen
+            ok = not any(e["key_on"] <= ts < e["key_off"] for ts in starts) and (day.smart or bool(on))
         if not ok:
-            bad.append(f"run with crank at {e['crank']:.0f} got no drive by +{START_BOUND_S} s "
-                       f"(dip {e['dip']:.2f} V, rest {day.resting(e['key_on']):.2f} V)")
-    # key-off 0100s per clock hour
-    allowed = {}
-    prev = False
-    for sec in range(int(day.end)):
-        v, key, _ = day.at(sec)
-        high = not key and round(v, 1) >= s["start_v"]  # as ATRV reads it (0.1 V)
-        if high and not prev:
-            allowed[sec // 3600] = allowed.get(sec // 3600, 0) + 1
-        prev = high
-    per_hour = {}
-    for ts, c in r.obd_requests_with_key_off():
-        per_hour[int(ts // 3600)] = per_hour.get(int(ts // 3600), 0) + 1
-    for h, n in per_hour.items():
-        cap = s["probe_cap_per_h"] + min(s["confirm_cap_per_h"], allowed.get(h, 0))
-        if n > cap:
-            bad.append(f"{n} key-off 0100s in hour {h} (cap {cap})")
+            bad.append(f"run with crank at {e['crank']:.0f} got no drive by {t0 - e['crank']:+.0f}+{b} s "
+                       f"(dip {e['dip']:.2f} V, rest {day.resting(e['key_on']):.2f} V, "
+                       f"{'smart' if day.smart else 'conventional'} alternator)")
+        if "stall" in e or "hand_stop" in e:
+            continue
+        mine = [ts for ts in starts if e["key_on"] <= ts < e["key_off"]]
+        split = [ts for ts in stops if e["crank_end"] <= ts < e["run_end"]]
+        if len(mine) > 1 or split:  # one run, one drive: no split at a start-stop light or a voltage step
+            bad.append(f"run {e['crank']:.0f}-{e['run_end']:.0f} split: starts {[round(x) for x in mine]}, "
+                       f"stops {[round(x) for x in split]}")
+    # PCM checks within confirm_cap_per_h in any hour; key-off 0100s within all the caps together
+    if T.max_per_hour(r.confirms) > s["confirm_cap_per_h"]:
+        bad.append(f"{T.max_per_hour(r.confirms)} silent PCM checks in one hour (cap {s['confirm_cap_per_h']})")
+    # answered 0100s while parked (after a hand stop / RPM-0 stop, the engine still running): about one per
+    # offcheck_every_s, never one per poll
+    answered = [ts for ts, c, on in r.sent if c == "0100" and on]
+    if T.max_per_hour(answered) > 3600 // s["offcheck_every_s"] + 6:
+        bad.append(f"{T.max_per_hour(answered)} answered 0100s in one hour")
+    periodic = math.ceil(3600 / s["probe_every_s"]) + 1 if s["probe_every_s"] else 0
+    cap = s["probe_cap_per_h"] + s["confirm_cap_per_h"] + periodic
+    n = T.max_per_hour([ts for ts, _c in r.obd_requests_with_key_off()])
+    if n > cap:
+        bad.append(f"{n} key-off 0100s in one hour (cap {cap})")
     return bad
 
 

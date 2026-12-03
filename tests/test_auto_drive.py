@@ -185,7 +185,7 @@ class Sequences(unittest.TestCase):
         self.assertEqual([c for _, c, _ in r.sent].count("0100"), 1)  # one 0100 confirms it's the engine
 
     def test_short_key_on_with_no_start_stops_after_the_timeout(self):
-        r = Rig([seg(30, OFF), seg(400, ON), seg(10**6, OFF)])
+        r = Rig([seg(30, OFF), seg(400, ON), seg(10**6, OFF)], settings={"stop_after_s": 60})
         r.run_until(400)
         (start,) = r.starts()
         self.assertEqual(start[2], "key_on")
@@ -206,7 +206,8 @@ class Sequences(unittest.TestCase):
         self.assertEqual(r.obd_requests_with_key_off(), [])
 
     def test_engine_off_key_still_on_stops_after_60s(self):
-        r = Rig([seg(10, OFF), seg(14, ON), seg(16, CRANK), seg(120, RUN), seg(10**6, ON)])
+        r = Rig([seg(10, OFF), seg(14, ON), seg(16, CRANK), seg(120, RUN), seg(10**6, ON)],
+                settings={"stop_after_s": 60})
         r.run_until(400)
         (stop,) = r.stops()
         self.assertTrue(120 + 55 <= stop[1] <= 120 + 75, stop)
@@ -279,7 +280,26 @@ class PortAndRequests(unittest.TestCase):
         self.assertNotIn("0100", [c for _, c, _ in r.sent])
         r2 = Rig([seg(100, OFF), seg(10**6, (12.6, True, 0))], settings={"probe_every_s": 60})  # no dip
         r2.run_until(200)
-        self.assertEqual(r2.starts()[0][2], "key_on")
+        self.assertEqual(r2.starts()[0][2], "car_on")  # key on or running: a periodic 0100 can't tell
+
+    def test_a_periodic_probe_cut_off_by_an_adapter_error_is_retried(self):  # sim seed 376
+        r = Rig([seg(100, OFF), seg(10**6, (12.9, True, 760))], settings={"probe_every_s": 300})
+        r.run_until(50)  # the first periodic probe (key off) is done
+        fail = {"n": 1}
+        orig = FakeAdapter.cmd
+
+        def cmd(a, c, wait=5.0):
+            if c == "0100" and fail["n"]:
+                fail["n"] -= 1
+                raise OSError(5, "Input/output error (test)")
+            return orig(a, c, wait)
+        FakeAdapter.cmd = cmd
+        try:
+            r.run_until(400)
+        finally:
+            FakeAdapter.cmd = orig
+        self.assertEqual(fail["n"], 0)
+        self.assertTrue(r.starts() and r.starts()[0][1] <= 320, r.starts())  # not one probe_every_s later
 
 
 # ------------------------------------------------------------------------------------------- settings
@@ -287,7 +307,7 @@ class Settings(unittest.TestCase):
     def test_defaults_match_the_issue(self):
         s = ad.load_settings({})
         self.assertEqual((s["start_v"], s["stop_v"], s["stop_after_s"], s["no_answer_s"], s["poll_s"]),
-                         (13.2, 12.8, 60, 60, 5))
+                         (13.2, 12.8, 600, 60, 5))  # stop_after_s: 600 since review round 3 (start-stop)
 
     def test_overrides_and_bad_values(self):
         s = ad.load_settings({"start_v": "13.4", "stop_after_s": 90})
@@ -521,9 +541,7 @@ class ReviewFindings(unittest.TestCase):
         r = Rig(segs)
         r.run_until(7200)
         probes = probes_with_key_off(r)
-        for h in range(2):
-            self.assertLessEqual(len([p for p in probes if h * 3600 <= p < (h + 1) * 3600]), 4)
-        self.assertLessEqual(len(probes), 4)  # capped until the voltage reaches start_v
+        self.assertLessEqual(max_per_hour(probes), 4)  # capped; lifts an hour later (review round 3)
         self.assertEqual(r.events, [])
 
     def test_a_one_poll_dip_never_probes(self):
@@ -540,7 +558,8 @@ class ReviewFindings(unittest.TestCase):
         while t < 3600:
             segs += [(t + 540, 12.6, False, 0), (t + 600, 12.3, False, 0)]
             t += 600
-        segs += [(3700, 12.6, False, 0), (3705, 12.3, True, 0), (3707, CRANK[0], True, 220), (4000, *RUN),
+        # key on and crank both fall between polls (3706-3709): only the alternator gives the drive away
+        segs += [(3706, 12.6, False, 0), (3708, 12.3, True, 0), (3709, CRANK[0], True, 220), (4000, *RUN),
                  (10**6, *OFF)]
         r = Rig(segs)
         r.run_until(3600)
@@ -616,7 +635,8 @@ class ReviewRound2(unittest.TestCase):
         r.run_until(2600)
         self.assertEqual(len(r.starts()), 2, r.lines)
         self.assertTrue(1501 <= r.starts()[1][1] <= 1534, r.starts())
-        self.assertEqual(probes_with_key_off(r), [])  # the surface charge at 13.2 V never cost a 0100
+        # one 0100 asks whether the 1 V fall at key off is really key off (PCM silent); the 13.2 V rest costs no more
+        self.assertEqual(probes_with_key_off(r), [600.0])
 
     def test_charger_unplugged_then_key_on_starts_by_the_crank(self):
         for charge_min, rest_v, key_on_v in ((30, 13.1, 12.7), (180, 13.1, 12.7), (30, 13.1, 12.9),
@@ -658,6 +678,268 @@ class ReviewRound2(unittest.TestCase):
                 ad.STATE.write_text(body)
                 st = ad.saved_state("B")
                 self.assertTrue(st is None or isinstance(st, dict), body)
+
+
+class VoltsCar(Car):
+    """Key off all day; the voltage is any function of time (chargers, maintainers, dome lights)."""
+
+    def __init__(self, clock, f):
+        self.clock, self.f = clock, f
+
+    def at(self, t=None):
+        t = self.clock.t if t is None else t
+        return (None, self.f(t), False, 0)
+
+
+def max_per_hour(times):
+    """Most events in any sliding 3600 s window."""
+    times = sorted(times)
+    return max((sum(1 for u in times if t <= u < t + 3600) for t in times), default=0)
+
+
+class ReviewRound3(unittest.TestCase):
+    """Round-3 review: the PCM confirms engine state; voltage only decides when it's worth asking."""
+
+    PRE = [seg(60, OFF), seg(75, ON), seg(77, CRANK)]
+
+    def hand(self, segs, until=1500, at=200, **kw):
+        r = HandStop(segs, at=at, **kw)
+        r.run_until(until)
+        return r
+
+    def assert_hand_stop_holds(self, r, until=1400):
+        self.assertEqual(len(r.starts()), 1, r.lines)  # the owner's stop isn't undone while the engine runs
+        # the PCM answers while the engine runs: about one check per offcheck_every_s, not one per poll
+        answered = [t for t, c, on in r.sent if c == "0100" and on and r.hand_at <= t < until]
+        self.assertLessEqual(len(answered), 2 + (until - r.hand_at) // r.w.s["offcheck_every_s"], answered)
+
+    def test_hand_stop_holds_through_a_smart_alternator_at_12_9_v(self):  # handstop.py A
+        r = self.hand(self.PRE + [seg(400, RUN), seg(700, (12.9, True, 760)), seg(1400, RUN), seg(10**7, OFF)])
+        self.assert_hand_stop_holds(r)
+        self.assertTrue(r.w.armed)  # key off at 1400: PCM silent -> ready for the next drive
+
+    def test_hand_stop_holds_through_a_smart_alternator_wiggle(self):  # handstop.py B
+        wiggle = [seg(400 + 20 * i + 20, ((12.9 if i % 2 == 0 else 12.7), True, 760)) for i in range(40)]
+        r = self.hand(self.PRE + [seg(400, RUN)] + wiggle + [seg(10**7, OFF)])
+        self.assert_hand_stop_holds(r)
+
+    def test_hand_stop_holds_through_a_regulation_dip(self):  # handstop.py C
+        r = self.hand(self.PRE + [seg(400, (14.6, True, 760)), seg(800, (14.0, True, 760)),
+                                  seg(1400, (14.3, True, 760)), seg(10**7, OFF)])
+        self.assert_hand_stop_holds(r)
+
+    def test_hand_stop_holds_through_a_start_stop_auto_stop(self):  # handstop.py D
+        r = self.hand(self.PRE + [seg(400, RUN), seg(440, (12.4, True, 0)), seg(1400, RUN), seg(10**7, OFF)])
+        self.assert_hand_stop_holds(r)
+
+    def test_hand_stop_then_key_off_then_a_new_drive_is_caught(self):
+        r = self.hand(self.PRE + [seg(400, RUN), seg(700, (12.9, True, 760)), seg(1400, RUN),
+                                  seg(2000, OFF), seg(2010, ON), seg(2012, CRANK), seg(2600, (12.9, True, 760)),
+                                  seg(10**7, OFF)], until=2700)
+        self.assertEqual(len(r.starts()), 2, r.lines)
+        self.assertTrue(2000 <= r.starts()[1][1] <= 2012, r.starts())
+
+    def test_start_stop_light_is_one_drive(self):  # misc.py E
+        r = Rig(self.PRE + [seg(400, RUN), seg(475, (12.3, True, 0)), seg(1400, RUN), seg(10**7, OFF)])
+        r.run_until(2000)
+        self.assertEqual(len(r.starts()), 1, r.lines)
+        self.assertEqual(len(r.stops()), 1)
+        self.assertGreaterEqual(r.stops()[0][1], 1400)  # stopped by key off (no answer), not at the light
+        self.assertIn("no answer", r.stops()[0][2])
+
+    def test_rpm_0_stop_is_a_slow_backstop(self):
+        self.assertEqual(ad.DEFAULTS["stop_after_s"], 600)
+        r = Rig(self.PRE + [seg(400, RUN), seg(10**7, (12.3, True, 0))])  # stalled/stopped, key left on
+        r.run_until(1100)
+        self.assertEqual(len(r.stops()), 1)
+        self.assertTrue(1000 <= r.stops()[0][1] <= 1020, r.stops())
+        r.run_until(3000)
+        self.assertEqual(len(r.starts()), 1)  # key still on: the PCM answers, so no new drive
+
+    def test_smart_alternator_missed_key_on_is_caught_with_probe_every_s(self):  # misc.py F
+        # the crank (346-348) falls between polls, so only key on (one poll) and a 13.0 V alternator are seen
+        segs = [seg(300, (13.6, False, 0)), seg(330, (13.3, False, 0)), seg(346, (12.7, True, 0)),
+                seg(348, (10.0, True, 220)), seg(1500, (13.0, True, 760)), seg(10**7, OFF)]
+        r = Rig(segs)
+        r.run_until(1600)
+        self.assertEqual(r.starts(), [])  # the limit: no dip seen, never 13.2 V
+        r = Rig(segs, settings={"probe_every_s": 300})
+        r.run_until(1600)
+        self.assertEqual(len(r.starts()), 1, r.lines)
+        self.assertTrue(330 <= r.starts()[0][1] <= 348 + 300 + 5, r.starts())
+
+    def test_a_poll_on_the_crank_starts_the_drive(self):
+        # key on too short to see, then the poll lands on the starter's 10 V dip: one 0100, start at the crank
+        r = Rig([seg(101, OFF), seg(104, ON), seg(108, CRANK), seg(600, (13.0, True, 760)), seg(10**7, OFF)])
+        r.run_until(200)
+        self.assertEqual([(e[1], e[2]) for e in r.starts()], [(105, "key_on")])
+        self.assertIn("at the crank", r.starts()[0][4])
+
+    def test_a_charger_left_on_through_key_on(self):  # misc.py H: key on drops 0.2 V under the charger level
+        segs = [seg(300, (13.6, False, 0)), seg(320, (13.4, True, 0)), seg(322, (9.5, True, 220)),
+                seg(1500, (13.8, True, 760)), seg(10**7, OFF)]
+        r = Rig(segs)
+        r.run_until(1600)
+        self.assertEqual(len(r.starts()), 1, r.lines)
+        self.assertTrue(300 <= r.starts()[0][1] <= 322, r.starts())
+        self.assertEqual(r.starts()[0][2], "car_on")  # a drop under a charger: key on, or an alternator step
+
+    def test_status_advises_probe_every_s_when_the_alternator_runs_low(self):
+        with tempfile.TemporaryDirectory() as d:
+            logs = Path(d) / "logs"
+            logs.mkdir()
+            rows = ["t_s,rpm,module_V"] + [f"{i},{760 if i > 2 else 0},{13.0 if i > 2 else 12.5}" for i in range(60)]
+            (logs / "2026-12-01_test_drive_0800.csv").write_text("\n".join(rows) + "\n")
+            self.assertIn("probe_every_s", ad.alternator_advice(logs))
+            rows = ["t_s,rpm,module_V"] + [f"{i},760,14.2" for i in range(60)]
+            (logs / "2026-12-02_test_drive_0800.csv").write_text("\n".join(rows) + "\n")
+            self.assertIsNone(ad.alternator_advice(logs))  # the newest drive charges normally
+            self.assertIsNone(ad.alternator_advice(Path(d) / "nothing"))
+
+    def test_probe_cap_lifts_after_an_hour_without_13_2_v(self):
+        segs, t = [], 0
+        while t < 7200:
+            segs += [(t + 540, 12.6, False, 0), (t + 600, 12.3, False, 0)]  # dome light every 10 min
+            t += 600
+        r = Rig(segs + [(10**6, *OFF)])
+        r.run_until(3600)
+        self.assertTrue(r.w.capped)
+        r.run_until(7200)
+        late = [t for t in probes_with_key_off(r) if t >= 3600]
+        self.assertTrue(late, "the cap never lifted without 13.2 V")
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), 4)
+
+    def test_cycling_maintainer_costs_at_most_6_confirms_an_hour(self):
+        def maint(t):  # 13.6 V for 3 min, then 13.3 V decaying to 12.9 V over 3 min: 10 climbs an hour
+            p = t % 360
+            return 13.6 if p < 180 else max(12.9, 13.3 - (p - 180) / 180 * 0.4)
+        r = Rig([seg(1, OFF)])
+        r.car = VoltsCar(r.clock, maint)
+        r.run_until(6 * 3600)
+        self.assertEqual(r.starts(), [])
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), 6)
+
+    def test_a_no_data_stop_asks_the_pcm_even_on_a_smart_alternator(self):
+        # the log stalls while the engine runs at 13.0 V: voltage can't tell, the PCM answers -> restart
+        r = Rig(self.PRE + [seg(2000, (13.0, True, 760)), seg(10**7, OFF)])
+        stall = [False]
+        orig = r.latest_row
+        r.latest_row = lambda: None if stall[0] else orig()
+        r.run_until(400)
+        stall[0] = True
+        r.run_until(480)
+        stall[0] = False
+        r.run_until(600)
+        self.assertEqual([e[2] for e in r.starts()], ["key_on", "engine_running"])
+        self.assertIn("stopped updating", r.starts()[1][4])
+
+
+    def test_a_stalled_log_at_key_off_is_not_restarted(self):
+        # the logger hangs (no new rows) just as the key goes off: one 0100, silent -> key off, no restart
+        r = Rig(self.PRE + [seg(400, RUN), seg(10**7, OFF)])
+        orig = r.latest_row
+        r.latest_row = lambda: None if r.clock.t >= 395 else orig()
+        r.run_until(1200)
+        self.assertEqual(len(r.starts()), 1, r.starts())
+        self.assertEqual(len(probes_with_key_off(r)), 1)
+        self.assertTrue(r.w.armed)
+
+    def test_a_flat_battery_under_crank_volts_costs_at_most_6_pcm_checks_an_hour(self):
+        r = Rig([seg(10**7, (10.6, False, 0))])  # every poll looks like a crank; the PCM stays silent
+        r.run_until(3 * 3600)
+        self.assertEqual(r.starts(), [])
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), r.w.s["confirm_cap_per_h"])
+
+    def test_a_charger_ramping_up_in_0_2_v_steps_costs_at_most_6_pcm_checks_an_hour(self):
+        r = Rig([seg(1, OFF)])
+        r.car = VoltsCar(r.clock, lambda t: min(15.0, 13.3 + 0.25 * (t // 300)))  # a new level every 5 min
+        r.run_until(2 * 3600)
+        self.assertEqual(r.starts(), [])
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), r.w.s["confirm_cap_per_h"])
+
+    def test_a_ramping_charger_leaves_pcm_checks_for_the_next_start(self):  # sim seed 680
+        # a bulk charger 13.4 -> 14.6 V in 0.25 V steps every 264 s, unplugged; 15 min later a drive
+        ramp = [seg(264 * (k + 1), (round(min(14.6, 13.4 + 0.25 * k), 2), False, 0)) for k in range(6)]
+        r = Rig(ramp + [seg(2390, (12.7, False, 0)), seg(2392, (12.55, True, 0)), seg(2394, CRANK),
+                        seg(10**7, RUN)])
+        r.run_until(2500)
+        self.assertEqual(len(r.starts()), 1, r.lines[-5:])
+        self.assertLessEqual(r.starts()[0][1], 2410)  # not an hour later, when the charger's checks age out
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), r.w.s["confirm_cap_per_h"])
+
+    def test_a_drive_soon_after_unplugging_a_charger_at_its_level_is_caught(self):  # sim seed 244
+        # maintainer 13.7 V on 3 min / off 2 min, unplugged at 1800 s (12.9 V), 5 min later a drive at 13.7 V
+        segs = []
+        for k in range(6):
+            segs += [seg(300 * k + 180, (13.7, False, 0)), seg(300 * k + 300, (12.9, False, 0))]
+        segs += [seg(2100, (12.9, False, 0)), seg(2101, (12.8, True, 0)), seg(2103, CRANK), seg(10**7, (13.7, True, 760))]
+        r = Rig(segs)
+        r.run_until(2300)
+        self.assertEqual(len(r.starts()), 1, r.lines[-6:])
+        self.assertLessEqual(r.starts()[0][1], 2115)
+        self.assertEqual(r.starts()[0][2], "car_on")  # at the charger's level: key on or running, can't tell
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), r.w.s["confirm_cap_per_h"])
+
+    def test_a_key_on_under_a_charger_past_its_check_budget_is_caught(self):  # sim seed 670
+        # 6 ramp levels: 4 checked, the rest taken as the charger; a key-on drop under 14.4 V still asks
+        ramp = [seg(200 * (k + 1), (round(13.3 + 0.25 * k, 2), False, 0)) for k in range(6)]
+        r = Rig(ramp + [seg(1502, (14.55, False, 0)), seg(1521, (14.15, True, 0)), seg(1524, CRANK),
+                        seg(10**7, (14.6, True, 760))])  # no poll lands on the crank
+        r.run_until(1700)
+        self.assertEqual(len(r.starts()), 1, r.lines[-5:])
+        self.assertLessEqual(r.starts()[0][1], 1521)
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), r.w.s["confirm_cap_per_h"])
+
+    def test_a_start_from_under_start_v_may_use_the_reserved_checks(self):  # sim seed 1811
+        # 4 charger levels used the charger's checks; unplugged 100 s, then a start at 14.6 V (crank between polls)
+        ramp = [seg(200 * (k + 1), (round(13.3 + 0.25 * k, 2), False, 0)) for k in range(4)]
+        r = Rig(ramp + [seg(902, (12.9, False, 0)), seg(906, (12.8, True, 0)), seg(909, CRANK),
+                        seg(10**7, (14.6, True, 760))])
+        r.run_until(1000)
+        self.assertEqual(len(r.starts()), 1, r.lines[-5:])
+        self.assertLessEqual(r.starts()[0][1], 915)
+
+    def test_a_key_on_dip_under_a_charger_then_a_new_level_may_use_the_reserve(self):  # sim seed 120
+        # 4 charger levels used the charger's checks; still plugged in, the key on dips 0.3 V under it, then
+        # the engine runs 0.4 V over its top level (the crank between polls)
+        ramp = [seg(200 * (k + 1), (round(13.3 + 0.25 * k, 2), False, 0)) for k in range(4)]
+        r = Rig(ramp + [seg(911, (14.05, False, 0)), seg(916, (13.75, True, 0)), seg(919, CRANK),
+                        seg(10**7, (14.45, True, 760))])
+        r.run_until(1000)
+        self.assertEqual(len(r.starts()), 1, r.lines[-5:])
+        self.assertLessEqual(r.starts()[0][1], 925)
+
+    def test_an_irregular_maintainer_is_held_to_6_pcm_checks_an_hour(self):
+        def volts(t):  # on 180 s, off alternating 40 s and 400 s: no regular cycle to learn
+            p = t % 800
+            return 13.7 if p < 180 or 220 <= p < 400 else 12.9
+        r = Rig([seg(1, OFF)])
+        r.car = VoltsCar(r.clock, volts)
+        r.run_until(4 * 3600)
+        self.assertEqual(r.starts(), [])
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), r.w.s["confirm_cap_per_h"])
+
+    def test_a_regular_maintainer_is_learned_once_not_rechecked_every_hour(self):
+        r = Rig([seg(1, OFF)])
+        r.car = VoltsCar(r.clock, lambda t: 13.7 if t % 400 < 200 else 12.9)
+        r.run_until(4 * 3600)
+        self.assertEqual(r.starts(), [])
+        self.assertLessEqual(len(probes_with_key_off(r)), 2, probes_with_key_off(r))
+
+    def test_two_probe_tries_still_keep_the_hourly_probe_cap(self):
+        def dips(t):  # a dome light every 3 minutes: a 0.3 V drop for 30 s
+            return 12.3 if t % 180 < 30 else 12.6
+        r = Rig([seg(1, OFF)], settings={"probe_tries": 2, "probe_gap_s": 1, "probe_cap_per_h": 3})
+        r.car = VoltsCar(r.clock, dips)
+        r.run_until(2 * 3600)
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), r.w.s["probe_cap_per_h"])
+
+    def test_key_off_after_a_hand_stop_on_a_smart_alternator_costs_one_0100(self):
+        # 12.9 V running, hand stop, key off to 12.4 V: the off-check finds it; no extra wake probe after
+        r = self.hand(self.PRE + [seg(1400, (12.9, True, 760)), seg(10**7, (12.4, False, 0))], until=2400)
+        self.assertEqual(len(r.starts()), 1)
+        self.assertEqual(len(probes_with_key_off(r)), 1, probes_with_key_off(r))
+        self.assertTrue(r.w.armed)
 
 
 class SettingsValidation(unittest.TestCase):
