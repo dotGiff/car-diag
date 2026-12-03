@@ -110,5 +110,5 @@ Check Mode 07 pending codes and near-limit Mode 06 rows first. They often show t
 3. `obd_tool scan`'s freeze-frame section uses python-OBD and prints `None`. Mode 02 has to be read and decoded by hand.
 4. Test B has `lean_check trims` (since 2026-12-01); test A has `cold_check`; `drive_watch` covers drives.
 5. No tool diffs codes against the last scan.
-6. No live per-cylinder misfire or relative compression: those need Mode 22 or a scope. Mode 06 updates once per drive.
+6. No live per-cylinder misfire or relative compression: those need Mode 22 data no make profile here declares (OEM software) or a scope. Mode 06 updates once per drive.
 7. `obd_log --watch` loops until it's killed and holds the port.

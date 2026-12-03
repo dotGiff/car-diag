@@ -9,7 +9,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. Read `$D/profile.md` first 
 Thresholds, the switching method and the worked Fusion case are in `reference.md` beside this file. The tool is `tools/cat_check.py`: it reads saved scans and logs only, never the port, so it's safe while a logger runs.
 
 ## Rules for this whole skill
-- **Read-only.** Modes 01/02/03/05/06/07/09/0A only. No clears, actuator tests or Mode 22 unless the owner asks this session.
+- **Read-only.** Modes 01/02/03/05/06/07/09/0A only. No clears or actuator tests unless the owner asks this session, and no writes. Mode 22/UDS only through the make-profile `module` tools: read-only, declared in the profile (CLAUDE.md ground rule 1).
 - **The converter is the last suspect, not the first.** Misfires dump raw fuel into it, and a leak or bad fuel mixture makes a good one fail its test. **No converter recommendation until `cat_check` says the gate is clear.** No exceptions for "it's obviously the cat".
 - **No parts until the data supports it.** A failing bank plus a clear gate plus a fail on 2+ scans after the fixes. Then the part lookup goes through `/parts`, with fitment, stock near the owner and dealer-only said plainly.
 - **One process owns the serial port.** While `obd_log` runs: no probe, scan or raw.

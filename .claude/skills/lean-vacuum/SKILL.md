@@ -10,7 +10,7 @@ Thresholds, the spray map, the narrowband procedure and the worked Fusion case a
 `L="./diag run lean_check"`: reads saved CSVs only, never the port, so it's safe while a logger runs. Plain verdict first; `--json` for the numbers.
 
 ## Rules for this whole skill
-- **Read-only.** Modes 01/02/03/05/06/07/09/0A only. No clears, actuator tests or Mode 22 unless the owner asks this session.
+- **Read-only.** Modes 01/02/03/05/06/07/09/0A only. No clears or actuator tests unless the owner asks this session, and no writes. Mode 22/UDS only through the make-profile `module` tools: read-only, declared in the profile (CLAUDE.md ground rule 1).
 - **One process owns the serial port.** While `obd_log` or `leak_hunt` runs: no probe, scan or raw. Answer from `$L` or `./diag $V tail`.
 - **The pattern decides the path, not the code.** P0171/P0174 says "lean", not why. Test B separates a leak from fuel or MAF.
 - **No parts until a hit survives the drift checks (§4).** A hit names a joint, not a part. Check fitment and stock first; say so plainly when a part is likely dealer-only.
