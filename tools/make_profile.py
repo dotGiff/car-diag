@@ -158,6 +158,12 @@ class MakeProfile:
     dids: tuple
     services: tuple         # keys of ENABLEABLE this make uses, e.g. ("22", "1901", "1902", "3E00")
     attribution: str = ""   # where the tables come from, with licence
+    # Module trouble codes (UDS 19 02 <mask>, #80; the read itself is make-neutral, module_codes.py). dtc_mask: the
+    # status mask this make's own tools send (2 hex digits; "" = no module code read). dtc_form: how this make's
+    # tools print a code, from {code} (letter + 4) and {ft} (failure type, 2 hex). dtc_source: where both came from.
+    dtc_mask: str = ""
+    dtc_form: str = "{code}:{ft}"
+    dtc_source: str = ""
 
     def bus(self, name):
         return next((b for b in self.buses if b.name == name), None)
@@ -254,6 +260,17 @@ def validate(p):
         seen.add((m.bus, m.request_id))
         if m.presence_did and not _hex(m.presence_did, 4):
             bad(f"module {m.name}: presence DID must be 4 hex digits")
+    if p.dtc_mask:
+        if not _hex(norm(p.dtc_mask), 2) or norm(p.dtc_mask) != p.dtc_mask:
+            bad("dtc_mask must be one status-mask byte (2 upper-case hex digits)")
+        if "1902" not in map(norm, p.services):
+            bad("dtc_mask needs service 1902 (DTCs by status mask) in services")
+    try:
+        ok = p.dtc_form.format(code="P0000", ft="00") and "{code}" in p.dtc_form and "{ft}" in p.dtc_form
+    except (KeyError, IndexError, ValueError, AttributeError):
+        ok = False
+    if not ok or re.search(r"[\x00-\x1f]", p.dtc_form):
+        bad("dtc_form must use exactly {code} and {ft}")
     for d in p.dids:
         if not _hex(d.did, 4):
             bad(f"DID {d.did}: must be 4 hex digits")

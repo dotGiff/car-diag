@@ -7,6 +7,9 @@ macOS (tested), Linux and Windows. Windows cmd/PowerShell: `.\\diag.cmd` instead
   ./diag <vehicle> obd_tool scan           # ignition ON: VIN, calibration ID/CVN, codes, monitors,
                                            #   time/distance since codes cleared, freeze frame, Mode 6
                                            #   -> scans/scan_<stamp>.md + .json (scan_data.py: schema)
+  ./diag <vehicle> obd_tool scan --modules [--all]  # also trouble codes from every module the make profile
+                                           #   lists (Ford: ABS, airbag, cluster...; UDS 19 02, read-only,
+                                           #   module_codes.py); --all asks modules discovery found silent
   ./diag <vehicle> obd_tool live [secs]    # engine running: log fuel trims/O2/etc to CSV
   ./diag <vehicle> obd_tool raw 0100 ...   # send raw commands, print raw replies (read-only modes only)
   ./diag <vehicle> obd_tool clear --yes    # WRITE: Mode 04 clear codes. Key ON, engine OFF.
@@ -321,7 +324,8 @@ def m6_status(test):
     return sd.m6_status(v, lo, hi)
 
 
-def scan():
+def scan(modules=False, all_=False):
+    """modules: also read every make-profile module's trouble codes (#80), after the engine codes."""
     import obd
 
     e = open_adapter()
@@ -361,6 +365,15 @@ def scan():
         sd.set_dtcs(rec, mode, per_ecu, lines, undecoded=dtc_undecoded(lines, per_ecu))
         say(f"{name:20s} {dtc_text(lines, per_ecu)}")
     e.cmd("ATH0")
+    if modules:  # #80: UDS 19 02 from every module on the default bus, through the make profile's guard
+        import module_codes
+        try:
+            mres = module_codes.for_scan(e, OUT.parent, vin=rec["vin"], all_=all_)
+        except Exception as ex:  # noqa: BLE001  (a profile or adapter problem must not lose the engine scan)
+            mres = {"read": False, "reason": f"stopped: {ex}"}
+        rec["module_codes"] = module_codes.record(mres)
+        report.append("")
+        report.extend(module_codes.markdown(mres))
     e.close()
 
     # python-obd for decoded PIDs, monitors, freeze frame, Mode 6
@@ -614,7 +627,7 @@ def clear(confirmed):
 
 if __name__ == "__main__":
     a = take_port_arg(sys.argv[1:]) or ["probe"]
-    {"ports": lambda: ports(), "probe": lambda: probe(), "scan": lambda: scan(),
+    {"ports": lambda: ports(), "probe": lambda: probe(), "scan": lambda: scan(modules="--modules" in a[1:], all_="--all" in a[1:]),
      "live": lambda: live(int(a[1]) if len(a) > 1 else 120),
      "raw": lambda: raw(a[1:]),
      "clear": lambda: clear("--yes" in a[1:])}.get(a[0], lambda: sys.exit(__doc__))()
