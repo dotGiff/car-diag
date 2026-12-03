@@ -10,6 +10,8 @@
   voice_enabled()       the on/off setting: CAR_DIAG_VOICE env (1/0, on/off) > .car-diag.json > on
   keep_awake(pid)       stop the computer sleeping while a long run is going (see diag.py)
   open_new(path)        open a new log file for writing, never replacing one: <stem>_2, _3 ... if taken
+  MidnightUnwrap()      clock times (secs of day) in file order → one monotonic timeline across midnight
+  nearest_day(sod, a, b) a clock time put on a log's timeline (a..b): the day (−1, 0, +1) in or nearest the log
 
 Nothing here opens a serial port.
 """
@@ -38,6 +40,26 @@ def open_new(path, **kw):
             return open(cand, "x", **kw), cand
         except FileExistsError:
             n += 1
+
+
+# ---------------------------------------------------------------------------------------- log clocks
+class MidnightUnwrap:
+    """Clock times (seconds of day) in file order → a monotonic timeline: a time that jumps back by more than
+    12 h crossed midnight, so it and everything after it gets +24 h (drives logged 23:58 → 00:03)."""
+    def __init__(self):
+        self.prev, self.days = None, 0
+
+    def __call__(self, sod):
+        if self.prev is not None and sod + self.days * 86400 < self.prev - 43200:
+            self.days += 1
+        self.prev = sod + self.days * 86400
+        return self.prev
+
+
+def nearest_day(sod, log_a, log_b):
+    """A clock time (seconds of day) on a log's timeline (log_a..log_b, from MidnightUnwrap): the day (−1, 0, +1)
+    that puts it in or nearest the log, so a remark or mark at 00:01 lands in a 23:58 → 00:03 log."""
+    return min((sod + k * 86400 for k in (0, 1, -1)), key=lambda t: max(log_a - t, t - log_b, 0))
 
 
 # ---------------------------------------------------------------------------------------- ports

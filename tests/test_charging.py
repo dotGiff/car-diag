@@ -466,6 +466,44 @@ class Marks(unittest.TestCase):
                              [("rest", 36000), ("crank", 36040), ("loads", 36104), ("end", 36200)])
 
 
+class Midnight(unittest.TestCase):
+    """#51: a charging test that crosses midnight keeps every step (the healthy fixture moved to 23:58:30)."""
+
+    @staticmethod
+    def shift(hms, by):
+        h, m, s = map(int, hms.split(":"))
+        t = (h * 3600 + m * 60 + s + by) % 86400
+        return f"{t // 3600:02d}:{t // 60 % 60:02d}:{t % 60:02d}"
+
+    def test_steps_survive_midnight(self):
+        by = (23 * 3600 + 58 * 60 + 30) - 10 * 3600
+        with tempfile.TemporaryDirectory() as d:
+            log, marks = Path(d) / "log.csv", Path(d) / "log_marks.txt"
+            lines = (FIX / "synthetic_healthy.csv").read_text().splitlines()
+            out = [lines[0]]
+            for ln in lines[1:]:
+                c = ln.split(",")
+                c[1] = self.shift(c[1], by)
+                out.append(",".join(c))
+            log.write_text("\n".join(out) + "\n")
+            mk = [f"{lab} {self.shift(t, by)}" for lab, t in
+                  (x.split() for x in (FIX / "synthetic_healthy_marks.txt").read_text().splitlines() if x.strip())]
+            marks.write_text("\n".join(mk) + "\n")
+            r = charging.analyse(log, marks)
+        base = check("healthy")
+        self.assertEqual(set(r["steps"]), set(base["steps"]))
+        for k in ("idle", "loads", "rpm2000"):
+            self.assertEqual(r["steps"][k]["median"], base["steps"][k]["median"], k)
+        self.assertEqual(status(r), status(base))
+
+    def test_marked_step_with_no_rows_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            marks = Path(d) / "log_marks.txt"
+            marks.write_text("rest 10:00:00\nloads 10:00:05\nrpm2000 10:00:05\nend 10:00:09\n")
+            r = charging.analyse(write_log(d, key_off(5, 12.6)), marks)
+        self.assertTrue(any("no volts read" in n and "loads" in n for n in r["notes"]), r["notes"])
+
+
 class Guide(unittest.TestCase):
     """The guide runs end to end against a log whose last row already meets every wait (voice off, 100x speed)."""
 
