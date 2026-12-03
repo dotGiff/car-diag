@@ -1,0 +1,1299 @@
+#!/usr/bin/env python3
+"""One pass through every open car check (issues #78-#86) at the car, graded from the tools' own output.
+
+  ./diag <vehicle> car_checks list                        the checks, grouped by phase (what to bring, how long)
+  ./diag <vehicle> car_checks run [--phase keyon|warm|drive|pi] [--only 80,81] [--resume]
+  ./diag <vehicle> car_checks status                      what's done and what's left (from the state file)
+  ./diag <vehicle> car_checks report                      rewrite the report from the saved results
+
+It only orchestrates the existing tools, one at a time through ./diag (one process owns the serial port):
+obd_tool probe / scan / scan --modules, module discover / probe / read, obd_log, cat_temp_capture,
+drive start / stop, cloud status / plan. It never talks to the adapter itself. The one direct read is a phase
+gate's `obd_tool raw 010C 0105` (RPM and coolant, Mode 01, on raw's allow-list). It never clears codes.
+
+Phases, in the order that changes the car's state least:
+  keyon  A. key on, engine off   probe (gate), scan (VIN check: probe has no VIN), module discover (#79, #81),
+                                 scan --modules (#80, #81), plain scan straight after (adapter back to normal)
+  warm   B. engine warm idle     gate rpm > 400 and coolant >= 80 C (polled every 30 s, up to 15 min, spoken cue);
+                                 module probe (#78, #82), module read (#78), obd_log off/on --enhanced (#82),
+                                 cat_temp_capture + its unittest (#83), plain scan after
+  drive  C. a 15-minute drive    drive start, Enter after parking, drive stop (#86): captures and row rate
+  pi     D. no adapter           cloud status / plan for the Dec 2 files (#84); the PR #96 Pi steps (#85)
+
+Grades per acceptance item: pass, fail, needs a look (with the data shown), skipped (with the reason). A tool
+error or output it can't read is a fail ("couldn't read"), never a pass.
+
+Files: reports/<date>_car-checks.md + .json (grouped by issue, evidence quoted, file paths), every tool's output
+under logs/car_checks/<date>/, state in logs/.car_checks.json (written atomically; --resume continues after a
+crash, a replug or a skipped phase). Ctrl-C leaves the state consistent and stops a running drive with
+`drive stop`. Wrong VIN: everything stops. Spoken cues follow `./diag voice` (CAR_DIAG_VOICE=0 silences them).
+"""
+import argparse
+import ast
+import csv
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+sys.path.insert(0, str(TOOLS))
+
+STATE_NAME = ".car_checks.json"
+SCHEMA = 1
+DEC2 = "2026-12-02"            # #84: the day the newest scan and the drive-home log missed Drive
+ENHANCED_DIDS = ("1E1C", "0382", "0388", "038A", "038B", "038C", "0398")  # PR #95's car step
+MISF_COLS = tuple(f"misf_c{i}" for i in range(1, 7))
+WARM_RPM, WARM_COOLANT_C = 400, 80.0
+GATE_EVERY_S, GATE_MAX_S = 30, 15 * 60
+RUNNING_V = 13.0               # obd_tool clear's rule: 13.0 V or more = engine running
+TFT_SANE_C = (0.0, 130.0)      # transmission fluid at warm idle
+RATE_TOL = 0.05                # #86: drive rows per second within 5 % of the earlier drive
+BASELINE_MIN_S = 600           # the earlier drive must be 10+ minutes
+LOG_S = 300                    # #82: each warm idle log
+
+PASS, FAIL, LOOK, SKIP = "pass", "fail", "needs a look", "skipped"
+GRADES = (PASS, FAIL, LOOK, SKIP)
+
+ISSUES = {
+    0: ("Before the checks", None),
+    78: ("Ford Mode 22 values from the PCM (module probe / read)", 89),
+    79: ("Which Ford modules answer on HS-CAN (module discover)", 90),
+    80: ("Trouble codes from HS-CAN modules (scan --modules)", 91),
+    81: ("MS-CAN modules on the OBDLink EX (STP 53)", 93),
+    82: ("Ford PCM values in drive logs (obd_log --enhanced)", 95),
+    83: ("Catalyst temp bank 1 = bank 2 (cat_temp_capture)", 87),
+    84: ("Pending Drive uploads (Dec 2 files)", 88),
+    85: ("Auto-start the drive log on the Pi", 96),
+    86: ("Evidence when a new engine code appears (captures)", 92),
+}
+
+PHASES = ("keyon", "warm", "drive", "pi")
+PHASE_TITLE = {"keyon": "A. Key on, engine off", "warm": "B. Engine running, warm idle",
+               "drive": "C. Drive (15 minutes)", "pi": "D. Pi and uploads (no adapter)"}
+PHASE_TIME = {"keyon": "about 8 min", "warm": "about 20 min (plus warm-up)", "drive": "about 15-20 min",
+              "pi": "about 2 min"}
+
+# (item id, issue, phase, what it checks)
+ITEMS = (
+    ("vin", 0, "keyon", "VIN read by the scan matches the profile's last 6"),
+    ("79.discover", 79, "keyon", "module discover lists the HS-CAN modules (the PCM answers) and ends "
+                                 "\"Adapter restored: yes\""),
+    ("79.profile", 79, "keyon", "Found modules and part numbers recorded in profile.md; the \"reported\" "
+                                "addresses (RCM, OCSM, PSCM, APIM, HCM) checked"),
+    ("79.scan_after", 79, "keyon", "Plain obd_tool scan works after discovery, no replug"),
+    ("81.switch", 81, "keyon", "Discovery switched to MS-CAN (STP 53, STPR = 53)"),
+    ("81.answer", 81, "keyon", "The SJB and at least one other MS-CAN module answer"),
+    ("81.saved", 81, "keyon", "Those modules are saved \"checked on this car\""),
+    ("81.restored", 81, "keyon", "Discovery ends \"Adapter restored: yes\" (back on HS-CAN)"),
+    ("80.listed", 80, "keyon", "scan --modules lists every module in module_inventory.json"),
+    ("80.restored", 80, "keyon", "scan --modules ends \"Adapter restored: yes\""),
+    ("80.engine", 80, "keyon", "The engine part of scan --modules matches the plain scan"),
+    ("80.forscan", 80, "keyon", "Module codes match FORScan (e.g. B1A89:13 decodes the same)"),
+    ("81.codes", 81, "keyon", "scan --modules lists the MS-CAN modules with codes or \"no codes\""),
+    ("80.scan_after", 80, "keyon", "Plain obd_tool scan straight after: adapter back to normal"),
+    ("81.scan_after", 81, "keyon", "Plain obd_tool scan straight after: adapter back on HS-CAN"),
+    ("78.probe", 78, "warm", "module probe runs with the engine warm and ends \"Adapter restored\""),
+    ("82.supported", 82, "warm", "module probe reports 0382/0388/038A/038B/038C/0398/1E1C supported"),
+    ("78.read", 78, "warm", "module read: transmission temp and the six misfire values look sane"),
+    ("78.restored", 78, "warm", "module read ends \"Adapter restored\""),
+    ("82.rate", 82, "warm", "Row rate of warm_idle_82off vs warm_idle_82on (recorded, for the PR)"),
+    ("82.columns", 82, "warm", "The 82on CSV has values in misf_c1-misf_c6 and tft_C"),
+    ("82.restored", 82, "warm", "The --enhanced run prints its Enhanced summary and \"Adapter restored\""),
+    ("83.verdict", 83, "warm", "cat_temp_capture verdict (car / logger_*), cause written in PR #87"),
+    ("83.unittest", 83, "warm", "tests.test_obd_log_cat_temp passes"),
+    ("78.scan_after", 78, "warm", "Plain obd_tool scan afterwards: adapter back to normal"),
+    ("82.scan_after", 82, "warm", "Plain obd_tool scan afterwards: adapter back to normal"),
+    ("86.drive", 86, "drive", "drive start and drive stop run (no --enhanced)"),
+    ("86.no_old", 86, "drive", "No capture for a code that was already stored at the drive start"),
+    ("86.rate", 86, "drive", "Drive rows per second within 5 % of the latest earlier 10+ minute drive"),
+    ("86.captures", 86, "drive", "Any new capture has its before/after window, code, ECU and notes"),
+    ("84.dec2", 84, "pi", "Dec 2 scan and drive CSV: pending in cloud plan? entries in .cloud.json? "
+                          "(cause goes in PR #88)"),
+    ("84.upload", 84, "pi", "Dec 2 scan and drive log uploaded to the Drive folder"),
+    ("85.pi", 85, "pi", "PR #96 auto-start steps on the Pi"),
+)
+ITEM = {i[0]: i for i in ITEMS}
+
+BRING = ("OBD adapter + USB, laptop charged with the lid open (or the Pi), phone on this chat",
+         "outdoors or a well-ventilated spot: the engine idles about 20 minutes",
+         "a 15-minute route you can drive without touching the laptop",
+         "optional: FORScan's code report for the same day (to compare module codes)")
+
+PI_85 = """On the Pi (PR #96, not installed by this tool):
+  1. pi/autodrive.sh install <vehicle>, then pi/autodrive.sh status and ./diag <vehicle> auto_drive status
+     (expect "Watching for key on" and the resting volts).
+  2. Normal drive: key on, start, drive 10+ min, park, key off. Check `drive status` shows the start reason,
+     the log stops about 60 s after key off, and logs/<drive>_start.json exists.
+  3. Key on for 30 s without starting, then key off: check whether a drive starts or a line is written, and
+     that `status` explains it.
+  4. Parked overnight: next day logs/auto_drive.log shows 10 or fewer key-off 0100s per hour and correct
+     resting volts.
+  5. Optional: a battery maintainer for 30 min (status shows its folded cycle line; unplug before driving);
+     pulling the Pi's power mid-drive (comes back as booted_running)."""
+
+
+class Stop(Exception):
+    """Stop the whole run with one clear line saying what to do."""
+
+
+# ---------------------------------------------------------------------------------------------- runner
+class SubprocessRunner:
+    """Runs `./diag <vehicle> <args>` (or `python <args>` from the repo root) and streams its output live.
+    Returns (exit code, output text). On Ctrl-C it waits for the tool to finish its own cleanup (the tool got
+    the same Ctrl-C and restores the adapter), then re-raises."""
+
+    def __init__(self, vehicle_dir):
+        self.vdir = Path(vehicle_dir)
+
+    def __call__(self, args, python=False):
+        py = sys.executable
+        argv = [py, *args] if python else [py, str(ROOT / "diag.py"), str(self.vdir), *args]
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+        p = subprocess.Popen(argv, cwd=str(ROOT if python else self.vdir), env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1)
+        out = []
+        try:
+            for line in p.stdout:
+                print(line, end="", flush=True)
+                out.append(line)
+            return p.wait(), "".join(out)
+        except KeyboardInterrupt:
+            try:
+                rest, _ = p.communicate(timeout=60)  # the tool saves its file and restores the adapter
+                out.append(rest or "")
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                p.kill()
+            raise
+
+
+def _input(prompt):
+    return input(prompt)
+
+
+def _say(text):
+    import cue  # the existing cue code: prints "CUE HH:MM:SS text", speaks it when `diag voice` is on
+    cue.cue(text)
+
+
+# ---------------------------------------------------------------------------------------------- parsing
+SAVED = re.compile(r"^Saved (.+?\.(?:md|json|csv|txt))\b", re.M)
+RAW_LINE = re.compile(r"^\s*([0-9A-Fa-f]{2,}|AT\w+): (\[.*\])\s*$", re.M)
+VOLTS = re.compile(r"Battery voltage at OBD port\s+([0-9]+(?:\.[0-9]+)?)\s*V", re.I)
+HZ = re.compile(r"^Saved (\S.*?): (\d+) rows in (\d+)s \(([0-9.]+) Hz\)", re.M)
+VERDICT = re.compile(r"^Verdict: (\w+): (.*)$", re.M)
+VIN_RE = re.compile(r"(?<![A-Za-z0-9*])([A-HJ-NPR-Z0-9*]{17})(?![A-Za-z0-9*])")
+NOT_RESTORED = re.compile(r"Adapter restored: NO|couldn't confirm the adapter was restored|wasn't confirmed "
+                          r"restored|unplug and replug",
+                          re.I)
+
+
+def saved_files(out, vdir, suffix=None):
+    """Paths from the tools' "Saved <path>" lines (absolute, or relative to the vehicle dir)."""
+    paths = []
+    for m in SAVED.finditer(out or ""):
+        p = Path(m.group(1).strip())
+        p = p if p.is_absolute() else Path(vdir) / p
+        if suffix is None or p.suffix == suffix:
+            paths.append(p)
+    return paths
+
+
+def raw_replies(out):
+    """`obd_tool raw` output -> {request: [reply lines]}."""
+    got = {}
+    for m in RAW_LINE.finditer(out or ""):
+        try:
+            lines = ast.literal_eval(m.group(2))
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(lines, list):
+            got[m.group(1).upper()] = [str(x) for x in lines]
+    return got
+
+
+def _payload(lines, pid):
+    """Data bytes after `41 <pid>` in the first reply line that has them, else None."""
+    for line in lines or []:
+        toks = line.upper().split()
+        if not all(re.fullmatch(r"[0-9A-F]{2,3}", t) for t in toks):
+            continue
+        b = [int(t, 16) for t in toks if len(t) == 2]
+        for i in range(len(b) - 1):
+            if b[i] == 0x41 and b[i + 1] == pid:
+                return b[i + 2:]
+    return None
+
+
+def rpm_coolant(out):
+    """(rpm or None, coolant C or None) from `obd_tool raw 010C 0105`. None = no answer, never zero."""
+    r = raw_replies(out)
+    p = _payload(r.get("010C"), 0x0C)
+    rpm = (p[0] * 256 + p[1]) / 4 if p and len(p) >= 2 else None
+    c = _payload(r.get("0105"), 0x05)
+    return rpm, (c[0] - 40.0 if c else None)
+
+
+def probe_volts(out):
+    m = VOLTS.search(out or "")
+    return float(m.group(1)) if m else None
+
+
+def adapter_ok(out):
+    """False when a tool said the adapter wasn't (or couldn't be confirmed) restored."""
+    return not NOT_RESTORED.search(out or "")
+
+
+def profile_vin6(vdir):
+    """Last 6 of the VIN in profile.md (unmasked), else None."""
+    p = Path(vdir) / "profile.md"
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if "VIN" not in line:
+            continue
+        for m in VIN_RE.finditer(line):
+            if "*" not in m.group(1)[-6:]:
+                return m.group(1)[-6:]
+    return None
+
+
+def load_json(p):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def csv_rate(path):
+    """{rows, seconds, rate} from a log's t_s column (rows per second over the logged span); None if unreadable."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+    except OSError:
+        return None
+    ts = []
+    for r in rows:
+        try:
+            ts.append(float(r.get("t_s") or ""))
+        except ValueError:
+            continue
+    if len(ts) < 2 or ts[-1] <= ts[0]:
+        return {"rows": len(rows), "seconds": 0.0, "rate": None}
+    span = ts[-1] - ts[0]
+    return {"rows": len(rows), "seconds": round(span, 1), "rate": round((len(ts) - 1) / span, 3)}
+
+
+def column_values(path, cols):
+    """{column: number of non-blank cells} (missing column = None)."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            rd = csv.DictReader(f)
+            hdr = rd.fieldnames or []
+            n = {c: (0 if c in hdr else None) for c in cols}
+            for r in rd:
+                for c in cols:
+                    if n[c] is not None and (r.get(c) or "").strip():
+                        n[c] += 1
+    except OSError:
+        return None
+    return n
+
+
+def _date_key(p):
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", p.name)
+    return (m.group(1) if m else "", p.stat().st_mtime)
+
+
+def earlier_drive(vdir, current):
+    """The most recent drive log before `current` that is 10+ minutes long: (path, csv_rate) or (None, None)."""
+    cur = Path(current).resolve()
+    logs = [p for p in (Path(vdir) / "logs").glob("*drive*.csv")
+            if p.resolve() != cur and not p.name.endswith("_annotated.csv")]
+    for p in sorted(logs, key=_date_key, reverse=True):
+        if _date_key(p) > _date_key(cur):
+            continue
+        r = csv_rate(p)
+        if r and r["rate"] and r["seconds"] >= BASELINE_MIN_S:
+            return p, r
+    return None, None
+
+
+# ---------------------------------------------------------------------------------------------- session
+class Session:
+    def __init__(self, vehicle_dir, runner=None, ask=_input, say=_say, sleep=time.sleep, clock=time.time,
+                 today=None, only=None):
+        self.vdir = Path(vehicle_dir).resolve()
+        self.runner = runner or SubprocessRunner(self.vdir)
+        self.ask, self._say, self.sleep, self.clock = ask, say, sleep, clock
+        self.today = today or dt.date.today().isoformat()
+        self.only = set(only) if only else None
+        self.state_path = self.vdir / "logs" / STATE_NAME
+        self.state = None
+        self.vin_ok = False   # checked in this invocation (a resume next day may be on another car)
+
+    # ------------------------------------------------------------------ state
+    def new_state(self):
+        return {"schema": SCHEMA, "started": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "date": self.today,
+                "vehicle": self.vdir.name, "only": sorted(self.only) if self.only else None,
+                "phases": {}, "steps": {}, "items": {}, "context": {}, "report": None, "seq": 0}
+
+    def load(self):
+        s = load_json(self.state_path)
+        return s if isinstance(s, dict) and s.get("schema") == SCHEMA else None
+
+    def save(self):
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.state, f, indent=1, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.state_path)
+
+    @property
+    def ctx(self):
+        return self.state["context"]
+
+    def out_dir(self):
+        d = self.vdir / "logs" / "car_checks" / self.state["date"]
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def rel(self, p):
+        try:
+            return Path(p).resolve().relative_to(self.vdir).as_posix()
+        except ValueError:
+            return Path(p).as_posix()
+
+    def in_scope(self, item_id):
+        return self.only is None or ITEM[item_id][1] in self.only or ITEM[item_id][1] == 0
+
+    # ------------------------------------------------------------------ output
+    def say(self, text):
+        """A short spoken cue (follows `diag voice`), also printed."""
+        self._say(text)
+
+    def grade(self, item_id, grade, reason, evidence=(), files=()):
+        assert grade in GRADES and item_id in ITEM
+        if not self.in_scope(item_id):
+            return
+        self.state["items"][item_id] = {"grade": grade, "reason": reason,
+                                        "evidence": [str(e) for e in evidence if str(e).strip()],
+                                        "files": [self.rel(f) for f in files if f],
+                                        "at": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
+        print(f"  [{grade}] {item_id}: {reason}", flush=True)
+        self.save()
+
+    def skip_phase_items(self, phase, reason):
+        for iid, _issue, ph, _t in ITEMS:
+            if ph == phase and iid != "vin" and iid not in self.state["items"]:
+                self.grade(iid, SKIP, reason)
+
+    def tool(self, label, args, python=False):
+        """Run one tool; its whole output is saved under logs/car_checks/<date>/. -> (rc, out, log path)."""
+        self.state["seq"] += 1
+        slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+        log = self.out_dir() / f"{self.state['seq']:02d}_{slug}.txt"
+        shown = ("python " if python else f"./diag {self.vdir.name} ") + " ".join(args)
+        print(f"\n$ {shown}", flush=True)
+        self.save()
+        rc, out = None, ""
+        try:
+            rc, out = self.runner(list(args), python=python)
+        finally:
+            log.write_text(f"$ {shown}\n" + (out or "") + ("" if rc is None else f"\n[exit {rc}]\n"),
+                           encoding="utf-8")
+        return rc, out or "", log
+
+    def step(self, name, fn):
+        """Run fn once per pass: a step marked done is skipped on --resume."""
+        st = self.state["steps"].get(name, {})
+        if st.get("status") == "done":
+            return st.get("data", {})
+        self.state["steps"][name] = {"status": "running"}
+        self.save()
+        data = fn() or {}
+        self.state["steps"][name] = {"status": "done", "data": data}
+        self.save()
+        return data
+
+    def need_adapter(self, rc, out, what):
+        """After an adapter tool: stop the run unless the adapter is believed back to normal."""
+        if not adapter_ok(out):
+            raise Stop(f"{what}: the adapter may not be back to normal. Unplug it from the car, plug it back in, "
+                       f"then: ./diag {self.vdir.name} car_checks run --resume")
+        if rc not in (0, None) and "Adapter restored: yes" not in out and "Adapter restored (" not in out \
+                and what.startswith("module"):
+            raise Stop(f"{what} stopped (exit {rc}) without saying the adapter was restored. Unplug and replug "
+                       f"the adapter, then: ./diag {self.vdir.name} car_checks run --resume")
+
+    # ------------------------------------------------------------------ shared steps
+    def scan(self, label, modules=False):
+        """obd_tool scan [--modules] -> (scan record or None, rc, out, log, files). Checks the VIN every time.
+        With --modules the caller grades first, then calls need_adapter."""
+        import scan_data as sd
+        rc, out, log = self.tool(label, ["obd_tool", "scan"] + (["--modules"] if modules else []))
+        if not modules:
+            self.need_adapter(rc, out, "obd_tool scan")
+        files = saved_files(out, self.vdir)
+        js = [p for p in files if p.suffix == ".json" and p.name.startswith("scan_")]
+        rec = None
+        if js:
+            try:
+                rec = sd.load_scan(js[0])
+            except (OSError, ValueError):
+                rec = None
+        self.check_vin(rec, log)
+        return rec, rc, out, log, files
+
+    def check_vin(self, rec, log):
+        want = profile_vin6(self.vdir)
+        got = (rec or {}).get("vin_last6")
+        if rec is None:
+            raise Stop("The scan didn't save a file, so the VIN couldn't be checked. Key ON (engine off is "
+                       f"fine), adapter plugged in, then: ./diag {self.vdir.name} car_checks run --resume")
+        if not want:
+            self.grade("vin", FAIL, "couldn't check: profile.md has no unmasked VIN line", [f"scan: ...{got}"],
+                       [log])
+            raise Stop("profile.md has no VIN to compare with. Add the car's VIN to profile.md, then --resume.")
+        if not got:
+            self.grade("vin", FAIL, "couldn't read the VIN from the scan", [], [log])
+            raise Stop("The scan has no VIN. Check the key is ON, then --resume.")
+        if got != want:
+            self.grade("vin", FAIL, f"wrong car: scan ...{got}, profile ...{want}", [], [log])
+            raise Stop(f"WRONG VIN: this car ends ...{got}, the profile says ...{want}. Everything stopped; nothing "
+                       "else was sent to the car.")
+        self.vin_ok = True
+        if self.state["items"].get("vin", {}).get("grade") != PASS:
+            self.grade("vin", PASS, f"...{got} matches profile.md", [f"scan VIN last 6: {got}"], [log])
+
+    def ensure_vin(self):
+        if not self.vin_ok:
+            print("\nVIN check first (obd_tool probe doesn't read the VIN):")
+            self.scan("scan_vin")
+
+    def poll_gate(self, label):
+        rc, out, log = self.tool(label, ["obd_tool", "raw", "010C", "0105"])
+        rpm, cool = rpm_coolant(out)
+        return rc, out, rpm, cool, log
+
+    # ------------------------------------------------------------------ phase A
+    def phase_keyon(self):
+        print("\n== A. Key on, engine off ==")
+        self.say("Key on. Engine off.")
+        data = self.gate_keyon()   # always re-checked, also on --resume (the car may have changed)
+        if data.get("skipped"):
+            self.skip_phase_items("keyon", data["skipped"])
+            return "skipped", data["skipped"]
+        self.step("A.scan_first", self.a_scan_first)
+        self.ensure_vin()   # a resumed pass: the first scan was done earlier, check this is still the same car
+        if self.wants(79, 81):
+            self.step("A.discover", self.a_discover)
+        if self.wants(80, 81):
+            self.step("A.scan_modules", self.a_scan_modules)
+        if self.wants(79, 80, 81):
+            self.step("A.scan_after", self.a_scan_after)
+        return "done", ""
+
+    def wants(self, *issues):
+        return self.only is None or bool(self.only & set(issues))
+
+    def gate_keyon(self):
+        while True:
+            rc, out, log = self.tool("probe", ["obd_tool", "probe"])
+            if rc != 0:
+                raise Stop("obd_tool probe failed: is the adapter plugged into the car's OBD port and the USB "
+                           f"cable in? Then: ./diag {self.vdir.name} car_checks run --resume")
+            volts = probe_volts(out)
+            _rc, _out, rpm, _cool, _log = self.poll_gate("gate_keyon")
+            print(f"Gate: {'no answer' if rpm is None else f'{rpm:.0f} rpm'}, "
+                  f"{'?' if volts is None else f'{volts:.1f} V'} at the OBD port")
+            if rpm == 0 or (rpm is None and volts is not None and volts < RUNNING_V):
+                return {"rpm": rpm, "volts": volts}
+            why = (f"engine running ({rpm:.0f} rpm)" if rpm else
+                   f"battery {volts:.1f} V (13.0 V or more: engine running?)" if volts is not None else
+                   "couldn't read RPM or volts")
+            self.say("Turn the engine off. Key stays on.")
+            a = (self.ask(f"Phase A needs the engine OFF, key ON ({why}). Turn it off and press Enter, or type "
+                          "'skip' to skip phase A: ") or "").strip().lower()
+            if a.startswith("s"):
+                return {"skipped": f"phase A skipped by the owner ({why})"}
+
+    def a_scan_first(self):
+        import scan_data as sd
+        rec, _rc, _out, log, files = self.scan("scan_first")
+        stored = sorted(set((rec.get("codes") or {}).get("stored") or []))
+        self.ctx["stored_at_start"] = {"codes": stored, "scan": self.rel(files[0]) if files else None,
+                                       "undecoded": "stored" in sd.unreadable(rec)}
+        self.ctx["scan_first"] = [self.rel(p) for p in files if p.suffix == ".json"]
+        return {"scan": self.ctx["scan_first"], "log": self.rel(log)}
+
+    def a_discover(self):
+        rc, out, log = self.tool("module_discover", ["module", "discover"])
+        files = saved_files(out, self.vdir)
+        js = next((p for p in files if p.suffix == ".json" and p.name.startswith("modules_")), None)
+        rec = load_json(js) if js else None
+        inv_path = self.vdir / "module_inventory.json"
+        inv = load_json(inv_path) or {}
+        restored = "Adapter restored: yes" in out and adapter_ok(out)
+        ev_restored = [l for l in out.splitlines() if l.startswith("Adapter restored")]
+        if rec is None:
+            why = f"couldn't read: module discover saved no report (exit {rc})"
+            for iid in ("79.discover", "81.switch", "81.answer", "81.saved", "81.restored"):
+                self.grade(iid, FAIL, why, ev_restored + _tail(out), [log])
+            self.grade("79.profile", SKIP, "discovery didn't save a report")
+            self.need_adapter(rc, out, "module discover")
+            return {"log": self.rel(log)}
+        mods = rec.get("modules") or {}
+        default = rec.get("bus") or "HS-CAN"
+        ans = {n: m for n, m in mods.items() if str(m.get("status", "")).startswith("answered")}
+        hs = [n for n, m in ans.items() if m.get("bus") == default]
+        lines = [f"{m.get('bus')} {n} {m.get('request_id')}/{m.get('response_id')} {m.get('status')} "
+                 f"{m.get('part_number') or ''}".rstrip() for n, m in mods.items()]
+        pcm = "PCM" in hs or "PCM" in (rec.get("answered_obd") or [])
+        files_ = [log, js, js.with_suffix(".md")]
+        if rc == 0 and restored and pcm and hs:
+            self.grade("79.discover", PASS, f"{len(hs)} {default} module(s) answered: {', '.join(hs)}; adapter "
+                       "restored", lines + ev_restored, files_)
+        else:
+            why = ("adapter not confirmed restored" if not restored else "the PCM didn't answer" if not pcm
+                   else f"no {default} module answered" if not hs else f"exit {rc}")
+            self.grade("79.discover", FAIL, why, lines + ev_restored, files_)
+        reported = [n for n in ("RCM", "OCSM", "PSCM", "APIM-HS", "HCM") if n in mods]
+        self.grade("79.profile", LOOK, "write the modules that answered (with part numbers) in profile.md; "
+                   "check the reported addresses: " + ", ".join(f"{n} {mods[n].get('status')}" for n in reported),
+                   [f"{n} {m.get('request_id')}/{m.get('response_id')}: {m.get('part_number') or 'no part number'}"
+                    for n, m in ans.items()], files_)
+        # #81: the MS-CAN switch, as the discovery JSON records it (the tool keeps no adapter command log)
+        extra = [b for b in rec.get("buses") or [] if b != default]
+        bs = rec.get("bus_status") or {}
+        sw_ev = [f"buses: {rec.get('buses')}", f"switched: {rec.get('switched')}", f"bus_status: {bs}"]
+        if not extra:
+            for iid in ("81.switch", "81.answer", "81.saved"):
+                self.grade(iid, FAIL, "the make profile names no extra bus: MS-CAN wasn't asked", sw_ev, files_)
+        else:
+            ms = extra[0]
+            st = str(bs.get(ms, "not asked"))
+            switched = ms in (rec.get("switched") or [])
+            if switched and (st == "read" or st.startswith("partly read")):
+                self.grade("81.switch", PASS, f"switched to {ms} (STP 53; STPR confirmed 53: bus {st})", sw_ev,
+                           files_)
+            else:
+                self.grade("81.switch", FAIL, f"{ms}: {st}", sw_ev, files_)
+            ms_ans = [n for n, m in ans.items() if m.get("bus") == ms]
+            ms_lines = [l for l in lines if l.startswith(ms + " ")]
+            if "SJB" in ms_ans and len(ms_ans) >= 2:
+                self.grade("81.answer", PASS, f"{ms} answered: {', '.join(ms_ans)}", ms_lines, files_)
+            else:
+                self.grade("81.answer", FAIL, f"{ms} answered: {', '.join(ms_ans) or 'none'} (need the SJB and one "
+                           "more)", ms_lines, files_)
+            invm = inv.get("modules") or {}
+            unsaved = [n for n in ms_ans if (invm.get(n) or {}).get("confidence") != "checked on this car"]
+            if not ms_ans:
+                self.grade("81.saved", SKIP, f"no {ms} module answered, nothing to save")
+            elif unsaved:
+                self.grade("81.saved", FAIL, "not saved \"checked on this car\": " + ", ".join(unsaved),
+                           [f"{n}: {(invm.get(n) or {}).get('confidence')}" for n in ms_ans], [inv_path])
+            else:
+                self.grade("81.saved", PASS, f"{', '.join(ms_ans)} saved \"checked on this car\" in "
+                           "module_inventory.json", [f"{n}: checked on this car" for n in ms_ans], [inv_path])
+        if restored and rec.get("adapter_restored"):
+            self.grade("81.restored", PASS, "Adapter restored: yes", ev_restored, [log])
+        else:
+            self.grade("81.restored", FAIL, "adapter not confirmed restored", ev_restored, [log])
+        self.need_adapter(rc, out, "module discover")
+        return {"json": self.rel(js), "log": self.rel(log)}
+
+    def a_scan_modules(self):
+        rec, rc, out, log, files = self.scan("scan_modules", modules=True)
+        mc = (rec or {}).get("module_codes") or {}
+        self.ctx["scan_modules"] = [self.rel(p) for p in files if p.suffix == ".json"]
+        ev_restored = [l for l in out.splitlines() if l.startswith("Adapter restored") or "WARNING" in l]
+        if not mc.get("read"):
+            why = f"couldn't read: module codes not read ({mc.get('reason') or 'no module_codes in the scan'})"
+            for iid in ("80.listed", "80.restored", "80.forscan", "81.codes"):
+                self.grade(iid, FAIL, why, _tail(out), files + [log])
+            self.need_adapter(rc, out, "obd_tool scan --modules")
+            return {"json": self.ctx["scan_modules"]}
+        mods = mc.get("modules") or {}
+        inv = (load_json(self.vdir / "module_inventory.json") or {}).get("modules") or {}
+        missing = [n for n in inv if n not in mods]
+        rows = [f"{m.get('bus')} {n}: {m.get('result_text')}" for n, m in mods.items()]
+        if not inv:
+            self.grade("80.listed", FAIL, "couldn't read: module_inventory.json is missing or empty", rows, files)
+        elif missing:
+            self.grade("80.listed", FAIL, "not listed: " + ", ".join(missing), rows, files)
+        else:
+            self.grade("80.listed", PASS, f"all {len(inv)} inventory modules listed", rows, files)
+        if mc.get("adapter_restored") and "Adapter restored: yes" in "\n".join(
+                Path(p).read_text(encoding="utf-8", errors="replace") for p in files if p.suffix == ".md"):
+            self.grade("80.restored", PASS, "Adapter restored: yes", ev_restored, files)
+        else:
+            self.grade("80.restored", FAIL, "adapter not confirmed restored"
+                       + (f" ({'; '.join(mc.get('restore_problems') or [])})" if mc.get("restore_problems") else ""),
+                       ev_restored, files)
+        codes = [f"{m.get('bus')} {n}: {', '.join(c['code'] + ' (' + c.get('description', '') + ')' for c in m['codes'])}"
+                 for n, m in mods.items() if m.get("codes")]
+        self.grade("80.forscan", LOOK, "compare with FORScan's report: " + (f"{len(codes)} module(s) with codes"
+                   if codes else "no module codes read") + "; unread: " + (", ".join(mc.get("unread") or []) or "none"),
+                   codes or ["no codes in any module that could be read"], files)
+        ms = [b for b in mc.get("buses") or [] if b != mc.get("bus")]
+        if not ms:
+            self.grade("81.codes", FAIL, "scan --modules read no extra bus (MS-CAN)", [f"buses: {mc.get('buses')}"],
+                       files)
+        else:
+            msm = {n: m for n, m in mods.items() if m.get("bus") in ms}
+            heard = {n: m for n, m in msm.items() if m.get("result") in ("codes", "no_codes")}
+            ev = [f"{m.get('bus')} {n}: {m.get('result_text')}" for n, m in msm.items()]
+            if heard and "SJB" in heard:
+                self.grade("81.codes", PASS, f"{', '.join(ms)}: codes or \"no codes\" from {', '.join(heard)}", ev,
+                           files)
+            elif heard:
+                self.grade("81.codes", LOOK, f"{', '.join(ms)}: read {', '.join(heard)}, but not the SJB", ev, files)
+            else:
+                self.grade("81.codes", FAIL, f"no {', '.join(ms)} module gave codes or \"no codes\" "
+                           f"({mc.get('bus_status')})", ev, files)
+        self.need_adapter(rc, out, "obd_tool scan --modules")
+        return {"json": self.ctx["scan_modules"]}
+
+    def a_scan_after(self):
+        rec, rc, out, log, files = self.scan("scan_after_keyon")
+        ok, ev = scan_ok(rec, out)
+        g, why = (PASS, "scan saved, engine computer answered, every section read") if ok else (FAIL, ev[0])
+        for iid in ("79.scan_after", "80.scan_after", "81.scan_after"):
+            self.grade(iid, g, why, ev, files + [log])
+        self.ctx["scan_after_keyon"] = [self.rel(p) for p in files if p.suffix == ".json"]
+        # 80.engine: the engine part of scan --modules vs this plain scan
+        mod = self.ctx.get("scan_modules")
+        if self.in_scope("80.engine"):
+            if not (mod and rec):
+                self.grade("80.engine", FAIL, "couldn't read: one of the two scans is missing", [], files)
+            else:
+                import scan_data as sd
+                a = sd.load_scan(self.vdir / mod[0])
+                diffs = [k for k in ("stored", "pending", "permanent")
+                         if sorted((a.get("codes") or {}).get(k) or []) != sorted((rec.get("codes") or {}).get(k) or [])]
+                diffs += ["VIN"] if a.get("vin_last6") != rec.get("vin_last6") else []
+                diffs += ["MIL"] if a.get("mil") != rec.get("mil") else []
+                ev = [f"scan --modules {k}: {(a.get('codes') or {}).get(k)}; plain: {(rec.get('codes') or {}).get(k)}"
+                      for k in ("stored", "pending", "permanent")]
+                if sd.not_read(a) or sd.not_read(rec) or sd.unreadable(a) or sd.unreadable(rec):
+                    self.grade("80.engine", LOOK, "a scan didn't read every section: "
+                               f"{sorted(sd.not_read(a) | sd.not_read(rec) | sd.unreadable(a) | sd.unreadable(rec))}", ev, [self.vdir / mod[0]] + files)
+                elif diffs:
+                    self.grade("80.engine", LOOK, "differs: " + ", ".join(diffs) + " (a code may have set between "
+                               "the scans; look before calling it a bug)", ev, [self.vdir / mod[0]] + files)
+                else:
+                    self.grade("80.engine", PASS, "same engine codes, MIL and VIN", ev, [self.vdir / mod[0]] + files)
+        return {"json": self.ctx["scan_after_keyon"]}
+
+    # ------------------------------------------------------------------ phase B
+    def phase_warm(self):
+        print("\n== B. Engine running, warm idle ==")
+        self.ensure_vin()
+        data = self.gate_warm()
+        if data.get("skipped"):
+            self.skip_phase_items("warm", data["skipped"])
+            return "skipped", data["skipped"]
+        if self.wants(78, 82):
+            self.step("B.probe", self.b_probe)
+        if self.wants(78):
+            self.step("B.read", self.b_read)
+        if self.wants(82):
+            self.step("B.logs", self.b_logs)
+        if self.wants(83):
+            self.step("B.cat", self.b_cat)
+        if self.wants(78, 82):
+            self.step("B.scan_after", self.b_scan_after)
+        return "done", ""
+
+    def gate_warm(self):
+        t0, cued, last = self.clock(), False, (None, None)
+        while True:
+            _rc, _out, rpm, cool, _log = self.poll_gate("gate_warm")
+            last = (rpm, cool)
+            if rpm is not None and rpm > WARM_RPM and cool is not None and cool >= WARM_COOLANT_C:
+                print(f"Gate: {rpm:.0f} rpm, coolant {cool:.0f} C: warm.")
+                return {"rpm": rpm, "coolant_C": cool}
+            left = GATE_MAX_S - (self.clock() - t0)
+            print(f"Gate: {'no answer' if rpm is None else f'{rpm:.0f} rpm'}, coolant "
+                  f"{'?' if cool is None else f'{cool:.0f} C'}: waiting for rpm > {WARM_RPM} and coolant >= "
+                  f"{WARM_COOLANT_C:.0f} C ({max(0, left) / 60:.0f} min left)", flush=True)
+            if not cued:
+                self.say("Start the engine and let it idle.")
+                cued = True
+            if left <= 0:
+                return {"skipped": f"engine not warm after {GATE_MAX_S // 60} min (last: "
+                                   f"{'no answer' if last[0] is None else f'{last[0]:.0f} rpm'}, coolant "
+                                   f"{'?' if last[1] is None else f'{last[1]:.0f} C'})"}
+            self.sleep(GATE_EVERY_S)
+
+    def b_probe(self):
+        rc, out, log = self.tool("module_probe", ["module", "probe"])
+        js = next((p for p in saved_files(out, self.vdir, ".json") if p.name.startswith("enhanced_")), None)
+        rec = load_json(js) if js else None
+        files = [log] + ([js, js.with_suffix(".md")] if js else [])
+        restored = rec is not None and rec.get("adapter_restored") and adapter_ok(out)
+        if rec is None:
+            self.grade("78.probe", FAIL, f"couldn't read: module probe saved no report (exit {rc})", _tail(out), files)
+            self.grade("82.supported", FAIL, "couldn't read: no probe report", [], files)
+        else:
+            dids = {d: v for m in (rec.get("modules") or {}).values() for d, v in (m.get("dids") or {}).items()}
+            ok = [d for d, v in dids.items() if v.get("status") == "ok"]
+            self.grade("78.probe", PASS if restored and rc == 0 else FAIL,
+                       f"{len(ok)} of {len(dids)} DIDs answered; adapter "
+                       + ("restored" if restored else "NOT confirmed restored"),
+                       [f"{d}: {v.get('status_text')}" for d, v in dids.items()], files)
+            bad = [f"{d} {dids[d]['status_text'] if d in dids else 'not asked'}" for d in ENHANCED_DIDS
+                   if (dids.get(d) or {}).get("status") != "ok"]
+            self.grade("82.supported", FAIL if bad else PASS,
+                       ("not supported: " + "; ".join(bad)) if bad else "all seven answered",
+                       [f"{d}: {(dids.get(d) or {}).get('status_text', 'not asked')}" for d in ENHANCED_DIDS], files)
+        self.need_adapter(rc, out, "module probe")
+        return {"json": self.rel(js) if js else None}
+
+    def b_read(self):
+        rc, out, log = self.tool("module_read", ["module", "read", *ENHANCED_DIDS])
+        js = next((p for p in saved_files(out, self.vdir, ".json") if p.name.startswith("enhanced_")), None)
+        rec = load_json(js) if js else None
+        files = [log] + ([js, js.with_suffix(".md")] if js else [])
+        if rec is None:
+            self.grade("78.read", FAIL, f"couldn't read: module read saved no report (exit {rc})", _tail(out), files)
+            self.grade("78.restored", FAIL, "couldn't read: no report", [], files)
+        else:
+            dids = {d: v for m in (rec.get("modules") or {}).values() for d, v in (m.get("dids") or {}).items()}
+            ev = [f"{d} {v.get('name')}: " + (f"{v['value']:g} {v.get('unit') or ''}".rstrip()
+                                             if v.get("value") is not None else v.get("status_text", "?"))
+                  for d, v in dids.items()]
+            missing = [d for d in ENHANCED_DIDS if (dids.get(d) or {}).get("value") is None]
+            tft = (dids.get("1E1C") or {}).get("value")
+            if missing:
+                self.grade("78.read", FAIL, "no value for " + ", ".join(missing), ev, files)
+            elif not TFT_SANE_C[0] <= tft <= TFT_SANE_C[1]:
+                self.grade("78.read", LOOK, f"transmission temp {tft:g} C is outside {TFT_SANE_C[0]:.0f}-"
+                           f"{TFT_SANE_C[1]:.0f} C at warm idle", ev, files)
+            else:
+                self.grade("78.read", PASS, f"all seven read; transmission {tft:g} C", ev, files)
+            ok = bool(rec.get("adapter_restored")) and adapter_ok(out)
+            self.grade("78.restored", PASS if ok else FAIL, "Adapter restored: yes" if ok else
+                       "adapter not confirmed restored", [l for l in out.splitlines() if "restored" in l], files)
+        self.need_adapter(rc, out, "module read")
+        return {"json": self.rel(js) if js else None}
+
+    def b_logs(self):
+        res = {}
+        for name, extra in (("warm_idle_82off", []), ("warm_idle_82on", ["--enhanced"])):
+            rc, out, log = self.tool(name, ["obd_log", name, str(LOG_S), *extra])
+            m = HZ.search(out)
+            csvp = None
+            if m:
+                p = Path(m.group(1))
+                csvp = p if p.is_absolute() else self.vdir / p
+            res[name] = {"rc": rc, "hz": float(m.group(4)) if m else None, "rows": int(m.group(2)) if m else None,
+                         "csv": self.rel(csvp) if csvp else None, "log": self.rel(log),
+                         "hz_line": m.group(0) if m else None, "out": out}
+            self.need_adapter(rc, out, "obd_log" + (" --enhanced" if extra else ""))
+        off, on = res["warm_idle_82off"], res["warm_idle_82on"]
+        files = [self.vdir / r["log"] for r in (off, on)] + [self.vdir / r["csv"] for r in (off, on) if r["csv"]]
+        if off["hz"] and on["hz"]:
+            self.grade("82.rate", PASS, f"recorded: {off['hz']:g} Hz off, {on['hz']:g} Hz on (ratio "
+                       f"{on['hz'] / off['hz']:.2f}); write both in PR #95", [off["hz_line"], on["hz_line"]], files)
+        else:
+            self.grade("82.rate", FAIL, "couldn't read the Hz line of " + ", ".join(
+                n for n, r in res.items() if not r["hz"]), [r["hz_line"] or f"{n}: no Hz line" for n, r in
+                                                            res.items()], files)
+        cols = ("tft_C",) + MISF_COLS
+        n = column_values(self.vdir / on["csv"], cols) if on["csv"] else None
+        if n is None:
+            self.grade("82.columns", FAIL, "couldn't read the 82on CSV", [], files)
+        else:
+            empty = [c for c in cols if not n[c]]
+            self.grade("82.columns", FAIL if empty else PASS,
+                       ("no values in " + ", ".join(empty)) if empty else "all seven columns have values",
+                       [f"{c}: {'missing' if n[c] is None else f'{n[c]} cells'}" for c in cols], files)
+        summ = [l for l in on["out"].splitlines()
+                if l.startswith(("Enhanced reads:", "Adapter restored", "WARNING", "--enhanced"))]
+        has_sum = "Enhanced reads:" in on["out"]
+        ok = "Adapter restored (" in on["out"] and adapter_ok(on["out"])
+        self.grade("82.restored", PASS if has_sum and ok else FAIL,
+                   "Enhanced summary printed, adapter restored" if has_sum and ok else
+                   ("couldn't read: no Enhanced summary (did --enhanced start?)" if not has_sum else
+                    "adapter not confirmed restored"), summ, files)
+        for r in res.values():
+            r.pop("out", None)
+        return res
+
+    def b_cat(self):
+        rc, out, log = self.tool("cat_temp_capture", ["cat_temp_capture"])
+        cap = next(iter(saved_files(out, self.vdir, ".txt")), None)
+        m = VERDICT.search(out)
+        files = [log] + ([cap] if cap else [])
+        ev = [l for l in out.splitlines() if l.startswith(("Complete rounds", "Paired", "Single", "Verdict"))]
+        if rc != 0 or not m or not cap:
+            self.grade("83.verdict", FAIL, f"couldn't read: no verdict (exit {rc})", ev or _tail(out), files)
+        elif m.group(1) == "car":
+            self.grade("83.verdict", LOOK, f"verdict car: one shared PCM value. To do: copy {self.rel(cap)} to "
+                       f"tests/fixtures/cat_temp/{self.state['date']}_{self.vdir.name}.txt, add "
+                       f"[cat_temp:shared checked {self.state['date']}] to the profile's Engine facts, write "
+                       "\"car\" with this evidence in PR #87", ev, files)
+        elif m.group(1).startswith("logger"):
+            self.grade("83.verdict", LOOK, f"verdict {m.group(1)}: the logger. To do: copy {self.rel(cap)} to "
+                       f"tests/fixtures/cat_temp/{self.state['date']}_{self.vdir.name}.txt and fix obd_log against "
+                       "it; write \"logger\" with this evidence in PR #87", ev, files)
+        else:
+            self.grade("83.verdict", FAIL, f"verdict {m.group(1)}: {m.group(2)}", ev, files)
+        self.need_adapter(rc, out, "cat_temp_capture")
+        # its unittest, the way PR #87 runs it (RealCapture skips until the capture is copied into fixtures)
+        trc, tout, tlog = self.tool("cat_temp_unittest", ["-m", "unittest", "tests.test_obd_log_cat_temp", "-v"],
+                                    python=True)
+        summary = [l for l in tout.splitlines() if re.match(r"^(Ran \d+|OK|FAILED)", l)]
+        skipped = [l for l in tout.splitlines() if "RealCapture" in l or "skipped" in l.lower()][:4]
+        if trc == 0 and any(l.startswith("OK") for l in summary):
+            real = [l for l in tout.splitlines() if "RealCapture" in l and "skipped" in l]
+            self.grade("83.unittest", LOOK if real else PASS,
+                       ("passes, but RealCapture skipped: copy the capture into tests/fixtures/cat_temp/ and rerun "
+                        "`CAR_DIAG_VOICE=0 .venv/bin/python -m unittest tests.test_obd_log_cat_temp -v`")
+                       if real else "passes on the saved capture", summary + skipped, [tlog])
+        else:
+            self.grade("83.unittest", FAIL, f"unittest failed (exit {trc})", summary + _tail(tout, 8), [tlog])
+        return {"capture": self.rel(cap) if cap else None, "verdict": m.group(1) if m else None}
+
+    def b_scan_after(self):
+        rec, _rc, out, log, files = self.scan("scan_after_warm")
+        ok, ev = scan_ok(rec, out)
+        for iid in ("78.scan_after", "82.scan_after"):
+            self.grade(iid, PASS if ok else FAIL, "scan saved, engine computer answered, every section read" if ok
+                       else ev[0], ev, files + [log])
+        return {"json": [self.rel(p) for p in files if p.suffix == ".json"]}
+
+    # ------------------------------------------------------------------ phase C
+    def phase_drive(self):
+        print("\n== C. Drive ==")
+        if self.ctx.get("drive_running") or self.ctx.get("drive_ungraded"):  # left by a crash or Ctrl-C
+            print("The drive from the last run wasn't graded yet: stopping it if needed, then grading it.")
+            self.step("C.drive", self.c_stop_and_grade)
+            return "done", ""
+        a = (self.ask("Ready to drive? Press Enter to start the drive log, or type 'skip': ") or "").strip().lower()
+        if a.startswith("s"):
+            self.skip_phase_items("drive", "drive skipped by the owner")
+            return "skipped", "drive skipped by the owner"
+        self.ensure_vin()
+        self.step("C.drive", self.c_drive)
+        return "done", ""
+
+    def c_drive(self):
+        start = self.ctx.get("stored_at_start")
+        if not start:
+            start = self.latest_stored()
+            self.ctx["stored_at_start"] = start
+        rc, out, log = self.tool("drive_start", ["drive", "start"])
+        st = load_json(self.vdir / "logs" / ".drive.json") or {}
+        if rc != 0 or "Logger running" not in out:
+            self.grade("86.drive", FAIL, f"drive start failed (exit {rc})", _tail(out), [log])
+            for iid in ("86.no_old", "86.rate", "86.captures"):
+                self.grade(iid, SKIP, "no drive was logged")
+            self.need_adapter(rc, out, "drive start")
+            return {"started": False}
+        self.ctx["drive_running"] = True
+        self.ctx["drive_log"] = st.get("log")
+        self.ctx["drive_start_log"] = self.rel(log)
+        self.save()
+        self.say("Logging. Drive 15 minutes, then park and press Enter.")
+        print("Nobody touches the laptop while driving.")
+        self.ask("Press Enter after you've parked: ")
+        return self.c_stop_and_grade()
+
+    def stop_drive(self):
+        rc, out, log = self.tool("drive_stop", ["drive", "stop"])
+        self.ctx["drive_running"] = False
+        self.ctx["drive_ungraded"] = True
+        self.ctx["drive_stop"] = {"rc": rc, "log": self.rel(log)}
+        self.save()
+        return rc, out, log
+
+    def c_stop_and_grade(self):
+        if self.ctx.get("drive_running"):
+            rc, out, log = self.stop_drive()
+        else:   # stopped by Ctrl-C earlier: grade from that stop's saved output
+            ds = self.ctx.get("drive_stop") or {}
+            rc, log = ds.get("rc"), (self.vdir / ds["log"]) if ds.get("log") else None
+            out = log.read_text(encoding="utf-8", errors="replace") if log and log.exists() else ""
+        st = load_json(self.vdir / "logs" / ".drive.json") or {}
+        csvp = st.get("log") or self.ctx.get("drive_log")
+        csvp = (self.vdir / csvp) if csvp and not Path(csvp).is_absolute() else Path(csvp) if csvp else None
+        files = [p for p in (self.vdir / self.ctx["drive_start_log"] if self.ctx.get("drive_start_log") else None,
+                             log, csvp) if p]
+        rate = csv_rate(csvp) if csvp else None
+        if rc != 0 or not rate or not rate["rows"]:
+            self.grade("86.drive", FAIL, f"drive stop exit {rc}; log {'unreadable' if not rate else 'empty'}",
+                       _tail(out), files)
+        else:
+            self.grade("86.drive", PASS, f"{rate['rows']} rows over {rate['seconds'] / 60:.1f} min",
+                       [l for l in out.splitlines() if l.strip().startswith(("Drive ", "Log ", "Captures",
+                                                                             "Alerts"))], files)
+        import capture
+        caps = []
+        for p in (capture.captures_for(csvp) if csvp else []):
+            caps.append((p, load_json(p)))
+        start = self.ctx.get("stored_at_start") or {}
+        old = set(start.get("codes") or [])
+        hits = [(p, r) for p, r in caps if r and old & set(r.get("new_codes") or [])]
+        if not start.get("scan"):
+            self.grade("86.no_old", LOOK, "no scan before the drive to compare with; captures: "
+                       + (", ".join(p.name for p, _ in caps) or "none"), [], files)
+        elif start.get("undecoded") and caps:
+            self.grade("86.no_old", LOOK, "the start scan's stored codes were unreadable, so old vs new can't be "
+                       "told apart; captures: " + ", ".join(p.name for p, _ in caps), [], files)
+        elif hits:
+            self.grade("86.no_old", FAIL, "capture for a code stored at the start: " + ", ".join(
+                f"{p.name} ({', '.join(old & set(r.get('new_codes') or []))})" for p, r in hits),
+                [f"stored at start ({start.get('scan')}): {sorted(old) or 'none'}"], files + [p for p, _ in hits])
+        else:
+            self.grade("86.no_old", PASS, f"{len(caps)} capture(s), none for the {len(old)} code(s) stored at the "
+                       "start", [f"stored at start ({start.get('scan')}): {sorted(old) or 'none'}"], files)
+        base, brate = earlier_drive(self.vdir, csvp) if csvp else (None, None)
+        if not rate or not rate.get("rate"):
+            self.grade("86.rate", FAIL, "couldn't read this drive's row rate", [], files)
+        elif not base:
+            self.grade("86.rate", SKIP, "no baseline: no earlier drive log of 10+ minutes",
+                       [f"this drive: {rate['rate']:.3f} rows/s over {rate['seconds']:.0f} s"], files)
+        else:
+            d = rate["rate"] / brate["rate"] - 1
+            ev = [f"this drive: {rate['rate']:.3f} rows/s ({rate['rows']} rows, {rate['seconds']:.0f} s)",
+                  f"{base.name}: {brate['rate']:.3f} rows/s ({brate['rows']} rows, {brate['seconds']:.0f} s)"]
+            self.grade("86.rate", PASS if abs(d) <= RATE_TOL else FAIL, f"{d:+.1%} vs {base.name}", ev,
+                       files + [base])
+        new = [(p, r) for p, r in caps if (p, r) not in hits]
+        if not new:
+            self.grade("86.captures", SKIP, "no new engine code set on this drive: nothing captured")
+        else:
+            bad, ev = [], []
+            for p, r in new:
+                r = r or {}
+                w = r.get("window") or {}
+                miss = [k for k, ok in (("window", "before_s" in w and "after_s" in w), ("rows", bool(r.get("rows"))),
+                                        ("code", bool(r.get("new_codes")) or bool(r.get("codes_note"))),
+                                        ("ECU", bool(r.get("new_codes_ecu")) or bool(r.get("codes_note"))),
+                                        ("notes", "note" in r)) if not ok]
+                ev.append(f"{p.name}: {r.get('reason')}; codes {r.get('new_codes')} ECU {r.get('new_codes_ecu')}; "
+                          f"window -{w.get('before_s')}/+{w.get('after_s')} s, {len(r.get('rows') or [])} rows, "
+                          f"{r.get('status')}; note: {r.get('note') or r.get('codes_note') or '-'}")
+                if miss:
+                    bad.append(f"{p.name} lacks {', '.join(miss)}")
+            self.grade("86.captures", FAIL if bad else LOOK, "; ".join(bad) if bad else
+                       f"{len(new)} new capture(s): read each one", ev, files + [p for p, _ in new])
+        self.ctx["drive_ungraded"] = False
+        return {"csv": self.rel(csvp) if csvp else None, "captures": [p.name for p, _ in caps]}
+
+    def latest_stored(self):
+        import scan_data as sd
+        for rec in reversed(sd.load_scans(self.vdir)):
+            if rec.get("codes") is not None:
+                return {"codes": sorted(set((rec.get("codes") or {}).get("stored") or [])),
+                        "scan": f"scans/{rec.get('file')}", "undecoded": "stored" in sd.unreadable(rec)}
+        return {"codes": [], "scan": None}
+
+    # ------------------------------------------------------------------ phase D
+    def phase_pi(self):
+        print("\n== D. Pi and uploads (no adapter) ==")
+        if self.wants(84):
+            self.step("D.cloud", self.d_cloud)
+        if self.wants(85):
+            self.step("D.auto_drive", self.d_auto)
+        return "done", ""
+
+    def d_cloud(self):
+        rc1, out1, log1 = self.tool("cloud_status", ["cloud", "status"])
+        rc2, out2, log2 = self.tool("cloud_plan", ["cloud", "plan"])
+        plan = []
+        for line in out2.splitlines():
+            try:
+                x = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(x, dict):
+                plan.append(x)
+        st = load_json(self.vdir / ".cloud.json") or {}
+        done = st.get("files") or {}
+        dec2 = sorted(p for p in (list((self.vdir / "scans").glob(f"scan_{DEC2}_*"))
+                                  + [q for q in (self.vdir / "logs").glob(f"{DEC2}*drive*.csv")
+                                     if not q.name.endswith("_annotated.csv")]) if p.is_file())
+        files = [log1, log2]
+        if rc1 != 0 or rc2 != 0:
+            self.grade("84.dec2", FAIL, f"couldn't read: cloud status exit {rc1}, cloud plan exit {rc2}",
+                       _tail(out1) + _tail(out2), files)
+            self.grade("84.upload", FAIL, "couldn't check the upload state", [], files)
+            return {}
+        planned = {x.get("rel"): x.get("action") for x in plan if x.get("action") in ("create", "update")}
+        rows = []
+        for p in dec2:
+            rel = self.rel(p)
+            rows.append(f"{rel}: {'pending (' + planned[rel] + ')' if rel in planned else 'not pending'}; "
+                        f".cloud.json: {'entry, uploaded ' + str(done[rel].get('sha256', ''))[:12] if rel in done else 'no entry'}")
+        status_line = next((l for l in out1.splitlines() if l.startswith("Files:")), "")
+        if not dec2:
+            self.grade("84.dec2", SKIP, f"no {DEC2} scan or drive log on this machine (they're on the Pi): run "
+                       f"`./diag {self.vdir.name} car_checks run --phase pi` there", [status_line], files)
+            self.grade("84.upload", SKIP, f"no {DEC2} files here")
+            return {"dec2": []}
+        self.grade("84.dec2", LOOK, "write the cause in PR #88 (session ended before upload, plan ran while the "
+                   "log was still growing, or something else)", [status_line] + rows, files + dec2)
+        left = [self.rel(p) for p in dec2 if self.rel(p) in planned or self.rel(p) not in done]
+        if left:
+            self.grade("84.upload", LOOK, "Claude does this: `cloud plan`, upload each line with the Google Drive "
+                       "connector, then `cloud mark <rel> <id> --sha256 <hex>`; pending: " + ", ".join(left),
+                       rows, files)
+        else:
+            self.grade("84.upload", PASS, f"every {DEC2} file is marked uploaded and unchanged", rows, files)
+        return {"dec2": [self.rel(p) for p in dec2]}
+
+    def d_auto(self):
+        if not (ROOT / "tools" / "auto_drive.py").exists():
+            self.grade("85.pi", SKIP, "tools/auto_drive.py isn't here (PR #96 not merged): nothing to check yet")
+            return {}
+        print(PI_85.replace("<vehicle>", self.vdir.name))
+        self.grade("85.pi", LOOK, "run the PR #96 steps on the Pi (printed above; this tool installs no service)",
+                   PI_85.replace("<vehicle>", self.vdir.name).splitlines())
+        return {}
+
+    # ------------------------------------------------------------------ run
+    def drive_busy(self):
+        st = load_json(self.vdir / "logs" / ".drive.json")
+        return bool(st and not st.get("stopped") and st.get("log_pid") and not self.ctx.get("drive_running"))
+
+    def run(self, phase=None, resume=False):
+        old = self.load()
+        if resume and old:
+            self.state = old
+            self.only = set(old["only"]) if old.get("only") and self.only is None else self.only
+            print(f"Resuming the pass started {old['started']}.")
+        else:
+            if old and not resume and any(v.get("status") != "done" for v in old.get("phases", {}).values()):
+                keep = self.state_path.with_name(f".car_checks_{old['started'].replace(' ', '_').replace(':', '')}.json")
+                os.replace(self.state_path, keep)
+                print(f"The last pass ({old['started']}) wasn't finished; kept as {self.rel(keep)}. Starting a new "
+                      "one (use --resume to continue a pass).")
+            self.state = self.new_state()
+            self.save()
+        phases = [phase] if phase else list(PHASES)
+        if self.drive_busy() and any(p != "pi" for p in phases):
+            raise Stop(f"A drive is logging (logs/.drive.json): one process owns the port. `./diag "
+                       f"{self.vdir.name} drive stop` first.")
+        fns = {"keyon": self.phase_keyon, "warm": self.phase_warm, "drive": self.phase_drive, "pi": self.phase_pi}
+        need = {"keyon": (79, 80, 81), "warm": (78, 82, 83), "drive": (86,), "pi": (84, 85)}
+        current = None
+        try:
+            for ph in phases:
+                if self.state["phases"].get(ph, {}).get("status") in ("done", "skipped") and resume:
+                    continue
+                if not self.wants(*need[ph]):
+                    continue
+                current = ph
+                self.state["phases"][ph] = {"status": "running"}
+                self.save()
+                status, why = fns[ph]()
+                self.state["phases"][ph] = {"status": status, "reason": why}
+                self.save()
+                self.write_report()
+            current = None
+        except KeyboardInterrupt:
+            print("\nStopping (Ctrl-C)...", flush=True)
+            if self.ctx.get("drive_running"):
+                try:
+                    self.stop_drive()
+                except KeyboardInterrupt:
+                    print("drive stop was interrupted: run `./diag <vehicle> drive stop` yourself.")
+            self.halt(current, "stopped (Ctrl-C)")
+            return 130
+        except Stop as ex:
+            self.halt(current, str(ex))
+            print(f"\nSTOPPED: {ex}", flush=True)
+            return 2
+        md = self.write_report()
+        print(f"\nReport: {self.rel(md)}")
+        self.print_summary()
+        return 0
+
+    def halt(self, phase, why):
+        for name, st in self.state["steps"].items():
+            if st.get("status") == "running":
+                st["status"] = "interrupted"
+        if phase:
+            self.state["phases"][phase] = {"status": "stopped", "reason": why}
+        self.save()
+        md = self.write_report()
+        print(f"State saved. Report so far: {self.rel(md)}. Continue with: ./diag {self.vdir.name} car_checks run "
+              "--resume", flush=True)
+
+    # ------------------------------------------------------------------ report
+    def scope_items(self):
+        return [i for i in ITEMS if self.in_scope(i[0])]
+
+    def print_summary(self):
+        counts = {g: 0 for g in GRADES}
+        for r in self.state["items"].values():
+            counts[r["grade"]] += 1
+        left = [i[0] for i in self.scope_items() if i[0] not in self.state["items"]]
+        print(", ".join(f"{n} {g}" for g, n in counts.items()) + (f"; not run yet: {', '.join(left)}" if left else ""))
+
+    def write_report(self):
+        rep = self.vdir / "reports"
+        rep.mkdir(parents=True, exist_ok=True)
+        if not self.state.get("report"):
+            p = rep / f"{self.state['date']}_car-checks.md"
+            n = 2
+            while p.exists():
+                p = rep / f"{self.state['date']}_car-checks_{n}.md"
+                n += 1
+            self.state["report"] = self.rel(p)
+            self.save()
+        md = self.vdir / self.state["report"]
+        items = self.state["items"]
+        lines = [f"# Car checks {self.state['date']} ({self.state['vehicle']})",
+                 f"Pass started {self.state['started']}. Tool outputs: logs/car_checks/{self.state['date']}/. "
+                 "Grades come from the tools' own output; \"needs a look\" shows the data for a person to judge.", ""]
+        lines.append("| Phase | Status |")
+        lines.append("|---|---|")
+        for ph in PHASES:
+            st = self.state["phases"].get(ph) or {}
+            lines.append(f"| {PHASE_TITLE[ph]} | {st.get('status', 'not run')}"
+                         + (f": {st['reason']}" if st.get("reason") else "") + " |")
+        lines.append("")
+        out = {"schema": SCHEMA, "vehicle": self.state["vehicle"], "date": self.state["date"],
+               "started": self.state["started"], "phases": self.state["phases"], "issues": {}}
+        for issue, (title, pr) in ISSUES.items():
+            its = [i for i in self.scope_items() if i[1] == issue]
+            if not its:
+                continue
+            lines.append(f"## {'#' + str(issue) + ' ' if issue else ''}{title}" + (f" (PR #{pr})" if pr else ""))
+            block = out["issues"].setdefault(str(issue), {"title": title, "pr": pr, "items": {}})
+            for iid, _i, ph, what in its:
+                r = items.get(iid)
+                block["items"][iid] = dict(r or {"grade": "not run"}, check=what, phase=ph)
+                if not r:
+                    lines.append(f"- **not run yet** `{iid}`: {what}")
+                    continue
+                lines.append(f"- **{r['grade']}** `{iid}`: {what}. {r['reason']}")
+                for e in r["evidence"][:12]:
+                    lines.append(f"  > {e}")
+                if r["files"]:
+                    lines.append("  Files: " + ", ".join(f"`{f}`" for f in r["files"]))
+            lines.append("")
+        f = md.with_suffix(".md.tmp")
+        f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(f, md)
+        js = md.with_suffix(".json")
+        t = js.with_suffix(".json.tmp")
+        t.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(t, js)
+        return md
+
+
+def scan_ok(rec, out):
+    """(ok, evidence) for "the plain scan works": saved, engine computer answered, every section read."""
+    import scan_data as sd
+    if rec is None:
+        return False, ["couldn't read: the scan saved no file"] + _tail(out)
+    nr = sd.not_read(rec)
+    und = sd.unreadable(rec)
+    if nr:
+        return False, [f"sections not read: {', '.join(sorted(nr))}"]
+    if und:
+        return False, [sd.unreadable_text(und)]
+    return True, [f"{rec.get('file')}: stored {(rec.get('codes') or {}).get('stored')}, MIL "
+                  f"{'on' if rec.get('mil') else 'off' if rec.get('mil') is False else '?'}, battery "
+                  f"{rec.get('battery_v')} V"]
+
+
+def _tail(out, n=4):
+    return [l for l in (out or "").splitlines() if l.strip()][-n:]
+
+
+# ---------------------------------------------------------------------------------------------- commands
+def cmd_list(vdir):
+    print("Car checks, in order (one pass, roughly 35-45 minutes at the car plus warm-up):")
+    print("Bring: " + "; ".join(BRING))
+    for ph in PHASES:
+        print(f"\n{PHASE_TITLE[ph]} ({PHASE_TIME[ph]})")
+        for iid, issue, p, what in ITEMS:
+            if p == ph:
+                print(f"  {iid:14s} {('#' + str(issue)) if issue else '':4s} {what}")
+
+
+def cmd_status(vdir):
+    s = Session(vdir)
+    st = s.load()
+    if not st:
+        print("No car checks pass here yet: ./diag <vehicle> car_checks run")
+        return
+    s.state = st
+    s.only = set(st["only"]) if st.get("only") else None
+    print(f"Pass started {st['started']} (report {st.get('report') or 'not written yet'})")
+    for ph in PHASES:
+        p = st["phases"].get(ph) or {}
+        print(f"  {PHASE_TITLE[ph]:32s} {p.get('status', 'not run')}" + (f": {p['reason']}" if p.get("reason") else ""))
+    for iid, _i, _p, what in s.scope_items():
+        r = st["items"].get(iid)
+        print(f"  [{r['grade'] if r else 'left'}] {iid}: " + (r["reason"] if r else what))
+    s.print_summary()
+
+
+def cmd_report(vdir):
+    s = Session(vdir)
+    st = s.load()
+    if not st:
+        sys.exit("No saved results (logs/.car_checks.json): run `car_checks run` first.")
+    s.state = st
+    s.only = set(st["only"]) if st.get("only") else None
+    print(f"Saved {s.rel(s.write_report())}")
+
+
+def main(argv=None, vehicle_dir=None, **kw):
+    ap = argparse.ArgumentParser(prog="car_checks", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    r = sub.add_parser("run")
+    r.add_argument("--phase", choices=PHASES)
+    r.add_argument("--only", help="issue numbers, e.g. 80,81")
+    r.add_argument("--resume", action="store_true")
+    sub.add_parser("status")
+    sub.add_parser("report")
+    a = ap.parse_args(argv)
+    vdir = Path(vehicle_dir or Path.cwd())
+    if a.cmd == "list":
+        return cmd_list(vdir)
+    if a.cmd == "status":
+        return cmd_status(vdir)
+    if a.cmd == "report":
+        return cmd_report(vdir)
+    only = None
+    if a.only:
+        try:
+            only = {int(x) for x in a.only.replace(" ", "").split(",") if x}
+        except ValueError:
+            sys.exit("--only takes issue numbers, e.g. --only 80,81")
+        bad = only - (set(ISSUES) - {0})
+        if bad:
+            sys.exit(f"--only: no checks for issue(s) {sorted(bad)}; known: {sorted(set(ISSUES) - {0})}")
+    if not (vdir / "profile.md").is_file():
+        sys.exit("car_checks runs on an owned car's folder (profile.md with the VIN): ./diag <vehicle> car_checks run")
+    s = Session(vdir, only=only, **kw)
+    try:
+        return s.run(phase=a.phase, resume=a.resume)
+    except Stop as ex:   # before any phase started (e.g. a drive already logging)
+        print(f"STOPPED: {ex}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,656 @@
+"""car_checks: one pass through the open car checks (#78-#86), graded from the tools' own output.
+
+No adapter, no car: a fake runner stands in for `./diag <vehicle> <tool> …`. Each fake tool prints the lines the
+real tool prints (copied from obd_tool / module / module_discover / obd_log / cat_temp_capture / drive / cloud)
+and writes the files the real tool writes (scan JSON twin, modules_*.json, enhanced_*.json, CSV logs, capture
+JSON, .drive.json), so the grading reads the same files and lines it will read at the car. Every verdict here is
+verified only against these fakes.
+"""
+import csv
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+os.environ["CAR_DIAG_VOICE"] = "0"
+TOOLS = Path(__file__).resolve().parent.parent / "tools"
+sys.path.insert(0, str(TOOLS))
+
+import car_checks as cc  # noqa: E402
+import scan_data as sd  # noqa: E402
+
+VIN = "1FAKE00TEST004352"       # made up; only its last 6 matter
+DAY = "2026-12-03"
+ENH = ("1E1C", "0382", "0388", "038A", "038B", "038C", "0398")
+INVENTORY = ("PCM", "ABS", "IPC-HS", "SJB", "HVAC")
+
+
+class Car:
+    """Fake tools for one vehicle dir. Attributes change what the car / tools do."""
+
+    def __init__(self, vdir):
+        self.vdir = Path(vdir)
+        self.calls = []
+        self.vin = VIN
+        self.rpm = [0]              # successive 010C answers (last repeats); None = no answer
+        self.coolant = [90]
+        self.volts = 12.4
+        self.stored = ["P0456"]
+        self.discover_restored = True
+        self.ms_answer = ("SJB", "HVAC")
+        self.ms_switched = True
+        self.inventory = list(INVENTORY)
+        self.mod_listed = list(INVENTORY)
+        self.modules_restored = True
+        self.probe_ok = set(ENH)
+        self.tft = 74.0
+        self.on_cols = True
+        self.hz = (2.1, 1.9)
+        self.verdict = "car"
+        self.unittest_rc = 0
+        self.drive_rate = 2.0       # rows per second of the drive the fake logs
+        self.drive_s = 900
+        self.captures = []          # (trigger, new_codes)
+        self.scan_n = 0
+        self.dec2 = False
+        self.dec2_pending = True
+        self.discover_garbage = False
+
+    # -------------------------------------------------------------- runner
+    def __call__(self, args, python=False):
+        args = list(args)
+        self.calls.append(("python " if python else "") + " ".join(args))
+        if python:
+            return self.unittest()
+        k = tuple(args[:2])
+        fn = {("obd_tool", "probe"): self.probe, ("obd_tool", "raw"): self.raw, ("obd_tool", "scan"): self.scan,
+              ("module", "discover"): self.discover, ("module", "probe"): self.mprobe,
+              ("module", "read"): self.mread, ("cat_temp_capture",): self.cat, ("drive", "start"): self.dstart,
+              ("drive", "stop"): self.dstop, ("cloud", "status"): self.cstatus,
+              ("cloud", "plan"): self.cplan}.get(k) or {("obd_log",): self.obd_log,
+                                                        ("cat_temp_capture",): self.cat}.get(k[:1])
+        if fn is None:
+            raise AssertionError(f"unexpected tool call {args}")
+        return fn(args)
+
+    def _next(self, seq):
+        v = seq[0]
+        if len(seq) > 1:
+            seq.pop(0)
+        return v
+
+    # -------------------------------------------------------------- obd_tool
+    def probe(self, args):
+        return 0, ("Serial ports: /dev/cu.usbserial-FAKE\n"
+                   "Adapter answered on /dev/cu.usbserial-FAKE @ 115200: ELM327 v1.4b\n"
+                   f"  {'Battery voltage at OBD port':28s} {self.volts}V\nAdapter OK.\n")
+
+    def raw(self, args):
+        assert args[2:] == ["010C", "0105"], args
+        rpm, cool = self._next(self.rpm), self._next(self.coolant)
+        a = "['NO DATA']" if rpm is None else f"['SEARCHING...', '41 0C {int(rpm * 4) >> 8:02X} {int(rpm * 4) & 255:02X}']"
+        b = "['NO DATA']" if cool is None else f"['41 05 {int(cool + 40):02X}']"
+        return 0, f"010C: {a}\n0105: {b}\n"
+
+    def scan(self, args):
+        self.scan_n += 1
+        stamp = f"{DAY}_10{self.scan_n:02d}"
+        rec = sd.new_scan(stamp)
+        rec["vin"], rec["vin_last6"] = self.vin, self.vin[-6:]
+        rec["codes"]["stored"] = list(self.stored)
+        rec["mil"] = False
+        rec["battery_v"] = self.volts
+        rec["not_read"] = []
+        out = [f"VIN: {self.vin}"]
+        md_extra = ""
+        if "--modules" in args:
+            mods = {}
+            for n in self.mod_listed:
+                bus = "MS-CAN" if n in ("SJB", "HVAC") else "HS-CAN"
+                mods[n] = {"bus": bus, "result": "codes" if n == "SJB" else "no_codes",
+                           "result_text": "1 code" if n == "SJB" else "no codes",
+                           "codes": [{"code": "B1A89:13", "description": "open circuit"}] if n == "SJB" else []}
+            rec["module_codes"] = {"read": True, "bus": "HS-CAN", "buses": ["HS-CAN", "MS-CAN"],
+                                   "bus_status": {"HS-CAN": "read", "MS-CAN": "read"}, "switched": ["MS-CAN"],
+                                   "adapter_restored": self.modules_restored,
+                                   "restore_problems": [] if self.modules_restored else ["STPR said 53"],
+                                   "unread": [], "modules": mods}
+            md_extra = ("Adapter restored: yes (back on HS-CAN: STPR confirmed)" if self.modules_restored
+                        else "Adapter restored: NO (STPR said 53). Unplug and replug the adapter")
+            if not self.modules_restored:
+                out.append("couldn't read: the adapter wasn't confirmed restored after the module read (unplug and "
+                           "replug it).")
+        d = self.vdir / "scans"
+        d.mkdir(exist_ok=True)
+        md = d / f"scan_{stamp}.md"
+        md.write_text(f"# Scan\n{md_extra}\n", encoding="utf-8")
+        js = sd.save(rec, md)
+        out += ["", f"Saved {md}", f"Saved {js}"]
+        return 0, "\n".join(out) + "\n"
+
+    # -------------------------------------------------------------- module
+    def discover(self, args):
+        if self.discover_garbage:
+            return 1, "Traceback (most recent call last):\n  ...\nSerialException: port busy\n"
+        mods = {"PCM": {"request_id": "7E0", "response_id": "7E8", "bus": "HS-CAN", "status": "answered",
+                        "part_number": "CP9A-14C204-ABC"},
+                "ABS": {"request_id": "760", "response_id": "768", "bus": "HS-CAN", "status": "answered"},
+                "RCM": {"request_id": "737", "response_id": "73F", "bus": "HS-CAN", "status": "no answer"}}
+        for n, rq in (("SJB", "726"), ("HVAC", "733"), ("FCIM", "7A7")):
+            mods[n] = {"request_id": rq, "response_id": "?", "bus": "MS-CAN",
+                       "status": "answered" if n in self.ms_answer else "no answer"}
+        rec = {"kind": "module_discovery", "bus": "HS-CAN", "buses": ["HS-CAN", "MS-CAN"],
+               "bus_status": {"HS-CAN": "read", "MS-CAN": "read" if self.ms_switched else
+                              "MS-CAN not available on this adapter or firmware (STP 53 answered ?)"},
+               "switched": ["MS-CAN"] if self.ms_switched else [], "adapter_restored": self.discover_restored,
+               "restore_problems": [] if self.discover_restored else ["STPR said 53"], "answered_obd": ["PCM"],
+               "modules": mods}
+        d = self.vdir / "scans"
+        d.mkdir(exist_ok=True)
+        js = d / f"modules_{DAY}_1001.json"
+        js.write_text(json.dumps(rec), encoding="utf-8")
+        js.with_suffix(".md").write_text("# Modules\n", encoding="utf-8")
+        inv = {"modules": {n: {"confidence": "checked on this car"} for n, m in mods.items()
+                           if m["status"] == "answered"}}
+        inv["modules"].update({n: {"confidence": "checked on this car"} for n in self.inventory})
+        (self.vdir / "module_inventory.json").write_text(json.dumps(inv), encoding="utf-8")
+        tail = ("Adapter restored: yes (receive filter off, header 7DF, headers off, back on HS-CAN confirmed by STPR)"
+                if self.discover_restored else
+                "Adapter restored: NO (STPR said 53). Unplug and replug the adapter before the next tool.")
+        return 0, (f"  PCM 7E0/7E8 answered CP9A-14C204-ABC\nSaved {js.with_suffix('.md')}\nSaved {js}\n"
+                   f"Saved {self.vdir / 'module_inventory.json'}\n{tail}\n")
+
+    def _enhanced(self, kind, values):
+        dids = {}
+        for d in ENH:
+            if d in self.probe_ok:
+                dids[d] = {"name": "Transmission fluid temp" if d == "1E1C" else f"Misfire {d}", "status": "ok",
+                           "status_text": "supported", "value": values.get(d),
+                           "unit": "C" if d == "1E1C" else "count"}
+            else:
+                dids[d] = {"name": d, "status": "not_supported", "status_text": "not supported (7F 22 31)",
+                           "value": None}
+        rec = {"kind": kind, "adapter_restored": True, "modules": {"PCM": {"dids": dids}}}
+        d = self.vdir / "scans"
+        d.mkdir(exist_ok=True)
+        js = d / f"enhanced_{DAY}_{kind}.json"
+        js.write_text(json.dumps(rec), encoding="utf-8")
+        js.with_suffix(".md").write_text("Adapter restored: yes\n", encoding="utf-8")
+        return 0, (f"Saved {js.with_suffix('.md')}\nSaved {js}\n"
+                   "Adapter restored (receive filter off, header 7DF, headers off).\n")
+
+    def mprobe(self, args):
+        return self._enhanced("enhanced_probe", {})
+
+    def mread(self, args):
+        assert args[2:] == list(cc.ENHANCED_DIDS), args
+        return self._enhanced("enhanced_read", {"1E1C": self.tft, **{d: 0 for d in ENH[1:]}})
+
+    # -------------------------------------------------------------- logs
+    def write_csv(self, path, rows, rate, cols=()):
+        path.parent.mkdir(exist_ok=True)
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["t_s", "wall", "rpm", *cols])
+            for i in range(rows):
+                w.writerow([round(i / rate, 2), "10:00:00", 750, *(["3"] * len(cols))])
+
+    def obd_log(self, args):
+        name = args[1]
+        on = "--enhanced" in args
+        hz = self.hz[1] if on else self.hz[0]
+        rel = f"logs/{DAY}_{name}.csv"
+        cols = (["tft_C"] + [f"misf_c{i}" for i in range(1, 7)]) if on and self.on_cols else ()
+        self.write_csv(self.vdir / rel, int(hz * 300), hz, cols)
+        out = f"\nSaved {rel}: {int(hz * 300)} rows in 300s ({hz:.1f} Hz)\n"
+        if on:
+            out += ("\nEnhanced reads: 0 slow row(s), 7 DIDs every 4th row\n"
+                    "Adapter restored (receive filter off, header 7DF, headers off).\n")
+        return 0, out
+
+    def cat(self, args):
+        p = self.vdir / "scans" / f"{DAY}_cat_temp_capture.txt"
+        p.parent.mkdir(exist_ok=True)
+        p.write_text("013C: ...\n", encoding="utf-8")
+        return 0, (f"Saved scans/{p.name}\nComplete rounds: 20\nPaired 013C3D: 20 of 20 equal\n"
+                   f"Single 013C / 013D: 10 of 10 equal\nVerdict: {self.verdict}: one value for both banks\n")
+
+    def unittest(self):
+        out = ("test_shared (tests.test_obd_log_cat_temp.Verdicts.test_shared) ... ok\n"
+               "test_real (tests.test_obd_log_cat_temp.RealCapture.test_real) ... skipped 'no capture in "
+               "tests/fixtures/cat_temp'\n\n----------------------------------------------------------------------\n"
+               "Ran 6 tests in 0.01s\n\n")
+        return self.unittest_rc, out + ("OK (skipped=1)\n" if self.unittest_rc == 0 else "FAILED (failures=1)\n")
+
+    # -------------------------------------------------------------- drive
+    def dstart(self, args):
+        assert "--enhanced" not in args
+        rel = f"logs/{DAY}_test_drive_1100.csv"
+        self.drive_csv = self.vdir / rel
+        self.write_csv(self.drive_csv, 1, self.drive_rate)
+        (self.vdir / "logs" / ".drive.json").write_text(json.dumps(
+            {"started": f"{DAY} 11:00", "log": rel, "log_pid": 4242}), encoding="utf-8")
+        return 0, f"Starting drive {DAY} 11:00\n  Logger running → {rel}\nStop after parking: drive stop\n"
+
+    def dstop(self, args):
+        self.write_csv(self.drive_csv, int(self.drive_rate * self.drive_s), self.drive_rate)
+        st = json.loads((self.vdir / "logs" / ".drive.json").read_text())
+        st["stopped"] = f"{DAY} 11:15"
+        (self.vdir / "logs" / ".drive.json").write_text(json.dumps(st), encoding="utf-8")
+        for i, (trig, codes) in enumerate(self.captures):
+            p = self.vdir / "logs" / f"{self.drive_csv.stem}_capture_11050{i}_{trig}.json"
+            p.write_text(json.dumps({"at": f"{DAY}T11:05:0{i}", "reason": f"new code {codes}",
+                                     "window": {"before_s": 60, "after_s": 30, "from_t_s": 240, "to_t_s": 330},
+                                     "new_codes": codes, "new_codes_ecu": [f"7E8:{c}" for c in codes],
+                                     "note": "pending code seen in Mode 07", "status": "complete",
+                                     "rows": [{"t_s": 240}], "columns": ["t_s"]}), encoding="utf-8")
+        return 0, f"Drive {DAY} 11:00 stopped\n  Log logs/{self.drive_csv.name}: rows\n  Captures: {len(self.captures)}\n"
+
+    # -------------------------------------------------------------- cloud
+    def cstatus(self, args):
+        return 0, "Files: 2 pending, 30 up to date\n"
+
+    def cplan(self, args):
+        lines = []
+        if self.dec2 and self.dec2_pending:
+            lines = [json.dumps({"action": "create", "rel": f"scans/scan_{cc.DEC2}_1830.json"}),
+                     json.dumps({"action": "create", "rel": f"logs/{cc.DEC2}_test_drive_1840.csv"})]
+        return 0, "\n".join(lines + [json.dumps({"action": "none"})]) + "\n"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.vdir = Path(self.tmp.name) / "2099-fake-car"
+        (self.vdir / "logs").mkdir(parents=True)
+        (self.vdir / "profile.md").write_text(f"# Car\n- **VIN `{VIN}`** (verified over OBD)\n", encoding="utf-8")
+        self.car = Car(self.vdir)
+        self.asked, self.said, self.slept = [], [], []
+        self.answers = []
+        self.t = [0.0]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ask(self, prompt):
+        self.asked.append(prompt)
+        a = self.answers.pop(0) if self.answers else ""
+        if isinstance(a, BaseException):
+            raise a
+        return a
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.t[0] += s
+
+    def session(self, only=None):
+        return cc.Session(self.vdir, runner=self.car, ask=self.ask, say=self.said.append, sleep=self.sleep,
+                          clock=lambda: self.t[0], today=DAY, only=only)
+
+    def run_(self, phase=None, resume=False, only=None):
+        s = self.session(only)
+        rc = s.run(phase=phase, resume=resume)
+        return rc, s.state
+
+    def grades(self, state):
+        return {k: v["grade"] for k, v in state["items"].items()}
+
+    def assertNoUnsafeCalls(self):
+        for c in self.car.calls:
+            self.assertNotIn("clear", c)
+            if c.startswith("obd_tool raw"):
+                self.assertEqual(c, "obd_tool raw 010C 0105")
+
+
+class PhaseA(Base):
+    def test_all_pass(self):
+        rc, st = self.run_("keyon")
+        g = self.grades(st)
+        self.assertEqual(rc, 0)
+        for iid in ("vin", "79.discover", "81.switch", "81.answer", "81.saved", "81.restored", "80.listed",
+                    "80.restored", "80.engine", "81.codes", "79.scan_after", "80.scan_after", "81.scan_after"):
+            self.assertEqual(g[iid], cc.PASS, (iid, st["items"][iid]))
+        self.assertEqual(g["80.forscan"], cc.LOOK)
+        self.assertEqual(g["79.profile"], cc.LOOK)
+        self.assertEqual(self.car.calls, ["obd_tool probe", "obd_tool raw 010C 0105", "obd_tool scan",
+                                          "module discover", "obd_tool scan --modules", "obd_tool scan"])
+        self.assertNoUnsafeCalls()
+        self.assertEqual(st["context"]["stored_at_start"]["codes"], ["P0456"])
+
+    def test_vin_mismatch_stops_everything(self):
+        self.car.vin = "1FAKE00TEST999999"
+        rc, st = self.run_()
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.grades(st)["vin"], cc.FAIL)
+        self.assertNotIn("module discover", self.car.calls)
+        self.assertEqual(self.car.calls[-1], "obd_tool scan")
+        self.assertNotIn(VIN, (self.vdir / st["report"]).read_text())
+
+    def test_engine_running_asks_then_skip(self):
+        self.car.rpm = [780]
+        self.answers = ["skip"]
+        rc, st = self.run_("keyon")
+        self.assertEqual(rc, 0)
+        self.assertIn("engine OFF", self.asked[0])
+        self.assertEqual(st["phases"]["keyon"]["status"], "skipped")
+        self.assertEqual(self.grades(st)["79.discover"], cc.SKIP)
+        self.assertNotIn("module discover", self.car.calls)
+
+    def test_engine_turned_off_after_asking(self):
+        self.car.rpm = [780, 0]
+        self.answers = [""]
+        rc, st = self.run_("keyon")
+        self.assertEqual(self.grades(st)["79.discover"], cc.PASS)
+        self.assertEqual(self.car.calls.count("obd_tool raw 010C 0105"), 2)
+
+    def test_gate_no_rpm_answer_uses_volts(self):
+        self.car.rpm = [None]
+        rc, st = self.run_("keyon")
+        self.assertEqual(self.grades(st)["79.discover"], cc.PASS)
+        self.assertEqual(self.asked, [])
+
+    def test_gate_no_rpm_high_volts_asks(self):
+        self.car.rpm, self.car.volts = [None], 13.9
+        self.answers = ["s"]
+        rc, st = self.run_("keyon")
+        self.assertEqual(st["phases"]["keyon"]["status"], "skipped")
+        self.assertIn("13.9 V", self.asked[0])
+
+    def test_discover_not_restored_fails_and_stops(self):
+        self.car.discover_restored = False
+        rc, st = self.run_("keyon")
+        g = self.grades(st)
+        self.assertEqual(rc, 2)
+        self.assertEqual(g["81.restored"], cc.FAIL)
+        self.assertEqual(g["79.discover"], cc.FAIL)
+        self.assertNotIn("obd_tool scan --modules", self.car.calls)
+        self.assertEqual(st["phases"]["keyon"]["status"], "stopped")
+        self.assertIn("Unplug", st["phases"]["keyon"]["reason"])
+
+    def test_no_sjb_fails_answer(self):
+        self.car.ms_answer = ("HVAC",)
+        rc, st = self.run_("keyon")
+        self.assertEqual(self.grades(st)["81.answer"], cc.FAIL)
+
+    def test_ms_can_not_switched(self):
+        self.car.ms_switched, self.car.ms_answer = False, ()
+        rc, st = self.run_("keyon")
+        g = self.grades(st)
+        self.assertEqual(g["81.switch"], cc.FAIL)
+        self.assertEqual(g["81.answer"], cc.FAIL)
+        self.assertEqual(g["81.saved"], cc.SKIP)
+
+    def test_module_missing_from_scan_modules(self):
+        self.car.mod_listed = ["PCM", "ABS", "SJB", "HVAC"]
+        rc, st = self.run_("keyon")
+        self.assertEqual(self.grades(st)["80.listed"], cc.FAIL)
+        self.assertIn("IPC-HS", st["items"]["80.listed"]["reason"])
+
+    def test_scan_modules_not_restored(self):
+        self.car.modules_restored = False
+        rc, st = self.run_("keyon")
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.grades(st)["80.restored"], cc.FAIL)
+        self.assertNotIn("80.scan_after", st["items"])
+
+    def test_unreadable_discover_never_passes(self):
+        self.car.discover_garbage = True
+        rc, st = self.run_("keyon")
+        g = self.grades(st)
+        for iid in ("79.discover", "81.switch", "81.answer", "81.saved", "81.restored"):
+            self.assertEqual(g[iid], cc.FAIL, iid)
+            self.assertIn("couldn't read", st["items"][iid]["reason"])
+        self.assertEqual(rc, 2)   # exit 1 with no "Adapter restored" line: not believed restored
+
+    def test_only_80_without_inventory_is_couldnt_read(self):
+        rc, st = self.run_("keyon", only={80})
+        self.assertEqual(self.grades(st)["80.listed"], cc.FAIL)
+        self.assertIn("couldn't read", st["items"]["80.listed"]["reason"])
+
+    def test_only_80(self):
+        (self.vdir / "module_inventory.json").write_text(json.dumps(
+            {"modules": {n: {"confidence": "checked on this car"} for n in INVENTORY}}))   # from an earlier discover
+        rc, st = self.run_("keyon", only={80})
+        self.assertNotIn("module discover", self.car.calls)
+        self.assertTrue(all(k.startswith("80.") or k == "vin" for k in st["items"]))
+        self.assertEqual(self.grades(st)["80.listed"], cc.PASS)
+
+
+class PhaseB(Base):
+    def test_gate_waits_then_all_pass(self):
+        self.car.rpm, self.car.coolant = [0, 750, 760], [20, 60, 88]
+        rc, st = self.run_("warm")
+        g = self.grades(st)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.said.count("Start the engine and let it idle."), 1)
+        self.assertEqual(self.slept, [30, 30])
+        for iid in ("78.probe", "82.supported", "78.read", "78.restored", "82.rate", "82.columns", "82.restored",
+                    "78.scan_after", "82.scan_after"):
+            self.assertEqual(g[iid], cc.PASS, (iid, st["items"][iid]))
+        self.assertEqual(g["83.verdict"], cc.LOOK)
+        self.assertIn("cat_temp:shared", st["items"]["83.verdict"]["reason"])
+        self.assertEqual(g["83.unittest"], cc.LOOK)   # RealCapture skipped until the fixture is copied
+        self.assertIn("ratio 0.90", st["items"]["82.rate"]["reason"])
+        logs = [c for c in self.car.calls if c.startswith("obd_log")]
+        self.assertEqual(logs, ["obd_log warm_idle_82off 300", "obd_log warm_idle_82on 300 --enhanced"])
+        self.assertIn("python -m unittest tests.test_obd_log_cat_temp -v", self.car.calls)
+        self.assertNoUnsafeCalls()
+        self.assertFalse((self.vdir.parent / "tests").exists())   # no fixture copied, no profile edit
+        self.assertNotIn("cat_temp", (self.vdir / "profile.md").read_text())
+
+    def test_gate_times_out(self):
+        self.car.rpm, self.car.coolant = [750], [40]
+        rc, st = self.run_("warm")
+        self.assertEqual(st["phases"]["warm"]["status"], "skipped")
+        self.assertIn("not warm", st["phases"]["warm"]["reason"])
+        self.assertEqual(self.grades(st)["78.probe"], cc.SKIP)
+        self.assertNotIn("module probe", self.car.calls)
+        self.assertLessEqual(sum(self.slept), cc.GATE_MAX_S)
+
+    def test_unsupported_did_fails(self):
+        self.car.rpm = [750]
+        self.car.probe_ok = set(ENH) - {"0398"}
+        rc, st = self.run_("warm")
+        g = self.grades(st)
+        self.assertEqual(g["82.supported"], cc.FAIL)
+        self.assertEqual(g["78.read"], cc.FAIL)
+
+    def test_empty_enhanced_columns_fail(self):
+        self.car.rpm = [750]
+        self.car.on_cols = False
+        rc, st = self.run_("warm")
+        self.assertEqual(self.grades(st)["82.columns"], cc.FAIL)
+
+    def test_odd_tft_needs_a_look(self):
+        self.car.rpm = [750]
+        self.car.tft = -40.0
+        rc, st = self.run_("warm")
+        self.assertEqual(self.grades(st)["78.read"], cc.LOOK)
+
+    def test_inconclusive_verdict_and_failed_unittest(self):
+        self.car.rpm = [750]
+        self.car.verdict, self.car.unittest_rc = "inconclusive", 1
+        rc, st = self.run_("warm")
+        g = self.grades(st)
+        self.assertEqual(g["83.verdict"], cc.FAIL)
+        self.assertEqual(g["83.unittest"], cc.FAIL)
+
+
+class PhaseC(Base):
+    def baseline(self, rate, seconds=900, name=f"2026-12-01_test_drive_0900.csv"):
+        self.car.write_csv(self.vdir / "logs" / name, int(rate * seconds), rate)
+
+    def drive(self, **kw):
+        self.answers = ["", ""]      # ready to drive; parked
+        return self.run_("drive", **kw)
+
+    def test_no_baseline(self):
+        rc, st = self.drive()
+        g = self.grades(st)
+        self.assertEqual(rc, 0)
+        self.assertEqual(g["86.drive"], cc.PASS)
+        self.assertEqual(g["86.rate"], cc.SKIP)
+        self.assertIn("no baseline", st["items"]["86.rate"]["reason"])
+        self.assertEqual(g["86.captures"], cc.SKIP)
+        self.assertIn("Logging. Drive 15 minutes, then park and press Enter.", self.said)
+        self.assertEqual(self.car.calls[-2:], ["drive start", "drive stop"])
+
+    def test_short_earlier_drive_is_no_baseline(self):
+        self.baseline(2.0, seconds=300)
+        rc, st = self.drive()
+        self.assertEqual(self.grades(st)["86.rate"], cc.SKIP)
+
+    def test_rate_within_5_percent(self):
+        self.baseline(2.05)
+        rc, st = self.drive()
+        self.assertEqual(self.grades(st)["86.rate"], cc.PASS)
+
+    def test_rate_off_by_20_percent(self):
+        self.baseline(2.5)
+        rc, st = self.drive()
+        self.assertEqual(self.grades(st)["86.rate"], cc.FAIL)
+
+    def test_capture_for_old_code_fails(self):
+        self.run_("keyon")                       # stored at start: P0456
+        self.car.captures = [("P0456", ["P0456"])]
+        self.answers = ["", ""]
+        rc, st = self.run_("drive", resume=True)
+        self.assertEqual(self.grades(st)["86.no_old"], cc.FAIL)
+
+    def test_new_capture_needs_a_look(self):
+        self.run_("keyon")
+        self.car.captures = [("P0301", ["P0301"])]
+        self.answers = ["", ""]
+        rc, st = self.run_("drive", resume=True)
+        g = self.grades(st)
+        self.assertEqual(g["86.no_old"], cc.PASS)
+        self.assertEqual(g["86.captures"], cc.LOOK)
+        self.assertIn("7E8:P0301", " ".join(st["items"]["86.captures"]["evidence"]))
+        self.assertTrue(any("_capture_" in f for f in st["items"]["86.captures"]["files"]))
+
+    def test_ctrl_c_mid_drive_stops_drive_and_resume_grades(self):
+        self.answers = ["", KeyboardInterrupt()]
+        rc, st = self.run_("drive")
+        self.assertEqual(rc, 130)
+        self.assertEqual(self.car.calls[-1], "drive stop")
+        saved = json.loads((self.vdir / "logs" / cc.STATE_NAME).read_text())
+        self.assertFalse(saved["context"]["drive_running"])
+        self.assertEqual(saved["phases"]["drive"]["status"], "stopped")
+        self.assertFalse(list((self.vdir / "logs").glob("*.tmp")))
+        n = len(self.car.calls)
+        rc, st = self.run_("drive", resume=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("drive start", self.car.calls[n:])
+        self.assertNotIn("drive stop", self.car.calls[n:])
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+
+    def test_refuses_while_another_drive_logs(self):
+        (self.vdir / "logs" / ".drive.json").write_text(json.dumps({"log": "logs/x.csv", "log_pid": 1}))
+        rc = cc.main(["run", "--phase", "drive"], vehicle_dir=self.vdir, runner=self.car, ask=self.ask,
+                     say=self.said.append, today=DAY)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.car.calls, [])
+
+
+class PhaseD(Base):
+    def test_no_dec2_files_here(self):
+        rc, st = self.run_("pi")
+        g = self.grades(st)
+        self.assertEqual(g["84.dec2"], cc.SKIP)
+        self.assertEqual(g["85.pi"], cc.SKIP if not (cc.ROOT / "tools" / "auto_drive.py").exists() else cc.LOOK)
+        self.assertEqual(self.car.calls, ["cloud status", "cloud plan"])
+
+    def test_dec2_pending(self):
+        (self.vdir / "scans").mkdir()
+        (self.vdir / "scans" / f"scan_{cc.DEC2}_1830.json").write_text("{}")
+        (self.vdir / "logs" / f"{cc.DEC2}_test_drive_1840.csv").write_text("t_s\n0\n")
+        self.car.dec2 = True
+        rc, st = self.run_("pi")
+        g = self.grades(st)
+        self.assertEqual(g["84.dec2"], cc.LOOK)
+        self.assertEqual(g["84.upload"], cc.LOOK)
+        self.assertIn("Claude does this", st["items"]["84.upload"]["reason"])
+        self.assertIn("pending (create)", " ".join(st["items"]["84.dec2"]["evidence"]))
+
+    def test_dec2_uploaded(self):
+        (self.vdir / "scans").mkdir()
+        rels = [f"scans/scan_{cc.DEC2}_1830.json", f"logs/{cc.DEC2}_test_drive_1840.csv"]
+        for r in rels:
+            (self.vdir / r).write_text("x")
+        (self.vdir / ".cloud.json").write_text(json.dumps({"files": {r: {"id": "1", "sha256": "ab"} for r in rels}}))
+        self.car.dec2, self.car.dec2_pending = True, False
+        rc, st = self.run_("pi")
+        self.assertEqual(self.grades(st)["84.upload"], cc.PASS)
+
+
+class WholePass(Base):
+    def test_full_pass_report_and_state(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = ["", ""]
+        rc, st = self.run_()
+        self.assertEqual(rc, 0)
+        md = self.vdir / st["report"]
+        self.assertEqual(md.name, f"{DAY}_car-checks.md")
+        text = md.read_text()
+        for h in ("## #78", "## #79", "## #80", "## #81", "## #82", "## #83", "## #84", "## #85", "## #86"):
+            self.assertIn(h, text)
+        self.assertNotIn(VIN, text)
+        js = json.loads(md.with_suffix(".json").read_text())
+        self.assertEqual(js["issues"]["81"]["items"]["81.answer"]["grade"], cc.PASS)
+        outs = sorted((self.vdir / "logs" / "car_checks" / DAY).glob("*.txt"))
+        self.assertEqual(len(outs), len(self.car.calls))
+        self.assertTrue(all(v["status"] == "done" for v in st["phases"].values()))
+        self.assertNoUnsafeCalls()
+        # every check in scope got a grade
+        self.assertEqual(set(st["items"]), {i[0] for i in cc.ITEMS})
+
+    def test_resume_after_replug_skips_done_steps(self):
+        self.car.modules_restored = False
+        rc, _ = self.run_("keyon")
+        self.assertEqual(rc, 2)
+        self.car.modules_restored = True
+        n = len(self.car.calls)
+        rc, st = self.run_("keyon", resume=True)
+        self.assertEqual(rc, 0)
+        again = self.car.calls[n:]
+        self.assertNotIn("module discover", again)
+        self.assertEqual(again, ["obd_tool probe", "obd_tool raw 010C 0105", "obd_tool scan",
+                                 "obd_tool scan --modules", "obd_tool scan"])
+        self.assertEqual(self.grades(st)["80.restored"], cc.PASS)
+
+    def test_new_run_keeps_unfinished_state(self):
+        self.car.modules_restored = False
+        self.run_("keyon")
+        self.car.modules_restored = True
+        rc, st = self.run_("keyon")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(list((self.vdir / "logs").glob(".car_checks_*.json"))), 1)
+
+    def test_status_and_list_run(self):
+        self.run_("pi")
+        cc.cmd_status(self.vdir)
+        cc.cmd_list(self.vdir)
+        cc.cmd_report(self.vdir)
+
+
+class Parsing(unittest.TestCase):
+    def test_rpm_coolant(self):
+        self.assertEqual(cc.rpm_coolant("010C: ['SEARCHING...', '41 0C 0B B8']\n0105: ['41 05 7B']\n"), (750.0, 83.0))
+        self.assertEqual(cc.rpm_coolant("010C: ['NO DATA']\n0105: ['STOPPED']\n"), (None, None))
+        self.assertEqual(cc.rpm_coolant("garbage"), (None, None))
+
+    def test_adapter_ok(self):
+        self.assertFalse(cc.adapter_ok("Adapter restored: NO (x). Unplug and replug the adapter"))
+        self.assertFalse(cc.adapter_ok("WARNING: couldn't confirm the adapter was restored (x)."))
+        self.assertTrue(cc.adapter_ok("Adapter restored: yes"))
+
+    def test_profile_vin_masked(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "profile.md").write_text("- **VIN `3FAHP0HG5CR******`**\n")
+            self.assertIsNone(cc.profile_vin6(d))
+
+
+if __name__ == "__main__":
+    unittest.main()
