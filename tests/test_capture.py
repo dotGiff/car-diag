@@ -490,6 +490,21 @@ class AroundTheLogger(unittest.TestCase):
         self.assertEqual(c["status"], "cut_short")
         self.assertIn("cut short", text)
 
+    def test_drive_stop_says_when_the_code_watch_stopped(self):
+        log, _ = write_capture(self.v)
+        capture.write_codes_off(log, "12:03:10", "couldn't read the codes after the adapter came back")
+        state = {"started": "2026-12-02 12:00:00", "log": str(log.relative_to(self.v))}
+        (self.v / "logs" / ".drive.json").write_text(json.dumps(state), encoding="utf-8")
+        cwd, out = os.getcwd(), io.StringIO()
+        os.chdir(self.v)
+        try:
+            with mock.patch("drive.pu.speak"), contextlib.redirect_stdout(out):
+                drive.stop(types.SimpleNamespace(no_notes=True, apply=False, model=None))
+        finally:
+            os.chdir(cwd)
+        self.assertIn("Captures stopped: code watch off from 12:03:10: couldn't read the codes after the adapter "
+                      "came back. Codes that set after that weren't captured", out.getvalue())
+
     def test_cloud_plan_uploads_captures(self):
         _, p = write_capture(self.v)
         out = io.StringIO()
@@ -2235,3 +2250,115 @@ class RandomDrives(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdapterOutageRound4(unittest.TestCase):
+    """Review round 4: #2 the outage window starts at the last full code read; #4 drive_watch stays on through
+    a long outage while the logger is alive and retrying; #6 a capture's after-window counts only logged
+    seconds and names the gap."""
+
+    def test_the_resume_note_gets_the_last_full_code_read(self):
+        w, seen = capture.CodeWatch(), []
+        empty = R({"pending": [], "stored": []})
+        for t in (0.0, 2.0, 30.0, 32.0):   # start read, then the 30 s poll
+            w.pid01(False, 0, t, empty)
+            w.poll(t, empty)
+        evs = w.resume(70.0, False, 0, R({"pending": ["P0302"], "stored": []}),
+                       lambda last: seen.append(last) or f"window from {last}")
+        self.assertEqual(seen, [30.0])     # not the pause (say 50 s), not the start
+        self.assertEqual([e["note"] for e in evs if e["action"] == "new"], ["window from 30.0"])
+
+    def test_drive_watch_stays_on_while_the_logger_is_paused(self):
+        import subprocess
+        import threading
+        import time as _t
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "2026-12-02_test_drive.csv"
+            log.write_text("t_s,wall,rpm,coolant_C\n", encoding="utf-8")
+            p = subprocess.Popen([sys.executable, str(ROOT / "tools" / "drive_watch.py"), str(log), "--watch",
+                                  "stall=1", "end=2", "poll=0.2"],
+                                 stdout=subprocess.PIPE, text=True, env={**os.environ, "CAR_DIAG_VOICE": "0"})
+            try:
+                for i in range(3):
+                    with log.open("a") as f:
+                        f.write(f"{i},12:00:0{i},800,90\n")
+                    _t.sleep(0.4)
+                stop = threading.Event()
+
+                def beat():   # the logger's lost branch: one heartbeat per retry
+                    while not stop.is_set():
+                        capture.mark_paused(log, "12:00:03")
+                        stop.wait(0.5)
+                th = threading.Thread(target=beat)
+                th.start()
+                _t.sleep(5)    # the outage: no rows for well over end=2
+                capture.write_codes_off(log, "12:00:03", "couldn't read the codes after the adapter came back")
+                _t.sleep(1)
+                alive = p.poll() is None
+                stop.set()
+                th.join()
+                old = _t.time() - capture.PAUSED_FRESH_S - 1   # the logger died: its heartbeat goes stale
+                os.utime(capture.paused_path(log), (old, old))
+                try:
+                    out = p.communicate(timeout=15)[0]
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    out = "NOT ENDED\n" + p.communicate()[0]
+            finally:
+                if p.poll() is None:
+                    p.kill()
+        self.assertTrue(alive, out)
+        self.assertIn("the adapter isn't answering and the logger keeps retrying", out)
+        self.assertIn("ALERT code watch off from 12:00:03", out)   # said after a 5 s outage (end=2)
+        self.assertLess(out.index("code watch off"), out.index("\nENDED "))
+
+    def test_the_after_window_counts_only_logged_seconds_and_names_the_gap(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "logs" / "2026-12-02_test_drive_1200.csv"
+            log.parent.mkdir()
+            ts = [i * 0.5 for i in range(0, 400) if not 50 <= i * 0.5 < 62]   # no rows 50-62 s (outage)
+            log.write_text("t_s,wall,rpm\n" + "".join(f"{t},12:00:00,800\n" for t in ts), encoding="utf-8")
+            rec = capture.Recorder(log, triggers=capture.load_triggers())
+            rec.code_event({"reasons": ["new pending code P0301"], "new_codes": ["P0301"], "before": {},
+                            "after": {}, "action": "new", "item": 1}, {"t_s": 40.0, "wall": "12:00:40"})
+            c = capture.fill(capture.captures_for(log)[0], log, final=True)
+        self.assertEqual(c["status"], "complete")
+        self.assertAlmostEqual(c["after_logged_s"], 60 - 12.5, delta=0.6)
+        self.assertRegex(c["note"], r"No rows for 1[23] s during an adapter outage \(50–62 s\)")
+
+
+class AdapterOutageRound5(unittest.TestCase):
+    """Review round 5: #2 "may be old" only when no read start list shows the code is new; #3 a gap before the
+    trigger is named as a gap, not as logging starting late."""
+
+    def test_a_code_new_against_the_other_kinds_start_list_is_not_maybe_old(self):
+        w = capture.CodeWatch()
+        start = R({"pending": None, "stored": []})   # pending start list unreadable, stored read (empty)
+        for t in (0.0, 2.0):
+            w.pid01(False, 0, t, start)
+            w.poll(t, start)
+        evs = w.resume(20.0, True, 1, R({"pending": ["7E8:P0302"], "stored": ["7E8:P0302"]}), "N")
+        new = [e for e in evs if e["action"] == "new"]
+        self.assertEqual(len(new), 1)
+        self.assertNotIn(capture.NOTE_NOBASE_OUTAGE, new[0]["note"])
+        # only in the unread kind: nothing shows it's new, so it is noted
+        w = capture.CodeWatch()
+        for t in (0.0, 2.0):
+            w.pid01(False, 0, t, start)
+            w.poll(t, start)
+        evs = w.resume(20.0, False, 0, R({"pending": ["7E8:P0302"], "stored": []}), "N")
+        self.assertIn(capture.NOTE_NOBASE_OUTAGE, [e for e in evs if e["action"] == "new"][0]["note"])
+
+    def test_a_gap_before_the_trigger_is_not_a_late_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "logs" / "2026-12-02_test_drive_1200.csv"
+            log.parent.mkdir()
+            ts = [i * 0.5 for i in range(0, 400) if not 20 <= i * 0.5 < 32]   # no rows 20-32 s
+            log.write_text("t_s,wall,rpm\n" + "".join(f"{t},12:00:00,800\n" for t in ts), encoding="utf-8")
+            rec = capture.Recorder(log, triggers=capture.load_triggers())
+            rec.code_event({"reasons": ["new pending code P0301"], "new_codes": ["P0301"], "before": {},
+                            "after": {}, "action": "new", "item": 1}, {"t_s": 60.0, "wall": "12:01:00"})
+            c = capture.fill(capture.captures_for(log)[0], log, final=True)
+        self.assertNotIn("Logging started", c["note"])
+        self.assertRegex(c["note"], r"No rows for 1[23] s during an adapter outage \(20–32 s\)")
+        self.assertAlmostEqual(c["before_logged_s"], 60 - 12.5, delta=0.6)
