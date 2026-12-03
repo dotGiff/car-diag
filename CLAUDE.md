@@ -28,7 +28,7 @@ car-diag/
 
 | Tool | Use |
 |---|---|
-| `obd_tool ports` | List serial ports and mark the adapter candidates (never opens a port). Any `obd_tool`/`obd_log`/`leak_hunt` command takes `--port <port>` to override detection |
+| `obd_tool ports` | List serial ports and mark the adapter candidates (never opens a port). Any `obd_tool`/`obd_log`/`leak_hunt`/`cat_temp_capture` command takes `--port <port>` to override detection |
 | `obd_tool probe` | Adapter only (key off OK): port, firmware, battery voltage |
 | `obd_tool scan` | Key ON: VIN, stored/pending/permanent DTCs per ECU, readiness, freeze frame, Mode 06 → `scans/scan_*.md` plus a structured twin `scans/scan_*.json` (schema in `tools/scan_data.py`) |
 | `obd_tool raw <cmds…>` | Raw ELM/OBD commands. Allow-list: read-only modes 01/02/03/05/06/07/09/0A and informational AT/ST commands; anything else (04, Mode 22/UDS, `ATCAF0`, `STPX`…) is refused |
@@ -37,6 +37,7 @@ car-diag/
 | `leak_hunt [min]` | Spoken vacuum-leak detector: says "Hit, bank N" when STFT or wideband λ drops while MAF is steady. Ignores idle-up/fan cycles. **Needs two banks with wideband λ (PIDs 06/08/34/38)**; on other cars run `obd_log` and read STFT around each spray |
 | `cue "TEXT" [--when GLOB --until COND] [--delay S] [--for S --then TEXT] [--confirm COND]` | Spoken cue for a hands-on step ("Spray the purge hose now", "Hold 2,500" with a countdown, then "Let go"). Waits on a log condition first if asked; prints `CUE HH:MM:SS text`. Works as `./diag <vehicle> cue` or `./diag run cue` |
 | `cloud plan / mark / car-file / status / pending` | Google Drive copy of the vehicle folder for the car file (see **Car file** below): `plan` lists uploads as JSON with file references, `mark` records Drive ids in `.cloud.json`, `status` lists files new or changed since their upload; `pending` (`./diag run cloud pending --all` for every car with a Drive folder) exits 3 when any are waiting, 4 when only files over 100 MB are left (never uploaded: copy by hand), 1 when it can't check (unreadable `.cloud.json`, or one with uploads but no top Drive folder; symlinked car dirs are followed), which `plan`/`mark` also refuse to overwrite); `pi/power.sh off` uses it |
+| `cat_temp_capture [--rounds N]` / `run cat_temp_capture verdict <file>` | Catalyst temps 3C/3D: one shared PCM value or a logger mix-up (#83)? Key on, warm idle: sends only `ATH1 0100 0105` and rounds of `013C 013D 013C3D`, saves the replies (no port/serial) to `scans/<date>_cat_temp_capture.txt` and prints car / logger_multi_pid / logger_decode / inconclusive (fewer than 3 complete rounds, or a value outside 0–1,200 °C). Steps: `tests/fixtures/cat_temp/README.md` |
 | `obd_tool clear --yes` | Clears codes (Mode 04). Refuses unless key on, engine off (RPM 0, < 13.0 V); re-reads codes after. **Only with the owner's explicit approval this session, never on a car they don't own.** `raw` refuses everything off its read-only allow-list |
 
 Tools that take paths instead of a vehicle: run from the repo root with `./diag run <tool> ...`:
@@ -127,6 +128,8 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 **Wideband λ:** closed loop should hover 0.97–1.03. λ high on only one bank → that bank has the problem.
 
 **Downstream O2 / catalytic converter:** at steady cruise a healthy converter holds the downstream sensor fairly steady at 0.6–0.8 V. Count how often it crosses 0.45 V: if the downstream sensor switches about as often as the upstream one, the converter isn't storing oxygen. Compare banks. Mode 06 catalyst MIDs 0x21/0x22 (lower is better). **Don't recommend a converter until misfires and lean running are fixed.**
+
+**Catalyst temps** (`cat_b1_C`/`cat_b2_C`, PIDs 3C/3D) are a PCM model on cars without catalyst temperature sensors, and may be one value for both banks (the Fusion's are identical in every log, #83). Never use a bank difference, or the lack of one, as evidence. Once checked on the car (`./diag <v> cat_temp_capture`, see `tests/fixtures/cat_temp/README.md`), the profile line gets the typed marker `[cat_temp:shared checked YYYY-MM-DD]`; only that marker, never prose, makes `cat_check` call it one shared value.
 
 **Misfire:** Mode 06 MIDs 0xA2+ (per cylinder, TIDs 0x0B/0x0C). One cylinder → plug/coil swap test, then injector, then compression. Spread across cylinders → think lean mixture. Use **`/misfire`** (`misfire check`, `swap`, `verdict`).
 
