@@ -25,6 +25,14 @@ Safety (core, a profile can't widen it):
   - Bus-switch commands a profile supplies must be exactly one of BUS_CMDS (STP 33, STP 53, STPR); the
     transport sends core's own string, never the profile's text, and refuses any command with a control
     character (a CR would split it into two commands).
+  - The transport itself is an allow-list too (LINK_CMDS): ModuleLink only ever writes ATH1 / ATH0, ATSH and
+    ATCRA with a 3-digit ID (or ATCRA alone), STP 33 / STP 53 / STPR, and a request the guard passed. Any other
+    protocol preset (STP 51 / 52 raw CAN, STP 54 29-bit...), a bus monitor (STMA, STM, ATMA), STPX, ATCAF0 or
+    anything else is refused before a byte is written.
+  - An extra bus (#81, Ford MS-CAN on pins 3/11 via STP 53) is entered only by the profile's own `enter`
+    commands, read with the car parked and key on, and always left with STP 33 + STPR 33 (restore, every exit).
+    "?" to the enter command = that bus is not available on this adapter or firmware (BusError.unavailable):
+    callers skip that bus's modules and say so. Drive logging (obd_log, drive, leak_hunt) never switches bus.
   - Module IDs: request in 700-7F7 (not 7DF or the J1979 response IDs), response = request + 8, matching the
     adapter's automatic ISO-TP flow control (sent to response - 8), so flow control only goes to a declared
     request ID.
@@ -87,7 +95,17 @@ class LinkError(RuntimeError):
 
 
 class BusError(LinkError):
-    """A bus switch the adapter didn't accept."""
+    """A bus switch the adapter didn't accept. unavailable: the enter command answered "?" (the adapter or its
+    firmware doesn't have that bus); bus: the bus it tried to enter (None when leaving failed)."""
+
+    def __init__(self, msg, bus=None, unavailable=False):
+        super().__init__(msg)
+        self.bus, self.unavailable = bus, unavailable
+
+
+UNAVAILABLE = "not available on this adapter or firmware"
+# Everything ModuleLink may write, as sent (one space where the adapter expects it). A request passes guard() first.
+LINK_CMDS = re.compile(r"ATH[01]|ATSH [0-9A-F]{3}|ATCRA( [0-9A-F]{3})?|STP 33|STP 53|STPR|[0-9A-F]{2}( [0-9A-F]+)?")
 
 
 # ----------------------------------------------------------------------------------------------- interface
@@ -170,6 +188,15 @@ class MakeProfile:
 
     def default_bus(self):
         return next(b for b in self.buses if b.default)
+
+    def bus_order(self):
+        """Buses in the order reads visit them: the default first (no switch), then each extra bus once."""
+        return [self.default_bus()] + [b for b in self.buses if not b.default]
+
+    def modules_in_bus_order(self, modules=None):
+        """Modules grouped by bus in bus_order(), profile order within a bus: one switch per extra bus."""
+        mods = list(self.modules if modules is None else modules)
+        return [m for b in self.bus_order() for m in mods if m.bus == b.name]
 
     def module(self, name):
         return next((m for m in self.modules if m.name == name), None)
@@ -460,6 +487,7 @@ class ModuleLink:
         self._bus, self._target, self._h1 = self.default, None, False
         self.restored = None
         self.restore_problems = []
+        self.entered = []  # extra buses this link switched to (restore then leaves and confirms the default)
 
     def __enter__(self):
         return self
@@ -473,6 +501,8 @@ class ModuleLink:
         corrupt the command, so it is refused before anything is written."""
         if re.search(r"[\x00-\x1f\x7f]", cmd):
             raise Refused(f"adapter command {cmd!r} contains a control character")
+        if not LINK_CMDS.fullmatch(cmd):
+            raise Refused(f"adapter command {cmd!r} is not one the module link sends (LINK_CMDS allow-list)")
         return self.elm.cmd(cmd, wait=self.wait)
 
     @staticmethod
@@ -489,9 +519,16 @@ class ModuleLink:
         if not bus.default:
             for c in bus.enter:
                 self._bus = bus  # from here on, restore must leave it
-                why = self._step(self._core(c), "OK")
-                if why:
-                    raise BusError(f"{bus.name}: {why}: not available on this adapter or firmware")
+                if bus.name not in self.entered:
+                    self.entered.append(bus.name)
+                cmd = self._core(c)
+                r = self._send(cmd)
+                if not any(l.strip().upper() == "OK" for l in r):
+                    if any(l.strip() == "?" for l in r):
+                        raise BusError(f"{bus.name} {UNAVAILABLE} ({cmd} answered ?)", bus=bus.name,
+                                       unavailable=True)
+                    raise BusError(f"{bus.name}: couldn't switch ({cmd}: expected OK, got "
+                                   f"{' | '.join(r) if r else 'no reply'})", bus=bus.name)
 
     def _leave_steps(self):
         steps = [(self._core(c), "OK") for c in self._bus.leave]

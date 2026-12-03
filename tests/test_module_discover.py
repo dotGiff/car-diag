@@ -40,15 +40,20 @@ def f188(rid, text):
 
 
 class Car:
-    """Stateful fake adapter. answers[request_id][request] = reply lines (or a callable/exception). Tracks the
-    header, receive filter and headers-on state so a test can see what the next tool inherits."""
+    """Stateful fake adapter. answers[request_id][request] = reply lines (or a callable/exception) on HS-CAN;
+    ms[request_id][request] the same on MS-CAN (after STP 53, #81). Tracks the header, receive filter, headers-on
+    state and the bus (STP 53 / STP 33, STPR prints 53 / 33, as the OBDLink FRPM 8.6 says) so a test can see what
+    the next tool inherits. stp53: the reply to STP 53 (["?"] = an adapter without MS-CAN)."""
 
-    def __init__(self, answers=None, more=None, protocol="6"):
+    def __init__(self, answers=None, more=None, protocol="6", ms=None, stp53=("OK",)):
         self.answers = answers or {}
+        self.ms = ms or {}
+        self.stp53 = list(stp53)
         self.more_lines = list(more or [])
         self.protocol = protocol
         self.sent = []
         self.sh, self.cra, self.h1 = "7DF", None, False
+        self.bus = "33"
 
     def cmd(self, c, wait=5.0):
         self.sent.append(c)
@@ -66,13 +71,22 @@ class Car:
             return ["OK"]
         if c == "ATDPN":
             return [self.protocol]
+        if c == "STP 53":
+            if self.stp53 == ["OK"]:
+                self.bus = "53"
+            return list(self.stp53)
+        if c == "STP 33":
+            self.bus = "33"
+            return ["OK"]
+        if c == "STPR":
+            return [self.bus]
         if c.startswith(("AT", "ST")):
             return ["OK"]
-        if c == "0100":  # functional request: only works with the default header and no receive filter
-            if self.sh != "7DF" or self.cra:
+        if c == "0100":  # functional request: only works on HS-CAN with the default header and no receive filter
+            if self.sh != "7DF" or self.cra or self.bus != "33":
                 return ["NO DATA"]
             return ["7E8 06 41 00 BE 3F A8 13"] if self.h1 else ["41 00 BE 3F A8 13"]
-        r = self.answers.get(self.sh, {}).get(c)
+        r = (self.answers if self.bus == "33" else self.ms).get(self.sh, {}).get(c)
         if isinstance(r, BaseException) or (isinstance(r, type) and issubclass(r, BaseException)):
             raise r
         return list(r) if r is not None else ["NO DATA"]
@@ -85,7 +99,8 @@ class Car:
         return {c[5:] for c in self.sent if c.startswith("ATSH ")}
 
 
-CANDIDATES = {m.request_id for m in FORD.modules if m.bus == "HS-CAN"}
+CANDIDATES = {m.request_id for m in FORD.modules}  # both buses (#81); IPC and APIM share an ID across them
+N_CANDIDATES = len(FORD.modules)
 PCM_PN = "CE5A-12A650-AXB"
 ABS_PN = "AE53-2C219-AE"
 
@@ -205,7 +220,7 @@ class Discovery(unittest.TestCase):
         seq = [c for c in car.sent if c in ("22 F188", "3E 00") or c.startswith("ATSH")]
         self.assertEqual(seq[:2], ["ATSH 7E0", "22 F188"])  # PCM answered: no 3E 00
         self.assertNotIn("3E 00", seq[1:seq.index("ATSH 760")])
-        self.assertEqual(car.sent.count("3E 00"), len(CANDIDATES) - 2)
+        self.assertEqual(car.sent.count("3E 00"), N_CANDIDATES - 2)
 
     def test_wrong_id_reply_does_not_count(self):
         car = Car({"765": {"22 F188": f188("7E8", PCM_PN), "3E 00": ["738 02 7E 00"]}})
@@ -237,7 +252,7 @@ class Discovery(unittest.TestCase):
     def test_inventory_saved_with_date_and_confidence_upgrade(self):
         run(Car(fusion()), self.d)
         inv = json.loads((self.d / md.INVENTORY_FILE).read_text())
-        self.assertEqual((inv["make"], inv["bus"], inv["checked"]), ("Ford", "HS-CAN", "2026-12-02"))
+        self.assertEqual((inv["make"], inv["buses"], inv["checked"]), ("Ford", ["HS-CAN", "MS-CAN"], "2026-12-02"))
         m = inv["modules"]
         self.assertEqual(m["ABS"]["confidence"], "checked on this car")
         self.assertEqual(m["ABS"]["last_answered"], "2026-12-02")
@@ -273,7 +288,7 @@ class Discovery(unittest.TestCase):
         self.assertEqual(rec["modules"]["PCM"]["confidence"], "checked on this car")
         self.assertEqual(rec["modules"]["HCM"]["status"], "no answer")
         text = mdp.read_text()
-        self.assertIn("| PCM | 7E0 / 7E8 | answered |", text)
+        self.assertIn("| HS-CAN | PCM | 7E0 / 7E8 | answered |", text)
         self.assertIn(PCM_PN, text)
         self.assertIn("Adapter restored: yes", text)
 
@@ -292,7 +307,9 @@ class Discovery(unittest.TestCase):
         rec = json.loads(js.read_text())
         self.assertTrue(rec["interrupted"])
         self.assertEqual(set(rec["modules"]), {"PCM", "ABS"})
-        self.assertEqual(rec["not_asked"], ["IPC-HS", "RCM", "OCSM", "PSCM", "TCM", "APIM-HS", "HCM"])
+        self.assertEqual(rec["not_asked"], ["IPC-HS", "RCM", "OCSM", "PSCM", "TCM", "APIM-HS", "HCM", "SJB", "ACM",
+                                            "IPC-MS", "APIM-MS", "FCIM", "FDIM", "HVAC", "PAM"])
+        self.assertNotIn("STP 53", car.sent)  # stopped before MS-CAN: never switched
         self.assertIn("not asked", mdp.read_text())
         inv = json.loads((self.d / md.INVENTORY_FILE).read_text())
         self.assertEqual(set(inv["modules"]), {"PCM", "ABS"})  # unasked modules aren't written as "no answer"
@@ -346,11 +363,14 @@ class MakeNeutral(unittest.TestCase):
             dids=(), services=("22",))
         car = Car({"701": {"22 ABCD": frames("709", [0x62, 0xAB, 0xCD, 0x41, 0x42])}})
         res = md.discover(car, prof)
-        self.assertEqual([(r["module"], r["status"], r["part_number"]) for r in res["results"]],
-                         [("ENG", "answered", "AB")])
-        self.assertEqual(car.headers(), {"701", "7DF"})  # no presence DID or another bus: never addressed
+        self.assertEqual([(r["module"], r["bus"], r["status"], r["part_number"]) for r in res["results"]],
+                         [("ENG", "BUS-A", "answered", "AB"), ("BODY", "BUS-B", "no answer", None)])
+        self.assertEqual(car.headers(), {"701", "726", "7DF"})  # no presence DID: never addressed
         self.assertNotIn("3E 00", car.sent)               # the profile doesn't enable 3E 00
-        self.assertNotIn("STP 53", car.sent)
+        # #81: the other bus is reached only through the profile's own enter / leave / confirm commands
+        self.assertEqual(car.sent[car.sent.index("STP 53"):],
+                         ["STP 53", "ATSH 726", "ATCRA 72E", "22 ABCD", "ATCRA", "ATSH 7DF", "ATH0", "STP 33", "STPR"])
+        self.assertTrue(res["restored"])
 
     def test_no_make_profile_never_opens_the_port(self):
         with tempfile.TemporaryDirectory() as d:
@@ -473,7 +493,7 @@ class ReviewRound2(unittest.TestCase):
         self.assertTrue(rec["interrupted"])
         self.assertTrue(rec["adapter_restored"])
         self.assertEqual(rec["modules"], {})
-        self.assertEqual(len(rec["not_asked"]), len(CANDIDATES))
+        self.assertEqual(len(rec["not_asked"]), N_CANDIDATES)
         self.assertIn("Adapter restored: yes", self.printed(p))
         self.assertFalse((self.d / md.INVENTORY_FILE).exists())
 
