@@ -525,6 +525,25 @@ class Rotation(unittest.TestCase):
         self.assertEqual(rs[-1]["tft_C"], "81.6875")
         self.assertIn("tft_C: blank", out)
 
+    def test_only_not_supported_lets_the_batch_carry_on(self):
+        """7F 22 31 is a clean answer from the PCM: the batch goes on. No answer ends it (straight to the
+        restore) and the rest of its slice is asked first on the next slow row."""
+        for kind, cut in (("nrc31", False), ("nodata", True), ("short", True)):
+            with self.subTest(kind):
+                d = tempfile.mkdtemp(dir=self.d)
+                ford_dir(d, supported=FORD.log_dids)
+                log, car, out, err = run(d, secs=20, dids=lambda t, did: kind if did == "0388" else
+                                         OBDB.get(did, [0] * FORD.did(did).nbytes))
+                self.assertIsNone(err)
+                bs = batches(car.sent)
+                if cut:
+                    self.assertEqual(bs[0], ["ATSH 7E0", "ATCRA 7E8", "22 0382", "22 0388"] + BACK)
+                    self.assertEqual(bs[1][2:5], ["22 038A", "22 038B", "22 038C"])
+                else:
+                    self.assertEqual(bs[0][2:5], ["22 0382", "22 0388", "22 038A"])
+                    self.assertNotIn("ended early", out)
+                self.assertEqual(rows(log)[0]["misf_c2"], "")
+
     def test_value_not_read_again_for_three_rotations_is_blanked(self):
         car = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
         car.h1 = True
@@ -615,10 +634,16 @@ class HeadersLostMidRun(unittest.TestCase):
         self.assertIsNone(err)
         self.assertTrue(state["done"])
         self.assertEqual([r["t_s"] for r in rs if r["rpm"] == ""], [])   # Mode 01 never lost
-        # only the rest of the cut-off batch went out on the reset adapter's default header (read-only, unanswered)
-        self.assertEqual([b[0] for b in car.bad], ["22 1E1C", "22 0334"])
+        # only the read in flight went out on the reset adapter's default header; the batch ended there
+        self.assertEqual([b[0] for b in car.bad], ["22 1E1C"])
         self.assertIn("tft_C: blank", out)                # the read the reset cut off is blank, not 0
+        self.assertIn("1 batch(es) ended early", out)
         bs = batches(car.sent)
+        i = car.sent.index("22 1E1C")
+        self.assertEqual(car.sent[i + 1:i + 4], BACK)     # straight to the restore: no further 22 in that batch
+        cut = [b for b in bs if "22 1E1C" in b][0]
+        nxt = bs[bs.index(cut) + 1]
+        self.assertEqual(nxt, ["ATSH 7E0", "ATCRA 7E8", "22 0334", "22 0403", "22 0404"] + BACK)   # normal again
         self.assertGreater(len(bs), 3)                    # enhanced reads carried on after the reset
         self.assertNotEqual(rs[-1]["misf_c1"], "")
         self.assertEqual(car.sent[-3:], RESTORE)

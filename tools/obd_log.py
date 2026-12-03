@@ -42,7 +42,8 @@ address, so each slow row switches the adapter to it (ATSH <request ID>, ATCRA <
 first), reads one identifier per request, then puts back the logger's state (ATCRA, ATSH 7DF, ATH1):
 every Mode 01/03/07 request still goes to the functional address and every ECU's codes are still heard. A read
 that fails (no answer, "not supported", cut short) blanks that column until its next good read, never 0; the
-others keep their last good value, and a value not read again within STALE_ROTATIONS (3) full rotations is
+others keep their last good value. Any failure other than "not supported" also ends the batch (the adapter may
+have reset onto 7DF): the rest are asked first on the next slow row, and a value not read again within STALE_ROTATIONS (3) full rotations is
 blanked. The run carries on. If the logger's state can't be confirmed after a batch, enhanced reads and new-code
 captures stop for the rest of the run, and no row is written (so drive_watch says the data stopped) until ATCRA,
 ATSH 7DF and ATH1 all answer OK again, retried every LOST_RETRY_S (1 s) (said once, with "unplug and replug"). The run
@@ -120,6 +121,7 @@ class EnhancedLog:
         self.broken = None       # why enhanced reads stopped for the rest of the run, else None
         self.unsure = False      # the logger's adapter state (7DF, no filter, headers on) isn't confirmed
         self.restored = None
+        self.cut_short = 0       # batches ended early by a reply that wasn't a clean answer
 
     @property
     def stale_after(self):
@@ -196,9 +198,16 @@ class EnhancedLog:
                 if r["status"] == "ok" and r["value"] is not None:
                     v = r["value"]
                     self.good[d.column] = (round(v, 6) if isinstance(v, float) else v, self.slow)
-                else:
-                    self.good.pop(d.column, None)    # unknown now: never the older value
-                    self._blank(d.column, mp.STATUS_TEXT[r["status"]])
+                    continue
+                self.good.pop(d.column, None)    # unknown now: never the older value
+                self._blank(d.column, mp.STATUS_TEXT[r["status"]])
+                if r["status"] != "not_supported":
+                    # Not a clean answer from the module's own response ID (no answer, unreadable or headerless,
+                    # another negative reply): the adapter may have reset onto 7DF. Ask nothing more in this
+                    # batch; the rest are asked first next slow row and keep their forward-fill/stale rules.
+                    self.next = (self.next - (len(batch) - len(done))) % len(self.dids)
+                    self.cut_short += 1
+                    break
         except mp.Refused as ex:   # a profile/guard mismatch: never retried
             self.broken = f"refused by the module guard: {ex}"
         finally:
@@ -236,6 +245,9 @@ class EnhancedLog:
                  "identifiers each."]
         for c, (n, why) in self.blank.items():
             lines.append(f"  {c}: blank {n} time(s) in {self.reads.get(c, 0)} reads (last: {why})")
+        if self.cut_short:
+            lines.append(f"  {self.cut_short} batch(es) ended early on a reply that wasn't a clean answer "
+                         "(the rest were asked on the next slow row)")
         if self.broken:
             lines.append(f"  stopped early: {self.broken}")
         if self.restored:
