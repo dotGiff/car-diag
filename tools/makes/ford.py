@@ -14,7 +14,14 @@ CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/); the DIDS table b
 licence, with credit to OBDb. OBDb marks 2011 and 2012 unverified for these, so each one is "seen on a 2010"
 until it answers on the car (`./diag <vehicle> module probe` records that in module_support.json).
 
-More modules (ABS, IPC, RCM... #79) and the MS-CAN bus (STP 53 / STP 33, #81) are added here, not in core.
+HS-CAN module table (#79), 2010-2012 Fusion (CD338). Which modules sit on HS-CAN: Ford workshop manual, 2011
+Fusion FWD V6-3.0L, Module Communications Network, Principles of Operation (via charm.li): ABS, APIM (if
+equipped), HCM (if equipped), IPC (the only gateway, on both buses), OCSM, PCM, PSCM (if equipped), RCM, TCM (if
+equipped). Addresses and confidence per module below: checked = answered on the owner's car; seen = answered on
+a 2010 Fusion in OBDb test data; reported = a Ford module chart for a related model or a community list;
+unknown = find by scan. Every module's presence check is 22 F188 (Ford software part number, reported for Ford
+modules), then 3E 00 once (`./diag <vehicle> module discover`). Modules on both buses get a name per bus
+(IPC-HS now; IPC-MS with the MS-CAN bus, STP 53 / STP 33, #81). Those are added here, not in core.
 """
 from make_profile import Bus, Did, MakeProfile, Module
 
@@ -52,6 +59,34 @@ DIDS = (  # CC BY-SA 4.0, from OBDb Ford-Fusion (see module docstring)
     _d("D137", "DTC count", 1, "count", "dtc_count22"),
 )
 
+FFGUIDE = ("Ford Focus module chart https://www.ffguide.net/module_configuration_diagnosis_and_testing-687.html; "
+           "https://carcoding.app/en/ecu/brand/ford/")
+FOFUSION2 = ("2013+ Fusion chart https://www.fofusion2.com/ford_fusion_module_configuration_system_operation_and_"
+             "component_description_description_and_operation-2618.html")
+
+
+def _m(name, req, resp, confidence, source, note=""):
+    return Module(name=name, request_id=req, response_id=resp, bus="HS-CAN", confidence=confidence, source=source,
+                  presence_did="F188", note=note)
+
+
+MODULES = (  # HS-CAN candidates, in the issue's order; discovery addresses only these
+    _m("PCM", "7E0", "7E8", "checked", "answers Mode 01-0A on the 2012 Fusion's scans; OBDb 2010 test data for "
+       "Mode 22", "engine computer"),
+    _m("ABS", "760", "768", "seen", "OBDb 2010 test data (answered 22 3987 wheel speeds, 22 3201 steering angle)",
+       "anti-lock brakes"),
+    _m("IPC-HS", "720", "728", "seen", "OBDb 2010 test data (answered 22 404C odometer on HS-CAN)",
+       "instrument cluster, HS-CAN side (gateway to MS-CAN)"),
+    _m("RCM", "737", "73F", "reported", FFGUIDE, "airbag (restraints control)"),
+    _m("OCSM", "765", "76D", "reported", FFGUIDE, "occupant classification (seat weight)"),
+    _m("PSCM", "730", "738", "reported", FOFUSION2, "power steering, if equipped"),
+    _m("TCM", "7E1", "7E9", "unknown", "OBDb lists 7E1 DIDs as unverified; on this car the transmission may be "
+       "run from the PCM", "transmission, if equipped"),
+    _m("APIM-HS", "7D0", "7D8", "reported", f"{FFGUIDE}; {FOFUSION2}; on both buses",
+       "SYNC, HS-CAN side, if equipped"),
+    _m("HCM", "734", "73C", "reported", FOFUSION2, "headlamps, if equipped"),
+)
+
 PROFILE = MakeProfile(
     make="Ford",
     names=("Ford",),
@@ -61,8 +96,7 @@ PROFILE = MakeProfile(
     wmis=("1FA", "1FB", "1FC", "1FD", "1FM", "1FT", "1ZV", "2FA", "2FM", "2FT",
           "3FA", "3FE", "3FM", "3FT"),
     buses=(Bus(name="HS-CAN", protocol="6", default=True),),  # OBD pins 6/14, ISO 15765-4 CAN 11/500 (STP 33)
-    modules=(Module(name="PCM", request_id="7E0", response_id="7E8", bus="HS-CAN", confidence="checked",
-                    source="answers Mode 01-0A on the 2012 Fusion's scans; OBDb 2010 test data for Mode 22"),),
+    modules=MODULES,
     dids=DIDS,
     services=("22", "1901", "1902", "3E00"),
     attribution="DID table adapted from OBDb Ford-Fusion (github.com/OBDb/Ford-Fusion), CC BY-SA 4.0",

@@ -4,7 +4,10 @@ vehicle's make profile. `obd_tool raw` stays as strict as before: this command c
 commands (ATSH / ATCRA), the user never types a header, and every request passes make_profile.guard().
 
   ./diag <vehicle> module info           # which make profile this car gets, its modules and DIDs, and what
-                                         #   the last probe found (no adapter)
+                                         #   the last probe and discovery found (no adapter)
+  ./diag <vehicle> module discover       # key ON: which of the profile's modules answer on the default bus
+                                         #   (Ford: HS-CAN), with part numbers; saves module_inventory.json
+                                         #   and scans/modules_<stamp>.md + .json (module_discover.py)
   ./diag <vehicle> module probe          # key ON (engine running for most values): ask every DID once;
                                          #   saves <vehicle>/module_support.json (status + date per DID)
   ./diag <vehicle> module read [DID ...] # read the DIDs the probe found supported (or the named ones)
@@ -48,11 +51,17 @@ def pick_dids(profile, vehicle_dir, kind, dids):
                 sys.exit(f"Refused {d}: not in the {profile.make} profile's DID table (`module info` lists them).")
             out.append(x)
         return out, ""
+    import module_discover
+    present = module_discover.present_modules(vehicle_dir, profile)
+    skip = set() if present is None else {d.module for d in profile.dids} - {m.name for m in present}
+    skip_note = (f"Skipping {', '.join(sorted(skip))}: never answered `module discover` on this car." if skip else "")
     if kind == "probe":
-        return list(profile.dids), ""
+        return [d for d in profile.dids if d.module not in skip], skip_note
     sup = mp.supported_dids(vehicle_dir, profile)
     if sup is None:
-        return list(profile.dids), "Never probed on this car: asking every DID once (run `module probe` to save which answer)."
+        return ([d for d in profile.dids if d.module not in skip],
+                " ".join(x for x in ("Never probed on this car: asking every DID once (run `module probe` to save "
+                                     "which answer).", skip_note) if x))
     if not sup:
         sys.exit("The last probe found no supported DIDs (engine off? key off?). Run `module probe` again with "
                  "the engine running.")
@@ -168,8 +177,19 @@ def write_report(vehicle_dir, profile, kind, stamp, results, before, link, inter
 def info(profile, how, vehicle_dir):
     print(f"Make profile: {profile.make} ({how})")
     print(f"Services: {', '.join(profile.services)} (read-only; core blocks writes, clears, actuation, sessions)")
+    import module_discover
+    inv = module_discover.load_inventory(vehicle_dir)
+    found = inv.get("modules", {}) if inv.get("make") == profile.make else {}
+    print(f"Last discovery: {inv.get('checked') if found else 'never'}")
     for m in profile.modules:
-        print(f"Module {m.name}: request {m.request_id} / response {m.response_id} on {m.bus} [{m.confidence}]")
+        e = found.get(m.name)
+        seen = ""
+        if e:
+            seen = f"; {e['status']} on {e['checked']}" + (f", last answered {e['last_answered']}"
+                                                          if e.get("last_answered") else "")
+            seen += f", {e['part_number']}" if e.get("part_number") else ""
+        print(f"Module {m.name}: request {m.request_id} / response {m.response_id} on {m.bus} "
+              f"[{e['confidence'] if e else m.confidence}{seen}]")
     sup = mp.load_support(vehicle_dir)
     mods = sup.get("modules", {}) if sup.get("make") == profile.make else {}
     print(f"Last probe: {sup.get('checked') if mods else 'never'}")
@@ -183,7 +203,7 @@ def info(profile, how, vehicle_dir):
 def main(argv, vehicle_dir=None):
     vehicle_dir = Path(vehicle_dir or Path.cwd())
     argv = take_port_arg(list(argv))
-    if not argv or argv[0] not in ("info", "probe", "read"):
+    if not argv or argv[0] not in ("info", "probe", "read", "discover"):
         sys.exit(__doc__)
     profile, how = mp.for_vehicle(vehicle_dir)
     if profile is None:
@@ -193,7 +213,11 @@ def main(argv, vehicle_dir=None):
         return info(profile, how, vehicle_dir)
     e = open_elm()
     try:
-        run(e, profile, vehicle_dir, argv[0], dids=argv[1:], chosen_by=how)
+        if argv[0] == "discover":
+            import module_discover
+            module_discover.run(e, profile, vehicle_dir, chosen_by=how)
+        else:
+            run(e, profile, vehicle_dir, argv[0], dids=argv[1:], chosen_by=how)
     finally:
         e.close()
 
