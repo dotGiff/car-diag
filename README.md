@@ -96,7 +96,9 @@ car least, roughly 35–45 minutes plus warm-up:
 2. **Warm idle** (about 20 min): it says "Start the engine and let it idle" and waits until RPM is over 400 and
    coolant is 80 °C, then runs `module probe` and `read`, two 5-minute idle logs (plain and `--enhanced`), the
    catalyst-temperature capture and its test, and a plain scan.
-3. **Drive** (15–20 min): it starts the drive log and says when to go; press Enter after parking.
+3. **Drive** (15–20 min): it starts the drive log and says when to go; press Enter after parking. Run from
+   chat or the Pi (no terminal, or `--no-prompt`), it starts the drive and exits; after parking run
+   `./diag <vehicle> car_checks parked`.
 4. **Uploads and Pi** (2 min, no adapter): which Dec 2 files are still waiting for Drive, and the Pi auto-start
    steps to do by hand.
 
@@ -104,7 +106,8 @@ Bring the adapter and laptop (lid open) or the Pi, park outdoors or somewhere ve
 route. A FORScan code report from the same day is useful for comparing module codes. `car_checks list` shows every
 check; `--phase warm` or `--only 80,81` runs part of it; `status` and `report` read the saved results. A wrong VIN
 stops everything. If a tool can't confirm the adapter is back to normal, it stops and asks you to unplug and replug
-the adapter, then `--resume`.
+the adapter, then `--resume`. If the engine isn't warm after 15 minutes it asks whether to keep waiting (or, with
+no terminal, stops); `--resume` picks up the skipped or stopped phases in the same report.
 
 ### Captures: evidence when something happens
 On a drive log (`drive start`, or any `obd_log` test name containing "drive"), the logger watches for trigger conditions and, when one fires, saves a small evidence file next to the log: `logs/<drive log>_capture_<HHMMSS>_<trigger>.json` with what triggered it, the time, the codes before and after, and the log rows from 60 s before to 60 s after (taken from the running CSV). The file is written at the moment (`"status": "collecting"`), finished once the after-window is logged (`"complete"`), or at stop with what exists (`"cut_short"`, with a note saying how much). `drive_watch` says the trigger's line ("New engine code. Saved.") if voice is on, `drive stop` lists the captures, and `cloud plan` uploads them with the rest of the vehicle folder.

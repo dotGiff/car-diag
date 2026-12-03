@@ -7,6 +7,7 @@ JSON, .drive.json), so the grading reads the same files and lines it will read a
 verified only against these fakes.
 """
 import csv
+import datetime as dt
 import json
 import os
 import sys
@@ -57,6 +58,8 @@ class Car:
         self.dec2 = False
         self.dec2_pending = True
         self.discover_garbage = False
+        self.mod_result = None      # force every module's result (e.g. "no_answer")
+        self.mc_error = None
 
     # -------------------------------------------------------------- runner
     def __call__(self, args, python=False):
@@ -112,11 +115,14 @@ class Car:
                 mods[n] = {"bus": bus, "result": "codes" if n == "SJB" else "no_codes",
                            "result_text": "1 code" if n == "SJB" else "no codes",
                            "codes": [{"code": "B1A89:13", "description": "open circuit"}] if n == "SJB" else []}
+                if self.mod_result:
+                    mods[n].update(result=self.mod_result, result_text="not read: no answer", codes=[])
             rec["module_codes"] = {"read": True, "bus": "HS-CAN", "buses": ["HS-CAN", "MS-CAN"],
                                    "bus_status": {"HS-CAN": "read", "MS-CAN": "read"}, "switched": ["MS-CAN"],
                                    "adapter_restored": self.modules_restored,
                                    "restore_problems": [] if self.modules_restored else ["STPR said 53"],
-                                   "unread": [], "modules": mods}
+                                   "unread": [], "modules": mods, "error": self.mc_error,
+                                   "interrupted": False}
             md_extra = ("Adapter restored: yes (back on HS-CAN: STPR confirmed)" if self.modules_restored
                         else "Adapter restored: NO (STPR said 53). Unplug and replug the adapter")
             if not self.modules_restored:
@@ -231,7 +237,8 @@ class Car:
         self.drive_csv = self.vdir / rel
         self.write_csv(self.drive_csv, 1, self.drive_rate)
         (self.vdir / "logs" / ".drive.json").write_text(json.dumps(
-            {"started": f"{DAY} 11:00", "log": rel, "log_pid": 4242}), encoding="utf-8")
+            {"started": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "log": rel, "log_pid": 4242}),
+            encoding="utf-8")
         return 0, f"Starting drive {DAY} 11:00\n  Logger running → {rel}\nStop after parking: drive stop\n"
 
     def dstop(self, args):
@@ -285,13 +292,14 @@ class Base(unittest.TestCase):
         self.slept.append(s)
         self.t[0] += s
 
-    def session(self, only=None):
+    def session(self, only=None, interactive=True):
         return cc.Session(self.vdir, runner=self.car, ask=self.ask, say=self.said.append, sleep=self.sleep,
-                          clock=lambda: self.t[0], today=DAY, only=only)
+                          clock=lambda: self.t[0], today=DAY, only=only, interactive=interactive,
+                          drive_live=lambda st: not st.get("stopped"))
 
-    def run_(self, phase=None, resume=False, only=None):
-        s = self.session(only)
-        rc = s.run(phase=phase, resume=resume)
+    def run_(self, phase=None, resume=False, only=None, interactive=True, parked=False):
+        s = self.session(only, interactive)
+        rc = s.run(phase=phase, resume=resume, parked=parked)
         return rc, s.state
 
     def grades(self, state):
@@ -440,14 +448,59 @@ class PhaseB(Base):
         self.assertFalse((self.vdir.parent / "tests").exists())   # no fixture copied, no profile edit
         self.assertNotIn("cat_temp", (self.vdir / "profile.md").read_text())
 
-    def test_gate_times_out(self):
+    def test_gate_times_out_owner_stops_waiting(self):
         self.car.rpm, self.car.coolant = [750], [40]
+        self.answers = ["n"]
         rc, st = self.run_("warm")
-        self.assertEqual(st["phases"]["warm"]["status"], "skipped")
-        self.assertIn("not warm", st["phases"]["warm"]["reason"])
-        self.assertEqual(self.grades(st)["78.probe"], cc.SKIP)
+        self.assertEqual(rc, 2)
+        self.assertIn("Keep waiting another 10 min? [Y/n]", self.asked[0])
+        self.assertEqual(st["phases"]["warm"]["status"], "stopped")
+        self.assertIn("engine not warm yet (coolant 40 °C", st["phases"]["warm"]["reason"])
+        self.assertIn("car_checks run --resume", st["phases"]["warm"]["reason"])
+        self.assertNotIn("78.probe", st["items"])
         self.assertNotIn("module probe", self.car.calls)
         self.assertLessEqual(sum(self.slept), cc.GATE_MAX_S)
+
+    def test_gate_times_out_keep_waiting(self):
+        n = cc.GATE_MAX_S // cc.GATE_EVERY_S + 3
+        self.car.rpm, self.car.coolant = [750], [40] * n + [85]
+        self.answers = [""]
+        rc, st = self.run_("warm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.grades(st)["78.probe"], cc.PASS)
+
+    def test_gate_times_out_no_terminal_halts(self):
+        self.car.rpm, self.car.coolant = [750], [40]
+        rc, st = self.run_("warm", interactive=False)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(st["phases"]["warm"]["status"], "stopped")
+        self.assertIn("engine not warm yet (coolant 40 °C", st["phases"]["warm"]["reason"])
+
+    def test_enhanced_log_not_restored_graded_then_resume_keeps_good_off_log(self):
+        self.car.rpm = [750]
+        orig = self.car.obd_log
+
+        def no_restore(args):
+            rc, out = orig(args)
+            if "--enhanced" in args:
+                out = out.replace("Adapter restored (receive filter off, header 7DF, headers off).",
+                                  "WARNING: couldn't confirm the adapter was restored (ATH0: no OK). Unplug and "
+                                  "replug the adapter before the next tool.")
+            return rc, out
+        self.car.obd_log = no_restore
+        rc, st = self.run_("warm")
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.grades(st)["82.restored"], cc.FAIL)
+        self.assertIn("Unplug", st["phases"]["warm"]["reason"])
+        self.car.obd_log = orig
+        n = len(self.car.calls)
+        rc, st = self.run_("warm", resume=True)
+        self.assertEqual(rc, 0)
+        logs = [c for c in self.car.calls[n:] if c.startswith("obd_log")]
+        self.assertEqual(logs, ["obd_log warm_idle_82on 300 --enhanced"])
+        self.assertEqual(self.grades(st)["82.restored"], cc.PASS)
 
     def test_unsupported_did_fails(self):
         self.car.rpm = [750]
@@ -549,7 +602,7 @@ class PhaseC(Base):
     def test_refuses_while_another_drive_logs(self):
         (self.vdir / "logs" / ".drive.json").write_text(json.dumps({"log": "logs/x.csv", "log_pid": 1}))
         rc = cc.main(["run", "--phase", "drive"], vehicle_dir=self.vdir, runner=self.car, ask=self.ask,
-                     say=self.said.append, today=DAY)
+                     say=self.said.append, today=DAY, drive_live=lambda st: True)
         self.assertEqual(rc, 2)
         self.assertEqual(self.car.calls, [])
 
@@ -633,6 +686,184 @@ class WholePass(Base):
         cc.cmd_status(self.vdir)
         cc.cmd_list(self.vdir)
         cc.cmd_report(self.vdir)
+
+
+class NoTerminal(Base):
+    """#1: Claude from chat or the Pi has no terminal: never wait on input()."""
+
+    def test_drive_is_two_commands(self):
+        rc, st = self.run_(interactive=False, phase=None, only={86, 84})
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(st["phases"]["drive"]["status"], "driving")
+        self.assertIn("car_checks parked", st["phases"]["drive"]["reason"])
+        self.assertIn("Logging. Drive 15 minutes, park, then run car checks parked.", self.said)
+        self.assertEqual(self.car.calls[-1], "drive start")
+        self.assertNotIn("cloud plan", self.car.calls)     # nothing after the drive starts
+        rc, st = self.run_(interactive=False, resume=True)  # a resume while driving keeps driving
+        self.assertEqual(rc, 0)
+        self.assertNotIn("drive stop", self.car.calls)
+        rc, st = self.run_(interactive=False, parked=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls[-3:], ["drive stop", "cloud status", "cloud plan"])
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+        self.assertEqual(st["phases"]["drive"]["status"], "done")
+
+    def test_main_no_prompt(self):
+        rc = cc.main(["run", "--phase", "drive", "--no-prompt"], vehicle_dir=self.vdir, runner=self.car,
+                     ask=self.ask, say=self.said.append, today=DAY, drive_live=lambda st: not st.get("stopped"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.asked, [])
+        rc = cc.main(["parked", "--no-prompt"], vehicle_dir=self.vdir, runner=self.car, ask=self.ask,
+                     say=self.said.append, today=DAY, drive_live=lambda st: not st.get("stopped"))
+        self.assertEqual(rc, 0)
+        self.assertIn("drive stop", self.car.calls)
+
+    def test_parked_without_a_pass(self):
+        rc = cc.main(["parked"], vehicle_dir=self.vdir, runner=self.car, ask=self.ask, say=self.said.append,
+                     today=DAY)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.car.calls, [])
+
+    def test_engine_running_in_phase_a_halts(self):
+        self.car.rpm = [780]
+        rc, st = self.run_("keyon", interactive=False)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.asked, [])
+        self.assertIn("engine OFF", st["phases"]["keyon"]["reason"])
+        self.assertNotIn("module discover", self.car.calls)
+
+    def test_eof_at_ready_prompt_halts_cleanly(self):
+        self.answers = [EOFError()]
+        rc, st = self.run_("drive")
+        self.assertEqual(rc, 2)
+        self.assertIn("--no-prompt", st["phases"]["drive"]["reason"])
+        self.assertNotIn("drive start", self.car.calls)
+
+    def test_eof_while_driving_keeps_the_drive(self):
+        self.answers = ["", EOFError()]
+        rc, st = self.run_("drive")
+        self.assertEqual(rc, 0)
+        self.assertEqual(st["phases"]["drive"]["status"], "driving")
+        self.assertNotIn("drive stop", self.car.calls)
+        rc, st = self.run_(parked=True)
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+
+
+class CtrlCInDriveStart(Base):
+    """#2: Ctrl-C while `drive start` is starting the logger and watcher."""
+
+    def test_stops_the_half_started_drive(self):
+        orig = self.car.dstart
+
+        def dstart(args):
+            orig(args)               # .drive.json written, logger spawned
+            raise KeyboardInterrupt
+        self.car.dstart = dstart
+        self.answers = [""]
+        rc, st = self.run_("drive")
+        self.assertEqual(rc, 130)
+        self.assertEqual(self.car.calls[-1], "drive stop")
+        self.assertTrue(json.loads((self.vdir / "logs" / ".drive.json").read_text()).get("stopped"))
+        self.car.dstart = orig
+        n = len(self.car.calls)
+        rc, st = self.run_("drive", resume=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls[n:], [])
+        self.assertEqual(st["phases"]["drive"]["status"], "done")
+
+    def test_resume_stops_own_drive_still_running(self):
+        orig = self.car.dstart
+
+        def dstart(args):
+            orig(args)
+            raise KeyboardInterrupt
+        self.car.dstart = dstart
+        self.answers = [""]
+        s = cc.Session(self.vdir, runner=self.car, ask=self.ask, say=self.said.append, today=DAY,
+                       interactive=True, drive_live=lambda st: False)   # the handler saw nothing running
+        self.assertEqual(s.run(phase="drive"), 130)
+        self.assertNotIn("drive stop", self.car.calls)
+        rc, st = self.run_("drive", resume=True)          # but it was: resume stops and grades it
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls[-1], "drive stop")
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+
+    def test_someone_elses_drive_is_not_stopped(self):
+        (self.vdir / "logs" / ".drive.json").write_text(json.dumps(
+            {"started": "2026-01-01 08:00:00", "log": "logs/x.csv", "log_pid": 7}))
+        s = self.session()
+        s.state = s.new_state()
+        s.ctx["drive_t0"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        s.ctx["drive_running"] = True
+        self.assertIsNone(s.own_drive())
+        self.assertTrue(s.drive_busy())
+
+
+class ResumeSameReport(Base):
+    """#3: --resume, with or without --phase, re-runs skipped or unfinished phases in the same pass."""
+
+    def test_cold_engine_then_resume_warm_keeps_phase_a(self):
+        self.car.rpm, self.car.coolant = [0, 0, 750], [40]
+        rc, st = self.run_(interactive=False)
+        self.assertEqual(rc, 2)
+        self.assertEqual(st["phases"]["warm"]["status"], "stopped")
+        report = st["report"]
+        self.car.coolant = [90]
+        rc, st = self.run_("warm", resume=True, interactive=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(st["phases"]["warm"]["status"], "done")
+        self.assertEqual(st["phases"]["keyon"]["status"], "done")
+        self.assertEqual(st["report"], report)
+        self.assertEqual(self.grades(st)["79.discover"], cc.PASS)
+        self.assertEqual(self.grades(st)["78.read"], cc.PASS)
+        self.assertEqual(len(list((self.vdir / "reports").glob("*_car-checks*.md"))), 1)
+
+    def test_skipped_drive_runs_on_resume(self):
+        self.answers = ["skip"]
+        rc, st = self.run_("drive")
+        self.assertEqual(st["phases"]["drive"]["status"], "skipped")
+        self.answers = ["", ""]
+        rc, st = self.run_(resume=True, only=None, phase="drive")
+        self.assertEqual(st["phases"]["drive"]["status"], "done")
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+
+
+class NotReadNeverPasses(Base):
+    """#6: a listed module that wasn't read is not a pass."""
+
+    def test_all_rows_not_read(self):
+        self.car.mod_result = "no_answer"
+        rc, st = self.run_("keyon")
+        g = self.grades(st)
+        self.assertEqual(g["80.listed"], cc.FAIL)
+        self.assertIn("not read", st["items"]["80.listed"]["reason"])
+        self.assertEqual(g["81.codes"], cc.FAIL)
+
+    def test_module_read_error(self):
+        self.car.mc_error = "CAN ERROR"
+        rc, st = self.run_("keyon")
+        g = self.grades(st)
+        self.assertEqual(g["80.listed"], cc.FAIL)
+        self.assertEqual(g["81.codes"], cc.FAIL)
+        self.assertIn("CAN ERROR", st["items"]["80.listed"]["reason"])
+
+    def test_probe_with_nothing_answered(self):
+        self.car.rpm = [750]
+        self.car.probe_ok = set()
+        rc, st = self.run_("warm")
+        self.assertEqual(self.grades(st)["78.probe"], cc.FAIL)
+
+
+class KeepAwake(unittest.TestCase):
+    """#5: diag.py keeps the computer awake for car_checks run / parked, like obd_log."""
+
+    def test_needs_awake(self):
+        sys.path.insert(0, str(cc.ROOT))
+        import diag
+        self.assertTrue(diag.needs_awake("car_checks", ["run", "--resume"]))
+        self.assertTrue(diag.needs_awake("car_checks", ["parked"]))
+        self.assertFalse(diag.needs_awake("car_checks", ["status"]))
 
 
 class Parsing(unittest.TestCase):
