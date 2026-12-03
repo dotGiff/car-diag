@@ -573,7 +573,8 @@ footer ul { margin: 0; padding-left: 18px; }
   function shownDetail(c) {
     var lines = (c.overrides || []).filter(function (o) { return o.line && inEffect(c, o); })
       .map(function (o) { return overrideSeg(c, o); }).reverse();
-    return lines.concat(c.detail ? [c.detail] : []).join(" · ");
+    /* fill-obd kept this result because a newer scan couldn't read its section: say so next to it (#80) */
+    return lines.concat(c.detail ? [c.detail] : []).concat(c.scan_note ? [c.scan_note] : []).join(" · ");
   }
   /* a check set by hand over a photo-backed walkthrough concern/fail says so, with its reason (every list) */
   function ovPill(c) {

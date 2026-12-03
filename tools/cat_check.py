@@ -98,7 +98,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, scan_files, unreadable  # noqa: E402
+from scan_data import load_scan, not_read, scan_files, unreadable  # noqa: E402
 from scorecard import is_cruise, load_log  # noqa: E402
 import converter_gate  # noqa: E402  (the one converter gate, shared with parts / /parts)
 from converter_gate import CAT_FAILS  # noqa: E402
@@ -455,6 +455,7 @@ def bank_verdicts(scan, trend, o2, positions):
                    | {x["bank"] for x in (o2 or {}).get("banks", [])}
                    | {cat_bank(c) for k in ("stored", "pending") for c in (scan or {}).get("codes", {}).get(k, [])})
     out = []
+    m06_unread = "mode06" in not_read((scan or {}).get("rec"))
     for b in banks:
         ev, verdict = [], "unknown"
         m = next((x for x in (scan or {}).get("m06", []) if x["bank"] == b), None)
@@ -480,6 +481,9 @@ def bank_verdicts(scan, trend, o2, positions):
         elif {"stored", "pending"} & set((scan or {}).get("codes_unreadable") or []):
             verdict = "unknown"  # a catalyst code would make it weak: unknown codes never read as ok (#39)
             ev.append("codes unreadable in the newest scan")
+        elif m is None and m06_unread:
+            verdict = "unknown"  # the PCM's own test wasn't read: O2 alone never calls a converter ok (#80)
+            ev.append("newest scan couldn't read Mode 06 (adapter/read failure)")
         elif (m and m["status"] == "PASS") or (o and o["verdict"] == "ok"):
             verdict = "ok"
         out.append({"bank": b, "position": positions.get(b), "verdict": verdict, "evidence": ev})
@@ -596,6 +600,7 @@ def analyse(d, log=None, test_b=None):
             "taken_at": rec.get("taken_at"), "codes": (scan or {}).get("codes"),
             "codes_unreadable": (scan or {}).get("codes_unreadable") or [],
             "readiness": (scan or {}).get("readiness"), "mode06": (scan or {}).get("m06", []), "trend": trend,
+            "mode06_not_read": "mode06" in not_read(rec), "readiness_not_read": "readiness" in not_read(rec),
             "o2": o2, "cat_temp": cat_temp, "banks": banks, "gate": g, "converter": conv, "summary": summary, "next": nxt, "after": after}
 
 
@@ -620,7 +625,9 @@ def render(r):
     elif not codes:
         out.append("Codes: no catalyst codes.")
     rd = r.get("readiness") or {}
-    if rd.get("catalyst") and rd["catalyst"] != "complete":
+    if r.get("readiness_not_read"):
+        out.append("Catalyst monitor: couldn't read readiness in the newest scan (adapter/read failure); re-scan.")
+    elif rd.get("catalyst") and rd["catalyst"] != "complete":
         out.append(f"Catalyst monitor {rd['catalyst']}: Mode 06 may be old or not run (/fix-check has the drive).")
     out.append("")
     out.append("Mode 06 catalyst (lower is better; over the limit = FAIL):")
@@ -640,7 +647,9 @@ def render(r):
         if m["bank"] not in {t["bank"] for t in r["trend"] or []}:
             out.append(f"  {bank_name(r, m['bank'])}: {fmt_ratio(m['value'])} vs limit {fmt_ratio(m['limit'])} {m['status']}")
     if not r["trend"]:
-        if not r["mode06"]:
+        if not r["mode06"] and r.get("mode06_not_read"):
+            out.append("  newest scan couldn't read Mode 06 (adapter/read failure): unknown, re-scan with the key on.")
+        elif not r["mode06"]:
             out.append("  none in the scans (the car may not report it, or the monitor hasn't run).")
     out.append("")
     o2 = r.get("o2")

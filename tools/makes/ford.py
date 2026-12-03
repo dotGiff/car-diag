@@ -59,6 +59,11 @@ DIDS = (  # CC BY-SA 4.0, from OBDb Ford-Fusion (see module docstring)
     _d("D137", "DTC count", 1, "count", "dtc_count22"),
 )
 
+# Module codes (#80): Ford's engineering tool (DET) sent 19 02 8F to module 727 and got back
+# 59 02 CA E1 00 00 0A E1 01 00 0A 9A 89 13 0A = U2100:00, U2101:00, B1A89:13, each status 0A. The same thread
+# shows `03 19 02 8F` (a length byte in front) refused with 7F 03 11: send the service bytes only.
+DET = ("Ford DET log, module 727, 19 02 8F: https://stackoverflow.com/questions/17621766/ford-can-data-and-elm327")
+
 FFGUIDE = ("Ford Focus module chart https://www.ffguide.net/module_configuration_diagnosis_and_testing-687.html; "
            "https://carcoding.app/en/ecu/brand/ford/")
 FOFUSION2 = ("2013+ Fusion chart https://www.fofusion2.com/ford_fusion_module_configuration_system_operation_and_"
@@ -100,4 +105,7 @@ PROFILE = MakeProfile(
     dids=DIDS,
     services=("22", "1901", "1902", "3E00"),
     attribution="DID table adapted from OBDb Ford-Fusion (github.com/OBDb/Ford-Fusion), CC BY-SA 4.0",
+    dtc_mask="8F",
+    dtc_form="{code}:{ft}",  # B1A89:13, as Ford tools print it
+    dtc_source=DET,
 )
