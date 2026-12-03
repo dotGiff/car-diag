@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Which modules answer on the default bus (Ford: HS-CAN, OBD pins 6 and 14), read-only. Make-neutral: the
-candidate table, the presence identifier and the decode come from the vehicle's make profile; this file has no
-make's IDs. Run it as `./diag <vehicle> module discover` (key ON).
+"""Which modules answer, on the default bus (Ford: HS-CAN, OBD pins 6 and 14) and on any extra bus the make
+profile names (Ford: MS-CAN, pins 3 and 11, #81), read-only. Make-neutral: the candidate table, the presence
+identifier, the decode and the bus-switch commands come from the vehicle's make profile; this file has no make's
+IDs and no adapter protocol command. Run it as `./diag <vehicle> module discover` (car parked, key ON).
 
-Per candidate in the profile's module table (default bus, with a presence_did), through make_profile's guard
-and ModuleLink (ATSH / ATCRA, restored on every exit):
+Buses: the default bus first, then each extra bus once (ModuleLink sends the profile's `enter` commands, e.g.
+STP 53, and on every exit the `leave` + confirm, e.g. STP 33 then STPR = 33). If the adapter answers "?" to the
+enter command, that bus's modules are "not asked: <bus> not available on this adapter or firmware" and the run
+carries on (nothing to switch back: the adapter never left). If the profile's enter_confirm fails (Ford: STPR
+doesn't print 53) the bus counts as unavailable too, and is still left. A bus where no module answered this run
+(discovery or 0100) is "silent": its modules' silence doesn't count toward skipping them (bus_silent_at in the
+inventory). A make with no extra bus never switches. Every module line names its bus.
+
+Per candidate in the profile's module table (with a presence_did), through make_profile's guard and ModuleLink
+(ATSH / ATCRA, restored on every exit):
   1. 22 <presence DID> (Ford: F188, software part number). A positive reply from the module's own response ID
      = answered; its data is decoded as ASCII (the part or software number).
   2. Otherwise, once: 3E 00 (tester present), only if the profile enables it. A 7E 00 from its own response
@@ -38,9 +47,49 @@ CHECKED = "checked on this car"
 
 
 def candidates(profile):
-    """Modules discovery may address: the profile's table on its default bus, those with a presence DID."""
-    bus = profile.default_bus().name
-    return [m for m in profile.modules if m.bus == bus and m.presence_did]
+    """Modules discovery may address: the profile's table with a presence DID, default bus first, then each
+    extra bus (one switch per bus)."""
+    return [m for m in profile.modules_in_bus_order() if m.presence_did]
+
+
+def each_module(link, todo, fn, report=None):
+    """fn(link, module) for each module in bus order -> (results, {bus: why} for buses the adapter doesn't have).
+    A bus whose enter command answers "?" is skipped (its modules stay unasked) and the rest go on; any other
+    error, and Ctrl-C, propagate to the caller (the link restores on its way out)."""
+    results, skipped = [], {}
+    for m in todo:
+        if m.bus in skipped:
+            continue
+        try:
+            r = fn(link, m)
+        except mp.BusError as ex:
+            if not (ex.unavailable and ex.bus == m.bus):
+                raise
+            skipped[m.bus] = str(ex)
+            continue
+        results.append(r)
+        if report:
+            report(r)
+    return results, skipped
+
+
+def bus_status(profile, todo, results, skipped, stopped=None):
+    """{bus name: read | <why not>} for every bus with a module in todo."""
+    asked = {r["module"] for r in results}
+    out = {}
+    for b in profile.bus_order():
+        mods = [m for m in todo if m.bus == b.name]
+        if not mods:
+            continue
+        if b.name in skipped:
+            out[b.name] = skipped[b.name]
+        elif all(m.name in asked for m in mods):
+            out[b.name] = "read"
+        elif any(m.name in asked for m in mods):
+            out[b.name] = f"partly read ({stopped or 'stopped'})"
+        else:
+            out[b.name] = f"not read ({stopped or 'stopped'})"
+    return out
 
 
 def part_number(data):
@@ -116,23 +165,26 @@ def discover(elm, profile, report=None, link=None):
     """Probe every candidate through one ModuleLink. -> {results, not_asked, interrupted, error, restored,
     restore_problems}. Ctrl-C and adapter errors stop the loop; the link restores the adapter either way."""
     todo = candidates(profile)
-    results, interrupted, error = [], False, None
+    results, skipped, interrupted, error = [], {}, False, None
     link = link or mp.ModuleLink(elm, profile)
+
+    def keep(r):
+        results.append(r)
+        if report:
+            report(r)
     try:
         with link:
-            for m in todo:
-                r = probe(link, m)
-                results.append(r)
-                if report:
-                    report(r)
+            _, skipped = each_module(link, todo, probe, report=keep)
     except KeyboardInterrupt:
         interrupted = True
     except (mp.Refused, mp.LinkError, OSError) as ex:
         error = str(ex)
     asked = {r["module"] for r in results}
+    stopped = "Ctrl-C" if interrupted else ("error" if error else None)
     return {"results": results, "not_asked": [m.name for m in todo if m.name not in asked],
             "interrupted": interrupted, "error": error, "restored": bool(link.restored),
-            "restore_problems": list(link.restore_problems)}
+            "restore_problems": list(link.restore_problems), "skipped_buses": skipped,
+            "bus_status": bus_status(profile, todo, results, skipped, stopped), "switched": list(link.entered)}
 
 
 # ----------------------------------------------------------------------------------------------- inventory
@@ -175,19 +227,31 @@ def obd_responders(profile, lines):
     return [m.name for m in profile.modules if m.bus == bus and m.response_id in ids]
 
 
+def silent_buses(profile, results, obd=()):
+    """Buses asked this run where no module answered (discovery or J1979 0100). Silence there can't be told from
+    a bus that isn't wired or didn't switch, so it never counts toward skipping a module."""
+    asked = {profile.module(r["module"]).bus for r in results}
+    heard = {profile.module(r["module"]).bus for r in results if answered(r["status"])}
+    heard |= {profile.module(n).bus for n in obd if profile.module(n)}
+    return [b.name for b in profile.bus_order() if b.name in asked - heard]
+
+
 def save_inventory(vehicle_dir, profile, results, checked, obd=(), when=None):
     """Merge this run into <vehicle>/module_inventory.json. Only modules asked this run get a status; a module
     in `obd` (answered J1979 0100 this run) gets answered_obd = today. An earlier answer is kept (last_answered,
     part number) when a module is silent today. A module that got plain NO DATA to every probe gets `when`
     (YYYY-MM-DDTHH:MM) added to no_answer_at, unless the module that answered 0100 had an adapter error this
-    run (then nobody's silence counts)."""
+    run (then nobody's silence counts), and unless no module on its bus answered this run (silent_buses(): that
+    run is recorded under bus_silent_at instead)."""
     when = when or f"{checked}T00:00"
     voided = any(r.get("adapter_error") for r in results if r["module"] in set(obd))
+    quiet_buses = silent_buses(profile, results, obd)
     inv = load_inventory(vehicle_dir)
     if inv.get("make") != profile.make:
         inv = {"schema": 1, "modules": {}}
     inv.setdefault("schema", 1)
-    inv.update(make=profile.make, bus=profile.default_bus().name, checked=checked)
+    inv.pop("bus", None)  # before #81: one bus per file; now every entry names its own bus
+    inv.update(make=profile.make, buses=[b.name for b in profile.bus_order()], checked=checked)
     mods = inv["modules"]
     for r in results:
         m = profile.module(r["module"])
@@ -195,7 +259,7 @@ def save_inventory(vehicle_dir, profile, results, checked, obd=(), when=None):
         now = answered(r["status"])
         last = checked if now else prev.get("last_answered")
         silent = [t.strftime(WHEN) for t in _times(prev)]
-        if r.get("silent") and not voided and when not in silent:
+        if r.get("silent") and not voided and m.bus not in quiet_buses and when not in silent:
             silent.append(when)
         mods[m.name] = dict(prev, **{
             "request_id": m.request_id, "response_id": m.response_id, "bus": m.bus,
@@ -203,6 +267,11 @@ def save_inventory(vehicle_dir, profile, results, checked, obd=(), when=None):
             "answered_by": r["answered_by"] if now else prev.get("answered_by"),
             "part_number": r["part_number"] or prev.get("part_number"),
             "source": m.source, "detail": r["detail"]})
+    bs = inv.get("bus_silent_at") if isinstance(inv.get("bus_silent_at"), dict) else {}
+    for b in quiet_buses:
+        bs[b] = sorted(set(x for x in bs.get(b, []) if isinstance(x, str)) | {when})
+    if bs:
+        inv["bus_silent_at"] = bs
     for name in obd:
         m = profile.module(name)
         mods[name] = dict(mods.get(name, {}), request_id=m.request_id, response_id=m.response_id, bus=m.bus,
@@ -253,7 +322,7 @@ def present_modules(vehicle_dir, profile):
 def _line(r):
     addr = f"{r['request_id']}/{r['response_id']}"
     extra = r["part_number"] or (f"(by {r['answered_by']})" if r["status"] == "answered" else "")
-    return f"  {r['module']:8s} {addr:8s} {r['status']:10s} {extra}".rstrip()
+    return f"  {r['bus']:7s} {r['module']:8s} {addr:8s} {r['status']:10s} {extra}".rstrip()
 
 
 def _headers_off(elm):
@@ -267,9 +336,18 @@ def _headers_off(elm):
     return [] if any(l.strip().upper() == "OK" for l in r) else [f"ATH0: expected OK, got {' | '.join(r) or 'no reply'}"]
 
 
-def _say_restored(ok, problems):
+def restored_line(ok, problems, switched=(), default="HS-CAN"):
+    """The report's "Adapter restored:" line; names the default bus when the run switched to another one."""
     if ok:
-        print("Adapter restored: yes (receive filter off, header 7DF, headers off).")
+        return "Adapter restored: yes" + (f" (back on {default}: STPR confirmed)" if switched else "")
+    return (f"Adapter restored: NO ({'; '.join(problems) or 'unknown'}). "
+            "**Unplug and replug the adapter before the next tool.**")
+
+
+def _say_restored(ok, problems, switched=(), default="HS-CAN"):
+    if ok:
+        print("Adapter restored: yes (receive filter off, header 7DF, headers off"
+              + (f", back on {default} confirmed by STPR" if switched else "") + ").")
     else:
         print(f"Adapter restored: NO ({'; '.join(problems) or 'unknown'}). Unplug and replug the adapter before "
               "`obd_tool scan` or `obd_log`.")
@@ -305,7 +383,8 @@ def run(elm, profile, vehicle_dir, today=None, stamp=None, chosen_by=""):
                             f"11-bit); this car reports ATDPN {dpn or '?'}. Nothing was sent to a module.")
             if not stop:
                 obd = obd_responders(profile, r)
-                print(f"Modules on {bus.name} ({profile.make} candidate table, read-only):")
+                names = " + ".join(b.name for b in profile.bus_order())
+                print(f"Modules on {names} ({profile.make} candidate table, read-only; car parked, key on):")
                 res = discover(elm, profile, report=lambda x: print(_line(x)), link=link)
         except KeyboardInterrupt:
             interrupted = True
@@ -322,18 +401,23 @@ def run(elm, profile, vehicle_dir, today=None, stamp=None, chosen_by=""):
         _say_restored(restored, problems)
         sys.exit(1)
     if res is None:
-        res = {"results": [], "not_asked": [m.name for m in candidates(profile)], "interrupted": interrupted,
-               "error": error, "restored": restored, "restore_problems": problems}
+        todo = candidates(profile)
+        res = {"results": [], "not_asked": [m.name for m in todo], "interrupted": interrupted,
+               "error": error, "restored": restored, "restore_problems": problems, "skipped_buses": {},
+               "bus_status": bus_status(profile, todo, [], {}, "Ctrl-C" if interrupted else "error"),
+               "switched": list(link.entered)}
     res["answered_obd"] = obd
     if res["interrupted"]:
         print("\nStopped (Ctrl-C).")
     if res["error"]:
         print(f"\nStopped: {res['error']}")
+    for why in res.get("skipped_buses", {}).values():
+        print(f"\n{why}: its modules were not asked.")
     md, js = write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn)  # first: a bad inventory can't lose it
     print(f"\nSaved {md}\nSaved {js}")
     if res["results"]:
         print(f"Saved {save_inventory(vehicle_dir, profile, res['results'], today, obd, when)}")
-    _say_restored(res["restored"], res["restore_problems"])
+    _say_restored(res["restored"], res["restore_problems"], res.get("switched"), bus.name)
     return md, js
 
 
@@ -344,9 +428,14 @@ def write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn):
     inv = inv.get("modules", {}) if inv.get("make") == profile.make else {}
     obd = set(res.get("answered_obd", ()))
     bus = profile.default_bus().name
+    buses = [b.name for b in profile.bus_order() if any(m.bus == b.name for m in candidates(profile))]
+    skipped = res.get("skipped_buses", {})
+    hushed = silent_buses(profile, res["results"], obd)
     rec = {"schema": 1, "kind": "module_discovery", "file": None,
            "taken_at": stamp.replace("_", "T")[:13] + ":" + stamp[-2:], "make": profile.make,
-           "chosen_by": chosen_by, "protocol": dpn, "bus": bus, "interrupted": res["interrupted"],
+           "chosen_by": chosen_by, "protocol": dpn, "bus": bus, "buses": buses,
+           "bus_status": res.get("bus_status", {}), "switched": res.get("switched", []), "silent_buses": hushed,
+           "interrupted": res["interrupted"],
            "error": res["error"], "adapter_restored": res["restored"], "restore_problems": res["restore_problems"],
            "not_asked": res["not_asked"], "answered_obd": res.get("answered_obd", []), "modules": {}}
     rows = []
@@ -358,26 +447,32 @@ def write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn):
                                   "status": r["status"], "answered_by": r["answered_by"],
                                   "part_number": r["part_number"], "detail": r["detail"], "confidence": conf,
                                   "source": m.source, "note": m.note}
-        rows.append(f"| {m.name} | {m.request_id} / {m.response_id} | {r['status']} | {r['part_number'] or '—'} "
-                    f"| {conf} | {r['detail']} |")
+        rows.append(f"| {m.bus} | {m.name} | {m.request_id} / {m.response_id} | {r['status']} | "
+                    f"{r['part_number'] or '—'} | {conf} | {r['detail']} |")
     for name in res["not_asked"]:
         m = profile.module(name)
-        rows.append(f"| {m.name} | {m.request_id} / {m.response_id} | not asked | — | {m.confidence} | — |")
+        why = f"not asked: {skipped[m.bus]}" if m.bus in skipped else "not asked"
+        rows.append(f"| {m.bus} | {m.name} | {m.request_id} / {m.response_id} | {why} | — | {m.confidence} | — |")
     f, md = open_new(out / f"modules_{stamp}.md")
     rec["file"] = md.stem
-    lines = [f"# Modules on {bus} {stamp}",
+    lines = [f"# Modules on {' + '.join(buses)} {stamp}",
              f"Make profile: {profile.make}" + (f" ({chosen_by})" if chosen_by else "") + f". Protocol: ATDPN {dpn}.",
              "Read-only: only the profile's candidate IDs, each asked its presence identifier (22) and, if that "
-             "got no positive reply, tester present (3E 00) once. Default session; no session change.", "",
-             "| Module | Request / response | Answer | Part / software number | Confidence | Detail |",
-             "|---|---|---|---|---|---|", *rows, ""]
+             "got no positive reply, tester present (3E 00) once. Default session; no session change."
+             + (" Extra buses via the make profile's switch (car parked, key on), one bus at a time, the adapter "
+                f"always put back on {bus}." if len(buses) > 1 else ""), "",
+             "| Bus | Module | Request / response | Answer | Part / software number | Confidence | Detail |",
+             "|---|---|---|---|---|---|---|", *rows, ""]
+    for why in skipped.values():
+        lines.append(f"**{why}:** its modules were not asked (their presence is unknown, not absent).")
+    for b in hushed:
+        lines.append(f"**No module answered on {b} this run:** the bus may not be wired or reachable here, so this "
+                     "run's silence doesn't count toward skipping any of its modules later (still unknown).")
     if res["interrupted"]:
         lines.append("**Stopped early (Ctrl-C):** modules marked “not asked” were not probed.")
     if res["error"]:
         lines.append(f"**Stopped:** {res['error']}")
-    lines.append("Adapter restored: " + ("yes" if res["restored"] else
-                                         f"NO ({'; '.join(res['restore_problems']) or 'unknown'}). "
-                                         "**Unplug and replug the adapter before the next tool.**"))
+    lines.append(restored_line(res["restored"], res["restore_problems"], res.get("switched"), bus))
     lines += ["", "“answered” = a positive reply from the module's own response ID; “answered (refused: NRC xx)” = "
               "only a negative reply (7F) from its own ID: the module is there, but gave no part number. "
               "“no answer” = silence, a reply from another ID or a cut-short reply: normal for options the car doesn't have, but not "

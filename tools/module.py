@@ -5,8 +5,9 @@ commands (ATSH / ATCRA), the user never types a header, and every request passes
 
   ./diag <vehicle> module info           # which make profile this car gets, its modules and DIDs, and what
                                          #   the last probe and discovery found (no adapter)
-  ./diag <vehicle> module discover       # key ON: which of the profile's modules answer on the default bus
-                                         #   (Ford: HS-CAN), with part numbers; saves module_inventory.json
+  ./diag <vehicle> module discover       # parked, key ON: which of the profile's modules answer, default bus
+                                         #   then extra buses (Ford: HS-CAN, then MS-CAN via STP 53, always
+                                         #   back with STP 33 + STPR); part numbers; saves module_inventory.json
                                          #   and scans/modules_<stamp>.md + .json (module_discover.py)
   ./diag <vehicle> module probe          # key ON (engine running for most values): ask every DID once;
                                          #   saves <vehicle>/module_support.json (status + date per DID)

@@ -64,7 +64,11 @@ Schema (SCHEMA = 1). Bump it on any change a reader must know about; add fields 
                 codes by UDS 19 02 <mask>, kept apart from `codes`/`ecus` (engine Mode 03/07/0A):
                   read bool: false = not read at all, with reason str (no make profile, profile names no code
                     read, stopped); then every module's codes are unknown. When true:
-                  make, chosen_by, bus, request ("19 02 8F"), protocol (ATDPN), interrupted bool, error str|null,
+                  make, chosen_by, bus (the default bus), buses [bus name] (default first, then extra buses such as
+                    MS-CAN, #81), bus_status {bus: "read" | why not, e.g. "MS-CAN not available on this adapter or
+                    firmware (STP 53 answered ?)", or "no module answered (...)" when every module asked there was
+                    silent}, silent_buses [bus name] (those buses; same rule as module discover), switched [extra bus entered], request ("19 02 8F"), protocol
+                    (ATDPN), interrupted bool, error str|null,
                   adapter_restored bool (false = unplug and replug; the scan then skips python-OBD and says so),
                   restore_problems [str], unread [module name]: every module whose codes are unknown (any result
                   but codes / no_codes), status_bits_source, dtc_source,

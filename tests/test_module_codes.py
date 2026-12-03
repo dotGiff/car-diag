@@ -195,8 +195,8 @@ class AllModules(unittest.TestCase):
             res = read(car, d)
         asked = car.headers()
         self.assertNotIn("734", asked)  # HCM: no_answer on 2+ dates
-        hs = {m.request_id for m in FORD.modules if m.bus == "HS-CAN"} - {"734"}
-        self.assertEqual(asked, hs | {"7DF"})  # every other module, including unknown ones; then 7DF on restore
+        ids = {m.request_id for m in FORD.modules} - {"734"}  # both buses (#81)
+        self.assertEqual(asked, ids | {"7DF"})  # every other module, including unknown ones; then 7DF on restore
         self.assertEqual(res["modules"]["HCM"]["result"], "not_asked")
         self.assertEqual(res["modules"]["ABS"]["result"], "codes")
         self.assertEqual(res["modules"]["RCM"]["result"], "unsupported")
@@ -351,7 +351,7 @@ def norm(text):
 class ScanWithModules(unittest.TestCase):
     """obd_tool scan --modules: the module section sits after the engine codes; engine output is unchanged."""
 
-    def run_scan(self, modules, profile_md="- Make: Ford\n", answers=None, stuck=False, obd_cls=None):
+    def run_scan(self, modules, profile_md="- Make: Ford\n", answers=None, stuck=False, obd_cls=None, **car_kw):
         import obd_tool
         import test_scan_data as ts
 
@@ -370,7 +370,7 @@ class ScanWithModules(unittest.TestCase):
                     return list(ts.ELM[c])
                 return super().cmd(c, wait)
 
-        car = ScanCar(answers or {"760": {REQ: frames("768", DET)}})
+        car = ScanCar(answers or {"760": {REQ: frames("768", DET)}}, **car_kw)
         with tempfile.TemporaryDirectory() as t:
             (Path(t) / "profile.md").write_text(profile_md)
             with mock.patch.object(obd_tool, "open_adapter", lambda *a, **k: car), \

@@ -21,7 +21,18 @@ equipped). Addresses and confidence per module below: checked = answered on the 
 a 2010 Fusion in OBDb test data; reported = a Ford module chart for a related model or a community list;
 unknown = find by scan. Every module's presence check is 22 F188 (Ford software part number, reported for Ford
 modules), then 3E 00 once (`./diag <vehicle> module discover`). Modules on both buses get a name per bus
-(IPC-HS now; IPC-MS with the MS-CAN bus, STP 53 / STP 33, #81). Those are added here, not in core.
+(IPC-HS / IPC-MS, APIM-HS / APIM-MS). Those are added here, not in core.
+
+MS-CAN (#81): the medium-speed body bus on OBD pins 3 and 11 (ISO 15765, 11-bit, 125 kbps). The OBDLink EX
+(STN2232, "Low cost OBD to USB with support for MS CAN", FRPM rev. F section 3.1) switches its one CAN
+transceiver there with `STP 53` and back to HS-CAN with `STP 33`, confirmed by `STPR` printing 33 (FRPM section
+8.6; only one bus is active at a time). Core sends these from the MS-CAN Bus below, never hard-coded. Which
+modules sit on MS-CAN: the same Ford manual page lists APIM (if equipped), ACM, DSP (if equipped), DDM (if
+equipped), DSM (if equipped), DCSM (if equipped), FCIM, FDIM, GPSM (if equipped), HVAC (if equipped), ILCM (if
+equipped), IPC (gateway), PAM (if equipped), SJB, SOD-L and SOD-R (if equipped). In OBDb's 2010 test data the
+SJB (726) DIDs got no answer on HS-CAN, which fits it living on MS-CAN. Only modules with a sourced address are
+in the table; DDM, DSM, DCSM, DSP, GPSM, ILCM, SOD-L and SOD-R stay out until a source or the car confirms one
+(an unknown ID is never addressed).
 """
 from make_profile import Bus, Did, MakeProfile, Module
 
@@ -70,9 +81,16 @@ FOFUSION2 = ("2013+ Fusion chart https://www.fofusion2.com/ford_fusion_module_co
              "component_description_description_and_operation-2618.html")
 
 
-def _m(name, req, resp, confidence, source, note=""):
-    return Module(name=name, request_id=req, response_id=resp, bus="HS-CAN", confidence=confidence, source=source,
+DET_ACM = "Ford DET capture of 727 answering 19 02 8F: https://stackoverflow.com/questions/17621766/ford-can-data-and-elm327"
+
+
+def _m(name, req, resp, confidence, source, note="", bus="HS-CAN"):
+    return Module(name=name, request_id=req, response_id=resp, bus=bus, confidence=confidence, source=source,
                   presence_did="F188", note=note)
+
+
+def _ms(name, req, resp, confidence, source, note=""):
+    return _m(name, req, resp, confidence, source, note, bus="MS-CAN")
 
 
 MODULES = (  # HS-CAN candidates, in the issue's order; discovery addresses only these
@@ -90,6 +108,17 @@ MODULES = (  # HS-CAN candidates, in the issue's order; discovery addresses only
     _m("APIM-HS", "7D0", "7D8", "reported", f"{FFGUIDE}; {FOFUSION2}; on both buses",
        "SYNC, HS-CAN side, if equipped"),
     _m("HCM", "734", "73C", "reported", FOFUSION2, "headlamps, if equipped"),
+    # MS-CAN candidates (#81), read after STP 53 with the car parked, key on
+    _ms("SJB", "726", "72E", "reported", f"{FFGUIDE} (SJB 726); {FOFUSION2} (BCM 726); OBDb 2010: no answer at 726 "
+        "on HS-CAN", "body module (smart junction box, also called BCM or GEM)"),
+    _ms("ACM", "727", "72F", "reported", DET_ACM, "audio"),
+    _ms("IPC-MS", "720", "728", "reported", "seen on HS-CAN at 720 (OBDb 2010 test data); Ford manual: the IPC is on "
+        "both buses", "instrument cluster, MS-CAN side (gateway)"),
+    _ms("APIM-MS", "7D0", "7D8", "reported", f"{FFGUIDE}; {FOFUSION2}; on both buses", "SYNC, MS-CAN side, if equipped"),
+    _ms("FCIM", "7A7", "7AF", "reported", FFGUIDE, "front controls (radio / climate buttons)"),
+    _ms("FDIM", "7A6", "7AE", "reported", FFGUIDE, "front display"),
+    _ms("HVAC", "733", "73B", "reported", FFGUIDE, "climate control, if equipped"),
+    _ms("PAM", "736", "73E", "reported", FOFUSION2, "parking aid, if equipped"),
 )
 
 PROFILE = MakeProfile(
@@ -100,7 +129,10 @@ PROFILE = MakeProfile(
     # World_Manufacturer_Identifier_(WMI)). Lincoln and Mercury are left out until one is checked.
     wmis=("1FA", "1FB", "1FC", "1FD", "1FM", "1FT", "1ZV", "2FA", "2FM", "2FT",
           "3FA", "3FE", "3FM", "3FT"),
-    buses=(Bus(name="HS-CAN", protocol="6", default=True),),  # OBD pins 6/14, ISO 15765-4 CAN 11/500 (STP 33)
+    buses=(Bus(name="HS-CAN", protocol="6", default=True),  # OBD pins 6/14, ISO 15765-4 CAN 11/500 (STP 33)
+           # OBD pins 3/11, ISO 15765 11-bit 125 kbps (OBDLink FRPM 8.6); protocol: ATDPN isn't read on this bus
+           Bus(name="MS-CAN", protocol="", enter=("STP 53",), leave=("STP 33",), confirm=("STPR", "33"),
+               enter_confirm=("STPR", "53"))),  # FRPM 8.6: STPR prints 53 after the switch
     modules=MODULES,
     dids=DIDS,
     services=("22", "1901", "1902", "3E00"),

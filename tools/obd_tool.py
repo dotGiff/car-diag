@@ -8,7 +8,8 @@ macOS (tested), Linux and Windows. Windows cmd/PowerShell: `.\\diag.cmd` instead
                                            #   time/distance since codes cleared, freeze frame, Mode 6
                                            #   -> scans/scan_<stamp>.md + .json (scan_data.py: schema)
   ./diag <vehicle> obd_tool scan --modules [--all]  # also trouble codes from every module the make profile
-                                           #   lists (Ford: ABS, airbag, cluster...; UDS 19 02, read-only,
+                                           #   lists (Ford: ABS, airbag, cluster...; MS-CAN body, audio,
+                                           #   climate after STP 53, back on HS-CAN after; UDS 19 02, read-only,
                                            #   module_codes.py); --all asks modules discovery found silent
   ./diag <vehicle> obd_tool live [secs]    # engine running: log fuel trims/O2/etc to CSV
   ./diag <vehicle> obd_tool raw 0100 ...   # send raw commands, print raw replies (read-only modes only)

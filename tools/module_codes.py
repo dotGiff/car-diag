@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Trouble codes from every module on the default bus (Ford: HS-CAN: ABS, airbag, cluster, steering, seat-weight
-sensor, SYNC...), read-only. Make-neutral: the read is UDS service 19 (ISO 14229-1, ReadDTCInformation); the
-status mask, the way codes are printed and their source come from the make profile (dtc_mask / dtc_form /
-dtc_source). This file has no make's IDs. Run it as `./diag <vehicle> obd_tool scan --modules` (key ON): the
+"""Trouble codes from every module in the make profile's table (Ford: HS-CAN: ABS, airbag, cluster, steering,
+seat-weight sensor, SYNC...; MS-CAN, #81: body module, audio, climate, front controls...), read-only.
+Make-neutral: the read is UDS service 19 (ISO 14229-1, ReadDTCInformation); the status mask, the way codes are
+printed and their source come from the make profile (dtc_mask / dtc_form / dtc_source). This file has no make's
+IDs and no adapter protocol command. Run it as `./diag <vehicle> obd_tool scan --modules` (key ON): the
 codes land in the scan's .md and .json next to the engine codes.
 
-Per module in the profile's table on the default bus, through make_profile's guard and one ModuleLink (ATSH /
-ATCRA, restored on every exit): one request, 19 02 <mask> (DTCs by status mask; no length byte in front:
+Buses: the default bus first, then each extra bus the profile names, once (the profile's enter command, e.g.
+Ford STP 53; on every exit the leave + confirm, STP 33 then STPR = 33). "?" to the enter command = that bus's
+modules "couldn't read: <bus> not available on this adapter or firmware", and the read carries on. A make with no
+extra bus never switches. Read with the car parked, key on; drive logging never does this.
+
+Per module in the profile's table, through make_profile's guard and one ModuleLink (ATSH / ATCRA, restored on
+every exit): one request, 19 02 <mask> (DTCs by status mask; no length byte in front:
 `03 19 02 8F` is refused with 7F 03 11). Modules discovery (#79) found silent on 2+ dates (module_states() ==
 no_answer) are skipped; `--all` asks them too; unknown modules are asked.
 
@@ -141,9 +147,19 @@ def read_module(link, module, profile):
 
 
 def targets(profile):
-    """Modules asked: the profile's table on its default bus (profile order)."""
-    bus = profile.default_bus().name
-    return [m for m in profile.modules if m.bus == bus]
+    """Modules asked: the profile's whole table, default bus first, then each extra bus (one switch per bus)."""
+    return profile.modules_in_bus_order()
+
+
+SILENT_BUS = "no module answered (the bus may not be wired or reachable here)"
+
+
+def heard_from(r):
+    """True when the module transmitted from its own response ID this run (codes, no codes, a refusal or an
+    unreadable reply from that ID). no_answer and adapter errors are not hearing from it."""
+    if r["result"] in ("codes", "no_codes", "unsupported", "refused"):
+        return True
+    return r["result"] == "unreadable" and bool(sd.ecu_messages(r.get("raw") or []).get(r["response_id"]))
 
 
 def read_all(elm, profile, vehicle_dir, all_=False, report=None, chosen_by=""):
@@ -151,7 +167,8 @@ def read_all(elm, profile, vehicle_dir, all_=False, report=None, chosen_by=""):
     built (profile validated) before any byte is sent; ATDPN, the reads and the restore sit in one try/finally.
     Skips only modules module_states() calls no_answer, unless all_."""
     res = {"read": False, "make": profile.make, "chosen_by": chosen_by, "reason": None, "modules": {},
-           "interrupted": False, "error": None, "restored": None, "restore_problems": [], "protocol": None}
+           "interrupted": False, "error": None, "restored": None, "restore_problems": [], "protocol": None,
+           "buses": [], "bus_status": {}, "skipped_buses": {}, "switched": [], "silent_buses": []}
     if not profile.dtc_mask or "1902" not in map(mp.norm, profile.services):
         res["reason"] = f"the {profile.make} profile doesn't name a module code read (19 02 status mask)"
         return res
@@ -160,9 +177,11 @@ def read_all(elm, profile, vehicle_dir, all_=False, report=None, chosen_by=""):
     todo = targets(profile)
     states = mdisc.module_states(vehicle_dir, profile)
     res.update(read=True, bus=bus.name, request=" ".join(re.findall("..", request_for(profile))),
-               dtc_source=profile.dtc_source)
+               dtc_source=profile.dtc_source,
+               buses=[b.name for b in profile.bus_order() if any(m.bus == b.name for m in todo)])
     for m in todo:
         res["modules"][m.name] = _blank(m, "not_asked")
+    ask = None  # the modules this run means to ask (todo minus those discovery found silent), once ATDPN is OK
     try:
         try:
             dpn = " ".join(elm.cmd("ATDPN")).strip().upper()
@@ -171,16 +190,25 @@ def read_all(elm, profile, vehicle_dir, all_=False, report=None, chosen_by=""):
                 res["error"] = (f"module codes need protocol {bus.protocol} on {bus.name} (ISO 15765-4 CAN 11-bit); "
                                 f"this car reports ATDPN {dpn or '?'}. Nothing was sent to a module.")
             else:
+                ask = []
                 for m in todo:
                     if not all_ and states.get(m.name) == "no_answer":
                         res["modules"][m.name]["result_text"] = (
                             f"not asked: no answer to `module discover` on {mdisc.SKIP_AFTER_DATES}+ dates "
                             "(`--all` asks anyway)")
                         continue
-                    r = read_module(link, m, profile)
+                    ask.append(m)
+
+                def one(link_, m):
+                    r = read_module(link_, m, profile)
                     res["modules"][m.name] = r
-                    if report:
-                        report(r)
+                    return r
+                _, skipped = mdisc.each_module(link, ask, one, report=report)
+                for b, why in skipped.items():
+                    res["skipped_buses"][b] = why
+                    for m in ask:
+                        if m.bus == b:
+                            res["modules"][m.name]["result_text"] = f"couldn't read: {why}"
         except KeyboardInterrupt:
             res["interrupted"] = True
         except (mp.Refused, mp.LinkError, OSError) as ex:
@@ -191,6 +219,18 @@ def read_all(elm, profile, vehicle_dir, all_=False, report=None, chosen_by=""):
         except KeyboardInterrupt:
             res["interrupted"] = True
         res["restored"], res["restore_problems"] = bool(link.restored), list(link.restore_problems)
+        res["switched"] = list(link.entered)
+    asked = [{"module": n} for n, r in res["modules"].items() if r["result"] != "not_asked"]
+    res["bus_status"] = mdisc.bus_status(profile, todo if ask is None else ask, asked, res["skipped_buses"],
+                                         "Ctrl-C" if res["interrupted"] else ("error" if res["error"] else None))
+    # module_discover.silent_buses()'s rule: a bus read to the end where no module answered can't be told from
+    # a bus that isn't wired or reachable here, so say so instead of a plain "read". The default bus counts as
+    # heard: its protocol (ATDPN) was detected from the engine's answer, as discovery counts 0100.
+    heard = {r["bus"] for r in res["modules"].values() if heard_from(r)} | {bus.name}
+    asked_buses = {r["bus"] for r in res["modules"].values() if r["result"] != "not_asked"}
+    for b in [b for b in res["buses"] if b in asked_buses - heard and res["bus_status"].get(b) == "read"]:
+        res["bus_status"][b] = SILENT_BUS
+        res["silent_buses"].append(b)
     if res["interrupted"] or res["error"]:
         why = "stopped (Ctrl-C)" if res["interrupted"] else "stopped on an error"
         for r in res["modules"].values():
@@ -211,7 +251,9 @@ def record(res):
         return {"read": False, "reason": res.get("reason")}
     mods = {n: {k: v for k, v in r.items() if k != "module"} for n, r in res["modules"].items()}
     return {"read": True, "make": res["make"], "chosen_by": res.get("chosen_by"), "bus": res["bus"],
-            "request": res["request"], "protocol": res["protocol"], "interrupted": res["interrupted"],
+            "buses": res.get("buses", [res["bus"]]), "bus_status": res.get("bus_status", {}),
+            "silent_buses": res.get("silent_buses", []), "switched": res.get("switched", []), "request": res["request"], "protocol": res["protocol"],
+            "interrupted": res["interrupted"],
             "error": res["error"], "adapter_restored": res["restored"], "restore_problems": res["restore_problems"],
             "unread": _unread(res), "status_bits_source": STATUS_BITS_SOURCE, "dtc_source": res.get("dtc_source"),
             "modules": mods}
@@ -229,34 +271,39 @@ def markdown(res):
         return ["## Module codes", f"Module codes: not read ({res.get('reason') or 'unknown reason'}). "
                 "Their codes are unknown, not “no codes”."]
     mods = list(res["modules"].values())
-    lines = [f"## Module codes ({res['request']} on {res['bus']}, {res['make']} profile)",
-             "Read-only: one UDS 19 02 (DTCs by status mask) per module, default session, through the module guard. "
-             "Engine codes are above (Mode 03/07/0A).", "",
-             "| Module | Request / response | Result | Stored | Pending | Failing now |",
-             "|---|---|---|---|---|---|"]
+    buses = res.get("buses") or [res["bus"]]
+    lines = [f"## Module codes ({res['request']} on {' + '.join(buses)}, {res['make']} profile)",
+             "Read-only: one UDS 19 02 (DTCs by status mask) per module, default session, through the module guard"
+             + (f"; one bus at a time, the adapter put back on {res['bus']} after" if len(buses) > 1 else "")
+             + ". Engine codes are above (Mode 03/07/0A).", "",
+             "| Bus | Module | Request / response | Result | Stored | Pending | Failing now |",
+             "|---|---|---|---|---|---|---|"]
     for r in mods:
-        lines.append(f"| {r['module']} | {r['request_id']} / {r['response_id']} | {r['result_text']} | "
+        lines.append(f"| {r['bus']} | {r['module']} | {r['request_id']} / {r['response_id']} | {r['result_text']} | "
                      f"{_cell(r, 'stored')} | {_cell(r, 'pending')} | {_cell(r, 'failing_now')} |")
-    codes = [(r["module"], c) for r in mods for c in r["codes"]]
+    codes = [(r["bus"], r["module"], c) for r in mods for c in r["codes"]]
     if codes:
         yn = {True: "yes", False: "no"}
-        lines += ["", "| Module | Code | Status | Stored | Pending | Failing now | Lamp | Description |",
-                  "|---|---|---|---|---|---|---|---|"]
-        lines += [f"| {m} | {c['code']} | {c['status']} | {yn[c['stored']]} | {yn[c['pending']]} | "
-                  f"{yn[c['failing_now']]} | {yn[c['lamp']]} | {c['description']} |" for m, c in codes]
+        lines += ["", "| Bus | Module | Code | Status | Stored | Pending | Failing now | Lamp | Description |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+        lines += [f"| {b} | {m} | {c['code']} | {c['status']} | {yn[c['stored']]} | {yn[c['pending']]} | "
+                  f"{yn[c['failing_now']]} | {yn[c['lamp']]} | {c['description']} |" for b, m, c in codes]
     lines.append("")
     unread = _unread(res)
     if unread:
         lines.append(f"**Couldn't read {len(unread)} of {len(mods)} modules** ({', '.join(unread)}): their codes "
                      "are unknown, not “no codes”. A module that didn't answer may be an option this car doesn't "
                      "have, or asleep; it is not proof the system is OK.")
+    for why in res.get("skipped_buses", {}).values():
+        lines.append(f"**{why}:** its modules were not read; their codes are unknown.")
+    for b in res.get("silent_buses", []):
+        lines.append(f"**No module answered on {b} this run:** the bus may not be wired or reachable here, so its "
+                     "modules' codes are unknown (not “no codes”).")
     if res["interrupted"]:
         lines.append("**Stopped early (Ctrl-C):** modules marked “not read” were not read.")
     if res["error"]:
         lines.append(f"**Stopped:** {res['error']}")
-    lines.append("Adapter restored: " + ("yes" if res["restored"] else
-                                         f"NO ({'; '.join(res['restore_problems']) or 'unknown'}). "
-                                         "**Unplug and replug the adapter before the next tool.**"))
+    lines.append(mdisc.restored_line(res["restored"], res["restore_problems"], res.get("switched"), res["bus"]))
     lines += ["", f"Status byte (ISO 14229-1, {STATUS_BITS_SOURCE}): bit 0 = failing now, bit 2 = pending, bit 3 = "
               "confirmed (stored), bit 7 = warning lamp requested. Code form and status mask: "
               f"{res.get('dtc_source') or res['make'] + ' profile'}. “no codes” only on a complete reply from the "
@@ -276,10 +323,15 @@ def for_scan(elm, vehicle_dir, vin=None, all_=False):
         return {"read": False, "reason": f"no make profile for this car: {how}"}
     print(f"Module codes ({profile.make} profile, {how}):")
     res = read_all(elm, profile, vehicle_dir, all_=all_, chosen_by=how,
-                   report=lambda r: print(f"  {r['module']:8s} {r['result_text']}"))
+                   report=lambda r: print(f"  {r['bus']:7s} {r['module']:8s} {r['result_text']}"))
     if not res.get("read"):
         print(f"  not read: {res['reason']}")
-    elif not res["restored"]:
+        return res
+    for why in res.get("skipped_buses", {}).values():
+        print(f"  {why}: those modules were not read.")
+    for b in res.get("silent_buses", []):
+        print(f"  No module answered on {b}: the bus may not be wired or reachable here; its codes are unknown.")
+    if not res["restored"]:
         print(f"WARNING: couldn't confirm the adapter was restored ({'; '.join(res['restore_problems'])}). "
               "Unplug and replug the adapter before the next tool.")
     return res
