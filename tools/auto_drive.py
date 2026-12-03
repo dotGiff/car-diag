@@ -112,6 +112,12 @@ MISSED_KEEP = 20  # most recent "possible drive not logged" events kept for `aut
 SURFACE_HOLD_S = 1800  # a "surface charge after a short drive?" line is annotated if a charger shows within this
 SURFACE_FALL_V = 0.3  # ... back at its level after falling this far under it (a maintainer's cycle, not ATRV jitter)
 ROUTINE_KEYS = ("charger",)  # a maintainer's usual cycle: folded in `status` and evicted first (never a possible drive)
+# repeating lines (dips under a charger, and any line repeating its own last one within 2 x MISSED_EVERY_S: the hour's
+# checks still used, a charger's budget, a dome light's probe cap): possible drives, shown, but evicted before the
+# lines tied to one event (a surface charge, and the first line of a crank, a key-on drop, a level the PCM couldn't be
+# asked about, a stalled log, the car on after a stop)
+NOISE_KEYS = ("chg-dip",)  # always repeating: one line per charger session anyway (a count)
+TAGS = ("charger", "noise")  # an entry's third field: its eviction tier (none = tied to one event)
 SESSION_KEYS = ("charger",)  # its usual cycle: once per charger session (levels known); a dip may be a key on
 CHG_DIP_S = 120  # a dip under a charger's level that comes back to it within this: a key on the voltage can't show
 BAD_CONFIG = 78  # EX_CONFIG: the service unit's RestartPreventExitStatus (systemd won't restart-loop on it)
@@ -238,8 +244,11 @@ class Watcher:
         self.chg_dip = None          # (since, level) a dip under a charger's level (recorded if it comes back)
         self.surface = None          # (since, volts, entry) a "surface charge after a short drive?" line to check
         self.session = set()         # routine charger lines already recorded while its levels are known
+        self.dip_entry = None        # (entry, count, first HH:MM) the charger session's one chg-dip line
         self.stale = False           # last_volts is from before a drive: not a "previous poll"
         self.back = False            # this poll: back at a charger's level after a real fall
+        self.asked_silent = False    # this poll: a PCM check was made and came back silent
+        self.top_at = None           # last poll at (or over) the highest known charger level
         self.blocked_v = None        # >= start_v but silent at this level: no voltage start until under start_v
         self.silent = []             # (time, volts) of silent PCM checks at >= start_v in the last hour
         self.offs = []               # seconds away from a charger's level before it came back (its cycle)
@@ -271,18 +280,51 @@ class Watcher:
                 "blocked_v": self.blocked_v, "peak": self.peak,
                 "silent": [[w(t), v] for t, v in self.silent], "missed": self.missed,
                 "offs": self.offs, "low_point": self.low_point, "last_probe": w(self.last_probe),
-                "stale": self.stale,
+                "ages": self._ages(), "stale": self.stale, "top_at": None if self.top_at is None else w(self.top_at),
                 "away": [w(self.away[0]), self.away[1]] if self.away else None,
                 "last_answer": w(self.last_answer) if self.state == "driving" and self.last_answer is not None else None,
                 "off_since": w(self.off_since) if self.state == "driving" and self.off_since is not None else None,
                 **{k: w(getattr(self, k)) for k in self.DEADLINES}}
 
+    def _ages(self):
+        """Seconds since each of this hour's 0100s (and the charger levels, the last probe, each missed-line key) on
+        the watcher's own monotonic clock: after a reboot (no RTC: the wall clock can jump) they are placed that
+        long before now, so the hourly caps keep counting them (downtime counts as zero: conservative)."""
+        now = self.now()
+        age = lambda t: round(now - t, 1)  # noqa: E731
+        return {"probes": [age(t) for t in self.probes], "confirms": [age(t) for t in self.confirms],
+                "paced": [age(t) for t in self.paced], "silent": [[age(t), v] for t, v in self.silent],
+                "last_probe": None if self.last_probe == NEVER else age(self.last_probe),
+                "missed_at": {k: age(t) for k, t in self.missed_at.items() if now - t < 3600}}
+
+    def _restore_ages(self, ages):
+        """After a reboot: this hour's checks from their ages (see _ages). Anything unreadable is skipped."""
+        if not isinstance(ages, dict):
+            return
+        now = self.now()
+
+        def ok(a):
+            return isinstance(a, (int, float)) and not isinstance(a, bool) and math.isfinite(a) and 0 <= a < 3600
+
+        def times(k):
+            xs = ages.get(k) if isinstance(ages.get(k), list) else []
+            return [now - a for a in xs if ok(a)]
+        self.probes, self.confirms, self.paced = times("probes"), times("confirms"), times("paced")
+        xs = ages.get("silent") if isinstance(ages.get("silent"), list) else []
+        self.silent = [(now - x[0], float(x[1])) for x in xs if isinstance(x, list) and len(x) == 2 and ok(x[0])
+                       and isinstance(x[1], (int, float)) and not isinstance(x[1], bool) and 9 <= x[1] <= 16]
+        if ok(ages.get("last_probe")):
+            self.last_probe = now - ages["last_probe"]
+        m = ages.get("missed_at") if isinstance(ages.get("missed_at"), dict) else {}
+        self.missed_at = {str(k): now - a for k, a in m.items() if ok(a)}
+
     def _restore(self, st):
         """Carry on from status() saved by the last watcher in this boot. Every field is type-checked (a
         wrong type keeps the fresh default) and deadlines are clamped to now + their setting; anything
         unreadable means a fresh start, with one log line, never a crash."""
-        if isinstance(st, dict) and st.get("reboot") is True:  # a new boot: only the record of missed drives
-            self.missed = self._read_missed(st)
+        if isinstance(st, dict) and st.get("reboot") is True:  # a new boot: the record of missed drives, and
+            self.missed = self._read_missed(st)  # this hour's 0100s (a reboot loop mustn't reset the battery caps)
+            self._restore_ages(st.get("ages"))
             return
         try:
             if not isinstance(st, dict):
@@ -331,6 +373,8 @@ class Watcher:
             lv = st.get("last_volts")  # the previous poll across a restart: a short drive while the service was
             self.last_volts = float(lv) if finite(lv) and 0 < lv < 20 else None  # down still shows as a rise
             self.stale = flag("stale", False)
+            ta = st.get("top_at")
+            self.top_at = max(now - 3600, min(now, now + (ta - wall))) if finite(ta) else None
             lp = st.get("last_probe")  # periodic probe pacing: a restart loop must not probe on every start
             if finite(lp):
                 self.last_probe = max(now - 3600, min(now, now + (lp - wall)))
@@ -349,7 +393,7 @@ class Watcher:
     @staticmethod
     def _read_missed(st):
         xs = st.get("missed") if isinstance(st.get("missed"), list) else []
-        return Watcher._trim([[str(x[0]), str(x[1])] + (["charger"] if len(x) == 3 and x[2] == "charger" else [])
+        return Watcher._trim([[str(x[0]), str(x[1])] + ([x[2]] if len(x) == 3 and x[2] in TAGS else [])
                               for x in xs if isinstance(x, list) and len(x) in (2, 3)])
 
     # ------------------------------------------------------------------ helpers
@@ -408,7 +452,8 @@ class Watcher:
             self._once("ok", f"Adapter answering: {v:.1f} V. Watching for key on.")
             self.prev_volts, self.last_volts = (None if self.stale else self.last_volts), v
             self.stale = False
-            self.back, cand = False, self.surface  # (judged on this poll even if it records a new one)
+            self.back, self.asked_silent, cand = False, False, self.surface  # (judged on this poll even if it
+            # records a new one)
             trigger = self._decide(g, v)
             if trigger is None and self.state == "parked" and cand is not None:  # (a start isn't a charger)
                 if self._check_surface(cand, v, self.back) and self.surface is cand:
@@ -432,6 +477,7 @@ class Watcher:
             self.blocked_v = None
             return True
         now = self.now()
+        self.asked_silent = True
         self.confirms = [t for t in self.confirms if now - t < 3600] + [now]
         if v >= self.s["start_v"] and mark:
             self.blocked_v = v if self.blocked_v is None else max(self.blocked_v, v)
@@ -449,9 +495,22 @@ class Watcher:
             if key in self.session:
                 return None
             self.session.add(key)
+        # a repeat of the same hold-back (a dome light's probe cap, a flat battery's crank cap, every
+        # MISSED_EVERY_S) is noise; its first line, and every surface-charge line, is tied to one event
+        repeat = key != "surface" and now - self.missed_at.get(key, NEVER) <= 2 * MISSED_EVERY_S + 60
         self.missed_at[key] = now
         t = self.wall()
-        entry = [t.strftime("%Y-%m-%d %H:%M:%S"), why] + (["charger"] if key in ROUTINE_KEYS else [])
+        entry = [t.strftime("%Y-%m-%d %H:%M:%S"), why] + (
+            ["charger"] if key in ROUTINE_KEYS else ["noise"] if key.startswith(NOISE_KEYS) or repeat else [])
+        if key == "chg-dip":  # one line per charger session: the count, first and last
+            if self.dip_entry is not None and self.dip_entry[0] in self.missed:
+                old, n, first = self.dip_entry
+                self.missed.remove(old)
+                n += 1
+                entry[1] = f"{n} dips under a charger's level since {first}, the last {why}"
+            else:
+                n, first = 1, t.strftime("%H:%M")
+            self.dip_entry = (entry, n, first)
         self.missed = self._trim(self.missed + [entry])
         self.log(f"Possible drive at {t.strftime('%H:%M')} not logged: {why}")
         self.last_entry = entry
@@ -459,11 +518,15 @@ class Watcher:
 
     @staticmethod
     def _trim(missed):
-        """Keep MISSED_KEEP: a maintainer's routine cycle lines go first, so they never push out a possible drive."""
+        """Keep MISSED_KEEP, dropping the oldest of the lowest tier first: a maintainer's routine cycle, then the
+        repeating lines, then those tied to one event (so noise never pushes out a surface or crank line)."""
         missed = list(missed)
         while len(missed) > MISSED_KEEP:
-            i = next((i for i, m in enumerate(missed) if len(m) > 2), 0)
-            del missed[i]
+            for tag in TAGS + (None,):
+                i = next((i for i, m in enumerate(missed) if (m[2] if len(m) > 2 else None) == tag), None)
+                if i is not None:
+                    del missed[i]
+                    break
         return missed
 
     def _charger_checks(self):
@@ -477,12 +540,14 @@ class Watcher:
 
     def _check_surface(self, cand, v, back):
         """A surface-charge line that turns out to look like a charger (the voltage back at its level after a real
-        fall, a maintainer's cycle; or rising over it with no drive) gets "(probably a battery charger: ...)" added.
-        It stays in `missed` either way: a charger plugged in after a short drive mustn't hide that drive.
-        Returns True when the line is settled (annotated, or SURFACE_HOLD_S passed)."""
+        fall, a maintainer's cycle; or rising over it with the PCM asked on this poll and silent) gets "(probably a
+        battery charger: ...)" added. A rise the PCM wasn't asked about (hourly checks used) says nothing either
+        way: no note. The line stays in `missed` either way: a charger plugged in after a short drive mustn't hide
+        that drive. Returns True when the line is settled (annotated, or SURFACE_HOLD_S passed)."""
         since, lv, entry = cand
+        rose = v >= lv + LEVEL_V - 1e-9 and self.asked_silent
         why = ("back at that level after falling under it" if back
-               else f"it rose to {v:.1f} V with the PCM silent" if v >= lv + LEVEL_V - 1e-9 else None)
+               else f"it rose to {v:.1f} V with the PCM silent" if rose else None)
         if why and entry in self.missed:
             entry[1] += f" (probably a battery charger: {why})"
             self.log(f"The possible drive at {entry[0][11:16]}: probably a battery charger ({why}); kept in the "
@@ -569,8 +634,24 @@ class Watcher:
             if now - self.away[0] >= FORGET_LEVELS_S:  # away this long: unplugged; forget its levels and cycle
                 self.silent, self.blocked_v, self.offs, self.low_point, self.away = [], None, [], None, None
                 charger = high and self._known_level(v)
+        levels = self._levels()
+        if not levels:
+            self.top_at = None
+        elif self.top_at is None or v >= max(levels) - LEVEL_V + 1e-9:
+            self.top_at = now  # at the charger's top level (a steady charger, a maintainer's climb, a ramp's stage)
+        elif now - self.top_at >= FORGET_LEVELS_S:
+            # no rise back to its top level this long: unplugged, with surface charge (or a load) sitting at one of
+            # its lower stages, so the fall-off-a-level timer never starts. Keep only the level it sits at (silent
+            # there before); the higher ones (where the engine may run) are asked about again.
+            keep = [lv for lv in levels if abs(v - lv) < LEVEL_V - 1e-9][:1] if high else []
+            self.silent, self.blocked_v = [(now, lv) for lv in keep], (keep[0] if keep else None)
+            self.offs, self.low_point, self.away, self.top_at = [], None, None, (now if keep else None)
+            self.log(f"{v:.1f} V, not back at the charger's top level for {FORGET_LEVELS_S // 60} min: taken as "
+                     "unplugged; its higher levels are asked about again.")
+            charger = high and self._known_level(v)
         if not self._levels():
-            self.session.clear()  # a new charger session (or none): its routine lines may be recorded again
+            self.session.clear()
+            self.dip_entry = None  # a new charger session (or none): its routine lines may be recorded again
         if self.capped and len(self.probes) < s["probe_cap_per_h"]:
             self.capped = False
             self.log("An hour since the probe cap was reached: voltage-drop probes allowed again.")
@@ -684,6 +765,10 @@ class Watcher:
                     self.log(f"Pi booted after engine start ({v:.1f} V at the first reading): "
                              "the crank isn't in this log.")
                     return "booted_running", f"Pi booted after engine start ({v:.1f} V at the first reading)"
+                if p is None or v < p + LEVEL_V - 1e-9:  # no rise from the last poll: surface charge with the key
+                    # on (or a start the volts don't show): the PCM says only that the car is on
+                    return "car_on", (f"started at {v:.1f} V with no rise from the last reading (PCM answered 0100: "
+                                      "key on or running)")
                 return ("engine_running",
                         f"started after the engine was already running ({v:.1f} V charging; key on was missed)")
             if reentry is not None:  # the charger back after `off` s away: that's its cycle
@@ -692,11 +777,15 @@ class Watcher:
             self.away = None
             self.log(f"{v:.1f} V but the PCM didn't answer 0100: a battery charger, not the engine. No start on "
                      f"voltage at that level until it's under {s['start_v']:.1f} V or rises {LEVEL_V} V.")
-            if reentry is None and p is not None and p < s["start_v"]:  # up from resting: the surface charge a
-                # short drive leaves (its key on and crank fell between polls), or a charger plugged in. It is
-                # annotated if it acts like a charger (_check_surface). (No previous poll: just after a drive.)
-                self._missed("surface", f"{v:.1f} V with the PCM silent, up from {p:.1f} V: the surface "
-                                                "charge after a short drive that wasn't seen, or a charger plugged in")
+            fell = reentry is not None and low <= v - SURFACE_FALL_V + 1e-9  # (a real fall, not ATRV jitter)
+            if fell or (reentry is None and p is not None and p < s["start_v"]):  # up from resting: the surface charge
+                # a short drive leaves (its key on and crank fell between polls, a smart alternator under the resting
+                # level), or a charger plugged in / its cycle. It is annotated if it acts like a charger
+                # (_check_surface). (No previous poll: just after a drive.)
+                frm = (f"back at a charger's level after {reentry:.0f} s down to {low:.1f} V" if fell
+                       else f"up from {p:.1f} V")
+                self._missed("surface", f"{v:.1f} V with the PCM silent, {frm}: the surface charge after a short "
+                                        "drive that wasn't seen, or a charger plugged in or cycling")
                 if self.last_entry:
                     self.surface = (now, v, self.last_entry)
             return None
@@ -969,7 +1058,8 @@ def saved_state(boot):
         return None
     if boot and st.get("boot_id") == boot:
         return st
-    return {"reboot": True, "missed": st.get("missed")}  # a new boot: timing starts fresh, the record of misses stays
+    # a new boot: timing starts fresh except the hour's 0100s (by age), and the record of misses stays
+    return {"reboot": True, "missed": st.get("missed"), "ages": st.get("ages")}
 
 
 def cmd_run():
@@ -1020,10 +1110,13 @@ def cmd_status():
         print(f"watcher: {st['state']}{'' if st.get('armed', True) else ' (waiting for engine off)'}, "
               f"last {v if v is not None else '?'} V, updated {st['updated']}")
         kept = [m for m in st.get("missed") or [] if isinstance(m, list) and len(m) in (2, 3)]
-        missed = [m for m in kept if len(m) == 2][-5:]  # a maintainer's routine cycle lines don't push these out
-        chg = [m for m in kept if len(m) == 3]
+        drives = [m for m in kept if len(m) == 2 or m[2] != "charger"]  # a maintainer's routine cycle is folded
+        missed, earlier = drives[-5:], drives[:-5]
+        chg = [m for m in kept if len(m) == 3 and m[2] == "charger"]
         if missed or chg:  # never silent: every held-back possible start, newest last
             print("missed (possible drives not logged):"
+                  + (f"\n  + {len(earlier)} earlier possible drives, from {earlier[0][0][11:16] or earlier[0][0]} "
+                     "(all in logs/auto_drive.log)" if earlier else "")
                   + "".join(f"\n  {m[0][11:16] or m[0]}  not logged: {m[1]}" for m in missed)
                   + (f"\n  + {len(chg)} of a battery maintainer's usual cycle (the PCM not asked), at "
                      + ", ".join(m[0][11:16] for m in chg[-6:]) if chg else ""))

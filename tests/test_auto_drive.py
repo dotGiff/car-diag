@@ -559,7 +559,8 @@ class ReviewFindings(unittest.TestCase):
     def test_saved_state_from_another_boot_is_ignored(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / ".auto_drive.json"):
             ad.STATE.write_text(json.dumps({"armed": False, "boot_id": "old", "missed": [["t", "why"]]}))
-            self.assertEqual(ad.saved_state("new"), {"reboot": True, "missed": [["t", "why"]]})  # only the misses
+            # only the misses and the hour's 0100s by age (none saved here)
+            self.assertEqual(ad.saved_state("new"), {"reboot": True, "missed": [["t", "why"]], "ages": None})
             self.assertEqual(ad.saved_state("old")["armed"], False)
             ad.STATE.write_text("[1]")
             self.assertIsNone(ad.saved_state("old"))
@@ -1218,7 +1219,7 @@ class ReviewRound5(unittest.TestCase):
         self.assertEqual(r.w.missed, before)
         self.assertTrue(r.w.status()["missed"])
 
-    def test_missed_survives_a_reboot_but_timing_does_not(self):
+    def test_missed_and_the_hours_checks_survive_a_reboot_but_timing_does_not(self):
         r = Rig([seg(10**7, OFF)])
         r.w._missed("k", "a possible drive")
         r.w.confirms = [r.clock.t]
@@ -1229,7 +1230,8 @@ class ReviewRound5(unittest.TestCase):
             ad.STATE.write_text(json.dumps(st))
             self.restart(r, ad.saved_state("new"))
         self.assertEqual([m[1] for m in r.w.missed], ["a possible drive"])
-        self.assertEqual((r.w.confirms, r.w.armed), ([], True))  # a fresh start apart from the record
+        # a fresh start apart from the record and this hour's PCM check (by its age: the battery cap holds)
+        self.assertEqual((r.w.confirms, r.w.armed), ([r.clock.t], True))
 
     def _restart_loop(self, settings, segs, every):
         r = Rig(segs, settings=settings)
@@ -1282,7 +1284,9 @@ class ReviewRound6(unittest.TestCase):
             r.run_until(600 + ad.SURFACE_HOLD_S + 30)
             with self.subTest(name):
                 line = [w for w in self.missed(r) if "surface charge" in w]
-                self.assertEqual(len(line), 1, r.lines[-4:])  # kept (round 7: never taken back)
+                # kept (round 7: never taken back); a maintainer's first cycle back is one more (round 8: a return
+                # to a charger's level after a real fall, the PCM silent, may be a smart alternator's short drive)
+                self.assertEqual(len(line), 2 if name == "maintainer" else 1, r.lines[-4:])
                 # a maintainer coming back after a real fall, or a ramp rising: marked as probably a charger
                 self.assertEqual("probably a battery charger" in line[0], name != "steady", line)
 
@@ -1438,6 +1442,111 @@ class ReviewRound7(unittest.TestCase):
                          sleep=r.clock.sleep, log=r.lines.append, saved=st)
         r.run_until(3000)
         self.assertEqual(len(self.surface_lines(r)), 1, r.lines[-4:])
+
+
+class ReviewRound8(unittest.TestCase):
+    """Round-8 review: a charger's higher levels are forgotten when its top isn't seen; a PCM answer with no rise is
+    "car_on"; a rise is noted as a charger's only when the PCM was asked; the hour's 0100s survive a reboot; noise
+    never evicts an event line; `status` counts the earlier lines."""
+
+    rig = ReviewRound7.rig
+
+    def test_a_ramp_chargers_levels_go_when_surface_charge_sits_at_its_first_stage(self):  # tr2.py 10078
+        stages = [13.3, 13.6, 13.9, 14.2, 14.4]
+
+        def f(t):
+            if t < 300:
+                return 12.8, False, 0
+            if t < 300 + 300 * len(stages):  # a bulk charger: a new level every 5 min
+                return stages[int((t - 300) // 300)], False, 0
+            if t < 4500:  # unplugged: surface charge sitting at its first stage
+                return 13.3, False, 0
+            if t < 4503:
+                return 13.0, True, 0
+            if t < 4505:
+                return 9.8, True, 220
+            return (14.3, True, 760) if t < 6000 else (13.3, False, 0)
+        r = self.rig(f, busy=(0, 0))
+        r.run_until(5000)
+        self.assertEqual(len(r.starts()), 1, r.lines[-6:])
+        self.assertLessEqual(r.starts()[0][1], 4505 + 30)  # the engine's 14.3 V asked about, not taken as the charger
+        self.assertIn("taken as unplugged", "\n".join(r.lines))
+
+    def test_a_key_on_with_no_rise_at_surface_level_is_car_on(self):  # seeds 5696, 10564
+        r = self.rig(lambda t: (13.3, False, 0) if t < 4000 else (13.3, True, 0) if t < 4060 else (13.3, False, 0),
+                     busy=(0, 0))
+        r.run_until(3999)
+        r.w.silent, r.w.blocked_v = [], None  # its silent level ages out just as the key goes on
+        r.run_until(4100)
+        self.assertEqual([x[2] for x in r.starts()], ["car_on"], r.lines[-4:])
+
+    def test_a_rise_the_pcm_wasnt_asked_about_is_not_called_a_charger(self):  # annot_cap.py
+        def f(t):
+            if t < 100:
+                return 12.6, False, 0
+            if t < 600:
+                return 13.4, False, 0
+            if t < 604:
+                return 10.0, True, 200
+            return (14.4, True, 760) if t < 1500 else (13.4, False, 0)
+        r = self.rig(f, busy=(0, 0))
+        r.run_until(300)
+        r.w.confirms = [r.clock.t - 10 * i for i in range(6)]  # the hour's checks are used
+        r.run_until(1500)
+        lines = ReviewRound7.surface_lines(self, r)
+        self.assertEqual(len(lines), 1, r.lines[-4:])
+        self.assertNotIn("probably a battery charger", lines[0])  # the PCM wasn't asked at 14.4 V
+
+    def test_a_reboot_loop_keeps_the_hours_caps(self):  # rebootloop.py
+        for kind, gap in (("charger", 60), ("dome", 300), ("dome", 60)):
+            def f(t, kind=kind):
+                if kind == "charger":
+                    return 13.6, False, 0
+                return (12.3 if t % 120 < 15 else 12.6), False, 0
+            r = self.rig(f, busy=(0, 0))
+            nxt = gap
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"):
+                while r.clock.t < 3 * 3600:
+                    if r.clock.t >= nxt:  # the Pi reboots: the state file from the old boot, a new boot id
+                        nxt += gap
+                        ad.STATE.write_text(json.dumps({**r.w.status(), "boot_id": "old"}))
+                        r.w = ad.Watcher(r.w.s, open_adapter=r.open_adapter, drive=r, now=r.clock.now,
+                                         wall=r.clock.wall, sleep=r.clock.sleep, log=lambda m: None,
+                                         saved=ad.saved_state("new"))
+                    r.clock.sleep(r.w.tick())
+            s = r.w.s
+            cap = s["probe_cap_per_h"] + s["confirm_cap_per_h"] + (
+                math.ceil(3600 / s["probe_every_s"]) if s["probe_every_s"] else 0)
+            with self.subTest(kind=kind, gap=gap):
+                self.assertLessEqual(max_per_hour([t for t, _c in r.obd_requests_with_key_off()]), cap)
+
+    def test_noise_never_evicts_an_event_line_and_status_counts_the_rest(self):  # vis8.py
+        r = Rig([seg(10**7, OFF)])
+        r.clock.t = 600
+        r.w._missed("surface", "13.4 V with the PCM silent, up from 12.6 V: the surface charge ...")
+        for i in range(40):  # an afternoon of repeating lines
+            r.clock.t += ad.MISSED_EVERY_S
+            r.w._missed("ccap", f"13.{i % 10} V, and 6 PCM checks this hour are used: can't ask ...")
+            r.w._missed("probe-cap", "the voltage dropped 0.30 V (key on?), but 4 probes this hour found none")
+            r.w._missed("charger", "13.6 V, back at the charger's level: taken as its usual cycle")
+        self.assertEqual(len(r.w.missed), ad.MISSED_KEEP)
+        self.assertTrue(any("surface charge" in m[1] for m in r.w.missed))  # the event outlives the noise
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"), \
+                mock.patch.object(ad, "LOG", Path(d) / "a.log"), mock.patch.object(ad, "alternator_advice", lambda: None):
+            ad.STATE.write_text(json.dumps(r.w.status()))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ad.cmd_status()
+        self.assertRegex(out.getvalue(), r"\+ \d+ earlier possible drives, from 07:40")
+
+    def test_dips_under_a_charger_are_one_line_with_a_count(self):
+        r = Rig([seg(10**7, OFF)])
+        for i in range(4):
+            r.clock.t = 1800 + 600 * i
+            r.w._missed("chg-dip", f"a 5 s dip under a charger's 13.6 V (key on?), not asked")
+        dips = [m[1] for m in r.w.missed if "dip" in m[1]]
+        self.assertEqual(len(dips), 1, dips)
+        self.assertIn("4 dips under a charger's level since 08:00", dips[0])
 
 
 class SettingsValidation(unittest.TestCase):

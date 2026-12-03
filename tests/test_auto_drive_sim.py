@@ -17,9 +17,10 @@ The watcher runs against it through the same fakes as test_auto_drive.py, and th
   - every engine run gets a drive by the crank + START_BOUND_S (smart-alternator days: + probe_every_s; a
     charger pushing at key on: + charger_check_s + CHARGER_SLACK_S, the paced PCM check);
   - a run with no drive, or a later one, is never silent: a "Possible drive ... not logged" line about this run
-    (from its key on - 30 s, not one repeating since before it) before the late
-    start, or by key off + MISS_TRACE_S. The one named exception (the documented limit): a drive
-    under a charger shorter than that bound can be missed with no line; it's counted, not failed;
+    (from its key on - 30 s, never a maintainer's routine cycle, not one repeating since before it unless its
+    leading voltage moved LEVEL_V or crossed start_v) before the late start, or by key off + MISS_TRACE_S. Two
+    named exceptions (the documented limits), counted, not failed: a drive under a charger shorter than that
+    bound, and a smart-alternator drive shorter than probe_every_s that no poll could see (see invisible());
   - no drive starts with the key off, and never again in a run the owner stopped by hand;
   - labels match the truth: key_on before the crank finished, engine_running with the engine turning,
     "restarted" only after a real logger stall in that run, never "Pi booted after engine start" (same boot);
@@ -61,7 +62,10 @@ SMART_PROBE_EVERY_S = 300
 COLD_DAYS = 0.3  # share of days with a slow (1-6 h) surface-charge decay
 # seeds that once failed (review rounds 4-6): a stall with the PCM checks used (9589, 9651), drives hidden by a
 # charger (16, 8140, 8729, 9410, 9653, 9884), a smart-alternator drive seen only as surface charge (9326)
-REGRESSION_SEEDS = (16, 8140, 8729, 9326, 9410, 9589, 9651, 9653, 9884)
+REGRESSION_SEEDS = (16, 8140, 8729, 9326, 9410, 9589, 9651, 9653, 9884,
+                    # round 8: charger levels outliving the unplug (10078), "engine running" on a key on at surface
+                    # level (5696, 10564), a smart-alternator drive under a surface-charged rest (4069)
+                    4069, 5696, 10078, 10564)
 
 
 class Day:
@@ -237,6 +241,7 @@ class SimRig(T.Rig):
         super().__init__([T.seg(1, T.OFF)], settings=day.settings)
         self.day = day
         self.confirms = []        # times of silent PCM checks (Watcher._confirm), across service restarts
+        self.recorded = []        # (t, key, why) of each "Possible drive" line (Watcher._missed), across restarts
         self._watch_confirms()
         self.car = SimCar(self.clock, day)
         self.rng = random.Random(day.seed * 7919 + 1)
@@ -246,12 +251,12 @@ class SimRig(T.Rig):
         self.w.log = self._log
 
     def excuses(self):
-        """(t, reason) of each "Possible drive" line (none is ever taken back)."""
-        out = []
-        for t, m in self.timed:
-            if m.startswith("Possible drive at"):
-                out.append([t, m.split("not logged: ", 1)[1], m[len("Possible drive at "):][:5]])
-        return [(t, why) for t, why, _ in out]
+        """(t, key, reason) of each "Possible drive" line recorded (none is ever taken back)."""
+        return list(self.recorded)
+
+    def polls(self, a, b):
+        """The ATRV readings the watcher got (answered polls) between a and b."""
+        return [self.day.at(t)[0] for t, c, _on in self.sent if c == "ATRV" and a <= t <= b]
 
     def free_check_at(self, t):
         """The first second from t with a PCM check free (fewer silent checks than the cap in the trailing hour)."""
@@ -283,6 +288,14 @@ class SimRig(T.Rig):
         self._watch_confirms()
 
     def _watch_confirms(self):
+        orig_missed = self.w._missed
+
+        def missed(key, why):
+            out = orig_missed(key, why)
+            if self.w.last_entry is not None:
+                self.recorded.append((self.clock.t, key, why))
+            return out
+        self.w._missed = missed
         orig = self.w._confirm
 
         def confirm(g, v, *a, **k):
@@ -362,15 +375,44 @@ def run_day(seed, hours=HOURS, limits=None):
     stops = [x[1] for x in r.stops()]
     lines = r.excuses()
 
+    def vsplit(why):
+        """(leading volts or None, the reason with its numbers masked)."""
+        m = re.match(r"(\d+\.\d) V", why)
+        return (float(m.group(1)) if m else None), re.sub(r"[0-9.:]+", "#", why[m.end() if m else 0:])
+
     def about(e, until):
-        """Lines about this run: from its key on (-30 s), and not one repeating since before it (a charger's cycle,
-        a dome-light probe cap: the same reason, and the same leading voltage if any, in the MISSED_EVERY_S + 60 s
-        before)."""
-        def norm(why):  # the reason without its numbers, except a leading voltage (a new level is a new event)
-            m = re.match(r"\d+\.\d V", why)
-            return (m.group(0) if m else "") + re.sub(r"[0-9.:]+", "#", why[m.end() if m else 0:])
-        before = {norm(w) for t, w in lines if e["key_on"] - 30 - ad.MISSED_EVERY_S - 60 <= t < e["key_on"] - 30}
-        return [t for t, w in lines if e["key_on"] - 30 <= t <= until and norm(w) not in before]
+        """Lines about this run: from its key on (-30 s), never a maintainer's routine cycle line, and not one
+        repeating since before it (the same reason in the MISSED_EVERY_S + 60 s before, a dome-light probe cap, a
+        charger's budget). A line with a leading voltage is a new event only when that voltage moved LEVEL_V or
+        more from every earlier one with the same reason, or crossed start_v."""
+        before = [vsplit(w) for t, k, w in lines
+                  if e["key_on"] - 30 - ad.MISSED_EVERY_S - 60 <= t < e["key_on"] - 30]
+
+        def new(w):
+            v, rest = vsplit(w)
+            same = [bv for bv, br in before if br == rest]
+            return not same or v is not None and all(
+                bv is not None and (abs(v - bv) >= ad.LEVEL_V - 1e-9 or (v >= s["start_v"]) != (bv >= s["start_v"]))
+                for bv in same)
+        return [t for t, k, w in lines if e["key_on"] - 30 <= t <= until and k not in ad.ROUTINE_KEYS and new(w)]
+
+    def invisible(e):
+        """THE SECOND NAMED LIMIT (docs/raspberry-pi.md): a smart-alternator drive shorter than probe_every_s that
+        no poll could see. Every answered poll from key on to key off + MISS_TRACE_S read >= CRANK_V and under
+        start_v (no crank, no charging level, no surface charge left over it), and no wake_polls polls in a row
+        from key on to key off sat wake_drop_v under the reading before key on."""
+        if not day.smart or e["run_end"] - e["crank"] >= s["probe_every_s"]:
+            return False
+        pre = r.polls(e["key_on"] - 120, e["key_on"] - 1e-6)
+        seen = [round(v, 1) for v in r.polls(e["key_on"], e["key_off"] + MISS_TRACE_S)]
+        if not pre or any(v < ad.CRANK_V or v >= s["start_v"] for v in seen):
+            return False
+        base, run = round(pre[-1], 1), 0
+        for v in [round(v, 1) for v in r.polls(e["key_on"], e["key_off"])]:  # (a dome light after it isn't the run)
+            run = run + 1 if base - v >= s["wake_drop_v"] - 1e-9 else 0
+            if run >= s["wake_polls"]:
+                return False
+        return True
 
     bound = START_BOUND_S + s["probe_every_s"]
     for e in day.errands:
@@ -395,7 +437,10 @@ def run_day(seed, hours=HOURS, limits=None):
             # THE NAMED LIMIT (docs/raspberry-pi.md): a drive under a charger that hides its key on can be up to
             # charger_check_s old before the PCM is asked; one that ends sooner may be missed with nothing to show
             if limits is not None:
-                limits.append((seed, round(e["crank"]), round(e["run_end"] - e["crank"])))
+                limits.append((seed, round(e["crank"]), round(e["run_end"] - e["crank"]), "charger"))
+        elif invisible(e):  # the second: a short smart-alternator drive no poll could see
+            if limits is not None:
+                limits.append((seed, round(e["crank"]), round(e["run_end"] - e["crank"]), "smart"))
         else:
             bad.append(f"run with crank at {e['crank']:.0f} ({e['run_end'] - e['crank']:.0f} s) got no drive and no "
                        f"'Possible drive' line by key off + {MISS_TRACE_S} s (dip {e['dip']:.2f} V, rest "
@@ -410,7 +455,7 @@ def run_day(seed, hours=HOURS, limits=None):
                 free = r.free_check_at(x[1])
                 due = free + STALL_SLACK_S
                 if free > x[1] and not any(x[1] <= t <= x[1] + STALL_SLACK_S and "the drive log stopped" in w
-                                           for t, w in lines):
+                                           for t, _k, w in lines):
                     bad.append(f"logger stall at {a:.0f}: stopped at {x[1]:.0f} with the PCM checks used, no line")
                 if e["run_end"] > due and not any(
                         x[1] <= y[1] <= due and "stopped updating" in y[4] for y in r.starts()):
@@ -460,7 +505,9 @@ if __name__ == "__main__":
     for k, v in fails.items():
         print(f"seed {k}: {len(v)} problem(s): {v[:3]}")
     for x in limits:
-        print(f"seed {x[0]}: named limit: a {x[2]} s drive under a charger (crank at {x[1]}) missed, no trace")
-    print(f"{count - len(fails)}/{count} seeds passed ({hours:g} h days); {len(limits)} short drives under a charger "
-          "missed (the documented limit)")
+        kind = "under a charger" if x[3] == "charger" else "on a smart alternator that no poll saw"
+        print(f"seed {x[0]}: named limit: a {x[2]} s drive {kind} (crank at {x[1]}) missed, no trace")
+    n_chg = sum(1 for x in limits if x[3] == "charger")
+    print(f"{count - len(fails)}/{count} seeds passed ({hours:g} h days); named limits: {n_chg} short drives under "
+          f"a charger, {len(limits) - n_chg} short smart-alternator drives no poll saw")
     sys.exit(1 if fails else 0)
