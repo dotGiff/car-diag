@@ -15,6 +15,9 @@ Each stdout line is one notification, so output is sparse and flushed per line:
   SUMMARY ...   every --every seconds: speed, rpm, total fuel trim (idle vs moving), wideband λ medians,
                 coolant, volts, downstream O2 0.45 V crossings, for the rows since the last summary
   WATCH ...     (--evap only) once, when fuel level leaves 25–75%: the evap monitor won't run this drive
+  ALERT ... capture   a capture trigger fired (new engine code / check engine light): the logger saved
+                <log stem>_capture_*.json next to the log (tools/capture.py); --speak says its line once,
+                "New engine code. Saved."
   RESUMED ...   rows started arriving again after a stall alert
   ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals, then exit 0
 
@@ -40,6 +43,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import platform_util as pu  # noqa: E402
+import capture  # noqa: E402
 
 KPH_MPH = 0.621371
 DEFAULTS = {"coolant_max": 108.0, "volts_min": 12.8, "volts_max": 15.0, "lambda_max": 1.10,
@@ -149,6 +153,11 @@ class Watch:
         self.alerts += 1
         emit(f"ALERT {msg}")
         self.say(words or "Alert.")
+
+    def capture(self, rec):
+        """A capture file the logger just wrote (capture.CaptureWatch): one alert, its trigger's spoken line."""
+        self.alert(f"{rec.get('time', '?')} capture: {rec.get('reason') or rec.get('trigger')}; saved {rec.get('file', '')}",
+                   rec.get("say") or "Saved.")
 
     def add(self, raw):
         for k, v in raw.items():
@@ -287,6 +296,7 @@ def main():
     th = parse_overrides(a.watch)
     tail, w = Tail(a.csv), Watch(th, evap=a.evap, speak=a.speak)
     tail.ready()
+    caps = capture.CaptureWatch(a.csv)  # only captures written after the watch starts
     emit(f"WATCHING {a.csv} ({'from current end' if tail.header else 'waiting for file'}); "
          f"SUMMARY every {a.every:.0f}s, ENDED after {th['end']:.0f}s without rows "
          f"(up to {th['first']:.0f}s for the first row)")
@@ -308,6 +318,8 @@ def main():
                 w.say("Logging. Drive when ready.")
             for r in new:
                 w.add(r)
+        for rec in caps.new():
+            w.capture(rec)
         quiet = now - last_row
         if not w.n_all:  # nothing yet: the logger may still be waiting for the adapter / key on
             if quiet >= th["first"]:

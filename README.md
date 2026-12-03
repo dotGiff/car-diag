@@ -57,8 +57,8 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report plus a JSON twin for other tools. Raw read-only commands. Guarded code clear. |
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
-| `drive start / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` transcribes and lines the notes up with the log |
-| `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, and logger stopped. `--speak` says them out loud |
+| `drive start / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` lists the drive's [captures](#captures-evidence-when-something-happens) and transcribes and lines the notes up with the log |
+| `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, logger stopped, and a new capture ("New engine code. Saved."). `--speak` says them out loud |
 | `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
 | `cold_check` | Cold-start verdict from a saved log: start captured or missed, soak, crank, flare, warm-up and thermostat, closed loop, cold vs warm trims, volts |
 | `lean_check trims / spray / mark` | Test B verdict (vacuum leak, fuel/MAF, one bank, rich, normal), spray-test hits from a saved log with or without wideband, and spray timestamps |
@@ -82,6 +82,32 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `maintenance` | Maintenance due list: overdue / due / unknown / ok for the car's engine at the owner's odometer (`due --odometer N`), from a cited per-vehicle schedule (`maintenance.json`) and `repair-log.csv`. `--explain` shows which log row each item matched (log one done job per row, named plainly in `work_done`, e.g. "Oil change"). `log <item> --odometer N` appends a `[maint:<item>]` row that is read exactly. `show` prints the schedule and sources |
 | `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG, with EXIF/GPS removed |
 | `inspection` | Used-car photo walkthrough: an ordered checklist per model (fluids, leaks, tires, brakes, body, rust, plus that model's weak spots, e.g. the Fusion's transmission seal). Claude reads each photo; the tool records pass / concern / fail / not checked into the scorecard. Unanswered steps show as not checked, never as a pass. Overruling a photo's concern or fail by hand (`scorecard set`) needs a `--supersede` reason |
+
+### Captures: evidence when something happens
+On a drive log (`drive start`, or any `obd_log` test name containing "drive"), the logger watches for trigger conditions and, when one fires, saves a small evidence file next to the log: `logs/<drive log>_capture_<HHMMSS>_<trigger>.json` with what triggered it, the time, the codes before and after, and the log rows from 60 s before to 60 s after (taken from the running CSV). The file is written at the moment (`"status": "collecting"`), finished once the after-window is logged (`"complete"`), or at stop with what exists (`"cut_short"`, with a note saying how much). `drive_watch` says the trigger's line ("New engine code. Saved.") if voice is on, `drive stop` lists the captures, and `cloud plan` uploads them with the rest of the vehicle folder.
+
+The live trigger, `new_engine_code`: the logger reads Mode 01 PID 01 (check engine light and stored-code count) in its slow group, and reads Modes 07 and 03 once at the start and again only when the light or the count changes. A pending or stored code that wasn't there at the start, or the light turning on, saves a capture. A code present at the start never triggers, and an unreadable or cut-short code reply is never read as "codes went away" or as a new code (it's re-read every 5 s, up to 6 times). PID 01 counts stored codes only, so a pending-only code shows up when the light or count next changes. No other OBD modes are sent.
+
+Triggers are a data-only list in `tools/triggers.json`, so a later trigger is a new entry, not new code:
+
+```json
+{"name": "new_engine_code", "enabled": true,
+ "condition": {"codes": "new_or_mil_on"},
+ "before_s": 60, "after_s": 60, "say": "New engine code. Saved."}
+
+{"name": "charging_dip", "enabled": false,
+ "condition": {"all": [{"column": "module_V", "op": "<", "value": 12.8},
+                       {"column": "rpm", "op": ">", "value": 500}], "for_s": 5},
+ "before_s": 30, "after_s": 30, "say": "Charging voltage low. Saved."}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | lowercase_with_underscores, unique; used in the capture file name |
+| `enabled` | only `new_engine_code` is on; `charging_dip` is an example, switched off |
+| `condition` | `{"codes": "new_or_mil_on"}`, or `{"all": [clauses], "for_s": N}`: every clause (`column` from the `obd_log` CSV, `op` one of `< <= > >=`, numeric `value`) holds for N seconds; fires once per episode |
+| `before_s`, `after_s` | seconds of log rows kept before and after the moment (0–600) |
+| `say` | the spoken line (through `drive_watch`'s alerts, only when voice is on) |
 
 `CLAUDE.md` is the playbook Claude follows: ground rules, analysis rules (fuel trims, λ, catalyst, misfire, evap) and hard-won tooling lessons. It's worth reading even if you don't use Claude. `docs/purchase-check-spec.md` is the scorecard and grading contract.
 
