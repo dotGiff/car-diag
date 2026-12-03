@@ -8,7 +8,7 @@
       "before_s": 60,
       "after_s": 60,
       "say": "New engine code. Saved.",
-      "about": "A pending or stored code that wasn't there at the start of the drive, or the check engine light turning on. A code stored at the start is never a new code, but the light coming on for it (light off or unknown at the start) is captured once; a code pending at the start that goes stored is captured."
+      "about": "A pending or stored code that wasn't there at the start of the drive, or the check engine light turning on. A code stored at the start is never a new code, but the light coming on for it (light off or unknown at the start) is captured once (later flaps are followups, also while codes are unreadable); a code pending at the start that goes stored is captured."
     },
     {
       "name": "charging_dip",
