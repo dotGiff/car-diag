@@ -59,7 +59,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clear_check import counters_dropped  # noqa: E402  (#2: one rule for 'cleared in between')
-from scan_data import load_scan, mode06_tests, scan_files, unreadable  # noqa: E402
+from scan_data import load_scan, mode06_tests, not_read, scan_files, unreadable  # noqa: E402
 
 SCHEMA = 1
 DRIVES_HELD = 3  # warm-up drives with no code before a continuous-monitor fix counts as held
@@ -417,7 +417,9 @@ def judge_code(code, fix, base, post, clear_idx, drives):
     # 4. Continuous monitors (and unsupported ones): enough drives with no code.
     if drives is None:
         out.update(reason="no_counter",
-                   text="this car doesn't report warm-ups since clear, so drives can't be counted.")
+                   text=("the latest scan couldn't read warm-ups since clear (adapter/read failure), so drives "
+                         "can't be counted yet. Re-scan with the key on." if "pids" in not_read(latest) else
+                         "this car doesn't report warm-ups since clear, so drives can't be counted."))
         out["missing"].append(f"Tell me how many warm-up drives since the repair (`--drives N`); "
                               f"{DRIVES_HELD} with no code = held.")
         return out

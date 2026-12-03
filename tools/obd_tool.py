@@ -380,6 +380,8 @@ def scan(modules=False, all_=False):
     # python-obd for decoded PIDs, monitors, freeze frame, Mode 6
     say("\n## Readiness monitors & live snapshot")
 
+    at = ["connect"]  # the python-obd section being read; None once all of them were read
+
     def obd_sections():  # python-obd: returns early when it can't connect; the scan is saved either way
         c = obd.OBD(e.port, baudrate=e.baud, fast=False, timeout=5)
         if not c.is_connected():
@@ -387,6 +389,7 @@ def scan(modules=False, all_=False):
                 "frame and Mode 06: couldn't read.")
             return
         C = obd.commands
+        at[0] = "readiness"
         st = c.query(C.STATUS)
         if not st.is_null():
             v = st.value
@@ -395,6 +398,7 @@ def scan(modules=False, all_=False):
             for k, t in vars(v).items():
                 if getattr(t, "available", False):
                     say(f"  {k:32s} {'complete' if t.complete else 'INCOMPLETE'}")
+        at[0] = "pids"
         for cmd in [C.DISTANCE_SINCE_DTC_CLEAR, C.WARMUPS_SINCE_DTC_CLEAR, C.TIME_SINCE_DTC_CLEARED, C.RUN_TIME_MIL,
                     C.DISTANCE_W_MIL, C.COOLANT_TEMP, C.RPM, C.SHORT_FUEL_TRIM_1, C.LONG_FUEL_TRIM_1,
                     C.SHORT_FUEL_TRIM_2, C.LONG_FUEL_TRIM_2, C.INTAKE_PRESSURE, C.MAF,
@@ -404,6 +408,7 @@ def scan(modules=False, all_=False):
                 sd.set_pid(rec, cmd.name, r.value)
                 say(f"  {cmd.desc:32s} {r.value}")
 
+        at[0] = "freeze_frame"
         say("\n## Freeze frame (mode 02)")
         ff = c.query(C.FREEZE_DTC, force=True)
         sd.set_freeze(rec, dtc=ff.value)
@@ -417,6 +422,7 @@ def scan(modules=False, all_=False):
                     sd.set_freeze(rec, name=name, value=r.value)
                     say(f"  {name:20s} {r.value}")
 
+        at[0] = "mode06"
         say("\n## Mode 6 (on-board test results) — FAIL = value outside limits, (not run) = all zeros")
         evap = []
         for cmd in C[6]:
@@ -449,6 +455,7 @@ def scan(modules=False, all_=False):
             say("\n## EVAP tests (Mode 06) — leak tests want vacuum at or past the limit; 249 Pa ≈ 1 inH2O")
             for line in evap_lines(rec, evap):
                 say(line)
+        at[0] = None
 
     if mres is not None and mres.get("restored") is False:
         say("couldn't read: the adapter wasn't confirmed restored after the module read (unplug and replug it). "
@@ -459,6 +466,9 @@ def scan(modules=False, all_=False):
         except Exception as ex:  # noqa: BLE001  (never lose the engine codes already read)
             say(f"couldn't read: python-obd stopped ({ex or type(ex).__name__}). Sections from here on were "
                 "not read in this scan; the codes above still stand.")
+    if at[0] is not None:  # sections not read are unknown, not absent: readers must not take them as "none"
+        rec["not_read"] = list(sd.OBD_SECTIONS[sd.OBD_SECTIONS.index(at[0]):] if at[0] in sd.OBD_SECTIONS
+                               else sd.OBD_SECTIONS)
 
     say("\n## Raw DTC replies")
     for m, l in raw.items():

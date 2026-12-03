@@ -310,6 +310,28 @@ class Report(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------------------------------- scan
+def _fake_obd_classes():
+    import test_scan_data as ts
+
+    class NoConnect(ts.FakeOBD):
+        def is_connected(self):
+            return False
+
+        def status(self):
+            return "Not Connected"
+
+    class MidCrash(ts.FakeOBD):
+        def query(self, cmd, force=False):
+            if cmd.command[:2] == b"06":
+                raise RuntimeError("boom")
+            return super().query(cmd, force)
+    return NoConnect, MidCrash
+
+
+if HAVE_OBD:
+    NoConnect, MidCrash = _fake_obd_classes()
+
+
 def without_section(md):
     out, skip = [], False
     for line in md.splitlines(keepends=True):
@@ -393,6 +415,7 @@ class ScanWithModules(unittest.TestCase):
         for name, kw in cases.items():
             with self.subTest(name):
                 md, rec, car = self.run_scan(**kw)
+                self.assertEqual(rec["not_read"], ["readiness", "pids", "freeze_frame", "mode06"])
                 self.assertIn("Stored (confirmed)   PCM: P0430, P0457; TCM: P0700, P0731, P0741", md)
                 self.assertEqual(rec["codes"]["stored"], ["P0430", "P0457", "P0700", "P0731", "P0741"])
                 section = md.split("## Readiness monitors & live snapshot", 1)[1].split("## Raw DTC", 1)[0]
@@ -405,6 +428,15 @@ class ScanWithModules(unittest.TestCase):
                     self.assertFalse(rec["module_codes"]["adapter_restored"])
                     self.assertIn("unplug and replug", section)
 
+    def test_not_read_mid_crash_and_full_read(self):
+        md, rec, _ = self.run_scan(True, obd_cls=MidCrash)
+        self.assertEqual(rec["not_read"], ["mode06"])
+        self.assertTrue(rec["readiness"])  # read before the crash
+        self.assertIn("couldn't read: python-obd stopped", md)
+        for modules in (True, False):
+            _, rec, _ = self.run_scan(modules)
+            self.assertNotIn("not_read", rec)
+
     def test_no_profile(self):
         md, rec, car = self.run_scan(True, profile_md="- Make: Toyota\n")
         self.assertIn("Module codes: not read", md)
@@ -414,3 +446,78 @@ class ScanWithModules(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ----------------------------------------------------------------------------------------------- not_read readers
+@unittest.skipUnless(HAVE_OBD, "needs the repo venv (python-OBD, pyserial)")
+class NotReadReaders(unittest.TestCase):
+    """A scan saved after python-OBD was skipped or crashed must not downgrade decided checks (#80 review 2)."""
+    STEM = "scan_2026-12-02_0900"
+
+    def saved(self, d, **kw):
+        md, rec, _ = ScanWithModules().run_scan(**kw)
+        (d / "scans").mkdir(parents=True, exist_ok=True)
+        (d / "scans" / f"{self.STEM}.md").write_text(md, encoding="utf-8")
+        rec["file"] = self.STEM
+        (d / "scans" / f"{self.STEM}.json").write_text(json.dumps(rec), encoding="utf-8")
+        return d / "scans" / f"{self.STEM}.md"
+
+    def fill(self, d, scan_p, decided):
+        import scorecard
+        sc = {"vehicle": {}, "listing": {}, "checks": [scorecard.new_check(r) for r in scorecard.STANDARD_CHECKS]}
+        C = scorecard.check_map(sc)
+        for cid, (st, val) in decided.items():
+            scorecard.setc(C[cid], st, val, "earlier scan")
+        (d / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            scorecard.cmd_fill_obd(mock.Mock(dir=str(d), scan=str(scan_p), log=None))
+        return scorecard.check_map(json.loads((d / "scorecard.json").read_text())), out.getvalue()
+
+    DECIDED = {"catalyst_b2": ("fail", "0.900 / 0.750"), "catalyst_b1": ("pass", "0.300 / 0.750"),
+               "evap": ("fail", "fail"), "cam_timing": ("pass", "0.5–1.0° error"), "misfires": ("pass", "0 / 0"),
+               "readiness": ("pass", "8/8 complete"), "mil_off": ("pass", "off"),
+               "codes_not_cleared": ("pass", "1,200 mi · 60 warm-ups")}
+
+    def test_fill_obd_keeps_decided_checks_when_nothing_was_read(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            C, out = self.fill(d, self.saved(d, modules=True, obd_cls=NoConnect), self.DECIDED)
+            for cid, (st, val) in self.DECIDED.items():
+                self.assertEqual((C[cid]["status"], C[cid]["value"]), (st, val), cid)
+                self.assertIn("couldn't read", C[cid]["scan_note"], cid)
+                self.assertIn("kept previous result", C[cid]["scan_note"], cid)
+            self.assertIn("Mode 06", C["catalyst_b2"]["scan_note"])
+            self.assertEqual(C["stored_codes"]["status"], "fail")  # engine codes were read: still used
+            self.assertIn("kept:", out)
+            self.assertNotIn("banks", json.loads((d / "scorecard.json").read_text())["vehicle"])
+
+    def test_fill_obd_mid_crash_keeps_mode06_checks_only(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            C, _ = self.fill(d, self.saved(d, modules=True, obd_cls=MidCrash), self.DECIDED)
+            for cid in ("catalyst_b2", "catalyst_b1", "evap", "cam_timing", "misfires"):
+                self.assertEqual(C[cid]["status"], self.DECIDED[cid][0], cid)
+            self.assertEqual(C["mil_off"]["status"], "fail")  # readiness was read: the fake's MIL is on
+            self.assertNotIn("scan_note", C["mil_off"])
+
+    def test_clear_check_says_couldnt_read(self):
+        import clear_check as cc
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            p = self.saved(d, modules=True, obd_cls=NoConnect)
+            v = cc.verdict(*cc.pick(p))
+            self.assertEqual(v["verdict"], "unknown")
+            self.assertEqual(v["status"], "pending")
+            self.assertIn("couldn't read", v["text"]["buyer"])
+            self.assertIn("adapter/read failure", v["text"]["buyer"])
+            self.assertNotIn("doesn't report", v["text"]["buyer"])
+            self.assertTrue(any("couldn't read" in e for e in v["evidence"]))
+
+    def test_load_scan_defaults_not_read(self):
+        import scan_data as sd
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            p = self.saved(d, modules=False)
+            self.assertEqual(sd.load_scan(p)["not_read"], [])
+            self.assertEqual(sd.not_read(sd.load_scan(p)), set())

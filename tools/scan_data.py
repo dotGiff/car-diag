@@ -55,6 +55,11 @@ Schema (SCHEMA = 1). Bump it on any change a reader must know about; add fields 
   raw_dtc       {"03": [line], "07": [...], "0A": [...]}  ATH1 reply lines as received
   dtc_undecoded ["03" | "07" | "0A"]  modes whose reply carried data that no ECU's codes could be read from
                 (optional; absent = none). Their code lists are unknown, not empty: never read them as "no codes"
+  not_read      ["readiness" | "pids" | "freeze_frame" | "mode06"]  (optional; absent or [] = all read; load_scan
+                defaults it to []). Sections obd_tool couldn't read this scan (python-OBD didn't connect or stopped,
+                or the adapter wasn't restored after --modules): from the failing section on, in this order.
+                readiness covers readiness/mil/dtc_count, pids covers pids/since_clear/mil_on. Their empty values
+                are unknown, never "the car doesn't report it" or "no results".
   module_codes  (optional; only on `obd_tool scan --modules`, absent otherwise; tools/module_codes.py). Other modules'
                 codes by UDS 19 02 <mask>, kept apart from `codes`/`ecus` (engine Mode 03/07/0A):
                   read bool: false = not read at all, with reason str (no make profile, profile names no code
@@ -78,6 +83,7 @@ import sys
 from pathlib import Path
 
 SCHEMA = 1
+OBD_SECTIONS = ["readiness", "pids", "freeze_frame", "mode06"]  # python-OBD sections of a scan, in read order
 KM_PER_MI = 1.609344
 
 # ----------------------------------------------------------------------------- tables (SAE J1979 / python-OBD)
@@ -727,9 +733,19 @@ def load_scan(path):
     p = Path(path)
     j = json_path(p)
     if j.exists():
-        return json.loads(j.read_text(encoding="utf-8"))
-    md = p.with_suffix(".md")
-    return from_markdown(md.read_text(encoding="utf-8", errors="replace"), md.name)
+        rec = json.loads(j.read_text(encoding="utf-8"))
+    else:
+        md = p.with_suffix(".md")
+        rec = from_markdown(md.read_text(encoding="utf-8", errors="replace"), md.name)
+    if isinstance(rec, dict):
+        rec.setdefault("not_read", [])
+    return rec
+
+
+def not_read(rec):
+    """Set of scan sections that couldn't be read (see `not_read` in the schema)."""
+    nr = (rec or {}).get("not_read") or []
+    return {x for x in nr if x in OBD_SECTIONS} if isinstance(nr, list) else set(OBD_SECTIONS)
 
 
 def scan_files(vehicle_dir):

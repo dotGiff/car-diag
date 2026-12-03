@@ -29,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clear_check  # noqa: E402  (codes_not_cleared verdict and its thresholds)
-from scan_data import load_scan, mode06_tests  # noqa: E402
+from scan_data import load_scan, mode06_tests, not_read  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "templates" / "purchase-report.html"
@@ -375,6 +375,7 @@ def stamp(ch, by):
 
 def setc(ch, status, value=None, detail=None, by="obd"):
     ch["status"], ch["value"], ch["detail"] = status, value, detail
+    ch.pop("scan_note", None)  # a fresh result: no "couldn't read, kept" note
     ch.pop("override_write", None)  # another writer's result: a new base, not an override's hand decision
     stamp(ch, by)
 
@@ -418,8 +419,34 @@ def band(x, ok, warn):
     return "pass" if x <= ok else ("warn" if x <= warn else "fail")
 
 
+NOT_READ_TEXT = {"readiness": "readiness and the check engine light", "pids": "miles since the clear",
+                 "mode06": "Mode 06"}
+NOT_READ_CHECKS = {"readiness": ("readiness", "mil_off", "codes_not_cleared", "evap"),
+                   "pids": ("codes_not_cleared",),
+                   "mode06": ("misfires", "cam_timing", "catalyst_b1", "catalyst_b2", "evap")}
+
+
+def keep_unread(C, scan, sections):
+    """Mark each check fed by a section the scan couldn't read: its result is kept as it was, with a note (never
+    downgraded to pending/na because the data is missing). -> {check id: note}."""
+    texts = {}
+    for sec in ("readiness", "pids", "mode06"):
+        if sec in sections:
+            for cid in NOT_READ_CHECKS[sec]:
+                texts.setdefault(cid, []).append(NOT_READ_TEXT[sec])
+    file = (scan.get("record") or {}).get("file") or "the key-on scan"
+    notes = {}
+    for cid, t in texts.items():
+        C[cid]["scan_note"] = notes[cid] = f"{file} couldn't read {' or '.join(t)}; kept previous result"
+    return notes
+
+
 def apply_scan(sc, scan, banks):
     C = check_map(sc)
+    nr = not_read(scan.get("record"))
+    for ch in C.values():
+        ch.pop("scan_note", None)
+    keep_unread(C, scan, nr)
     v = sc.setdefault("vehicle", {})
     # vin_match
     if scan["vin"]:
@@ -439,7 +466,8 @@ def apply_scan(sc, scan, banks):
                           if k in (scan.get("dtcs_undecoded") or [])]}
     cc = clear_check.verdict(rec, scan.get("prev_record"))
     ch = C["codes_not_cleared"]
-    weak = cc["miles"] is None and cc["warmups"] is None and not cc["cleared_since_prev"]
+    weak = (cc["miles"] is None and cc["warmups"] is None and not cc["cleared_since_prev"]) or \
+        bool(nr & {"readiness", "pids"})
     # Can't tell → leave it. Never replace a decided check (a fill-obd run or a hand-set value, e.g. from
     # FORScan) with a weaker verdict that has no since-clear counters behind it.
     if cc["status"] != "pending" and not (weak and ch["status"] != "pending"):
@@ -448,7 +476,7 @@ def apply_scan(sc, scan, banks):
                                      if cc["engine_hours"] is not None and cc["verdict"] != "unknown" else "")
         setc(ch, cc["status"], val, det)
     # readiness
-    if scan["monitors"]:
+    if scan["monitors"] and "readiness" not in nr:
         inc = [k for k, s in scan["monitors"].items() if s == "incomplete" and not k.startswith("EVAPORATIVE")]
         tot = len(scan["monitors"])
         done = sum(1 for s in scan["monitors"].values() if s == "complete")
@@ -458,7 +486,7 @@ def apply_scan(sc, scan, banks):
                "Incomplete: " + ", ".join(k.replace("_MONITORING", "").replace("_", " ").lower() for k in inc))
         setc(C["readiness"], st, f"{done}/{tot} complete", det)
     # MIL / codes
-    if scan["mil"] is not None:
+    if scan["mil"] is not None and "readiness" not in nr:
         setc(C["mil_off"], "fail" if scan["mil"] else "pass", "ON" if scan["mil"] else "off",
              "Check engine light is on" if scan["mil"] else "Check engine light is off")
     d = scan["dtcs"]
@@ -497,7 +525,9 @@ def apply_scan(sc, scan, banks):
         det = ("Listing mentions a tune: compare CALID/CVN to the stock calibration" if tuned
                else "Compare to the stock calibration for this VIN if in doubt")
         setc(C["calibration_stock"], "pending", val, det)
-    # Mode 06
+    # Mode 06 (not read in this scan: every check it feeds keeps its result, see keep_unread)
+    if "mode06" in nr:
+        return
     m6 = scan["mode06"]
     mis = {}
     for r in m6:
@@ -666,8 +696,13 @@ def cmd_fill_obd(a):
     drive = extra = None
     if log_p:
         drive, extra = analyze_log(log_p)
-    banks = bank_count(sc, scan, extra)
-    sc.setdefault("vehicle", {})["banks"] = banks
+    m6_unread = bool(scan) and "mode06" in not_read(scan.get("record"))
+    banks_known = sc.get("vehicle", {}).get("banks") in (1, 2) or extra is not None
+    if m6_unread and not banks_known:  # no Mode 06 rows to count banks from: an empty list isn't "one bank"
+        banks = bank_count(sc)
+    else:
+        banks = bank_count(sc, scan, extra)
+        sc.setdefault("vehicle", {})["banks"] = banks
     rel = lambda p: str(p.resolve().relative_to(d.resolve())) if p.resolve().is_relative_to(d.resolve()) else str(p)
     if scan:
         apply_scan(sc, scan, banks)
@@ -681,7 +716,7 @@ def cmd_fill_obd(a):
         sc["drive"] = {"log": rel(log_p), "scan": rel(scan_p) if scan_p else None, **drive, **kept}
     elif scan:
         sc.setdefault("drive", {})["scan"] = rel(scan_p)
-    if banks == 1:
+    if banks == 1 and not (m6_unread and not banks_known):
         C = check_map(sc)
         setc(C["catalyst_b2"], "na", None, "Single-bank engine")
     save(d, sc)
@@ -694,6 +729,9 @@ def cmd_fill_obd(a):
             print(f"  {c['id']:18s} {ob} → {c['status']}" + (f"  ({c['value']})" if c["value"] else ""))
     if not changed:
         print("  no check changed")
+    for c in sc["checks"]:
+        if c.get("scan_note"):
+            print(f"  {c['id']:18s} kept: {c['scan_note']}")
 
 
 # ----------------------------------------------------------------------------- init / set

@@ -88,7 +88,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, scan_files, unreadable  # noqa: E402
+from scan_data import load_scan, not_read, scan_files, unreadable  # noqa: E402
 from scorecard import is_cruise, load_log  # noqa: E402
 import converter_gate  # noqa: E402  (the one converter gate, shared with parts / /parts)
 from converter_gate import CAT_FAILS  # noqa: E402
@@ -526,6 +526,7 @@ def analyse(d, log=None, test_b=None):
             "taken_at": rec.get("taken_at"), "codes": (scan or {}).get("codes"),
             "codes_unreadable": (scan or {}).get("codes_unreadable") or [],
             "readiness": (scan or {}).get("readiness"), "mode06": (scan or {}).get("m06", []), "trend": trend,
+            "mode06_not_read": "mode06" in not_read(rec),
             "o2": o2, "banks": banks, "gate": g, "converter": conv, "summary": summary, "next": nxt, "after": after}
 
 
@@ -570,7 +571,9 @@ def render(r):
         if m["bank"] not in {t["bank"] for t in r["trend"] or []}:
             out.append(f"  {bank_name(r, m['bank'])}: {fmt_ratio(m['value'])} vs limit {fmt_ratio(m['limit'])} {m['status']}")
     if not r["trend"]:
-        if not r["mode06"]:
+        if not r["mode06"] and r.get("mode06_not_read"):
+            out.append("  newest scan couldn't read Mode 06 (adapter/read failure): unknown, re-scan with the key on.")
+        elif not r["mode06"]:
             out.append("  none in the scans (the car may not report it, or the monitor hasn't run).")
     out.append("")
     o2 = r.get("o2")

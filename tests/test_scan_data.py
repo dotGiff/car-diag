@@ -47,9 +47,9 @@ class ConvertRealScans(unittest.TestCase):
         """examples/.../scans/*.json are what the converter makes today (re-run `scan_data convert --force`)."""
         for stem in REAL:
             with self.subTest(stem):
-                self.assertEqual(sd.load_scan(EXAMPLE_SCANS / f"{stem}.json"),
-                                 sd.from_markdown((EXAMPLE_SCANS / f"{stem}.md").read_text(encoding="utf-8"),
-                                                  f"{stem}.md"))
+                self.assertEqual(sd.load_scan(EXAMPLE_SCANS / f"{stem}.json"),  # load_scan adds not_read [] (#80)
+                                 dict(sd.from_markdown((EXAMPLE_SCANS / f"{stem}.md").read_text(encoding="utf-8"),
+                                                       f"{stem}.md"), not_read=[]))
 
     def test_codes_readiness_counters(self):
         rec = sd.from_markdown((EXAMPLE_SCANS / "scan_2026-11-28_1127.md").read_text(encoding="utf-8"))

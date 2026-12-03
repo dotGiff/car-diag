@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import mode06_tests  # noqa: E402
+from scan_data import load_scan, mode06_tests, not_read  # noqa: E402
 from scorecard import PARTIAL, parse_scan, resolve_dir  # noqa: E402  (stdlib-only module, same folder)
 from cold_check import COLD_MAX, SOAK_GAP  # noqa: E402  (stdlib-only: cold engine ≤ COLD_MAX; soaked = coolant within SOAK_GAP of intake air)
 
@@ -289,9 +289,11 @@ def mid_verdict(tests):
     return out
 
 
-def interpret(rows):
-    """One-line meaning of the Mode 06 evap results (rows = evap_tests)."""
+def interpret(rows, unread=False):
+    """One-line meaning of the Mode 06 evap results (rows = evap_tests). unread: the scan couldn't read Mode 06."""
     v = mid_verdict(rows)
+    if not rows and unread:
+        return "This scan couldn't read Mode 06 (adapter/read failure): evap results unknown. Re-scan with the key on."
     if not rows:
         return "No Mode 06 evap results in this scan (car doesn't report them, or the scan predates Mode 06)."
     for mid in (0x39, 0x3A, 0x3B, 0x3C):
@@ -320,6 +322,10 @@ def interpret(rows):
 
 def scan_report(d, path):
     s = parse_scan(path)
+    try:
+        unread = not_read(load_scan(path))
+    except (OSError, ValueError):
+        unread = set()
     raw = evap_rows(path)
     rows = evap_tests(raw)
     codes = {k: [c for c in v if c in EVAP_CODES] for k, v in s["dtcs"].items()}
@@ -340,7 +346,7 @@ def scan_report(d, path):
             "evap_readiness": evap_mon, "warmups_since_clear": s["warmups"],
             "distance_since_clear_km": s["distance_km"], "mode06_evap": rows, "mode06_evap_rows": raw,
             "mode06_verdict": {EVAP_MIDS[m]: st for m, st in mid_verdict(rows).items()},
-            "interpretation": interpret(rows), "clears_on_or_after_scan": later_clears,
+            "interpretation": interpret(rows, "mode06" in unread), "not_read": sorted(unread), "clears_on_or_after_scan": later_clears,
             "possible_clears_on_or_after_scan": maybe_later}
 
 
@@ -357,7 +363,9 @@ def print_scan(r):
              if c["permanent"] else "")
           + ("; permanent codes unreadable" if "permanent" in unread and not c["permanent"] else ""))
     mon = r["evap_readiness"]
-    print(f"• Evap monitor: {mon.upper() if mon else 'not reported'}"
+    no_mon = ("couldn't read (adapter/read failure)" if "readiness" in (r.get("not_read") or [])
+              else "not reported")
+    print(f"• Evap monitor: {mon.upper() if mon else no_mon}"
           + (" (normal for days after a clear)" if mon == "incomplete" and (r["warmups_since_clear"] or 0) < 10
              else ""))
     print(f"• {r['interpretation']}")

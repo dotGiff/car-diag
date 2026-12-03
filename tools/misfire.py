@@ -78,7 +78,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, scan_files, unreadable, unreadable_text  # noqa: E402
+from scan_data import load_scan, not_read, scan_files, unreadable, unreadable_text  # noqa: E402
 import clear_check  # noqa: E402  (the one set of recently-cleared thresholds)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -217,7 +217,8 @@ def analyse(rec):
                  next="Drive 10-15 min and re-scan before calling misfires clean.",
                  ruled_out_basis="misfire monitor incomplete")
     elif not rec.get("mode06") or monitor != "complete":
-        why = ("Mode 06 didn't answer in this scan" if not rec.get("mode06") else
+        why = ("this scan couldn't read Mode 06 (adapter/read failure)" if "mode06" in not_read(rec) else
+               "Mode 06 didn't answer in this scan" if not rec.get("mode06") else
                f"the misfire monitor is {monitor or 'missing from the scan'}")
         r.update(verdict="unknown", confidence="low",
                  summary=f"No misfire codes, but {why}, so misfires can't be ruled out.",
