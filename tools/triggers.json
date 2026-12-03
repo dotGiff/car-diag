@@ -1,0 +1,24 @@
+{
+  "_about": "Condition-triggered captures during a logged drive (tools/capture.py, README 'Captures'). Each entry: name (lowercase_with_underscores), enabled, condition, before_s and after_s (seconds of log rows kept around the moment, 0-600), say (spoken through drive_watch's alerts when voice is on), about. A condition is either {\"codes\": \"new_or_mil_on\"} (a new pending or stored code, or the check engine light turning on; read by the logger from Mode 01 PID 01, then Modes 07 and 03) or {\"all\": [{\"column\": <obd_log CSV column>, \"op\": \"<\"|\"<=\"|\">\"|\">=\", \"value\": <number>}, ...], \"for_s\": <seconds it must hold>}. A new trigger is a new entry here, not new code.",
+  "triggers": [
+    {
+      "name": "new_engine_code",
+      "enabled": true,
+      "condition": {"codes": "new_or_mil_on"},
+      "before_s": 60,
+      "after_s": 60,
+      "say": "New engine code. Saved.",
+      "about": "A pending or stored code that wasn't there at the start of the drive, or the check engine light turning on. A code stored at the start is never a new code, but the light coming on for it (light off or unknown at the start) is captured once; a code pending at the start that goes stored is captured."
+    },
+    {
+      "name": "charging_dip",
+      "enabled": false,
+      "condition": {"all": [{"column": "module_V", "op": "<", "value": 12.8},
+                            {"column": "rpm", "op": ">", "value": 500}], "for_s": 5},
+      "before_s": 30,
+      "after_s": 30,
+      "say": "Charging voltage low. Saved.",
+      "about": "Example, switched off: battery volts under 12.8 V for 5 s with the engine running (the alternator isn't charging)."
+    }
+  ]
+}

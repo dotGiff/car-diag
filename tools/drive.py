@@ -15,7 +15,8 @@ start  Checks the adapter is plugged in, then starts (in the background, so they
          • with --mic: records the cabin mic → logs/<date>_test_drive_<HHMM>_memo.mka
            (Matroska audio: still readable if power is cut mid-drive). Narrate as you drive.
        Returns right away; nobody needs to touch the computer until you park.
-stop   Stops all three cleanly (the logger saves its file), says "Drive stopped", prints a short summary,
+stop   Stops all three cleanly (the logger saves its file), says "Drive stopped", prints a short summary
+       (alerts, and any captures: logs/<drive>_capture_*.json, saved when a new engine code appeared),
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
        --apply also saves your remarks into scorecard.json; they set no check until Claude reads them with
        `drive_notes pending` / `decide`). Same clock for log and memo, so no --start time is needed.
@@ -44,6 +45,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import platform_util as pu  # noqa: E402
+import capture  # noqa: E402
 import cloud  # noqa: E402
 
 STATE = Path("logs") / ".drive.json"   # cwd is the vehicle dir (diag runs us there)
@@ -463,6 +465,9 @@ def stop(a):
     if st.get("watch"):
         alerts = alerts_in(st["watch"])
         print(f"  Alerts during the drive: {len(alerts)}" + "".join(f"\n    {l}" for l in alerts[-10:]))
+    caps = capture.finish_open(st["log"])  # a logger that was killed leaves one "collecting": cut it short
+    if caps:
+        print(f"  Captures: {len(caps)}" + "".join(f"\n    {capture.describe(r)} → {p}" for p, r in caps))
 
     rc = 0
     memo = st.get("memo")

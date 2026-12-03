@@ -12,7 +12,7 @@
       --out PATH   write exactly this CSV (used by `drive start`); refuses to overwrite an existing file.
 
 Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv (YYYY-MM-DD_HHMM_<test>.csv if that exists, then _2, _3 ...:
-a restart never overwrites a log). Read-only: only sends mode 01 requests.
+a restart never overwrites a log). Read-only: only sends mode 01 requests (plus modes 03/07 on drive logs).
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
 
 Priority PIDs (rpm, MAF, trims, wideband, narrowband upstream O2 0x14/0x18 on cars without wideband,
@@ -23,6 +23,11 @@ forward-filled: rows in between carry the last value read, so every row has spee
 Test names containing "drive" (e.g. test_drive) also read speed and throttle every row, so hard
 accelerations and stops (and spoken drive notes, tools/drive_notes.py) line up to ~0.5 s.
 (Logs written before 2026-12-02 leave those cells blank between reads.)
+Drive logs also read PID 0x01 (check engine light and stored code count: dtc_mil, dtc_count) for the capture
+triggers (tools/capture.py, tools/triggers.json), without adding a request to the row: it rides in a request that has
+room, else it is sent on its own only when the code watch needs it (start, every 30 s, retries).
+Modes 07 and 03 are read at the start, when the light or the count changes, and every 30 s; a new code saves
+logs/<log stem>_capture_<HHMMSS>_<trigger>.json with the rows 60 s before and after. Other logs are unchanged.
 """
 import csv
 import datetime as dt
@@ -34,6 +39,7 @@ import re
 
 from serial import SerialException
 
+import capture
 from obd_tool import open_adapter, wait_for_adapter
 from scan_data import ecu_messages, header_kind, pcm_payload
 from platform_util import open_new, speak, take_port_arg
@@ -125,6 +131,8 @@ def wr(d):  # wideband: lambda, current mA
 
 # pid: (name, nbytes, decoder -> value or dict)
 PIDS = {
+    # 0x01 monitor status: byte A bit 7 = check engine light (MIL), bits 0-6 = stored emission code count
+    0x01: ("dtc", 4, lambda d: {"mil": d[0] >> 7, "count": d[0] & 0x7F}),
     # 0x03 fuel system status, bank 1 (byte A): 1 open loop (cold), 2 closed loop, 4 open (load/decel),
     # 8 open (fault), 16 closed (fault). Byte B is bank 2 on some cars; bank 1 is enough to time closed loop.
     0x03: ("fuel_sys", 2, lambda d: d[0]),
@@ -203,11 +211,14 @@ def flatten(vals):
     return row
 
 
+SUBCOLS = {0x01: ("mil", "count"), 0x34: ("lambda", "mA"), 0x38: ("lambda", "mA")}  # dict-valued PIDs
+
+
 def columns(pids):
     cols = []
     for p in pids:
         name = PIDS[p][0]
-        cols += [f"{name}_lambda", f"{name}_mA"] if PIDS[p][1] == 4 else [name]
+        cols += [f"{name}_{k}" for k in SUBCOLS[p]] if p in SUBCOLS else [name]
     return cols
 
 
@@ -257,6 +268,43 @@ def main():
     print(f"Logging {len(pri) + len(sec)} PIDs to {path} for {secs:.0f}s (Ctrl-C stops)")
     t0, n = time.time(), 0
     sec_cols, last_sec = set(columns(sec)), {}
+    drive = bool(args) and "drive" in args[0]
+    codes = rec = None
+    alone = False   # PID 01 sent on its own request (only when the code watch needs it)
+    if drive:
+        try:
+            rec = capture.Recorder(path)
+            codes = capture.CodeWatch() if 0x01 in sup else None
+            if not codes:
+                print("ECU doesn't report PID 01: no new-code captures this drive.")
+        except Exception as ex:  # noqa: BLE001  a capture problem must never stop the log
+            print(f"captures off: {ex}", flush=True)
+            rec = None
+    if codes:  # PID 01 for the code watch, never as an extra request on every slow row
+        if len(sec) % per:
+            sec = sec + [0x01]           # a slow-group request has room: free
+        elif len(pri) % per:
+            pri = pri + [0x01]           # else an every-row request with room: also free
+        else:
+            alone = True                 # no room anywhere: its own request, only when the watch needs it
+        cols += columns([0x01])
+        sec_cols |= set(columns([0x01]))
+    can = per == 6
+
+    def guarded(fn):
+        """Run a capture step; on any error (bad trigger list, disk full, ...) print one warning and switch
+        captures off for this drive. Adapter errors still propagate, like any other read."""
+        nonlocal codes, rec
+        if not rec:
+            return None
+        try:
+            return fn()
+        except SerialException:
+            raise
+        except Exception as ex:  # noqa: BLE001
+            print(f"\ncaptures off: {type(ex).__name__}: {ex}", flush=True)
+            codes = rec = None
+            return None
     with f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
@@ -268,12 +316,30 @@ def main():
                 if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
                     for c in chunks(sec, per):
                         vals.update(query(e, c))
+                    if alone and codes and codes.due(time.time() - t0):
+                        vals.update(query(e, [0x01]))
+                evs = []
+                if codes and 0x01 in vals:  # a fresh PID 01 reading (not forward-filled)
+                    evs = guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
+                                                      lambda kinds: capture.read_kinds(e, kinds, can))) or []
+                if codes and n % 4 == 0:  # Modes 07 + 03 every ~30 s, on slow rows only
+                    evs += guarded(lambda: codes.poll(time.time() - t0,
+                                                      lambda kinds: capture.read_kinds(e, kinds, can))) or []
+                if codes and codes.notice:
+                    print(f"\n{codes.notice}", flush=True)
+                    codes.notice = None
                 row = flatten(vals)
                 last_sec.update({k: v for k, v in row.items() if k in sec_cols})
                 row = {**last_sec, **row}  # forward-fill secondary PIDs between reads
                 row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
                 w.writerow(row)
                 f.flush()
+                for ev in evs:
+                    if ev.get("action") in ("new", "followup") and ev.get("reasons"):
+                        later = "" if ev["action"] == "new" else " (later step of an earlier capture)"
+                        print(f"\nCAPTURE {row['wall']} {'; '.join(ev['reasons'])}{later}", flush=True)
+                    guarded(lambda: rec.code_event(ev, row))
+                guarded(lambda: rec.row(row))
                 n += 1
                 if n == 1:
                     print(f"\nFirst row saved {row['wall']}.", flush=True)
@@ -287,6 +353,11 @@ def main():
                       f"cool {row.get('coolant_C', '?')}°C   ", end="\r")
         except KeyboardInterrupt:
             pass
+        finally:
+            if codes:  # an event still held for its codes gets its file with the honest note
+                for ev in guarded(lambda: codes.finish(time.time() - t0)) or []:
+                    guarded(lambda: rec.code_event(ev, {"t_s": rec.last_t, "wall": ""}))
+            guarded(lambda: rec.close())  # captures still collecting: cut short with what was logged
     el = time.time() - t0
     print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / el:.1f} Hz)")
     e.close()
