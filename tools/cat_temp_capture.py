@@ -171,7 +171,10 @@ def main(argv=None):
     argv = take_port_arg(argv)
     rounds = 3
     if "--rounds" in argv:
-        rounds = int(argv[argv.index("--rounds") + 1])
+        i = argv.index("--rounds") + 1
+        if i >= len(argv) or not argv[i].isdigit() or int(argv[i]) < 1:
+            sys.exit("usage: cat_temp_capture [--rounds N] [--port PORT]   (N = a whole number, 1 or more)")
+        rounds = int(argv[i])
     Path("scans").mkdir(exist_ok=True)
     e = open_adapter(verbose=False)
     try:
