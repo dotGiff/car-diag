@@ -653,12 +653,13 @@ class ModuleLink:
                     time.sleep(0.05)
         return rep
 
-    def restore(self, headers_on=False):
+    def restore(self, headers_on=False, before_step=None):
         """Put the adapter back the way the other tools expect. Every step is sent even if an earlier one
         failed or a second Ctrl-C arrives; each failing step is named in restore_problems ("ATSH 7DF: expected
         OK, got ?"). A Ctrl-C during restore is re-raised after the last step.
         headers_on=True: back to a logger's running state instead (obd_log --enhanced between batches): receive
-        filter off, header 7DF and ATH1 (sent, not assumed: an adapter that reset mid-batch comes back with headers off)."""
+        filter off, header 7DF and ATH1 (sent, not assumed: an adapter that reset mid-batch comes back with headers off).
+        before_step(): called before each step (obd_log's heartbeat while it retries a silent adapter)."""
         self.restore_problems = []
         steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK"), ("ATH1" if headers_on else "ATH0", "OK")]
         if not self._bus.default:
@@ -666,6 +667,8 @@ class ModuleLink:
         stop = None
         for cmd, want in steps:
             try:
+                if before_step:
+                    before_step()
                 why = self._step(cmd, want)
             except KeyboardInterrupt as ex:
                 why, stop = f"{cmd}: interrupted during restore", stop or ex

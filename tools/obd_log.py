@@ -249,12 +249,7 @@ class EnhancedLog:
     def recover(self, beat=None):
         """While unsure: put the logger state back (ATCRA, ATSH 7DF, ATH1). True once every step answered OK.
         beat(): called before each step (a silent adapter costs a full wait per step)."""
-        ok = True
-        for cmd in ("ATCRA", f"ATSH {mp.DEFAULT_HEADER}", "ATH1"):
-            if beat:
-                beat()
-            r = self.e.cmd(cmd)
-            ok = any(l.strip().upper() == "OK" for l in r) and ok
+        ok = self.link.restore(headers_on=True, before_step=beat)   # the same steps as after every batch
         if ok:
             self.unsure = False
         return ok
