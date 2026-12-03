@@ -345,24 +345,41 @@ def data_files(sc, d):
     if d is None:
         return out
     root = Path(d).resolve()
-    shapes = {"scan": re.compile(r"scans/scan_[^/]+\.(?:md|json)"), "log": re.compile(r"logs/[^/]+\.csv")}
     for k in ("scan", "log"):
-        rel = drive.get(k)
-        if not rel or not isinstance(rel, str):
-            continue
-        p = Path(rel)
-        p = (p if p.is_absolute() else root / p).resolve()
-        if not p.is_file() or not p.is_relative_to(root) or not shapes[k].fullmatch(p.relative_to(root).as_posix()):
-            continue
-        if k == "scan":
-            try:
-                from scan_data import load_scan
-                rec = load_scan(p)
-            except (OSError, ValueError, KeyError):
-                continue
-            out["scan_vin_ok"] = vins_agree((sc.get("vehicle") or {}).get("vin"), rec.get("vin"))
-        out[k] = (p.relative_to(root).as_posix(), _mmdd(p.name))
+        f = _data_file(sc, root, k, drive.get(k))
+        if f:
+            out[k] = f[:2]
+            if k == "scan":
+                out["scan_vin_ok"] = f[2]
+    # A check fill-obd kept because the newer scan couldn't read its section was set by an earlier scan
+    # (evidence_scan): that scan is its evidence, never drive.scan (#80). No such file -> not backed.
+    out["kept"] = {}
+    for c in sc.get("checks") or []:
+        if c.get("scan_note"):
+            out["kept"][c["id"]] = _data_file(sc, root, "scan", c.get("evidence_scan"))
     return out
+
+
+_SHAPES = {"scan": re.compile(r"scans/scan_[^/]+\.(?:md|json)"), "log": re.compile(r"logs/[^/]+\.csv")}
+
+
+def _data_file(sc, root, k, rel):
+    """(relpath, mm-dd, scan VIN matches the car) for a scan/log path inside the vehicle dir, else None."""
+    if not rel or not isinstance(rel, str):
+        return None
+    p = Path(rel)
+    p = (p if p.is_absolute() else root / p).resolve()
+    if not p.is_file() or not p.is_relative_to(root) or not _SHAPES[k].fullmatch(p.relative_to(root).as_posix()):
+        return None
+    ok = None
+    if k == "scan":
+        try:
+            from scan_data import load_scan
+            rec = load_scan(p)
+        except (OSError, ValueError, KeyError):
+            return None
+        ok = vins_agree((sc.get("vehicle") or {}).get("vin"), rec.get("vin"))
+    return p.relative_to(root).as_posix(), _mmdd(p.name), ok
 
 
 def evidence(cid, files):
@@ -370,6 +387,12 @@ def evidence(cid, files):
     no car, so log evidence also needs a present scan whose VIN matches the car."""
     if "scan" not in files or not files.get("scan_vin_ok"):
         return None
+    if cid in (files.get("kept") or {}):   # kept from an earlier scan: that scan, or nothing
+        k = files["kept"][cid]
+        if cid not in FROM_SCAN or not k or not k[2]:
+            return None
+        where = f"{k[1]} scan" if k[1] else "earlier scan"
+        return where if FROM_SCAN[cid] == "scan" else f"{FROM_SCAN[cid]}, {where}"
     if cid in FROM_SCAN:
         day = files["scan"][1]
         where = f"{day} scan" if day else "scan"
@@ -385,12 +408,13 @@ def title_of(c):
 
 
 def cleared(sc, files):
-    """(items, not_backed, by_hand): OBD passes with evidence on disk; OBD passes without it; and OBD passes a
-    person set (`set_by` other than obd; a missing stamp is an older scorecard, where fill-obd wrote them)."""
+    """(items, not_backed, by_hand, kept): OBD passes with evidence on disk; OBD passes without it; OBD passes a
+    fill-obd kept from an earlier scan because the newest couldn't read their section ((mm-dd, label)); and
+    OBD passes a person set (`set_by` other than obd; a missing stamp is an older scorecard, where fill-obd wrote them)."""
     rows = [c for c in sc.get("checks", []) if c.get("status") == "pass" and c.get("source") == "obd"
             and not S.is_assumed(c) and c["id"] not in SKIP_CLEARED]
     rows.sort(key=lambda c: S.SEV_RANK.get(c.get("severity"), 3))
-    out, unbacked, by_hand = [], [], []
+    out, unbacked, by_hand, kept = [], [], [], []
     for c in rows:
         if c.get("set_by") not in (None, "obd"):
             by_hand.append(c)
@@ -399,10 +423,15 @@ def cleared(sc, files):
         if not ev:
             unbacked.append(c)
             continue
+        if c.get("scan_note"):   # the newest scan couldn't read its section: never "no need to re-check" (#80)
+            day = (files.get("kept") or {}).get(c["id"]) or ("", "")
+            kept.append((day[1], label_of(c)))
+            continue
         label = re.sub(r"\s*\(Mode 06\)$", "", label_of(c))
         val = trusted_value(c.get("value"), c["id"])
-        out.append({"id": c["id"], "text": label + (f": {val}" if val else ""), "evidence": ev})
-    return out, unbacked, by_hand
+        out.append({"id": c["id"], "text": label + (f": {val}" if val else ""), "evidence": ev,
+                    "note": c.get("scan_note")})
+    return out, unbacked, by_hand, kept
 
 
 def vin_warning(sc, backed, any_passes, files):
@@ -498,7 +527,7 @@ def red_flags(sc, g):
             title = f"{title}: {STATUS_WORD.get(c.get('status'), 'open')}"
         rows.append((-1 if cid in later else S.SEV_RANK.get(c.get("severity"), 3), 0 if c.get("status") == "fail" else 1,
                      {"id": cid, "title": title, "value": trusted_value(c.get("value"), cid) if c.get("source") == "obd" else None,
-                      "look": look, "fix": FIX.get(cid)}))
+                      "look": look, "fix": FIX.get(cid), "note": c.get("scan_note")}))
     found = []
     for mi in sc.get("model_issues") or []:
         if mi.get("this_car") != "yes":
@@ -551,7 +580,7 @@ def lift_checks(sc):
     return [r[2] for r in rows]
 
 
-def also_lines(sc, unbacked, by_hand=()):
+def also_lines(sc, unbacked, by_hand=(), kept=()):
     """Pending things outside the three sections, one line each, so nothing is dropped silently. Each line holds
     at most ITEM_CAP whole items and says '+N more' for the rest."""
     checks = sc.get("checks", [])
@@ -561,6 +590,9 @@ def also_lines(sc, unbacked, by_hand=()):
         lines.append(join_items("Not checked by OBD: ", [label_of(c) for c in obd]))
     if by_hand:
         lines.append(join_items("Not checked by OBD (set by hand): ", [label_of(c) for c in by_hand]))
+    for day in dict.fromkeys(k for k, _ in kept):   # one line per earlier scan, its day first so it never clips
+        lines.append(join_items(f"Re-check, passed only on the {day or 'earlier'} scan (the newest couldn't read "
+                                "it): ", [label for k, label in kept if k == day]))
     vin = [area_of(mi, car_vin(sc)) for mi in sc.get("model_issues") or [] if mi.get("this_car") == "check_by_vin"]
     if vin:
         lines.append(join_items("Recall/TSB check by VIN: ", vin))
@@ -588,7 +620,7 @@ def handoff_data(sc, d=None, g=None):
     sub = [x for x in (f"{int(round(mileage)):,} mi" if real else None,
                        f"VIN …{vin6.upper()}" if vin6 else None) if x]
     files = data_files(sc, d)
-    c_all, unbacked, by_hand = cleared(sc, files)
+    c_all, unbacked, by_hand, kept = cleared(sc, files)
     warn = vin_warning(sc, bool(c_all), bool(c_all or unbacked), files)
     if warn:
         c_all = []
@@ -598,10 +630,10 @@ def handoff_data(sc, d=None, g=None):
     lft, l_more = capped(l_all, CAPS["lift"])
     m = lambda s: clip(mask(s)) if s else s
     for it in c:
-        it["text"], it["evidence"] = m(it["text"]), m(it["evidence"])
+        it["text"], it["evidence"], it["note"] = m(it["text"]), m(it["evidence"]), m(it.get("note"))
     for it in f:
-        for k in ("title", "value", "look", "fix"):
-            it[k] = m(it[k])
+        for k in ("title", "value", "look", "fix", "note"):
+            it[k] = m(it.get(k))
     for it in lft:
         it["text"] = m(it["text"])
     return {"name": m(name) or "Vehicle", "sub": " · ".join(sub), "spec": m(spec),
@@ -609,7 +641,7 @@ def handoff_data(sc, d=None, g=None):
             "cleared": c, "cleared_more": c_more, "cleared_total": len(c_all),
             "flags": f, "flags_more": f_more, "flags_total": len(f_all),
             "lift": lft, "lift_more": l_more, "lift_total": len(l_all),
-            "also": [m(x) for x in also_lines(sc, unbacked, by_hand)]}
+            "also": [m(x) for x in also_lines(sc, unbacked, by_hand, [] if warn else kept)]}
 
 
 def source_line(files):
@@ -637,7 +669,8 @@ def handoff_text(h):
     if h["vin_warning"]:
         lines.append("- " + h["vin_warning"])
     else:
-        lines += [f"- {c['text']} ({c['evidence']})" for c in h["cleared"]] or ["- nothing yet"]
+        lines += [f"- {c['text']} ({c['evidence']}" + (f"; {c['note']}" if c.get("note") else "") + ")"
+                  for c in h["cleared"]] or ["- nothing yet"]
     if h["cleared_more"]:
         lines.append(f"+ {h['cleared_more']} more")
     lines += ["", "RED FLAGS TO CONFIRM"]
@@ -646,6 +679,8 @@ def handoff_text(h):
         lines.append("   " + clip(f"Look at: {f['look']}", LINE_MAX - 3))
         if f["fix"]:
             lines.append("   " + clip(f"Likely fix: {f['fix']}", LINE_MAX - 3))
+        if f.get("note"):
+            lines.append("   " + clip(f"Note: {f['note']}", LINE_MAX - 3))
     if not h["flags"]:
         lines.append("- none found")
     if h["flags_more"]:
@@ -712,7 +747,8 @@ def handoff_html(h, title):
     if h["vin_warning"]:
         body = f'<p class="stopline">{e(h["vin_warning"])}</p>'
     else:
-        items = "".join(f'<li{np("cleared", i)}>{t(c["text"])} <span class="ev">({e(c["evidence"])})</span></li>'
+        items = "".join(f'<li{np("cleared", i)}>{t(c["text"])} <span class="ev">({e(c["evidence"])}'
+                        + (f'; {e(c["note"])}' if c.get("note") else "") + ")</span></li>"
                         for i, c in enumerate(h["cleared"]))
         body = (f"<ul>{items}</ul>" + more("cleared")) if items else \
             '<p class="muted">Nothing passed on a saved scan or log yet.</p>'
@@ -720,6 +756,7 @@ def handoff_html(h, title):
     items = "".join(
         f"<li{np('flags', i)}><b>{t(f['title'])}</b>" + (f' <span class="ev">{e(f["value"])}</span>' if f["value"] else "")
         + f"<br>{t('Look at: ' + f['look'])}" + (f'<br><span class="ev">{t("Likely fix: " + f["fix"])}</span>' if f["fix"] else "")
+        + (f'<br><span class="ev">{t("Note: " + f["note"])}</span>' if f.get("note") else "")
         + "</li>" for i, f in enumerate(h["flags"]))
     out.append('<section class="card flags"><h2>Red flags to confirm</h2>'
                + ((f"<ol>{items}</ol>" + more("flags")) if items else '<p class="muted">None found on the scan or drive.</p>')

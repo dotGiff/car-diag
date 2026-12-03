@@ -21,7 +21,7 @@
 
 How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\diag.cmd ...`   any OS `python diag.py ...`
 <vehicle> is a name under vehicles/ (2012-ford-fusion, prospects/<dir>), or a path such as examples/2012-ford-fusion.
-<glob> is relative to the vehicle dir (quote it), e.g. "logs/*test_drive*.csv". *_annotated.csv never matches.
+<glob> is relative to the vehicle dir (quote it), e.g. "logs/*test_drive*.csv". *_annotated.csv and *_capture_*.json never match.
 Tools run with the repo's venv Python (.venv/bin/python or .venv\\Scripts\\python.exe), else this Python.
 obd_log, leak_hunt, obd_tool live and charging log keep the computer awake while they run (macOS caffeinate, Linux
 systemd-inhibit, Windows SetThreadExecutionState); a laptop lid must still stay open.
@@ -37,7 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / "tools"
 HELPERS = ("latest", "wait", "tail")
-LIBS = {"platform_util", "converter_gate", "handoff"}  # modules in tools/ that aren't tools
+LIBS = {"platform_util", "converter_gate", "handoff", "capture", "make_profile", "module_discover"}  # modules in tools/ that aren't tools
 
 
 def die(msg, code=1):
@@ -178,9 +178,10 @@ def _win_job():
 
 # ------------------------------------------------------------------------------------- file helpers
 def matches(vdir, pattern):
-    """Files matching pattern under vdir, newest first, never *_annotated.csv."""
+    """Files matching pattern under vdir, newest first, never *_annotated.csv or a drive's *_capture_*.json."""
     hits = [Path(p) for p in glob.glob(os.path.join(str(vdir), pattern), recursive=True)]
-    hits = [p for p in hits if p.is_file() and not p.name.endswith("_annotated.csv")]
+    hits = [p for p in hits if p.is_file() and not p.name.endswith("_annotated.csv")
+            and not ("_capture_" in p.name and p.name.endswith(".json"))]
     return sorted(hits, key=lambda p: p.stat().st_mtime, reverse=True)
 
 

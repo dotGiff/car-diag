@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clear_check  # noqa: E402
 import lean_check  # noqa: E402
 import misfire  # noqa: E402
-from scan_data import load_scans, mode06_tests, unreadable, unreadable_text  # noqa: E402
+from scan_data import load_scans, mode06_tests, not_read, unreadable, unreadable_text  # noqa: E402
 
 CAT_FAILS = 2              # catalyst must fail in this many monitor runs after the mixture is proven right
 CAT_MID = {1: 0x21, 2: 0x22, 3: 0x23, 4: 0x24}
@@ -112,7 +112,8 @@ def catalyst_fails(scans, mid, since=""):
         t = s.get("taken_at") or ""
         if t >= since and cleared_after(s, since, last):
             reset = True
-        last = s
+        if "pids" not in not_read(s):   # a scan that couldn't read the since-clear counters can't show a clear
+            last = s
         r = mid_result(s, mid)
         if not r:
             continue
@@ -152,7 +153,9 @@ def misfire_check(rec):
     if m["verdict"] == "no_data" or not any(x.get("current") is not None or x.get("avg10") is not None
                                             for x in cyls.values()):
         route = route or "/misfire"
-        reasons.append("no per-cylinder misfire counts on this car: can't rule out misfires from Mode 06. "
+        reasons.append("this scan couldn't read Mode 06 (adapter/read failure): no per-cylinder misfire counts. "
+                       "Re-scan with the key on" if "mode06" in not_read(rec) else
+                       "no per-cylinder misfire counts on this car: can't rule out misfires from Mode 06. "
                        "Clear misfire codes and a smooth idle aren't proof; get a shop misfire check")
     busy = sorted(c for c, x in cyls.items() if (x["current"] or 0) > 0 or (x["avg10"] or 0) > 0)
     if busy:

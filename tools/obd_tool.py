@@ -7,6 +7,10 @@ macOS (tested), Linux and Windows. Windows cmd/PowerShell: `.\\diag.cmd` instead
   ./diag <vehicle> obd_tool scan           # ignition ON: VIN, calibration ID/CVN, codes, monitors,
                                            #   time/distance since codes cleared, freeze frame, Mode 6
                                            #   -> scans/scan_<stamp>.md + .json (scan_data.py: schema)
+  ./diag <vehicle> obd_tool scan --modules [--all]  # also trouble codes from every module the make profile
+                                           #   lists (Ford: ABS, airbag, cluster...; MS-CAN body, audio,
+                                           #   climate after STP 53, back on HS-CAN after; UDS 19 02, read-only,
+                                           #   module_codes.py); --all asks modules discovery found silent
   ./diag <vehicle> obd_tool live [secs]    # engine running: log fuel trims/O2/etc to CSV
   ./diag <vehicle> obd_tool raw 0100 ...   # send raw commands, print raw replies (read-only modes only)
   ./diag <vehicle> obd_tool clear --yes    # WRITE: Mode 04 clear codes. Key ON, engine OFF.
@@ -56,6 +60,16 @@ class Elm:
         txt = buf.decode(errors="replace").replace("\r", "\n").replace(">", "")
         lines = [l.strip() for l in txt.split("\n") if l.strip() and l.strip() != c]
         return lines
+
+    def more(self, wait=1.0):
+        """Reply lines still arriving after cmd() returned (a module's late answer after 7F xx 78); [] if none."""
+        buf, end = b"", time.time() + wait
+        while time.time() < end:
+            buf += self.s.read(256)
+            if buf.rstrip().endswith(b">"):
+                break
+        txt = buf.decode(errors="replace").replace("\r", "\n").replace(">", "")
+        return [l.strip() for l in txt.split("\n") if l.strip()]
 
     def close(self):
         self.s.close()
@@ -313,7 +327,8 @@ def m6_status(test):
     return sd.m6_status(v, lo, hi)
 
 
-def scan():
+def scan(modules=False, all_=False):
+    """modules: also read every make-profile module's trouble codes (#80), after the engine codes."""
     import obd
 
     e = open_adapter()
@@ -353,77 +368,111 @@ def scan():
         sd.set_dtcs(rec, mode, per_ecu, lines, undecoded=dtc_undecoded(lines, per_ecu))
         say(f"{name:20s} {dtc_text(lines, per_ecu)}")
     e.cmd("ATH0")
+    mres = None
+    if modules:  # #80: UDS 19 02 from every module on the default bus, through the make profile's guard
+        import module_codes
+        try:
+            mres = module_codes.for_scan(e, OUT.parent, vin=rec["vin"], all_=all_)
+        except Exception as ex:  # noqa: BLE001  (a profile or adapter problem must not lose the engine scan)
+            mres = {"read": False, "reason": f"stopped: {ex}", "restored": False}  # unknown: assume not
+        rec["module_codes"] = module_codes.record(mres)
+        report.append("")
+        report.extend(module_codes.markdown(mres))
     e.close()
 
     # python-obd for decoded PIDs, monitors, freeze frame, Mode 6
     say("\n## Readiness monitors & live snapshot")
-    c = obd.OBD(e.port, baudrate=e.baud, fast=False, timeout=5)
-    if not c.is_connected():
-        say(f"python-obd could not connect ({c.status()}); raw results above still valid.")
-        return
-    C = obd.commands
-    st = c.query(C.STATUS)
-    if not st.is_null():
-        v = st.value
-        sd.set_status(rec, v)
-        say(f"MIL (check engine light): {'ON' if v.MIL else 'off'}   DTC count: {v.DTC_count}")
-        for k, t in vars(v).items():
-            if getattr(t, "available", False):
-                say(f"  {k:32s} {'complete' if t.complete else 'INCOMPLETE'}")
-    for cmd in [C.DISTANCE_SINCE_DTC_CLEAR, C.WARMUPS_SINCE_DTC_CLEAR, C.TIME_SINCE_DTC_CLEARED, C.RUN_TIME_MIL,
-                C.DISTANCE_W_MIL, C.COOLANT_TEMP, C.RPM, C.SHORT_FUEL_TRIM_1, C.LONG_FUEL_TRIM_1,
-                C.SHORT_FUEL_TRIM_2, C.LONG_FUEL_TRIM_2, C.INTAKE_PRESSURE, C.MAF,
-                C.FUEL_STATUS, C.CONTROL_MODULE_VOLTAGE]:
-        if c.supports(cmd):
-            r = c.query(cmd)
-            sd.set_pid(rec, cmd.name, r.value)
-            say(f"  {cmd.desc:32s} {r.value}")
 
-    say("\n## Freeze frame (mode 02)")
-    ff = c.query(C.FREEZE_DTC, force=True)
-    sd.set_freeze(rec, dtc=ff.value)
-    say(f"  Freeze-frame DTC: {ff.value}")
-    for name in ["RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "SHORT_FUEL_TRIM_1", "LONG_FUEL_TRIM_1",
-                 "SHORT_FUEL_TRIM_2", "LONG_FUEL_TRIM_2", "INTAKE_PRESSURE", "FUEL_STATUS"]:
-        fc = getattr(C, "DTC_" + name, None)
-        if fc is not None:
-            r = c.query(fc, force=True)
-            if not r.is_null():
-                sd.set_freeze(rec, name=name, value=r.value)
-                say(f"  {name:20s} {r.value}")
+    at = ["connect"]  # the python-obd section being read; None once all of them were read
 
-    say("\n## Mode 6 (on-board test results) — FAIL = value outside limits, (not run) = all zeros")
-    evap = []
-    for cmd in C[6]:
-        if cmd is None or not c.supports(cmd):
-            continue
-        r = c.query(cmd)
-        if r.is_null():
-            continue
-        mid = int(cmd.command[2:4], 16)
-        try:  # unit/scaling ID per TID, so readers know which tests are signed
-            uas = sd.mode06_uas(r.messages[0].data) if r.messages else {}
-        except (AttributeError, IndexError, TypeError):
-            uas = {}
-        for test in r.value.tests if hasattr(r.value, "tests") else []:
-            if test.value is None:
+    def obd_sections():  # python-obd: returns early when it can't connect; the scan is saved either way
+        c = obd.OBD(e.port, baudrate=e.baud, fast=False, timeout=5)
+        if not c.is_connected():
+            say(f"python-obd could not connect ({c.status()}); raw results above still valid. Readiness, freeze "
+                "frame and Mode 06: couldn't read.")
+            return
+        C = obd.commands
+        at[0] = "readiness"
+        st = c.query(C.STATUS)
+        if not st.is_null():
+            v = st.value
+            sd.set_status(rec, v)
+            say(f"MIL (check engine light): {'ON' if v.MIL else 'off'}   DTC count: {v.DTC_count}")
+            for k, t in vars(v).items():
+                if getattr(t, "available", False):
+                    say(f"  {k:32s} {'complete' if t.complete else 'INCOMPLETE'}")
+        at[0] = "pids"
+        for cmd in [C.DISTANCE_SINCE_DTC_CLEAR, C.WARMUPS_SINCE_DTC_CLEAR, C.TIME_SINCE_DTC_CLEARED, C.RUN_TIME_MIL,
+                    C.DISTANCE_W_MIL, C.COOLANT_TEMP, C.RPM, C.SHORT_FUEL_TRIM_1, C.LONG_FUEL_TRIM_1,
+                    C.SHORT_FUEL_TRIM_2, C.LONG_FUEL_TRIM_2, C.INTAKE_PRESSURE, C.MAF,
+                    C.FUEL_STATUS, C.CONTROL_MODULE_VOLTAGE]:
+            if c.supports(cmd):
+                r = c.query(cmd)
+                sd.set_pid(rec, cmd.name, r.value)
+                say(f"  {cmd.desc:32s} {r.value}")
+
+        at[0] = "freeze_frame"
+        say("\n## Freeze frame (mode 02)")
+        ff = c.query(C.FREEZE_DTC, force=True)
+        sd.set_freeze(rec, dtc=ff.value)
+        say(f"  Freeze-frame DTC: {ff.value}")
+        for name in ["RPM", "SPEED", "COOLANT_TEMP", "ENGINE_LOAD", "SHORT_FUEL_TRIM_1", "LONG_FUEL_TRIM_1",
+                     "SHORT_FUEL_TRIM_2", "LONG_FUEL_TRIM_2", "INTAKE_PRESSURE", "FUEL_STATUS"]:
+            fc = getattr(C, "DTC_" + name, None)
+            if fc is not None:
+                r = c.query(fc, force=True)
+                if not r.is_null():
+                    sd.set_freeze(rec, name=name, value=r.value)
+                    say(f"  {name:20s} {r.value}")
+
+        at[0] = "mode06"
+        say("\n## Mode 6 (on-board test results) — FAIL = value outside limits, (not run) = all zeros")
+        evap = []
+        for cmd in C[6]:
+            if cmd is None or not c.supports(cmd):
                 continue
-            try:
-                row = sd.add_mode06(rec, mid, cmd.desc, test.tid, test.desc, test.value, test.min, test.max,
-                                    uas=uas.get(test.tid))
-                st, idx = row["status"], row["index"]
-            except (TypeError, ValueError):  # value not a number: keep it in the .md only
-                st, idx = m6_status(test), None
-            flag = {"FAIL": "   <-- FAIL", "NOT RUN": "   (not run)"}.get(st, "")
-            say(f"  {cmd.desc[:38]:38s} {test.desc[:34]:34s} val={test.value} "
-                f"min={test.min} max={test.max} [MID {mid:02X} TID {test.tid:02X}]{flag}")
-            if mid in EVAP_MIDS:
-                evap.append((mid, idx, test, st))
-    c.close()
-    if evap:  # no "val=" here, so scorecard.py's Mode 06 parser skips these lines
-        say("\n## EVAP tests (Mode 06) — leak tests want vacuum at or past the limit; 249 Pa ≈ 1 inH2O")
-        for line in evap_lines(rec, evap):
-            say(line)
+            r = c.query(cmd)
+            if r.is_null():
+                continue
+            mid = int(cmd.command[2:4], 16)
+            try:  # unit/scaling ID per TID, so readers know which tests are signed
+                uas = sd.mode06_uas(r.messages[0].data) if r.messages else {}
+            except (AttributeError, IndexError, TypeError):
+                uas = {}
+            for test in r.value.tests if hasattr(r.value, "tests") else []:
+                if test.value is None:
+                    continue
+                try:
+                    row = sd.add_mode06(rec, mid, cmd.desc, test.tid, test.desc, test.value, test.min, test.max,
+                                        uas=uas.get(test.tid))
+                    st, idx = row["status"], row["index"]
+                except (TypeError, ValueError):  # value not a number: keep it in the .md only
+                    st, idx = m6_status(test), None
+                flag = {"FAIL": "   <-- FAIL", "NOT RUN": "   (not run)"}.get(st, "")
+                say(f"  {cmd.desc[:38]:38s} {test.desc[:34]:34s} val={test.value} "
+                    f"min={test.min} max={test.max} [MID {mid:02X} TID {test.tid:02X}]{flag}")
+                if mid in EVAP_MIDS:
+                    evap.append((mid, idx, test, st))
+        c.close()
+        if evap:  # no "val=" here, so scorecard.py's Mode 06 parser skips these lines
+            say("\n## EVAP tests (Mode 06) — leak tests want vacuum at or past the limit; 249 Pa ≈ 1 inH2O")
+            for line in evap_lines(rec, evap):
+                say(line)
+        at[0] = None
+
+    if mres is not None and mres.get("restored") is False:
+        say("couldn't read: the adapter wasn't confirmed restored after the module read (unplug and replug it). "
+            "Readiness, freeze frame and Mode 06 were not read in this scan; the codes above still stand.")
+    else:
+        try:
+            obd_sections()
+        except Exception as ex:  # noqa: BLE001  (never lose the engine codes already read)
+            say(f"couldn't read: python-obd stopped ({ex or type(ex).__name__}). Sections from here on were "
+                "not read in this scan; the codes above still stand.")
+    if at[0] is not None:  # sections not read are unknown, not absent: readers must not take them as "none"
+        rec["not_read"] = list(sd.OBD_SECTIONS[sd.OBD_SECTIONS.index(at[0]):] if at[0] in sd.OBD_SECTIONS
+                               else sd.OBD_SECTIONS)
+        say(sd.NOT_READ_LINE + ", ".join(rec["not_read"]) + ".")   # so the .md alone keeps it (from_markdown)
 
     say("\n## Raw DTC replies")
     for m, l in raw.items():
@@ -606,7 +655,7 @@ def clear(confirmed):
 
 if __name__ == "__main__":
     a = take_port_arg(sys.argv[1:]) or ["probe"]
-    {"ports": lambda: ports(), "probe": lambda: probe(), "scan": lambda: scan(),
+    {"ports": lambda: ports(), "probe": lambda: probe(), "scan": lambda: scan(modules="--modules" in a[1:], all_="--all" in a[1:]),
      "live": lambda: live(int(a[1]) if len(a) > 1 else 120),
      "raw": lambda: raw(a[1:]),
      "clear": lambda: clear("--yes" in a[1:])}.get(a[0], lambda: sys.exit(__doc__))()

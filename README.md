@@ -55,10 +55,11 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | Tool | What it does |
 |---|---|
 | `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report plus a JSON twin for other tools. Raw read-only commands. Guarded code clear. |
+| `module info / probe / read / discover` | Manufacturer-enhanced values (Mode 22) from the engine computer through the car's make profile (Ford first: transmission temp, per-cylinder misfire, head temp, cam timing, generator command). Read-only: a core allow-list guard refuses writes, clears, sessions, security access and actuation, and no make profile can widen it. `probe` records which values this car answers; `read` saves a markdown report plus a JSON twin. `module discover` lists which of the make profile's modules answer, with part numbers, and saves that with the vehicle. `obd_tool scan --modules` adds every module's trouble codes (ABS, airbag, cluster...; UDS 19 02) to the scan, next to the engine codes. On a Ford both also reach the MS-CAN body bus (pins 3/11: body module, audio, climate, front controls) through the OBDLink EX's own transceiver switch, car parked, and always put the adapter back on HS-CAN. Cars without a make profile stay generic OBD-II |
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
-| `drive start / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` transcribes and lines the notes up with the log |
-| `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, and logger stopped. `--speak` says them out loud |
+| `drive start / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` lists the drive's [captures](#captures-evidence-when-something-happens) and transcribes and lines the notes up with the log |
+| `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, logger stopped, and a new capture ("New engine code. Saved."). `--speak` says them out loud |
 | `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
 | `cold_check` | Cold-start verdict from a saved log: start captured or missed, soak, crank, flare, warm-up and thermostat, closed loop, cold vs warm trims, volts |
 | `lean_check trims / spray / mark` | Test B verdict (vacuum leak, fuel/MAF, one bank, rich, normal), spray-test hits from a saved log with or without wideband, and spray timestamps |
@@ -67,6 +68,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `trend` | Better or worse over time: Mode 06 results, warm-idle and cruise trims, cruise λ and charging volts by date, with limits; flags what moved toward its limit. `--json`, `--chart` (SVG/HTML). Earlier readings from other tools go in the vehicle's `history.csv` |
 | `misfire check / swap / verdict / say` | Misfire counts per cylinder and a verdict (`misfires_ruled_out` in `--json`), a coil/plug swap plan with spoken steps (never picks a misfiring cylinder), and the after-swap verdict |
 | `cat_check <dir> [cruise.csv] [--test-b LOG]` | Catalyst verdict per bank (Mode 06 + trend, O2 switching ratio at cruise) and the misfire/lean gate before any converter (`--json` for skills) |
+| `cat_temp_capture [--rounds N]` / `run cat_temp_capture verdict <file>` | Catalyst temps 3C/3D: one shared PCM value or a logger mix-up (#83)? Key on, warm idle: sends only `ATH1 0100 0105` and rounds of `013C 013D 013C3D`, saves the replies (no port/serial) to `scans/<date>_cat_temp_capture.txt` and prints car / logger_multi_pid / logger_decode / inconclusive (fewer than 3 complete rounds, or a value outside 0–1,200 °C). Steps: `tests/fixtures/cat_temp/README.md` |
 | `fix_check start / cleared / status / recipe` | Did the repair hold? Per-code verdict from the scans since the repair (monitor ran, code back, Mode 06), permanent codes with the reason they remain, drive recipes per monitor |
 | `scan_data convert / show` | Turns older markdown scans into the JSON twin the analysis tools read (never overwrites one from `obd_tool`) |
 | `evap_check scan / log / monitor` | Evap verdict from a scan, purge-window analysis of a log, and "could the evap monitor run?" |
@@ -78,10 +80,63 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
 | `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`) |
 | `brief` | What to bring before a hands-on test (tools, consumables, helper, time, one safety line), one shared definition per test in `tools/briefs.json`: `./diag run brief leak-hunt`. `check` validates the skills against it |
-| `cloud` | Keeps each car in a Google Drive folder (a "car file" Doc plus the raw logs) through Claude's Google Drive connector, so another Claude session can pick it up while the Pi is off |
+| `cloud` | Keeps each car in a Google Drive folder (a "car file" Doc plus the raw logs) through Claude's Google Drive connector, so another Claude session can pick it up while the Pi is off. `cloud status` / `cloud pending` list files not uploaded yet; `pi/power.sh off` refuses while any are waiting (`--anyway` overrides) |
 | `maintenance` | Maintenance due list: overdue / due / unknown / ok for the car's engine at the owner's odometer (`due --odometer N`), from a cited per-vehicle schedule (`maintenance.json`) and `repair-log.csv`. `--explain` shows which log row each item matched (log one done job per row, named plainly in `work_done`, e.g. "Oil change"). `log <item> --odometer N` appends a `[maint:<item>]` row that is read exactly. `show` prints the schedule and sources |
 | `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG, with EXIF/GPS removed |
 | `inspection` | Used-car photo walkthrough: an ordered checklist per model (fluids, leaks, tires, brakes, body, rust, plus that model's weak spots, e.g. the Fusion's transmission seal). Claude reads each photo; the tool records pass / concern / fail / not checked into the scorecard. Unanswered steps show as not checked, never as a pass. Overruling a photo's concern or fail by hand (`scorecard set`) needs a `--supersede` reason |
+
+### Captures: evidence when something happens
+On a drive log (`drive start`, or any `obd_log` test name containing "drive"), the logger watches for trigger conditions and, when one fires, saves a small evidence file next to the log: `logs/<drive log>_capture_<HHMMSS>_<trigger>.json` with what triggered it, the time, the codes before and after, and the log rows from 60 s before to 60 s after (taken from the running CSV). The file is written at the moment (`"status": "collecting"`), finished once the after-window is logged (`"complete"`), or at stop with what exists (`"cut_short"`, with a note saying how much). `drive_watch` says the trigger's line ("New engine code. Saved.") if voice is on, `drive stop` lists the captures, and `cloud plan` uploads them with the rest of the vehicle folder.
+
+The live trigger, `new_engine_code`, runs on drive logs only. It saves a capture when:
+- a pending or stored code appears that wasn't on that kind's start-of-drive list (a pending code is caught within about 30 s);
+- a code that was pending at the start goes stored ("pending code P0301 (ECU 7E8) confirmed: now stored"), which with two-trip logic is the usual way the light comes on mid-drive;
+- the check engine light turns on, or the stored-code count rises.
+
+Codes are told apart by ECU and code (`7E8:U0100` and `7E9:U0100` are two codes); captures name the ECU (`new_codes_ecu`, followups' `codes_ecu`). A code stored at the start is never a new code. If the light was off at the start (or its state unknown) and it comes on with no new code to explain it, that is captured once, with a note naming the start code ("no new code: P0301 (ECU 7E8) was stored at the start with the light off"); later flaps of the light are followups on that capture. With the light already on at the start, it stays silent. One new code gives one capture file and one alert. A later step of that code (pending → stored, the light it turns on, coming back after a clear) is added to its own capture as a `followup`, never to whichever capture is newest.
+
+How it reads the car: PID 01 (light and stored-code count, columns `dtc_mil`/`dtc_count`) rides in a request with a free PID slot (slow group first, then the every-row group). Only on a car with no free slot is it sent on its own, and only when the code watch needs it (start, retries, every 30 s). Modes 07 (pending) and 03 (stored) are read at the start, when the light or the count changes, and every 30 s on the slow rows (`PENDING_EVERY_S` in `tools/capture.py`): PID 01 counts only the engine ECU's lamp codes, so other codes show only there. No other OBD modes are sent. Logs that aren't drives are unchanged: same columns, same requests.
+
+Cost, on the fake car over a 10-minute drive against the same drive with captures off:
+- quiet drive: about 0.8% fewer rows (1.2% on a car with no free PID slot);
+- worst case (stored codes never readable and the count rising, so codes are re-read every 5 s all drive): 4.2% fewer rows with the Fusion's PIDs, 4.8% with a narrowband car's (`NARROWBAND` in `tests/test_capture.py`), 6.7% on a car with no free PID slot.
+
+When codes can't be read at the moment:
+- An unreadable or cut-short reply (fewer stored codes than PID 01 counts, or a bare NO DATA on CAN) is never "codes went away" and never a new code. It's re-read every 5 s, up to 6 times, then on every 30 s poll. The log says once if the start-of-drive codes couldn't be read ("captures limited").
+- Each light-on or count rise is its own event. If the codes can't be read then, it gets a capture right away with a "can't tell" note (`codes_note`). If a known code could explain it (one captured earlier, or a start code), it waits without a file instead. Codes are re-read every 5 s for up to 5 minutes (`REREAD_S`), then every 30 s.
+- The next complete read settles every waiting event, oldest first, giving out codes in the order they were first seen. A known code that went stored explains an event first (a followup on its own capture, at the event's moment). New stored codes then go to events that still need one (up to the count rise, within 10 minutes, `CLAIM_S`).
+- When one read settles more than one event, which code came at which event can't be known: every capture and followup it settles (and the capture a followup lands on) says it's a best guess.
+- A waiting event still unread after 5 minutes, or when the log stops, gets its own capture with the honest note. A count drop (codes cleared) ends an event's claim, and while codes are unreadable it marks the last stored list as possibly cleared, so a code that comes back is recognised.
+- A note is never removed: later steps only add to it.
+
+Limits, each said in the capture's `codes_note`:
+- **Start list unreadable:** codes that appear before a kind's start-of-drive list can be read count as start codes. Captures made before then say "weren't readable yet".
+- **Non-CAN NO DATA:** NO DATA can mean "no codes" or a lost reply. It becomes an empty start list only after 30 s of it (for stored codes, only while PID 01 counts none), and a code first read over such a list may have been there at the start ("NO DATA" note).
+- **An ECU that answers late:** codes in the first reply of an ECU that didn't answer when the start list was read can't be told old from new, so they are captured (one capture per reply) with "this ECU didn't answer at the start, so this may be an old code", then known. An ECU that answered before and is silent now keeps its codes.
+- **Cleared before the start list:** if PID 01's count drops before a kind's start list could be read, codes first read against that list "may be a start code returning after a clear".
+- **Short before-window:** a capture made less than 60 s into the log has `before_logged_s` and a note saying so.
+- **Errors:** a broken trigger list or a write error prints one "captures off" line and the log carries on.
+
+Triggers are a data-only list in `tools/triggers.json`, so a later trigger is a new entry, not new code:
+
+```json
+{"name": "new_engine_code", "enabled": true,
+ "condition": {"codes": "new_or_mil_on"},
+ "before_s": 60, "after_s": 60, "say": "New engine code. Saved."}
+
+{"name": "charging_dip", "enabled": false,
+ "condition": {"all": [{"column": "module_V", "op": "<", "value": 12.8},
+                       {"column": "rpm", "op": ">", "value": 500}], "for_s": 5},
+ "before_s": 30, "after_s": 30, "say": "Charging voltage low. Saved."}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | lowercase_with_underscores, unique; used in the capture file name |
+| `enabled` | only `new_engine_code` is on; `charging_dip` is an example, switched off |
+| `condition` | `{"codes": "new_or_mil_on"}`, or `{"all": [clauses], "for_s": N}`: every clause (`column` from the `obd_log` CSV, `op` one of `< <= > >=`, numeric `value`) holds for N seconds; fires once per episode |
+| `before_s`, `after_s` | seconds of log rows kept before and after the moment (0–600) |
+| `say` | the spoken line (through `drive_watch`'s alerts, only when voice is on) |
 
 `CLAUDE.md` is the playbook Claude follows: ground rules, analysis rules (fuel trims, λ, catalyst, misfire, evap) and hard-won tooling lessons. It's worth reading even if you don't use Claude. `docs/purchase-check-spec.md` is the scorecard and grading contract.
 

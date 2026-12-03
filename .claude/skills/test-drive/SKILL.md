@@ -24,7 +24,7 @@ No scorecard yet (owner skipped intake)? Ask year/make/model/price and run `$SC 
 
 ## 2. Key-on scan (the hidden-history check), BEFORE the engine starts
 1. "Turn the key to ON, engine off (push-button: press twice without the brake). Say ready."
-2. `./diag $V obd_tool scan` → `scans/scan_*.md`. First request shows `SEARCHING...`; that's normal.
+2. `./diag $V obd_tool scan --modules` → `scans/scan_*.md` (`--modules`: ABS, airbag, cluster... codes when a make profile matches the VIN; record a stored module code as a red flag with `./diag run scorecard set $D <check> warn --detail "ABS C1145:1C stored"` on the closest check (ABS → `brakes`, steering → `steering_suspension`, airbag/cluster/other → `electrics_ac`); "couldn't read" is unknown, never clean). First request shows `SEARCHING...`; that's normal.
 3. Immediately: `$SC fill-obd $D --scan <that scan path>` (pass `--scan` explicitly; no `--log` yet).
    Then `./diag $V clear_check --speak` (says the verdict out loud when voice is on). Its first line is the **first line** of your report below. fill-obd already wrote the same verdict into `codes_not_cleared`.
 4. Report in ≤ 5 lines:

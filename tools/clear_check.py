@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import load_scan, scan_files, unreadable, unreadable_text  # noqa: E402
+from scan_data import load_scan, not_read, scan_files, unreadable, unreadable_text  # noqa: E402
 
 MI_PER_KM = 0.621371
 
@@ -85,6 +85,7 @@ def verdict(rec, prev=None):
     # stored code look missing) and a permanent list: otherwise it can't be checked, and isn't claimed.
     perm_only = [] if unread else [c for c in codes.get("permanent") or [] if c not in active]
     dropped = counters_dropped(prev, rec)
+    unread_sec = not_read(rec) & {"readiness", "pids"}  # the scan couldn't read them: unknown, not unreported
 
     have_counters = mi is not None or wu is not None
     reason = None
@@ -99,6 +100,11 @@ def verdict(rec, prev=None):
                       "disconnect or module reset also does that, or a fault keeps them from running")
         else:
             v, level = "clean", None
+    elif unread_sec:
+        v, level = "unknown", None
+        reason = ("this scan couldn't read " + " or ".join(
+            x for k, x in (("pids", "miles since the clear"), ("readiness", "monitor status")) if k in unread_sec)
+            + " (adapter/read failure). Re-scan with the key on")
     elif not supported:
         v, level = "unknown", None
         reason = "the car doesn't report miles since the clear or monitor status"
@@ -121,8 +127,12 @@ def verdict(rec, prev=None):
     if have_counters:
         evidence.append(f"Since the last clear: {_since(mi, wu)}"
                         + (f", {minutes / 60:,.1f} engine hours" if minutes is not None else ""))
+    elif "pids" in unread_sec:
+        evidence.append("Miles and warm-ups since the clear: couldn't read (adapter/read failure)")
     else:
         evidence.append("Miles and warm-ups since the clear: not reported by this car")
+    if "readiness" in unread_sec:
+        evidence.append("Monitors: couldn't read (adapter/read failure)")
     if supported:
         evidence.append(f"Monitors: {len(supported) - len(incomplete)}/{len(supported)} complete"
                         + (f"; not ready: {', '.join(_plain(k) for k in incomplete)}" if incomplete else "")
@@ -196,7 +206,17 @@ def previous_scan(path):
     files = scan_files(p.parent.parent) if p.parent.name == "scans" else []
     stems = [f.stem for f in files]
     i = stems.index(p.stem) if p.stem in stems else 0
-    return load_scan(files[i - 1]) if i > 0 else None
+    return _readable_before(files[:i])
+
+
+def _readable_before(files):
+    """The newest of these scans that read its since-clear counters: one that couldn't is no baseline for a
+    counter drop (#80)."""
+    for f in reversed(files):
+        rec = load_scan(f)
+        if "pids" not in not_read(rec):
+            return rec
+    return None
 
 
 def pick(path):
@@ -208,7 +228,7 @@ def pick(path):
     files = scan_files(d)
     if not files:
         sys.exit(f"no scans in {d / 'scans'}: run `./diag <vehicle> obd_tool scan` (key on) first")
-    return load_scan(files[-1]), (load_scan(files[-2]) if len(files) > 1 else None)
+    return load_scan(files[-1]), _readable_before(files[:-1])
 
 
 def main(argv=None):

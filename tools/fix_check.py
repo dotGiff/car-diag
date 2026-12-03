@@ -32,6 +32,8 @@ fixes.json (schema 1):
      "id": "YYYY-MM-DD_N", "date": "YYYY-MM-DD", "odometer": int, "work": str, "codes": [code],
      "baseline_scan": scan stem, "cleared": bool, "cleared_at": "YYYY-MM-DDTHH:MM" | null (null + cleared =
      at the repair, after the baseline), "parts_cost": float, "created_at": "YYYY-MM-DDTHH:MM:SS",
+     "baseline_not_read": [section]   only when start --anyway took a baseline that couldn't read them; a
+                                      baseline without Mode 06 never makes a later Mode 06 result count as new,
      "status": "open" | "held" | "not_held"   open until every code is decided; not_held if any code didn't,
      "decided": {code: "held" | "not_held"}   written by status --apply; one repair-log row per new decision,
      "checks": [{"at": time of the run, "scan": stem, "odometer": int, "verdict": str,
@@ -47,8 +49,10 @@ status --json (schema 1): {"schema", "vehicle", "fix": {the record}, "baseline":
   "permanent_unreadable": bool}  true: the latest scan couldn't decode its permanent-code reply, so "permanent"
                                  and "permanent_cleared" are unknown (empty), never "erased"
 Reason ids (stable): back_stored, back_pending, mode06_fail, monitor_complete, mode06_pass, went_away,
-  drives_ok, no_scan, monitor_incomplete, not_cleared, few_drives, no_counter, codes_unreadable.
-Permanent reason ids: fault_back, monitor_not_run, needs_another_pass, not_cleared_never_erases, other_fault.
+  drives_ok, no_scan, monitor_incomplete, not_cleared, few_drives, no_counter, codes_unreadable,
+  readiness_unread (the latest scan couldn't read readiness: never monitor_incomplete or held from a blank).
+Permanent reason ids: fault_back, monitor_not_run, monitor_unknown, needs_another_pass, not_cleared_never_erases,
+  other_fault.
 """
 import argparse
 import csv
@@ -59,7 +63,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clear_check import counters_dropped  # noqa: E402  (#2: one rule for 'cleared in between')
-from scan_data import load_scan, mode06_tests, scan_files, unreadable  # noqa: E402
+from scan_data import load_scan, mode06_tests, not_read, scan_files, unreadable  # noqa: E402
 
 SCHEMA = 1
 DRIVES_HELD = 3  # warm-up drives with no code before a continuous-monitor fix counts as held
@@ -270,7 +274,8 @@ def clear_info(fix, base, post):
     for i, (_, rec) in enumerate(post):
         if counters_dropped(prev, rec):
             return i, "counters"
-        prev = rec
+        if "pids" not in not_read(rec):   # a scan that couldn't read the counters can't anchor the next compare
+            prev = rec
     return None, None
 
 
@@ -279,15 +284,27 @@ def m6_rows(rec, mids):
     return [r for r in mode06_tests(rec) if r.get("mid") in mids]
 
 
+def mode06_anchor(base, post):
+    """The scan Mode 06 results are compared against: the baseline, or when the baseline couldn't read Mode 06
+    the first later scan before the latest that did. None: no read scan to compare with (#80)."""
+    if "mode06" not in not_read(base):
+        return base
+    return next((r for _, r in post[:-1] if "mode06" not in not_read(r)), None)
+
+
 def mode06_state(rec, base, mids, fresh):
     """pass / fail / partial / not_run / stale / None (no rows) for this code's Mode 06 tests.
-    pass needs every test to have run and passed; some still NOT RUN (none failed) is "partial"."""
+    pass needs every test to have run and passed; some still NOT RUN (none failed) is "partial".
+    `base` None (the baseline couldn't read Mode 06 and no later read scan stands in): any result that ran is
+    "stale", clear or no clear: nothing shows it came after the repair."""
     rows = m6_rows(rec, mids)
     if not rows:
         return None
     ran = [r for r in rows if r.get("status") != "NOT RUN"]
     if not ran:
         return "not_run"
+    if base is None:
+        return "stale"
     if not fresh:
         key = lambda r: (r.get("mid"), tuple(r.get("indexes") or ()))  # noqa: E731
         before = {key(r): (r.get("value"), r.get("status")) for r in m6_rows(base, mids)}
@@ -360,8 +377,13 @@ def judge_code(code, fix, base, post, clear_idx, drives):
     latest_fresh = fresh  # clear_idx always <= last index when set
     ready = (latest.get("readiness") or {}).get(M["readiness"]) if M["readiness"] else None
     out["readiness"] = ready
-    m6 = mode06_state(latest, base, mids, latest_fresh) if mids else None
+    anchor = mode06_anchor(base, post)
+    m6 = mode06_state(latest, anchor, mids, latest_fresh) if mids else None
     out["mode06"] = m6
+    if mids and anchor is None:
+        out["missing"].append("The baseline scan couldn't read Mode 06 (adapter/read failure), so a Mode 06 "
+                              "result can't be shown to be newer than the repair: the monitor completing after a "
+                              "clear decides instead.")
     still_set = code in codes_of(latest, "stored") + codes_of(latest, "pending")
 
     # 2. Its own Mode 06 test failed after the repair.
@@ -387,6 +409,14 @@ def judge_code(code, fix, base, post, clear_idx, drives):
         return out
 
     # 3. Did the monitor run since the repair?
+    rd_unread = "readiness" in not_read(latest)
+    if not M["continuous"] and rd_unread and m6 != "pass":
+        # no monitor status was read: "hasn't run" / "complete" can't be said from a blank (#80)
+        out.update(reason="readiness_unread",
+                   text="can't tell: the latest scan couldn't read readiness (adapter/read failure), so whether the "
+                        f"{M['name']} has run is unknown. Re-scan with the key on.")
+        out["missing"].append("A key-on scan that reads readiness (`obd_tool scan`).")
+        return out
     if not M["continuous"]:
         if ready == "complete" and latest_fresh:
             out.update(verdict="held", reason="monitor_complete",
@@ -417,7 +447,9 @@ def judge_code(code, fix, base, post, clear_idx, drives):
     # 4. Continuous monitors (and unsupported ones): enough drives with no code.
     if drives is None:
         out.update(reason="no_counter",
-                   text="this car doesn't report warm-ups since clear, so drives can't be counted.")
+                   text=("the latest scan couldn't read warm-ups since clear (adapter/read failure), so drives "
+                         "can't be counted yet. Re-scan with the key on." if "pids" in not_read(latest) else
+                         "this car doesn't report warm-ups since clear, so drives can't be counted."))
         out["missing"].append(f"Tell me how many warm-up drives since the repair (`--drives N`); "
                               f"{DRIVES_HELD} with no code = held.")
         return out
@@ -461,6 +493,7 @@ def judge_permanent(latest, results, targets):
     out = []
     by_code = {r["code"]: r for r in results}
     ready = (latest or {}).get("readiness") or {}
+    rd_unread = "readiness" in not_read(latest)
     for code in codes_of(latest or {}, "permanent"):
         r = by_code.get(code)
         key, _ = code_monitor(code)
@@ -469,13 +502,18 @@ def judge_permanent(latest, results, targets):
         if r is None:
             reason = "other_fault"
             text = (f"it stays until the {M['name']} passes"
-                    + (" (not run since the clear)." if mstate == "incomplete" else "."))
+                    + (" (couldn't read readiness in the latest scan: whether it has run is unknown)." if rd_unread
+                       else " (not run since the clear)." if mstate == "incomplete" else "."))
         elif r["verdict"] == "not_held":
             reason, text = "fault_back", "the fault is back; it stays until a repair works and the monitor passes."
         elif r["verdict"] == "held":
             reason = "needs_another_pass"
             text = ("the monitor passed; most cars erase a permanent code after one more complete passing drive "
                     "(some need 3, some a key-off after it). Re-scan after the next drive.")
+        elif r["reason"] in ("readiness_unread", "no_counter") and (rd_unread or "pids" in not_read(latest)):
+            reason = "monitor_unknown"
+            text = (f"it stays until the {M['name']} passes; the latest scan couldn't read whether it has run "
+                    "(adapter/read failure). Re-scan with the key on.")
         elif r["reason"] in ("not_cleared",):
             reason = "not_cleared_never_erases"
             text = "a clear never erases a permanent code; only a passing monitor run does."
@@ -648,6 +686,10 @@ def cmd_start(a):
     if not scans:
         sys.exit("no scans yet: take the baseline scan first (`./diag <v> obd_tool scan`, key on, engine off)")
     bstem, base = find_scan(scans, a.baseline) if a.baseline else scans[-1]
+    unread = sorted(not_read(base))
+    if unread and not a.anyway:
+        sys.exit(f"baseline {bstem} couldn't read {', '.join(unread)} (adapter/read failure): later scans would "
+                 "have nothing to compare with. Re-scan with the key on first (or --anyway to use it).")
     codes = [c.upper() for c in a.codes]
     date = a.date or dt.date.today().isoformat()
     data = load_fixes(d)
@@ -655,6 +697,10 @@ def cmd_start(a):
     fix = dict(id=f"{date}_{n}", date=date, odometer=a.odometer, work=a.work or "", codes=codes,
                baseline_scan=bstem, cleared=bool(a.cleared), cleared_at=None, parts_cost=a.parts_cost,
                created_at=now_iso(), status="open", checks=[])
+    if unread:
+        fix["baseline_not_read"] = unread
+        print(f"Warning: baseline {bstem} couldn't read {', '.join(unread)}: Mode 06 results can't be shown new "
+              "against it; re-scan with the key on when you can.")
     data["fixes"].append(fix)
     save_fixes(d, data)
     if not a.no_log:
@@ -753,6 +799,7 @@ def main(argv=None):
     s.add_argument("--cleared", action="store_true", help="codes were cleared at the repair")
     s.add_argument("--parts-cost", type=float, default=0.0)
     s.add_argument("--no-log", action="store_true", help="don't add a repair-log row (it already exists)")
+    s.add_argument("--anyway", action="store_true", help="use a baseline scan that couldn't read some sections")
     s.set_defaults(func=cmd_start)
     c = sub.add_parser("cleared", help="note a code clear after the repair")
     c.add_argument("dir", nargs="?", default=".")
