@@ -66,6 +66,8 @@ class Car:
         self.alive_pids = set()     # PIDs the fake system reports as running
         self.cmdlines = {}          # pid -> command line (None = can't read); default: an obd_log process
         self.boot = "boot-1"        # the fake computer's boot id
+        self.ctimes = {}            # pid -> Windows creation time (None/missing = can't read)
+        self.log_ctime = 133000000000000000   # .drive.json's log_ctime for the logger it starts
         self.stopped_early = None   # obd_log --enhanced prints "  stopped early: <why>" and fills few rows
         self.discover_garbage = False
         self.mod_result = None      # force every module's result (e.g. "no_answer")
@@ -259,7 +261,7 @@ class Car:
         out.write_text(self.logger_out, encoding="utf-8")
         (self.vdir / "logs" / ".drive.json").write_text(json.dumps(
             {"started": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "log": rel, "log_pid": 4242,
-             "out": str(out)}), encoding="utf-8")
+             "log_ctime": self.log_ctime, "out": str(out)}), encoding="utf-8")
         return 0, f"Starting drive {DAY} 11:00\n  Logger running → {rel}\nStop after parking: drive stop\n"
 
     def dstop(self, args):
@@ -332,7 +334,8 @@ class Base(unittest.TestCase):
                           pid_alive=lambda pid: pid in self.car.alive_pids,
                           pid_cmdline=lambda pid: self.car.cmdlines.get(pid, "python tools/obd_log.py test_drive")
                           if pid in self.car.alive_pids else "",
-                          boot_id=lambda: self.car.boot, force_drive=self.force_drive)
+                          boot_id=lambda: self.car.boot, force_drive=self.force_drive,
+                          proc_ctime=lambda pid: self.car.ctimes.get(pid))
 
     force_drive = False
 
@@ -1512,6 +1515,89 @@ class Round9(Round8):
                          boot_id=lambda: "boot-1", drive_live=lambda st: not st.get("stopped"))
         self.assertEqual(rc, 0, buf.getvalue())
         self.assertEqual(self.car.calls.count("drive start"), self.n + 1)
+
+
+class Round10(Base):
+    """Round 10: on Windows the creation time (not the image name) tells the logger from a reused PID, and the
+    advice uses Windows commands."""
+    full_pass = Round8.full_pass
+    left_alone = Round8.left_alone
+
+    def setUp(self):
+        super().setUp()
+        import drive
+        from unittest import mock
+        p = mock.patch.object(drive, "IS_WIN", True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.left_alone()
+        orig = self.car.dstop
+
+        def dstop(args):   # the real drive.stop also drops the ctimes from .drive.json
+            rc, out = orig(args)
+            q = self.vdir / "logs" / ".drive.json"
+            js = json.loads(q.read_text())
+            js.pop("log_ctime", None)
+            q.write_text(json.dumps(js))
+            return rc, out
+        self.car.dstop = dstop
+        self.car.alive_pids = {4242}
+        self.car.cmdlines = {4242: "python.exe"}
+        self.car.ctimes = {4242: self.car.log_ctime}
+        st = self.full_pass()
+        self.grade_text = st["items"]["86.drive"]["reason"]
+        self.assertEqual(st["context"]["left_running_ctime"], self.car.log_ctime)
+        self.car.stop_log = "stopped"
+        self.n = self.car.calls.count("drive start")
+        self.age_logs()
+
+    def redo(self, force=False):
+        self.force_drive = force
+        self.answers = ["", ""]
+        return self.run_(redo="drive")
+
+    def test_grade_text_uses_windows_commands(self):
+        self.assertIn('`tasklist /FI "PID eq 4242"`', self.grade_text)
+        self.assertIn("`taskkill /PID 4242 /T /F`", self.grade_text)
+        self.assertIn(f"`.\\diag.cmd {self.vdir.name} car_checks run --resume --redo drive --only 86`",
+                      self.grade_text)
+        self.assertNotIn("ps -p", self.grade_text)
+
+    def test_mismatched_ctime_does_not_block(self):
+        self.car.ctimes = {4242: self.car.log_ctime + 1}          # the PID was reused by another process
+        rc, st = self.redo()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls.count("drive start"), self.n + 1)
+        self.assertNotIn("left_running_pid", st["context"])
+
+    def test_matching_ctime_blocks_with_taskkill(self):
+        with self.assertRaises(cc.Stop) as e:
+            self.redo(force=True)                                 # --force-drive doesn't pass a known logger
+        msg = str(e.exception)
+        self.assertIn("PID 4242, obd_log", msg)
+        self.assertIn("`taskkill /PID 4242 /T /F`", msg)
+        self.assertNotIn("kill 4242`", msg.replace("taskkill /PID 4242", ""))
+        self.assertEqual(self.car.calls.count("drive start"), self.n)
+
+    def test_unknown_ctime_refuses_with_windows_commands_then_force(self):
+        self.car.ctimes = {}
+        with self.assertRaises(cc.Stop) as e:
+            self.redo()
+        msg = str(e.exception)
+        self.assertIn('`tasklist /FI "PID eq 4242"`', msg)
+        self.assertIn(f"`.\\diag.cmd {self.vdir.name} car_checks run --resume --redo drive --only 86 --force-drive`",
+                      msg)
+        self.assertNotIn("ps -p", msg)
+        rc, st = self.redo(force=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls.count("drive start"), self.n + 1)
+
+    def test_fresh_log_message_uses_windows_commands(self):
+        os.utime(self.car.drive_csv, None)                        # written just now
+        self.car.ctimes = {4242: self.car.log_ctime + 1}
+        with self.assertRaises(cc.Stop) as e:
+            self.redo()
+        self.assertIn('tasklist /FI "IMAGENAME eq python.exe"', str(e.exception))
 
 
 class StoppedToolJson(Base):

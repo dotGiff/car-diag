@@ -231,6 +231,17 @@ def _pid_cmdline(pid):
     return cmd
 
 
+def _is_win():
+    import drive
+    return bool(drive.IS_WIN)
+
+
+def _proc_ctime(pid):
+    """Windows: the process's creation time (a reused PID has another one); None if unknown or not Windows."""
+    import drive
+    return drive.proc_ctime(int(pid))
+
+
 def _boot_id():
     import drive
     return drive.boot_id()
@@ -397,7 +408,7 @@ def earlier_drive(vdir, current, skip=()):
 class Session:
     def __init__(self, vehicle_dir, runner=None, ask=_input, say=_say, sleep=time.sleep, clock=time.time,
                  today=None, only=None, interactive=None, drive_live=None, pid_alive=None, pid_cmdline=None,
-                 boot_id=None, force_drive=False):
+                 boot_id=None, force_drive=False, proc_ctime=None):
         self.vdir = Path(vehicle_dir).resolve()
         self.runner = runner or SubprocessRunner(self.vdir)
         self.ask, self._say, self.sleep, self.clock = ask, say, sleep, clock
@@ -413,6 +424,7 @@ class Session:
         self.pid_alive = pid_alive or _pid_alive
         self.pid_cmdline = pid_cmdline or _pid_cmdline
         self.boot_id = boot_id or _boot_id
+        self.proc_ctime = proc_ctime or _proc_ctime
         self.force_drive = force_drive   # --force-drive: skip only the saved-PID check when its program is unknown
         self.parked = False
         self.prev = {}        # phase -> its status before this invocation
@@ -594,15 +606,29 @@ class Session:
             self.step("A.scan_after", self.a_scan_after)
         return "done", ""
 
-    def redo_cmd(self, phase, issue=None):
-        return (f"`./diag {self.vdir.name} car_checks run --resume --redo {phase}"
-                + (f" --only {issue}" if issue else "") + "`")
+    def diag(self):
+        """The runner as the owner types it: `.\\diag.cmd` in Windows cmd/PowerShell, else `./diag`."""
+        return ".\\diag.cmd" if _is_win() else "./diag"
+
+    def redo_cmd(self, phase, issue=None, extra=""):
+        return (f"`{self.diag()} {self.vdir.name} car_checks run --resume --redo {phase}"
+                + (f" --only {issue}" if issue else "") + extra + "`")
+
+    def check_cmd(self, pid):
+        return f'`tasklist /FI "PID eq {pid}"`' if _is_win() else f"`ps -p {pid}`"
+
+    def kill_cmd(self, pid):
+        return f"`taskkill /PID {pid} /T /F`" if _is_win() else f"`kill {pid}`"
+
+    def find_logger_cmd(self):
+        return ('`tasklist /FI "IMAGENAME eq python.exe"`' if _is_win()
+                else "`ps aux | grep '[o]bd_log'`")
 
     def stop_then_redo(self, pid=None):
         """`drive stop` already dropped the logger's PID from .drive.json, so a second one stops nothing: name the
         process to check and stop by hand."""
-        how = (f"check `ps -p {pid}`; if it's obd_log, `kill {pid}`" if pid else
-               "find it with `ps aux | grep '[o]bd_log'` and `kill` that PID")
+        how = (f"check {self.check_cmd(pid)}; if it's obd_log, {self.kill_cmd(pid)}" if pid else
+               f"find it with {self.find_logger_cmd()} and stop that PID")
         return f"stop the logger by hand ({how}), then drive again: " + self.redo_cmd("drive", 86)
 
     def stray_logger(self, ctx):
@@ -612,18 +638,23 @@ class Session:
         if pid:
             gone = (not _same_boot(ctx.get("left_running_boot"), self.boot_id())   # rebooted: a reused PID
                     or not self.pid_alive(pid))
-            cmd = None if gone else self.pid_cmdline(pid)
+            if gone:
+                cmd = ""
+            elif _is_win():   # Windows names only the image (python.exe): the creation time tells a reused PID
+                then, now = ctx.get("left_running_ctime"), self.proc_ctime(pid)
+                cmd = None if not (then and now) else "obd_log (same creation time)" if then == now else ""
+            else:
+                cmd = self.pid_cmdline(pid)
             if gone or (cmd is not None and "obd_log" not in cmd):   # gone, or plainly another program
-                ctx.pop("left_running_pid", None)
-                ctx.pop("left_running_boot", None)
+                for k in ("left_running_pid", "left_running_boot", "left_running_ctime"):
+                    ctx.pop(k, None)
             elif cmd:
-                return (f"the last drive's logger (PID {pid}, obd_log) is still running: `kill {pid}`, then try "
-                        "again (one process owns the port)")
+                return (f"the last drive's logger (PID {pid}, obd_log) is still running: {self.kill_cmd(pid)}, "
+                        "then try again (one process owns the port)")
             elif not self.force_drive:
-                return (f"the last drive's logger (PID {pid}) may still be running (its command line can't be "
-                        f"read): check `ps -p {pid}`; if it's obd_log, `kill {pid}` and try again; if `ps -p {pid}` "
-                        f"doesn't show obd_log, run `./diag {self.vdir.name} car_checks run --resume --redo drive "
-                        "--only 86 --force-drive`")
+                return (f"the last drive's logger (PID {pid}) may still be running (can't tell which program it "
+                        f"is): check {self.check_cmd(pid)}; if it's obd_log, {self.kill_cmd(pid)} and try again; "
+                        f"if it isn't, run " + self.redo_cmd("drive", 86, " --force-drive"))
         last = ctx.get("drive_log")
         if last:
             p = Path(last) if Path(last).is_absolute() else self.vdir / last
@@ -633,7 +664,7 @@ class Session:
                 age = None
             if age is not None and age < FRESH_S:
                 return (f"the last drive log ({p.name}) was written {max(age, 0):.0f} s ago: a logger may still be "
-                        f"running. Check `ps aux | grep '[o]bd_log'`, stop it, then try again")
+                        f"running. Check {self.find_logger_cmd()}, stop it, then try again")
         return ""
 
     def wants(self, *issues):
@@ -1107,6 +1138,7 @@ class Session:
         self.ctx["drive_log"] = st.get("log")
         self.ctx["drive_started"] = st.get("started")
         self.ctx["drive_pid"] = st.get("log_pid")   # drive stop drops it from .drive.json: kept for a stray logger
+        self.ctx["drive_ctime"] = st.get("log_ctime")   # Windows: tells the logger from a reused PID
         if st.get("log") and st["log"] not in self.ctx.setdefault("pass_drives", []):
             self.ctx["pass_drives"].append(st["log"])
         self.save()
@@ -1226,6 +1258,7 @@ class Session:
             stray = int(m.group(1)) if m else self.ctx.get("drive_pid")
             self.ctx["left_running_pid"] = stray
             self.ctx["left_running_boot"] = st.get("boot_id") or self.boot_id()   # the logger's boot
+            self.ctx["left_running_ctime"] = st.get("log_ctime") or self.ctx.get("drive_ctime")
         length = wall or (rate or {}).get("seconds") or 0
         short = (f"drive was {length / 60:.1f} min, the check needs {DRIVE_MIN_S // 60}+; drive again: "
                  + self.redo_cmd("drive", 86)
