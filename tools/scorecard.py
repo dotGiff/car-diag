@@ -485,7 +485,9 @@ def apply_scan(sc, scan, banks):
         before = set(pc.get("stored") or []) | set(pc.get("pending") or [])
     now = set(scan["dtcs"].get("stored") or []) | set(scan["dtcs"].get("pending") or [])
     gone = sorted(before - now) if not ({"stored", "pending"} & set(scan.get("dtcs_undecoded") or [])) else []
-    if nr & {"readiness", "pids"} and gone:
+    # Only a pass (or nothing decided) softens to "can't judge": a decided fail/warn (a clear already seen)
+    # stays, since vanished codes are more evidence of a clear, not less.
+    if nr & {"readiness", "pids"} and gone and ch["status"] not in ("fail", "warn"):
         since = scan.get("prev_fill_scan") or "the last scan"
         still = [c for c in gone if c in (scan["dtcs"].get("permanent") or [])]
         setc(ch, "pending", None,

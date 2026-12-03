@@ -346,6 +346,21 @@ class Findings(unittest.TestCase):
                 else:   # the counters were read: clear_check decides as before
                     self.assertNotEqual(ch["status"], "pending")
 
+    def test_decided_codes_not_cleared_fail_or_warn_survives_vanished_codes(self):
+        for start in ("fail", "warn"):
+            with self.subTest(start=start), tempfile.TemporaryDirectory() as t:
+                d = make_vehicle(t, ALL)
+                no_active_codes(d)
+                p = d / "scorecard.json"
+                sc = json.loads(p.read_text(encoding="utf-8"))
+                c = scorecard.check_map(sc)["codes_not_cleared"]
+                c.update(status=start, value="12 mi", detail="Codes cleared 12 miles ago")
+                p.write_text(json.dumps(sc), encoding="utf-8")
+                quiet(scorecard.cmd_fill_obd, mock.Mock(dir=str(d), scan=str(d / "scans" / f"{NEW}.md"), log=None))
+                ch = scorecard.check_map(json.loads(p.read_text(encoding="utf-8")))["codes_not_cleared"]
+                self.assertEqual(ch["status"], start)
+                self.assertEqual(ch["detail"], "Codes cleared 12 miles ago")
+
     def test_report_template_shows_scan_note(self):
         tpl = (ROOT / "templates" / "purchase-report.html").read_text(encoding="utf-8")
         self.assertIn("c.scan_note", tpl)
