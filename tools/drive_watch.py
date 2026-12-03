@@ -22,7 +22,8 @@ Each stdout line is one notification, so output is sparse and flushed per line:
                 (<log stem>_codewatch_off.json): codes after that time aren't captured; --speak says
                 "Code watch off. Codes after HH:MM aren't captured."
   RESUMED ...   rows started arriving again after a stall alert
-  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals, then exit 0
+  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals, then exit 0. Not while the logger
+                is alive and retrying an adapter that isn't answering (its heartbeat file, capture.logger_paused)
 
 Starts at the current end of the file (only rows written after start are analysed); waits for the
 file to appear if it doesn't exist yet. Slow PIDs (speed, volts, ...) are forward-filled, so it works
@@ -337,14 +338,18 @@ def main():
                 emit(w.ended(quiet))
                 return 0
             continue
-        if quiet >= th["end"]:
+        paused = capture.logger_paused(a.csv)   # the logger is alive, retrying an adapter that isn't answering
+        if quiet >= th["end"] and not paused:
             w.summary(now - last_sum)
             emit(w.ended(quiet))
             return 0
         if quiet >= th["stall"] and not stalled:
             stalled = True
-            w.alert(f"{time.strftime('%H:%M:%S')} no new log rows for {quiet:.0f}s (logger stopped, engine off, or adapter unplugged); "
-                    f"will end after {th['end']:.0f}s", "Data stopped. Check the adapter.")
+            why = ("the adapter isn't answering and the logger keeps retrying: unplug and replug it if this lasts"
+                   if paused else "logger stopped, engine off, or adapter unplugged; "
+                   f"will end after {th['end']:.0f}s")
+            w.alert(f"{time.strftime('%H:%M:%S')} no new log rows for {quiet:.0f}s ({why})",
+                    "Data stopped. Check the adapter.")
         if now - last_sum >= a.every:
             w.summary(now - last_sum)
             last_sum = now

@@ -33,6 +33,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -219,7 +220,10 @@ class CodeWatch:
         self.retry_at, self.retries_left = None, 0
         self.next_poll = self.next_reread = None
         self.notice, self._noticed = None, False
-        self.outage_note = None                    # set during resume(): new codes then get this note
+        self.last_read_t = None                    # when every kind was last read (accepted)
+        self.resume_nobase = set()                 # during resume(): kinds whose start list was never read
+        self.nobase_codes = set()                  # codes first read by such a resume (may be old)
+        self.nobase_kinds = set()                  # kinds whose start list that resume stood in for
 
     def snapshot(self, mil, count, codes):
         out = {"mil": mil, "count": count, "stored": _show(codes.get("stored")),
@@ -261,6 +265,8 @@ class CodeWatch:
         self.state = (mil, count)
         self.next_poll = t + PENDING_EVERY_S  # both are read now
         acc, new = self._absorb(*self._read(read, KINDS, count), t)
+        if all(v is not None for v in acc.values()):
+            self.last_read_t = t
         self._schedule(acc, t, fresh=first or changed)
         if not first:
             ints = isinstance(count, int) and isinstance(prev[1], int)
@@ -283,16 +289,22 @@ class CodeWatch:
         acc, new = self._absorb(*self._read(read, KINDS, self.state[1]), t)
         if all(acc.get(k) is not None for k in KINDS):
             self.retry_at = None
+            self.last_read_t = t
         return evs + self._step(t, acc, new, prev_stored, False, 0, self.state[1], False, before,
                                 self.snapshot(*self.state, acc))
 
     def resume(self, t, mil, count, read, note):
         """After an outage (the logger couldn't read anything, so neither could the watch): read the codes now,
         PID 01 (mil, count; None when unreadable) first, then Modes 07 and 03 if that didn't read them. Codes
-        new against the start lists and not captured yet get a capture with `note` (when they set is unknown);
-        start codes and captured ones stay as they are. Returns the events; read() results are the caller's to
-        judge (an unreadable restart read means the watch can't go on)."""
-        self.outage_note = note
+        new against the start lists and not captured yet get a capture; start codes and captured ones stay as
+        they are. Every event this produces (new, update, followup, a light with only start codes) carries
+        `note`: a string, or note(last_read_t) -> string, last_read_t being when the codes were last read in
+        full before the outage (None: never), the start of the window they could have set in. A kind whose start
+        list was never read doesn't take this read as its start list: its codes are captured, noted as maybe
+        old. Returns the events; read() results are the caller's to judge (an unreadable restart read means the
+        watch can't go on)."""
+        text = note(self.last_read_t) if callable(note) else note
+        self.resume_nobase = {k for k in KINDS if self.base[k] is None}
         try:
             evs, polled = [], self.next_poll
             if mil is not None:
@@ -300,9 +312,15 @@ class CodeWatch:
             if self.next_poll == polled:   # pid01 didn't read the codes (no change): read them now
                 self.next_poll = t
                 evs += self.poll(t, read)
-            return evs
         finally:
-            self.outage_note = None
+            self.resume_nobase = set()
+        for ev in evs:
+            if ev.get("action") in ("new", "update", "followup"):
+                ev["note"] = _join(ev.get("note"), text)
+            it = self.items.get(ev.get("item"))
+            if it is not None and ev.get("action") not in ("drop", "followup"):
+                it["note"] = _join(it["note"], text)   # a held one gets its file later, note included
+        return evs
 
     def finish(self, t=None):
         """Drive over: a held event never settled gets its file with the honest note."""
@@ -355,6 +373,12 @@ class CodeWatch:
             if a is None:
                 continue
             hs = set(ecus.get(k) or ())
+            if self.base[k] is None and k in self.resume_nobase:
+                # first read after an outage, with no start list before it: not a silent start list; its codes
+                # are judged against an empty one (captured, noted as maybe old)
+                self.base[k], self.base_t[k] = set(), t
+                self.nobase_codes |= set(a)
+                self.nobase_kinds.add(k)
             if self.base[k] is None:
                 self.base[k], self.base_t[k] = set(a), t  # first clean read is the baseline: nothing in it is new
                 self.heard[k] |= hs
@@ -469,12 +493,15 @@ class CodeWatch:
         notes = []
         if set(codes) & self.late_ecu:
             notes.append(NOTE_LATE_ECU)
+        if set(codes) & self.nobase_codes:
+            notes.append(NOTE_NOBASE_OUTAGE)
         if set(codes) & self.returning:
             notes.append(NOTE_RETURNING)
         if set(codes) & self.weak_codes:
             notes.append("Before this read the ECU answered only NO DATA (non-CAN bus): if those were lost "
                          "replies, this code may have been there at the start.")
-        late = [k for k in KINDS if not self.nodata_base[k] and   # this kind's start list unknown at t
+        late = [k for k in KINDS if not self.nodata_base[k] and k not in self.nobase_kinds and  # said above
+                # this kind's start list unknown at t
                 (self.base_t[k] is None or (self.base_t[k] - (self.t0 or 0) > 2 * RETRY_EVERY_S
                                             and self.base_t[k] >= t))]
         if late:
@@ -489,7 +516,7 @@ class CodeWatch:
             self.owner[c] = it["id"]
             it["codes"].append(c)
         if codes:
-            it["note"] = _join(it["note"], self._limits(codes, it["t"]), self.outage_note)
+            it["note"] = _join(it["note"], self._limits(codes, it["t"]))
         reasons = [r for r in it["reasons"] if not (drop_count and r.startswith("stored code count rose"))]
         ev = {"action": "new", "item": it["id"], "reasons": reasons + self._code_reasons(codes, acc),
               "new_codes": _show(codes), "new_codes_ecu": list(codes), "before": it["before"], "after": after}
@@ -572,7 +599,7 @@ class CodeWatch:
                 for c in take:
                     self.owner[c] = it["id"]
                     it["codes"].append(c)
-                it["note"] = _join(it["note"], gnote, self._limits(take, it["t"]), self.outage_note)
+                it["note"] = _join(it["note"], gnote, self._limits(take, it["t"]))
                 updates[it["id"]] = ev = {"action": "update", "item": it["id"], "new_codes": _show(take),
                                           "new_codes_ecu": take, "reasons": self._code_reasons(take, acc),
                                           "after": after, "note": it["note"]}
@@ -680,6 +707,8 @@ NOTE_NO_BASE = "stored codes before this were unreadable: can't tell which store
 NOTE_NOTHING = "codes read later show no stored code that explains this"
 NOTE_LATE_ECU = ("This ECU didn't answer at the start, so this may be an old code: its first reply came after the "
                  "start-of-drive codes were read.")
+NOTE_NOBASE_OUTAGE = ("The start-of-drive list was never read (unreadable until the adapter stopped answering): "
+                      "this may be an old code.")
 NOTE_RETURNING = ("The stored code count dropped before the start codes were first read: this may be a start code "
                   "returning after a clear.")
 NOTE_GUESS = ("Codes were unreadable across more than one event: they were first read together at {t:.0f} s, so "
@@ -710,6 +739,37 @@ def read_codes_off(log):
         return json.loads(codes_off_path(log).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+PAUSED_TAG = "_paused"
+PAUSED_FRESH_S = 15.0   # a heartbeat older than this: the logger isn't retrying any more (killed, crashed)
+
+
+def paused_path(log):
+    log = Path(log)
+    return log.with_name(f".{log.stem}{PAUSED_TAG}.json")   # dot-file: cloud plan skips it
+
+
+def mark_paused(log, since):
+    """Heartbeat while the logger writes no rows because the adapter isn't answering (rewritten each retry):
+    drive_watch stays on through the outage instead of ending when rows stop."""
+    _write(paused_path(log), {"since": since, "pid": os.getpid()})
+
+
+def clear_paused(log):
+    try:
+        paused_path(log).unlink()
+    except OSError:
+        pass
+
+
+def logger_paused(log, now=None):
+    """True while the logger is alive and retrying the adapter (a fresh heartbeat)."""
+    try:
+        age = (time.time() if now is None else now) - paused_path(log).stat().st_mtime
+    except OSError:
+        return False
+    return age < PAUSED_FRESH_S
 
 
 def is_capture(p):
@@ -755,6 +815,15 @@ def _rows(log, lo, hi):
     return cols, out
 
 
+GAP_S = 5.0   # rows come every ~0.5 s (slow rows ~2 s): a longer stretch without one is a gap in the log
+
+
+def _gaps(ts, t, reach):
+    """(from, to) stretches longer than GAP_S with no row, between the window's rows, the trigger t and reach."""
+    pts = sorted(set(ts) | {t, reach})
+    return [(a, b) for a, b in zip(pts, pts[1:]) if b - a > GAP_S]
+
+
 def _write(path, rec):
     tmp = path.with_name("." + path.name + ".tmp")  # dot-file: cloud plan skips it
     tmp.write_text(json.dumps(rec, indent=1) + "\n", encoding="utf-8")
@@ -772,16 +841,24 @@ def fill(path, log=None, last_t=None, final=False):
     rec["columns"], rec["rows"] = cols, rows
     tcol = cols.index("t_s") if rows else None
     ts = [rec["t_s"]] + ([float(rows[-1][tcol])] if rows else []) + ([last_t] if last_t is not None else [])
-    rec["after_logged_s"] = round(min(w["to_t_s"], max(ts)) - rec["t_s"], 1)
+    reach = min(w["to_t_s"], max(ts))   # how far the after-window got, rows or not
     first = float(rows[0][tcol]) if rows else rec["t_s"]
-    rec["before_logged_s"] = round(max(0.0, rec["t_s"] - max(first, w["from_t_s"])), 1)
+    # stretches with no rows (an adapter outage: the logger writes none) don't count as logged
+    gaps = _gaps([float(r[tcol]) for r in rows] if rows else [], rec["t_s"], reach)
+    after_gap = sum(b - a for a, b in gaps if a >= rec["t_s"])
+    before_gap = sum(b - a for a, b in gaps if b <= rec["t_s"])
+    rec["after_logged_s"] = round(reach - rec["t_s"] - after_gap, 1)
+    rec["before_logged_s"] = round(max(0.0, rec["t_s"] - max(first, w["from_t_s"]) - before_gap), 1)
     notes = []
+    if gaps:
+        notes.append(f"No rows for {sum(b - a for a, b in gaps):.0f} s during an adapter outage (" +
+                     ", ".join(f"{a:.0f}–{b:.0f} s" for a, b in gaps) + "): those seconds weren't logged.")
     if rec["before_logged_s"] < w["before_s"] - 2:  # rows come every ~0.5 s: allow a little slack
         notes.append(f"Logging started {rec['before_logged_s']:.0f} s before the trigger: the before-window "
                      f"({w['before_s']:.0f} s) is short.")
     if final:
         want = w["to_t_s"] - rec["t_s"]
-        if rec["after_logged_s"] >= want - 0.05:
+        if reach - rec["t_s"] >= want - 0.05:   # the window ran its course (any gap is noted above)
             rec["status"] = "complete"
         else:
             rec["status"] = "cut_short"
@@ -877,8 +954,8 @@ class Recorder:
                                                 **_ecus("codes_ecu", ev.get("codes_ecu")),
                                                 **({"note": ev["note"]} if ev.get("note") else {}),
                                                 "codes_after": ev["after"]})
-        if ev.get("note"):
-            rec["codes_note"] = _join(rec.get("codes_note"), ev["note"])
+        if ev.get("note"):   # about the later step, not the capture's own codes
+            rec["codes_note"] = _join(rec.get("codes_note"), f"Later step at {row.get('wall') or '?'}: {ev['note']}")
         _write(path, rec)
 
     def row(self, row):

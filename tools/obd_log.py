@@ -148,8 +148,10 @@ class EnhancedLog:
                   "`./diag <vehicle> module probe` (engine running) first; logging generic OBD-II only.")
             return None
         bus = profile.default_bus()
-        on_bus = {m.name for m in profile.modules if m.bus == bus.name}
-        by_id = {d.did: d for d in sup if d.module in on_bus}
+        # only the engine module (mp.ENGINE_REQUEST_ID on the default bus): never another module or bus switch
+        engine = {d.did for d in sup if mp.is_engine_module(profile, d.module)}
+        off_engine = [d.did for d in sup if d.did in set(map(mp.norm, profile.log_dids)) and d.did not in engine]
+        by_id = {d.did: d for d in sup if d.did in engine}
         dids = [by_id[x] for x in map(mp.norm, profile.log_dids) if x in by_id]
         clash = [d for d in dids if d.column in taken]
         if clash:
@@ -158,18 +160,21 @@ class EnhancedLog:
             dids = [d for d in dids if d not in clash]
         if not dids:
             print(f"--enhanced: none of the {profile.make} log identifiers answered at the last probe "
-                  f"({mp.load_support(vehicle_dir).get('checked', '?')}); logging generic OBD-II only.")
+                  f"({mp.load_support(vehicle_dir).get('checked', '?')})"
+                  + (f" on the engine module (skipped, not on it: {', '.join(off_engine)})" if off_engine else "")
+                  + "; logging generic OBD-II only.")
             return None
         dpn = " ".join(e.cmd("ATDPN")).strip().upper()
         if dpn.lstrip("A") != bus.protocol:
             print(f"--enhanced: needs protocol {bus.protocol} on {bus.name} (CAN 11-bit); the adapter reports "
                   f"ATDPN {dpn or '?'}. Logging generic OBD-II only.")
             return None
-        skipped = [x for x in map(mp.norm, profile.log_dids) if x not in by_id]
+        skipped = [x for x in map(mp.norm, profile.log_dids) if x not in by_id and x not in off_engine]
         me = cls(e, profile, dids)
         print(f"--enhanced ({profile.make}, {how}): {', '.join(d.column for d in dids)}, {min(PER_ROW, len(dids))} "
               f"per slow row in turn (each about every {me.stale_after // STALE_ROTATIONS * 4} rows)"
-              + (f"; not supported at the last probe: {', '.join(skipped)}" if skipped else "") + ".")
+              + (f"; not supported at the last probe: {', '.join(skipped)}" if skipped else "")
+              + (f"; not on the engine module: {', '.join(off_engine)}" if off_engine else "") + ".")
         return me
 
     def _blank(self, col, why):
@@ -487,6 +492,10 @@ def main():
         sec_cols |= set(enh.columns)
 
     paused = None   # (code watch, HH:MM:SS) while the adapter state is unconfirmed: no reads, no rows
+    start_wall = dt.datetime.now() - dt.timedelta(seconds=time.time() - t0)
+
+    def wall_at(ts):   # one clock for the wall column and the outage notes
+        return (start_wall + dt.timedelta(seconds=ts)).strftime("%H:%M:%S")
 
     def codes_off(why, since=None):
         """Stop the code watch for the rest of the drive (held events get their files first). since: from when
@@ -506,7 +515,7 @@ def main():
         loud through drive_watch). Returns the events, for the next row."""
         nonlocal codes, paused
         watch, paused = paused[0], None
-        now = dt.datetime.now().strftime("%H:%M:%S")
+        now = wall_at(time.time() - t0)
         reads = []
 
         def read(kinds):
@@ -514,7 +523,11 @@ def main():
             reads.append([r.get(k) for k in kinds])
             return r
         v = query(e, [0x01]).get(0x01)
-        note = f"set while the adapter wasn't answering (between {since} and {now}): exact time unknown"
+
+        def note(last_read_t):   # the window starts at the last full code read before the outage, not the pause
+            frm = wall_at(last_read_t) if last_read_t is not None else "the start of the drive"
+            return (f"Set while the adapter wasn't answering or just before (between {frm}, the last full code "
+                    f"read, and {now}): exact time unknown")
         codes = watch
         evs = guarded(lambda: watch.resume(time.time() - t0, bool(v["mil"]) if v else None,
                                            v["count"] if v else None, read, note))
@@ -548,8 +561,12 @@ def main():
                     # Mode 01 replies may come without headers (unreadable): no row at all, so drive_watch's
                     # "data stopped" alert fires, and the logger state is retried about once a second.
                     if not enh.recover():
+                        if drive:   # heartbeat: drive_watch stays on (and still says "Data stopped")
+                            guarded(lambda: capture.mark_paused(path, paused[1] if paused else ""))
                         time.sleep(LOST_RETRY_S)
                         continue
+                    if drive:
+                        capture.clear_paused(path)
                     last_sec.clear()
                     print("\nadapter back to the logger's state: Mode 01 columns are logged again.", flush=True)
                     if paused:
@@ -563,7 +580,7 @@ def main():
                         vals.update(query(e, [0x01]))
                 evs = list(back)
                 if codes and 0x01 in vals:  # a fresh PID 01 reading (not forward-filled)
-                    evs = guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
+                    evs += guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
                                                       lambda kinds: capture.read_kinds(e, kinds, can))) or []
                 if codes and n % 4 == 0:  # Modes 07 + 03 every ~30 s, on slow rows only
                     evs += guarded(lambda: codes.poll(time.time() - t0,
@@ -583,7 +600,7 @@ def main():
                         stop_enh = True
                         print(f"\nenhanced reads off: {enh.broken}", flush=True)
                         if enh.unsure and codes:   # its reads can't be trusted until the adapter answers again
-                            paused, codes = (codes, dt.datetime.now().strftime("%H:%M:%S")), None
+                            paused, codes = (codes, wall_at(time.time() - t0)), None
                             print("\ncaptures paused until the adapter answers again; then the codes are read "
                                   "and any that set meanwhile are captured.", flush=True)
                         if enh.unsure:
@@ -595,7 +612,7 @@ def main():
                 if stop_enh:  # later rows are blank, never the last value
                     for col in enh.columns:
                         last_sec.pop(col, None)
-                row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
+                row.update(t_s=round(time.time() - t0, 2), wall=wall_at(time.time() - t0))
                 w.writerow(row)
                 f.flush()
                 for ev in evs:
@@ -618,6 +635,8 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            if drive:
+                capture.clear_paused(path)
             if paused:   # the run ended while the adapter wasn't answering
                 codes = paused[0]
                 codes_off("the adapter wasn't answering when the log stopped", since=paused[1])

@@ -10,6 +10,7 @@ Run: python -m unittest discover -s tests
 """
 import contextlib
 import csv
+import dataclasses
 import io
 import json
 import os
@@ -668,7 +669,7 @@ class CapturesAcrossAnOutage(unittest.TestCase):
     note, start codes stay start codes, later codes are captured as usual. An unreadable restart read keeps
     captures off and says so through drive_watch (the _codewatch_off.json file) and `drive stop`."""
 
-    def drive(self, scenario, outage=(5.0,), restart_codes=None):
+    def drive(self, scenario, outage=(5.0,), restart_codes=None, supported=tc.FUSION, nth=2):
         """A drive log with one outage starting at the 2nd batch's restore, lasting outage[0] fake seconds.
         restart_codes: what Mode 03 answers on the first read after the outage ("garble" = unreadable)."""
         d = tempfile.mkdtemp()
@@ -681,11 +682,11 @@ class CapturesAcrossAnOutage(unittest.TestCase):
             if restart_codes and st["back"] is not None and st["after"] is None and t >= st["back"]:
                 out.update(restart_codes)
             return out
-        car = PcmCar(tc.Clock(), sc, tc.FUSION)
+        car = PcmCar(tc.Clock(), sc, supported)
         orig = car.cmd
 
         def flaky(c, wait=5.0):
-            if c == "ATSH 7DF" and car.sent.count("ATSH 7DF") == 2 and st["until"] is None:
+            if c == "ATSH 7DF" and car.sent.count("ATSH 7DF") == nth and st["until"] is None:
                 car.reset()
                 st["until"] = car.clock.t + outage[0]
                 car.sent.append(c)
@@ -703,10 +704,63 @@ class CapturesAcrossAnOutage(unittest.TestCase):
                 st["after"] = True   # the restart's stored read done: restart_codes applied to it only
             return r
         car.cmd = flaky
-        log, car, out, err = run(d, sc, secs=200, name="test_drive_1200", car=car)
+        log, car, out, err = run(d, sc, secs=200, name="test_drive_1200", supported=supported, car=car)
         self.assertIsNone(err)
         caps = [json.loads(p.read_text()) for p in capture.captures_for(log)]
         return log, out, caps, st
+
+    NOTE = r"Set while the adapter wasn't answering or just before \(between "
+
+    def test_pid01_in_the_every_row_request_keeps_the_restart_capture(self):
+        # review round 4 #1: with PID 01 in the priority group the row's own PID 01 check ran after the restart
+        # read and replaced its events: the code that set during the outage was never captured
+        for name, sc, codes, reason in (
+                ("new code", lambda t: {"pending": ["P0302"]} if t > 11.0 else {}, ["P0302"], "new pending"),
+                ("light on", lambda t: {"stored": ["P0301"], "mil": True, "count": 1} if t > 11.0 else {},
+                 ["P0301"], "check engine light came on")):
+            with self.subTest(name):
+                log, out, caps, st = self.drive(sc, outage=(6.0,), supported=tc.SIX_SECONDARY)
+                self.assertIn("captures on again", out)
+                self.assertEqual([c["new_codes"] for c in caps], [codes])
+                self.assertTrue(any(reason in r for r in caps[0]["reasons"]), caps[0]["reasons"])
+                self.assertRegex(caps[0]["codes_note"], self.NOTE)
+
+    def test_a_light_with_only_a_start_code_carries_the_note(self):
+        # round 4 #2: every event the restart read produces is noted, a light-only one too
+        log, out, caps, st = self.drive(lambda t: {"stored": ["P0456"], "mil": t > 11.0, "count": 1},
+                                        outage=(6.0,))
+        self.assertEqual([c["reasons"] for c in caps], [["check engine light came on"]])
+        self.assertRegex(caps[0]["codes_note"], self.NOTE)
+
+    def test_a_later_step_of_an_earlier_capture_carries_the_note_as_a_later_step(self):
+        holder = {}
+
+        def sc(t):   # P0302 pending early (captured), stored + light during the outage
+            if holder.get("lo") is not None and t > holder["lo"] + 2:
+                return {"pending": ["P0302"], "stored": ["P0302"], "mil": True, "count": 1}
+            return {"pending": ["P0302"]} if t > 3 else {}
+        holder["lo"] = 41.0   # the 14th batch's restore: after the 30 s code read that captured P0302
+        log, out, caps, st = self.drive(sc, outage=(6.0,), nth=14)
+        self.assertLess(abs(st["lost_at"] - holder["lo"]), 1.5, st)
+        self.assertEqual(len(caps), 1)
+        self.assertNotRegex(caps[0]["codes_note"].split("Later step at")[0], self.NOTE)  # its own codes: no
+        ups = caps[0]["followups"]
+        self.assertEqual(len(ups), 1)
+        self.assertRegex(ups[0]["note"], self.NOTE)
+        self.assertRegex(caps[0]["codes_note"], r"Later step at \d\d:\d\d:\d\d: " + self.NOTE)
+
+    def test_no_start_list_before_the_outage_is_not_taken_from_the_restart_read(self):
+        # round 4 #3: Modes 07/03 unreadable from the start until the outage: the restart read isn't a silent
+        # start list; the code is captured and noted as maybe old
+        def sc(t):
+            s = {"garble": {"03", "07"}} if t < 8 else {}
+            return {**s, "pending": ["P0302"]} if t > 11.0 else s
+        log, out, caps, st = self.drive(sc, outage=(6.0,))
+        self.assertEqual([c["new_codes"] for c in caps], [["P0302"]])
+        note = caps[0]["codes_note"]
+        self.assertIn(capture.NOTE_NOBASE_OUTAGE, note)
+        self.assertIn("between the start of the drive, the last full code read, and", note)
+        self.assertNotIn("count as start codes", note)   # would contradict the capture
 
     def test_a_code_after_a_recovered_outage_is_captured(self):
         log, out, caps, st = self.drive(lambda t: {"pending": ["P0302"]} if t > 100 else {})
@@ -729,8 +783,8 @@ class CapturesAcrossAnOutage(unittest.TestCase):
         self.assertEqual([c["new_codes"] for c in caps], [["P0302"]])
         self.assertGreaterEqual(caps[0]["t_s"], st["back"] - 1)
         note = caps[0]["codes_note"]
-        self.assertRegex(note, r"set while the adapter wasn't answering \(between \d\d:\d\d:\d\d and "
-                               r"\d\d:\d\d:\d\d\): exact time unknown")
+        self.assertRegex(note, r"Set while the adapter wasn't answering or just before \(between \d\d:\d\d:\d\d, "
+                               r"the last full code read, and \d\d:\d\d:\d\d\): exact time unknown")
 
     def test_a_start_code_is_not_captured_again_after_the_restart(self):
         log, out, caps, st = self.drive(lambda t: {"stored": ["P0456"], "mil": False, "count": 1})
@@ -753,6 +807,50 @@ class CapturesAcrossAnOutage(unittest.TestCase):
         self.assertIn("ALERT code watch off from", buf.getvalue())
         src = Path(drive_watch.__file__).read_text(encoding="utf-8")
         self.assertIn("capture.read_codes_off(a.csv)", src)   # the watch loop reads the file
+
+
+class EngineModuleOnly(unittest.TestCase):
+    """Review round 4 #5: the logger addresses only the engine module on the default bus. A profile whose
+    log_dids name another module (an MS-CAN body module, an HS-CAN ABS) is refused at validation, and if one
+    reached the logger anyway it is skipped: no bus switch, ATSH only to the engine module and 7DF."""
+
+    def profile(self):
+        ms = next(m for m in FORD.modules if m.bus == "MS-CAN")
+        hs = next(m for m in FORD.modules if m.bus == "HS-CAN" and not mp.is_engine_module(FORD, m.name))
+        extra = (dataclasses.replace(FORD.dids[0], did="DD01", module=ms.name, column="body_x"),
+                 dataclasses.replace(FORD.dids[0], did="DD02", module=hs.name, column="abs_x"))
+        return dataclasses.replace(FORD, dids=FORD.dids + extra, log_dids=("DD01", "DD02") + FORD.log_dids)
+
+    def test_validate_refuses_a_log_did_off_the_engine_module(self):
+        p = self.profile()
+        for did in ("DD01", "DD02"):
+            with self.subTest(did):
+                one = dataclasses.replace(p, log_dids=(did,) + FORD.log_dids)
+                with self.assertRaisesRegex(mp.ProfileError, f"log DID {did}: .* isn't the engine module"):
+                    mp.validate(one)
+        mp.validate(FORD)   # the shipped profile logs only the PCM
+
+    def test_the_logger_skips_them_with_no_bus_switch(self):
+        p = self.profile()
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        (Path(d) / "profile.md").write_text("# x\n- Make: Ford\n", encoding="utf-8")
+        mp.record_support(Path(d), p, [{"did": x.did, "module": x.module, "status": "ok"} for x in p.dids],
+                          "2026-12-02")
+        # validate() refuses this profile (above), ModuleLink included: pass it through to reach setup()'s own filter
+        with mock.patch.object(mp, "for_vehicle", return_value=(p, "test")), \
+                mock.patch.object(mp, "validate", side_effect=lambda x: x):
+            log, car, out, err = run(d, secs=30)
+        self.assertIsNone(err)
+        self.assertEqual([c for c in car.sent if c.startswith("STP")], [])
+        self.assertEqual({c for c in car.sent if c.startswith("ATSH")}, {f"ATSH {mp.ENGINE_REQUEST_ID}", "ATSH 7DF"})
+        self.assertFalse([c for c in car.sent if c.startswith("22 DD0")])
+        line = next(x for x in out.splitlines() if x.startswith("--enhanced"))
+        self.assertIn("not on the engine module: DD01, DD02", line)
+        self.assertNotIn("DD01", line.split("not on the engine module")[0])   # not called "not supported"
+        cols = rows(log)[0].keys()
+        self.assertNotIn("body_x", cols)
+        self.assertNotIn("abs_x", cols)
 
 
 # ------------------------------------------------------------------------------------------ drive start

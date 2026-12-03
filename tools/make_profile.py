@@ -73,6 +73,9 @@ DEFAULT_HEADER = "7DF"  # SAE J1979 functional request ID, CAN 11-bit: what ever
 REQUEST_ID_RANGE = (0x700, 0x7F7)
 RESPONSE_ID_RANGE = (0x700, 0x7FF)
 OBD_RESPONSE_IDS = range(0x7E8, 0x7F0)
+# ISO 15765-4 (CAN 11-bit): the engine ECU answers on the first J1979 response ID and is asked on that minus 8.
+# `obd_log --enhanced` may address only this module on the default bus (validate() refuses other log DIDs).
+ENGINE_REQUEST_ID = format(OBD_RESPONSE_IDS[0] - 8, "X")
 PENDING_WAIT = 5.0      # seconds to keep listening after 7F xx 78 (UDS P2* extended timing)
 LOG_COLUMN = re.compile(r"[a-z][a-z0-9]*(?:_[A-Za-z0-9]+)*")  # obd_log CSV style: rpm, coolant_C, o2_b1s2_V
 SUPPORT_FILE = "module_support.json"  # per vehicle: which identifiers answered, with the date checked
@@ -352,7 +355,16 @@ def validate(p):
         if d.column in cols:
             bad(f"log DID {x}: column {d.column} used twice")
         cols.add(d.column)
+        if not is_engine_module(p, d.module):
+            bad(f"log DID {x}: module {d.module} isn't the engine module ({ENGINE_REQUEST_ID} on the default bus); "
+                "the logger addresses nothing else")
     return p
+
+
+def is_engine_module(p, name):
+    """The module the logger may address: the engine ECU (ENGINE_REQUEST_ID) on the profile's default bus."""
+    m = p.module(name)
+    return bool(m) and m.bus == p.default_bus().name and m.request_id == ENGINE_REQUEST_ID
 
 
 # ----------------------------------------------------------------------------------------------- registry
