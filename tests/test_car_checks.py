@@ -9,6 +9,7 @@ verified only against these fakes.
 import csv
 import datetime as dt
 import json
+import time
 import contextlib
 import io
 import os
@@ -62,6 +63,7 @@ class Car:
         self.dec2 = False
         self.dec2_pending = True
         self.plan_skip = []
+        self.alive_pids = set()     # PIDs the fake system reports as running
         self.stopped_early = None   # obd_log --enhanced prints "  stopped early: <why>" and fills few rows
         self.discover_garbage = False
         self.mod_result = None      # force every module's result (e.g. "no_answer")
@@ -324,7 +326,14 @@ class Base(unittest.TestCase):
     def session(self, only=None, interactive=True):
         return cc.Session(self.vdir, runner=self.car, ask=self.ask, say=self.said.append, sleep=self.sleep,
                           clock=lambda: self.t[0], today=DAY, only=only, interactive=interactive,
-                          drive_live=lambda st: not st.get("stopped"))
+                          drive_live=lambda st: not st.get("stopped"),
+                          pid_alive=lambda pid: pid in self.car.alive_pids)
+
+    def age_logs(self, seconds=120):
+        """Make every drive log older than car_checks' "a logger may still be writing it" window."""
+        old = time.time() - seconds
+        for p in (self.vdir / "logs").glob("*drive*.csv"):
+            os.utime(p, (old, old))
 
     def run_(self, phase=None, resume=False, only=None, interactive=True, parked=False, redo=None):
         s = self.session(only, interactive)
@@ -1251,6 +1260,7 @@ class Redo(Base):
         self.car.drive_s = 1000
         self.answers = ["", ""]
         n = self.car.calls.count("drive start")
+        self.age_logs()
         rc, st = self.run_(redo="drive")
         self.assertEqual(rc, 0)
         self.assertEqual(self.car.calls.count("drive start"), n + 1)
@@ -1261,6 +1271,7 @@ class Redo(Base):
         self.car.drive_s = 120
         self.full_pass()
         self.car.drive_s = 1000
+        self.age_logs()
         rc, st = self.run_(redo="drive", interactive=False)
         self.assertEqual(rc, 0)
         self.assertTrue(st["context"]["drive_running"])
@@ -1300,6 +1311,114 @@ class Redo(Base):
         with self.assertRaises(cc.Stop) as e:
             self.run_(redo="warm", only={86})
         self.assertIn("no checks for issue(s) [86]", str(e.exception))
+
+
+class Round8(Base):
+    """Round 8: a redone drive's rate baseline, a stray logger before a redo, redo during an ungraded drive."""
+
+    def full_pass(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = ["", ""]
+        rc, st = self.run_()
+        return st
+
+    def test_redo_rate_baseline_skips_this_pass_drive(self):
+        base = self.vdir / "logs" / "2026-11-30_test_drive_0900.csv"
+        self.car.write_csv(base, 1300, 2.0)            # the true earlier drive, 2.0 rows/s
+        self.car.drive_s = 720                          # 12 min: short for #86 but a 10+ min "baseline"
+        st = self.full_pass()
+        self.assertEqual(st["items"]["86.drive"]["grade"], cc.LOOK)
+        self.assertEqual(st["context"]["rate_baseline"], "logs/" + base.name)
+        self.car.drive_rate, self.car.drive_s = 1.5, 1000
+        orig = self.car.dstart
+
+        def dstart(args):   # the redone drive gets its own file name
+            rc, out = orig(args)
+            p = self.vdir / "logs" / ".drive.json"
+            js = json.loads(p.read_text())
+            new = f"logs/{DAY}_test_drive_1130.csv"
+            os.replace(self.car.drive_csv, self.vdir / new)
+            self.car.drive_csv = self.vdir / new
+            js["log"] = new
+            p.write_text(json.dumps(js))
+            return rc, out
+        self.car.dstart = dstart
+        self.age_logs()
+        self.answers = ["", ""]
+        rc, st = self.run_(redo="drive")
+        r = st["items"]["86.rate"]
+        self.assertEqual(r["grade"], cc.FAIL, r)
+        self.assertIn("-25.0% vs " + base.name, r["reason"])
+        self.assertEqual(len(st["context"]["pass_drives"]), 2)
+
+    def left_alone(self):
+        self.car.stop_log = "left alone (PID 4242 can't be confirmed as this drive's; if it is, stop it by hand)"
+        orig = self.car.dstop
+
+        def dstop(args):   # the real drive.stop drops the PIDs from .drive.json in its finally
+            rc, out = orig(args)
+            p = self.vdir / "logs" / ".drive.json"
+            js = json.loads(p.read_text())
+            for k in ("log_pid", "watch_pid", "mic_pid"):
+                js.pop(k, None)
+            p.write_text(json.dumps(js))
+            return rc, out
+        self.car.dstop = dstop
+
+    def test_left_running_names_the_pid_and_blocks_a_redo(self):
+        self.left_alone()
+        self.car.alive_pids = {4242}
+        st = self.full_pass()
+        r = st["items"]["86.drive"]
+        self.assertEqual(r["grade"], cc.LOOK)
+        self.assertIn("check `ps -p 4242`; if it's obd_log, `kill 4242`", r["reason"])
+        self.assertNotIn("drive stop`), then", r["reason"])
+        self.assertEqual(st["context"]["left_running_pid"], 4242)
+        self.age_logs()
+        n = self.car.calls.count("drive start")
+        with self.assertRaises(cc.Stop) as e:
+            self.run_(redo="drive")
+        self.assertIn("PID 4242", str(e.exception))
+        self.assertEqual(self.car.calls.count("drive start"), n)
+        st = json.loads((self.vdir / "logs" / ".car_checks.json").read_text())
+        self.assertIn("86.drive", st["items"])                    # nothing cleared
+        self.car.alive_pids = set()                               # the owner killed it
+        self.car.stop_log = "stopped"
+        self.answers = ["", ""]
+        rc, st = self.run_(redo="drive")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls.count("drive start"), n + 1)
+
+    def test_fresh_drive_log_blocks_a_redo(self):
+        self.car.drive_s = 120
+        self.full_pass()                                          # drive log written just now
+        with self.assertRaises(cc.Stop) as e:
+            self.run_(redo="drive")
+        self.assertIn("a logger may still be running", str(e.exception))
+
+    def test_redo_keyon_refused_during_ungraded_drive(self):
+        self.full_pass()
+        st = json.loads((self.vdir / "logs" / ".car_checks.json").read_text())
+        st["context"]["drive_ungraded"] = True                    # logger died / Ctrl-C: not graded yet
+        st["context"]["stored_at_start"] = {"codes": ["P0456"], "scan": "scans/x.json"}
+        (self.vdir / "logs" / ".car_checks.json").write_text(json.dumps(st))
+        before = (self.vdir / "logs" / ".car_checks.json").read_text()
+        n = len(self.car.calls)
+        for target in ("keyon", "warm", "drive"):
+            with self.assertRaises(cc.Stop) as e:
+                self.run_(redo=target)
+            self.assertIn("car_checks parked", str(e.exception))
+        self.assertEqual((self.vdir / "logs" / ".car_checks.json").read_text(), before)   # nothing cleared
+        self.assertEqual(len(self.car.calls), n)
+
+    def test_redo_keyon_keeps_stored_at_start(self):
+        st = self.full_pass()
+        keep = st["context"]["stored_at_start"]
+        self.car.stored = ["P0456", "P0171"]
+        self.car.rpm = [0]
+        rc, st = self.run_(redo="keyon")
+        self.assertEqual(rc, 0)
+        self.assertEqual(st["context"]["stored_at_start"], keep)
 
 
 class StoppedToolJson(Base):

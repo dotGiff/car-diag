@@ -65,6 +65,7 @@ GATE_EVERY_S, GATE_MAX_S, GATE_MORE_S = 30, 15 * 60, 10 * 60
 RUNNING_V = 13.0               # obd_tool clear's rule: 13.0 V or more = engine running
 TFT_SANE_C = (0.0, 130.0)      # transmission fluid at warm idle
 DRIVE_MIN_S = 15 * 60         # #86 asks for a 15+ minute drive
+FRESH_S = 30                  # a drive log written this recently: its logger may still run, no new drive
 STOP_SLACK_S = 10             # drive CSV written this long after .drive.json's stop time: logger still running
 DRIVE_COVER = 0.8             # the drive log must span 80 % of the drive's start-to-stop minutes
 RATE_TOL = 0.05
@@ -211,6 +212,16 @@ def _drive_live(st):
     return any(drive.ours(st, k) for k in ("log", "watch", "mic"))
 
 
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError, ValueError, TypeError):
+        return True   # can't tell: assume it runs (safe side: no second logger)
+    return True
+
+
 def _say(text):
     import cue  # the existing cue code: prints "CUE HH:MM:SS text", speaks it when `diag voice` is on
     cue.cue(text)
@@ -347,11 +358,13 @@ def _date_key(p):
     return (m.group(1) if m else "", p.stat().st_mtime)
 
 
-def earlier_drive(vdir, current):
-    """The most recent drive log before `current` that is 10+ minutes long: (path, csv_rate) or (None, None)."""
+def earlier_drive(vdir, current, skip=()):
+    """The most recent drive log before `current` that is 10+ minutes long: (path, csv_rate) or (None, None).
+    `skip`: drive logs of this same pass (a redone drive is never compared with the pass's own first drive)."""
     cur = Path(current).resolve()
+    skip = {(Path(vdir) / s).resolve() for s in skip if s}
     logs = [p for p in (Path(vdir) / "logs").glob("*drive*.csv")
-            if p.resolve() != cur and not p.name.endswith("_annotated.csv")]
+            if p.resolve() != cur and p.resolve() not in skip and not p.name.endswith("_annotated.csv")]
     for p in sorted(logs, key=_date_key, reverse=True):
         if _date_key(p) > _date_key(cur):
             continue
@@ -364,7 +377,7 @@ def earlier_drive(vdir, current):
 # ---------------------------------------------------------------------------------------------- session
 class Session:
     def __init__(self, vehicle_dir, runner=None, ask=_input, say=_say, sleep=time.sleep, clock=time.time,
-                 today=None, only=None, interactive=None, drive_live=None):
+                 today=None, only=None, interactive=None, drive_live=None, pid_alive=None):
         self.vdir = Path(vehicle_dir).resolve()
         self.runner = runner or SubprocessRunner(self.vdir)
         self.ask, self._say, self.sleep, self.clock = ask, say, sleep, clock
@@ -377,6 +390,7 @@ class Session:
         # becomes `run` (starts it) + `parked` (stops and grades it)
         self.interactive = _isatty() if interactive is None else interactive
         self.drive_live = drive_live or _drive_live
+        self.pid_alive = pid_alive or _pid_alive
         self.parked = False
         self.prev = {}        # phase -> its status before this invocation
 
@@ -561,9 +575,33 @@ class Session:
         return (f"`./diag {self.vdir.name} car_checks run --resume --redo {phase}"
                 + (f" --only {issue}" if issue else "") + "`")
 
-    def stop_then_redo(self):
-        return (f"stop it by hand (`./diag {self.vdir.name} drive stop`), then drive again: "
-                + self.redo_cmd("drive", 86))
+    def stop_then_redo(self, pid=None):
+        """`drive stop` already dropped the logger's PID from .drive.json, so a second one stops nothing: name the
+        process to check and stop by hand."""
+        how = (f"check `ps -p {pid}`; if it's obd_log, `kill {pid}`" if pid else
+               "find it with `ps aux | grep '[o]bd_log'` and `kill` that PID")
+        return f"stop the logger by hand ({how}), then drive again: " + self.redo_cmd("drive", 86)
+
+    def stray_logger(self, ctx):
+        """Why no drive may start now ('' when one may): a logger this pass left running is still alive, or the
+        last drive log was written in the last FRESH_S seconds."""
+        pid = ctx.get("left_running_pid")
+        if pid and self.pid_alive(pid):
+            return (f"the last drive's logger (PID {pid}) may still be running: check `ps -p {pid}`; if it's "
+                    f"obd_log, `kill {pid}`, then try again (one process owns the port)")
+        if pid:
+            ctx.pop("left_running_pid", None)
+        last = ctx.get("drive_log")
+        if last:
+            p = Path(last) if Path(last).is_absolute() else self.vdir / last
+            try:
+                age = time.time() - p.stat().st_mtime
+            except OSError:
+                age = None
+            if age is not None and age < FRESH_S:
+                return (f"the last drive log ({p.name}) was written {max(age, 0):.0f} s ago: a logger may still be "
+                        f"running. Check `ps aux | grep '[o]bd_log'`, stop it, then try again")
+        return ""
 
     def wants(self, *issues):
         return self.only is None or bool(self.only & set(issues))
@@ -596,8 +634,9 @@ class Session:
         import scan_data as sd
         rec, _rc, _out, log, files = self.scan("scan_first")
         stored = sorted(set((rec.get("codes") or {}).get("stored") or []))
-        self.ctx["stored_at_start"] = {"codes": stored, "scan": self.rel(files[0]) if files else None,
-                                       "undecoded": "stored" in sd.unreadable(rec)}
+        if not (getattr(self, "redoing", False) and self.ctx.get("stored_at_start")):   # a redo keeps the baseline
+            self.ctx["stored_at_start"] = {"codes": stored, "scan": self.rel(files[0]) if files else None,
+                                           "undecoded": "stored" in sd.unreadable(rec)}
         self.ctx["scan_first"] = [self.rel(p) for p in files if p.suffix == ".json"]
         return {"scan": self.ctx["scan_first"], "log": self.rel(log)}
 
@@ -1013,6 +1052,9 @@ class Session:
     def c_start(self):
         """drive start. The drive is marked possibly running (with the time) before the call, so a Ctrl-C or crash
         in the middle still stops it: only a .drive.json started at or after that time is this run's drive."""
+        why = self.stray_logger(self.ctx)
+        if why:
+            raise Stop(why)
         self.ctx["stored_at_start"] = self.latest_stored()   # always the newest scan before this drive
         self.ctx["drive_t0"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.ctx["drive_running"] = True
@@ -1031,6 +1073,9 @@ class Session:
             return False
         self.ctx["drive_log"] = st.get("log")
         self.ctx["drive_started"] = st.get("started")
+        self.ctx["drive_pid"] = st.get("log_pid")   # drive stop drops it from .drive.json: kept for a stray logger
+        if st.get("log") and st["log"] not in self.ctx.setdefault("pass_drives", []):
+            self.ctx["pass_drives"].append(st["log"])
         self.save()
         if self.interactive:
             self.say("Logging. Drive 15 minutes, then park and press Enter.")
@@ -1142,6 +1187,11 @@ class Session:
             still = (f"logger still running? the drive log was written at {mt:%H:%M:%S}, "
                      f"{(mt - b).total_seconds():.0f} s after the stop at {b:%H:%M:%S}")
             ev.append(still)
+        stray = None   # a logger this drive may have left running: no drive starts while it's alive
+        if (left and not left_cuts) or still:
+            m = re.search(r"PID (\d+)", left or "")
+            stray = int(m.group(1)) if m else self.ctx.get("drive_pid")
+            self.ctx["left_running_pid"] = stray
         length = wall or (rate or {}).get("seconds") or 0
         short = (f"drive was {length / 60:.1f} min, the check needs {DRIVE_MIN_S // 60}+; drive again: "
                  + self.redo_cmd("drive", 86)
@@ -1154,15 +1204,15 @@ class Session:
                        f"{self.vdir.name} drive stop` and check its captures", ev, files)
         elif by_hand:
             self.grade("86.drive", LOOK, "stopped by hand: check that `drive stop` said `log stopped` (not left "
-                       "alone or couldn't stop)" + (f"; {still}" if still else "") + (f"; {short}" if short else ""),
-                       ev, files)
+                       "alone or couldn't stop)" + (f"; {still}: " + self.stop_then_redo(stray) if still else "")
+                       + (f"; {short}" if short else ""), ev, files)
         elif left:
-            self.grade("86.drive", LOOK, left_why + ("" if left_cuts else ": " + self.stop_then_redo())
+            self.grade("86.drive", LOOK, left_why + ("" if left_cuts else ": " + self.stop_then_redo(stray))
                        + (f"; {crashed}" if crashed else ""), ev, files)
         elif crashed:
             self.grade("86.drive", LOOK, crashed, ev, files)
         elif still:
-            self.grade("86.drive", LOOK, still + ": " + self.stop_then_redo(), ev, files)
+            self.grade("86.drive", LOOK, still + ": " + self.stop_then_redo(stray), ev, files)
         elif short:
             self.grade("86.drive", LOOK, short, ev, files)
         elif wall and rate["seconds"] < DRIVE_COVER * wall:
@@ -1219,7 +1269,14 @@ class Session:
         else:
             self.grade("86.no_old", PASS, f"{len(caps)} capture(s), none for the {len(old)} code(s) stored at the "
                        "start", [f"stored at start ({start.get('scan')}): {sorted(old) or 'none'}"], files)
-        base, brate = earlier_drive(self.vdir, csvp) if csvp else (None, None)
+        base, brate = None, None
+        kept = self.ctx.get("rate_baseline")   # the baseline chosen for this pass's first drive
+        if kept and (self.vdir / kept).exists():
+            base, brate = self.vdir / kept, csv_rate(self.vdir / kept)
+        elif csvp:
+            base, brate = earlier_drive(self.vdir, csvp, self.ctx.get("pass_drives") or [])
+            if base:
+                self.ctx["rate_baseline"] = self.rel(base)
         if not rate or not rate.get("rate"):
             self.grade("86.rate", FAIL, "couldn't read this drive's row rate", [], files)
         elif short:
@@ -1487,10 +1544,13 @@ class Session:
             raise Stop(f"--redo: issue(s) {sorted(issues - pass_only)} aren't in this pass (it covers "
                        f"{sorted(pass_only)}); start a new pass for them")
         ctx = old.setdefault("context", {})
+        if ph != "pi" and drive_pending(old):   # checked before anything is cleared
+            raise Stop(f"this pass's drive isn't graded yet: grade it first with ./diag {self.vdir.name} "
+                       "car_checks parked (never two drives at once; a scan now would replace its start codes)")
         if ph == "drive":
-            if drive_pending(old):
-                raise Stop(f"this pass's drive isn't graded yet: grade it first with ./diag {self.vdir.name} "
-                           "car_checks parked (never two drives at once)")
+            why = self.stray_logger(ctx)
+            if why:
+                raise Stop(why)
             for k in ("drive_running", "drive_ungraded"):
                 ctx[k] = False
             for k in ("drive_t0", "drive_log", "drive_stop", "drive_start_log", "stored_at_start"):
@@ -1502,6 +1562,7 @@ class Session:
             old.get("items", {}).pop(iid, None)
         old.setdefault("phases", {}).pop(ph, None)
         self.only = issues   # this run's steps; the report keeps the pass's whole scope (state["only"])
+        self.redoing = True
         self.state = old
         self.save()
         print(f"Redo: phase {PHASE_TITLE[ph]} for issue(s) {', '.join('#' + str(i) for i in sorted(issues))}; "
