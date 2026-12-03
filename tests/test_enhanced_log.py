@@ -1,0 +1,614 @@
+"""#82: `obd_log --enhanced` / `drive start --enhanced`: the make profile's Mode 22 identifiers as extra log columns.
+
+Every run is obd_log.main() on a fake car (tests/test_capture.py's FakeCar, CAN 11-bit, fake clock) that also
+models the adapter's header state (ATSH, ATCRA, ATH0/1) and answers Mode 22 from the PCM (7E8) only while the
+header is 7E0. Mode 22 replies are OBDb's Ford-Fusion 2010 samples (https://github.com/OBDb/Ford-Fusion,
+CC BY-SA 4.0) where OBDb has one, else zero bytes of the profile's size. No serial port, no voice. Verified only on
+these fakes, not on the car.
+
+Run: python -m unittest discover -s tests
+"""
+import contextlib
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROOT / "tests"))
+os.environ["CAR_DIAG_VOICE"] = "0"
+
+import capture  # noqa: E402
+import drive  # noqa: E402
+import make_profile as mp  # noqa: E402
+import obd_log  # noqa: E402
+import test_capture as tc  # noqa: E402
+from makes import ford  # noqa: E402
+
+FORD = ford.PROFILE
+FIX = ROOT / "tests" / "fixtures" / "obd_log"
+GOLDEN = json.loads((FIX / "golden_off.json").read_text(encoding="utf-8"))
+sys.path.insert(0, str(FIX))
+import make_golden  # noqa: E402
+
+RESTORE = ["ATCRA", "ATSH 7DF", "ATH0"]
+OBDB = {"1E1C": [0x05, 0x1B], "0382": [0x01], "0398": [0xF9], "0334": [0x18, 0x53], "1166": [0x0E, 0xF4],
+        "0345": [0, 0, 0, 0]}  # OBDb 2010 samples: 81.6875 °C, 0.015625, -0.109375, 97.296875 °C, 11.682 %
+
+
+class PcmCar(tc.FakeCar):
+    """FakeCar plus the adapter's header state. dids(t, did) -> data bytes, or "nodata" / "nrc31" / "short" /
+    an exception to raise. at[cmd] -> reply lines (or exception) for an adapter command, used once each.
+    bad: every Mode 01/03/07 request sent while the adapter wasn't in the functional, headers-on state."""
+
+    def __init__(self, clock, scenario, supported=tc.FUSION, dids=None, dpn="A6", at=None):
+        super().__init__(clock, scenario, supported)
+        self.dids = dids or (lambda t, d: OBDB.get(d, [0] * FORD.did(d).nbytes))
+        self.dpn, self.at = dpn, dict(at or {})
+        self.hdr, self.cra, self.h1, self.bad = None, None, False, []
+        self.raise_on = {}   # command -> exception, raised once when sent after `after` fake seconds
+        self.after = 0.0
+
+    def _raise(self, c):
+        ex = self.raise_on.get(c)
+        if ex is not None and self.clock.t - self.t0 >= self.after:
+            del self.raise_on[c]
+            self.sent.append(c)
+            raise ex
+
+    def cmd(self, c, wait=5.0):
+        self._raise(c)
+        if c in self.at:
+            r = self.at.pop(c)
+            self.sent.append(c)
+            self.clock.t += 0.12
+            if isinstance(r, BaseException):
+                raise r
+            return list(r)
+        if c == "ATDPN":   # no clock: so a run that only adds ATDPN keeps today's t_s
+            self.sent.append(c)
+            return [self.dpn]
+        if c.startswith("ATSH "):
+            self.hdr = c[5:]
+        elif c == "ATCRA":
+            self.cra = None
+        elif c.startswith("ATCRA "):
+            self.cra = c[6:]
+        elif c in ("ATH1", "ATH0"):
+            self.h1 = c == "ATH1"
+        if c[:2] in ("01", "03", "07") and (self.hdr not in (None, "7DF") or self.cra or not self.h1):
+            self.bad.append((c, self.hdr, self.cra, self.h1))
+        if c.startswith("22"):
+            self.sent.append(c)
+            self.clock.t += 0.12
+            did = c.replace(" ", "")[2:]
+            if self.hdr != "7E0" or self.cra != "7E8":
+                self.bad.append((c, self.hdr, self.cra, self.h1))
+                return ["NO DATA"]
+            r = self.dids(self.clock.t - self.t0, did)
+            if isinstance(r, BaseException):
+                raise r
+            if r == "nodata":
+                return ["NO DATA"]
+            if r == "nrc31":
+                return ["7E8 03 7F 22 31"]
+            if r == "short":
+                r = OBDB.get(did, [0] * FORD.did(did).nbytes)[:-1] or []
+            return tc.can_frames([0x62] + list(bytes.fromhex(did)) + list(r))
+        return super().cmd(c, wait)
+
+
+def ford_dir(d, supported=None, make="Ford", statuses=None):
+    """A vehicle dir with `- Make: <make>` and a probe result: supported DIDs answered, the rest not_supported."""
+    d = Path(d)
+    (d / "profile.md").write_text(f"# test car\n- Make: {make}\n", encoding="utf-8")
+    if supported is not None or statuses:
+        res = [{"did": x.did, "module": x.module, "status": "ok" if x.did in (supported or ()) else "not_supported"}
+               for x in FORD.dids]
+        for r in res:
+            r["status"] = (statuses or {}).get(r["did"], r["status"])
+        mp.record_support(d, FORD, res, "2026-12-02")
+    return d
+
+
+def run(vdir, scenario=lambda t: {}, secs=60, name="warm_idle", supported=tc.FUSION, enhanced=True, car=None,
+        **kw):
+    """obd_log.main() on a PcmCar in vdir. Returns (csv path, car, stdout, exception raised or None)."""
+    clock = tc.Clock()
+    car = car or PcmCar(clock, scenario, supported, **kw)
+    clock = car.clock
+    car.when = []
+    out = Path(vdir) / "logs" / f"2026-12-02_{name}.csv"
+    argv = ["obd_log.py", name, str(secs), "--out", str(out)] + (["--enhanced"] if enhanced else [])
+    cwd, err = os.getcwd(), None
+    os.chdir(vdir)
+    try:
+        with mock.patch.object(sys, "argv", argv), mock.patch("obd_log.open_adapter", return_value=car), \
+                mock.patch("obd_log.time", clock), mock.patch("capture.time", clock, create=True), \
+                contextlib.redirect_stdout(buf := io.StringIO()):
+            try:
+                obd_log.main()
+            except (OSError, RuntimeError) as ex:
+                err = ex
+    finally:
+        os.chdir(cwd)
+    return out, car, buf.getvalue(), err
+
+
+def rows(log):
+    return list(csv.DictReader(log.open(newline="", encoding="utf-8")))
+
+
+def batches(sent):
+    """The runs of commands from each ATSH 7E0 to the ATH1 after the restore."""
+    out, cur = [], None
+    for c in sent:
+        if c == "ATSH 7E0" and cur is None:
+            cur = [c]
+        elif cur is not None:
+            cur.append(c)
+            if c == "ATH1" and cur[-4:-1] == RESTORE:
+                out.append(cur)
+                cur = None
+    return out
+
+
+# ------------------------------------------------------------------------------------------ profile
+class ColumnsComeFromTheMakeProfile(unittest.TestCase):
+    def test_ford_log_list_is_the_issues_list_with_its_column_names(self):
+        self.assertEqual(FORD.log_dids, ("0382", "0388", "038A", "038B", "038C", "0398", "0345", "1E1C", "0334",
+                                         "0403", "0404", "1166"))
+        self.assertEqual([FORD.did(x).column for x in FORD.log_dids],
+                         ["misf_c1", "misf_c2", "misf_c3", "misf_c4", "misf_c5", "misf_c6", "misf_events", "tft_C",
+                          "cht_C", "knock1", "knock2", "purge22_pct"])
+
+    def test_core_logger_has_no_ford_list(self):
+        ids = {d.did for d in FORD.dids} | {m.request_id for m in FORD.modules} | \
+              {m.response_id for m in FORD.modules} | {FORD.did(x).column for x in FORD.log_dids}
+        for f in ("obd_log.py", "drive.py", "make_profile.py"):
+            src = (TOOLS / f).read_text(encoding="utf-8")
+            if f == "obd_log.py":   # the docstring names the Ford columns as an example of what the profile adds
+                src = re.sub(r'"""(.|\n)*?"""', "", src, count=1)
+            for x in ids:
+                with self.subTest(file=f, id=x):
+                    self.assertIsNone(re.search(rf"\b{x}\b", src, re.I))
+
+    def test_columns_follow_whichever_profile_is_active(self):
+        dummy = mp.MakeProfile(
+            make="Dummy", names=("Dummy",), wmis=("ZZZ",), buses=(mp.Bus(name="BUS-A", protocol="6", default=True),),
+            modules=(mp.Module(name="ENG", request_id="7E0", response_id="7E8", bus="BUS-A", confidence="reported",
+                               source="test"),),
+            dids=(mp.Did(did="1E1C", name="Oil temp", module="ENG", nbytes=2, unit="°C", confidence="reported",
+                         source="test", div=16, signed=True, column="oil_C"),),
+            services=("22",), log_dids=("1E1C",))
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "profile.md").write_text("- Make: Dummy\n", encoding="utf-8")
+            mp.record_support(d, dummy, [{"did": "1E1C", "module": "ENG", "status": "ok"}], "2026-12-02")
+            with mock.patch("makes.profiles", return_value=[FORD, dummy]):
+                log, car, _, _ = run(d, secs=10)
+            head = log.read_text(encoding="utf-8").splitlines()[0].split(",")
+        self.assertEqual(head[-1], "oil_C")
+        self.assertNotIn("tft_C", head)
+        self.assertEqual([c for c in car.sent if c.startswith("22")][:1], ["22 1E1C"])
+
+    def test_profile_log_list_is_checked_when_it_loads(self):
+        base = dict(make="X", names=("X",), wmis=(), buses=(mp.Bus(name="B", protocol="6", default=True),),
+                    modules=(mp.Module(name="M", request_id="7E0", response_id="7E8", bus="B", confidence="c",
+                                       source="s"),),
+                    services=("22",))
+        d = lambda did, col: mp.Did(did=did, name="n", module="M", nbytes=1, unit="", confidence="c", source="s",
+                                    column=col)
+        for dids, log in [((d("0001", "a_x"),), ("0002",)),            # not in the table
+                          ((d("0001", ""),), ("0001",)),               # no column
+                          ((d("0001", "Bad Col"),), ("0001",)),        # not the CSV style
+                          ((d("0001", "a_x"), d("0002", "a_x")), ("0001", "0002"))]:   # same column twice
+            with self.subTest(log=log):
+                with self.assertRaises(mp.ProfileError):
+                    mp.validate(mp.MakeProfile(dids=dids, log_dids=log, **base))
+        mp.validate(mp.MakeProfile(dids=(d("0001", "a_x"),), log_dids=("0001",), **base))
+
+
+# ------------------------------------------------------------------------------------------ switch off
+class SwitchOffIsToday(unittest.TestCase):
+    """Against tests/fixtures/obd_log/golden_off.json: what obd_log sent and wrote before #82."""
+
+    def compare(self, key, vdir=None, enhanced=False, drop=(), **kw):
+        s = make_golden.SCENARIOS[key]
+        with tempfile.TemporaryDirectory() as d:
+            d = vdir or d
+            log, car, out, _ = run(d, s["sc"], secs=s["secs"], name=s["name"], supported=s["supported"],
+                                   enhanced=enhanced, **kw)
+            csv_lines = make_golden.blank_wall(log.read_text(encoding="utf-8"))
+            cs = [c.get("new_codes") for c in tc.caps(log)]
+        g = GOLDEN[key]
+        self.assertEqual([c for c in car.sent if c not in drop], g["sent"])
+        self.assertEqual(csv_lines, g["csv"])
+        self.assertEqual(cs, g["captures"])
+        return out
+
+    def test_switch_off_sends_and_writes_exactly_todays_log(self):
+        for key in make_golden.SCENARIOS:
+            with self.subTest(key=key):
+                self.compare(key)
+
+    def test_switch_off_on_a_probed_ford_is_still_today(self):
+        with tempfile.TemporaryDirectory() as d:
+            ford_dir(d, supported=FORD.log_dids)
+            for key in make_golden.SCENARIOS:
+                with self.subTest(key=key):
+                    shutil.rmtree(Path(d) / "logs", ignore_errors=True)
+                    self.compare(key, vdir=d)
+
+    def test_switch_on_with_nothing_to_ask_is_today_and_says_why(self):
+        cases = [("no make profile", lambda d: ford_dir(d, make="Toyota"), "no make profile"),
+                 ("never probed", lambda d: ford_dir(d), "never probed"),
+                 ("nothing supported", lambda d: ford_dir(d, supported=()), "none of the Ford log identifiers")]
+        for label, setup, said in cases:
+            for key in ("warm_idle_fusion", "drive_fusion_codes"):
+                with self.subTest(case=label, key=key), tempfile.TemporaryDirectory() as d:
+                    setup(d)
+                    out = self.compare(key, vdir=d, enhanced=True)
+                    self.assertIn(said, out)
+
+    def test_not_can_11bit_asks_only_atdpn_and_logs_as_today(self):
+        with tempfile.TemporaryDirectory() as d:
+            ford_dir(d, supported=FORD.log_dids)
+            out = self.compare("warm_idle_fusion", vdir=d, enhanced=True, drop=("ATDPN",), dpn="A3")
+        self.assertIn("needs protocol 6", out)
+
+
+# ------------------------------------------------------------------------------------------ switch on
+class SwitchOn(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_only_supported_dids_are_asked_each_in_its_own_column_forward_filled(self):
+        ford_dir(self.d, supported=("0382", "1E1C", "0334", "F43C"),   # F43C answers but isn't a log DID
+                 statuses={"0388": "no_answer"})
+        log, car, out, _ = run(self.d, secs=60)
+        asked = {c[3:] for c in car.sent if c.startswith("22 ")}
+        self.assertEqual(asked, {"0382", "1E1C", "0334"})
+        rs = rows(log)
+        head = list(rs[0].keys())
+        self.assertEqual(head[-3:], ["misf_c1", "tft_C", "cht_C"])   # the profile's log order
+        self.assertEqual(head[:-3], GOLDEN["warm_idle_fusion"]["csv"][0].split(","))  # Mode 01 columns unchanged
+        for r in rs:
+            self.assertEqual((float(r["misf_c1"]), float(r["tft_C"]), float(r["cht_C"])),
+                             (0.015625, 81.6875, 97.296875))
+        n22 = sum(1 for c in car.sent if c == "22 1E1C")
+        self.assertEqual(n22, (len(rs) + 3) // 4)                      # slow rows only
+        self.assertIn("not supported at the last probe", out)
+        self.assertIn("misf_c1, tft_C, cht_C", out)
+
+    def test_all_twelve_on_a_full_probe(self):
+        ford_dir(self.d, supported=FORD.log_dids)
+        log, car, _, _ = run(self.d, secs=20)
+        head = log.read_text(encoding="utf-8").splitlines()[0].split(",")
+        self.assertEqual(head[-12:], [FORD.did(x).column for x in FORD.log_dids])
+        self.assertEqual(sum(1 for c in head if c.startswith("misf_c")), 6)
+        self.assertEqual(car.bad, [])
+
+    def test_failed_read_mid_run_is_blank_never_zero_and_the_run_goes_on(self):
+        ford_dir(self.d, supported=("0382", "1E1C", "0345"))
+        fails = {"nodata": (20, 25), "nrc31": (30, 35), "short": (40, 45)}
+
+        def dids(t, did):
+            for how, (a, b) in fails.items():
+                if did == "1E1C" and a <= t < b:
+                    return how
+            return OBDB.get(did, [0] * FORD.did(did).nbytes)
+        log, car, out, err = run(self.d, secs=60, dids=dids)
+        self.assertIsNone(err)
+        rs = rows(log)
+        on = [r for r in rs if r["tft_C"]]
+        blank = [r for r in rs if not r["tft_C"]]
+        self.assertTrue(blank)
+        self.assertTrue(all(float(r["tft_C"]) == 81.6875 for r in on))
+        for how, (a, b) in fails.items():   # each failure blanked the rows it covered, and a good read came back
+            self.assertTrue(any(a - 1 <= float(r["t_s"]) < b + 2 and not r["tft_C"] for r in rs), how)
+        self.assertEqual(rs[-1]["tft_C"], "81.6875")
+        self.assertTrue(all(r["misf_c1"] == "0.015625" for r in rs))   # other identifiers unaffected
+        self.assertTrue(all(r["misf_events"] == "0" for r in rs))      # a real zero stays a zero
+        off_log, _, _, _ = run(ford_dir(tempfile.mkdtemp(dir=self.d), supported=("0382", "1E1C", "0345")),
+                               secs=60, enhanced=False)
+        mode01 = GOLDEN["warm_idle_fusion"]["csv"][0].split(",")[2:]
+        for r, o in zip(rs, rows(off_log)):                             # Mode 01 columns unaffected
+            self.assertEqual([r[c] for c in mode01], [o[c] for c in mode01])
+        self.assertIn("tft_C: blank", out)
+
+    def test_setup_step_not_ok_blanks_that_batch_only(self):
+        ford_dir(self.d, supported=("0382", "1E1C"))
+        car = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
+        log, car, out, err = run(self.d, secs=30, car=car)
+        n_ok = len(batches(car.sent))
+        car2 = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
+        car2.raise_on = {}
+        sent_atsh = []
+
+        def odd_atsh(c, wait=5.0, _orig=car2.cmd):
+            if c == "ATSH 7E0" and len([x for x in car2.sent if x == "ATSH 7E0"]) == 1:
+                car2.sent.append(c)
+                sent_atsh.append(c)
+                return ["?"]
+            return _orig(c, wait)
+        car2.cmd = odd_atsh
+        log2, car2, out2, err2 = run(ford_dir(tempfile.mkdtemp(dir=self.d), supported=("0382", "1E1C")), secs=30,
+                                     car=car2)
+        self.assertIsNone(err2)
+        self.assertEqual(sent_atsh, ["ATSH 7E0"])
+        rs = rows(log2)
+        self.assertTrue(rs[0]["tft_C"])            # first batch fine
+        blank = [r for r in rs if not r["tft_C"]]
+        self.assertEqual(len(blank), 4)            # the second batch's four rows, then values again
+        self.assertTrue(rs[-1]["tft_C"])
+        self.assertIn("adapter setup failed", out2)
+        self.assertEqual(car2.bad, [])
+        self.assertGreater(n_ok, 3)
+
+
+# ------------------------------------------------------------------------------------------ headers
+class HeaderHandling(unittest.TestCase):
+    """Choice: switch to the PCM's physical header around each batch of Mode 22 reads and restore after it. Mode
+    01/03/07 always go out functional (7DF, no receive filter, headers on), so every ECU's codes are still heard."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        ford_dir(self.d, supported=("0382", "1E1C"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_every_batch_is_framed_and_obd_requests_are_functional(self):
+        log, car, out, _ = run(self.d, secs=30)
+        self.assertEqual(car.bad, [])
+        bs = batches(car.sent)
+        self.assertEqual(len(bs), (len(rows(log)) + 3) // 4)
+        for b in bs:
+            self.assertEqual(b, ["ATSH 7E0", "ATCRA 7E8", "22 0382", "22 1E1C"] + RESTORE + ["ATH1"])
+        i = car.sent.index("ATSH 7E0")
+        self.assertEqual(car.sent[i - 1], "ATH1")   # the link's own ATH1 before its header
+        self.assertTrue({c[:2] for c in car.sent if not c.startswith("AT")} <= {"01", "22"})
+
+    def test_other_ecus_codes_are_still_captured(self):
+        s = make_golden.SCENARIOS["drive_fusion_codes"]
+        log, car, _, _ = run(self.d, s["sc"], secs=s["secs"], name=s["name"], supported=s["supported"])
+        self.assertEqual(car.bad, [])
+        cs = tc.caps(log)
+        self.assertEqual([c.get("new_codes") for c in cs], GOLDEN["drive_fusion_codes"]["captures"])
+        self.assertIn("7E9", json.dumps(cs[0]))
+        n07 = [c for c in car.sent if c == "07"]
+        self.assertEqual(len(n07), sum(1 for c in GOLDEN["drive_fusion_codes"]["sent"] if c == "07"))
+
+    def assert_restored_at_end(self, car, out):
+        self.assertEqual(car.sent[-3:], RESTORE)
+        self.assertIn("Adapter restored", out)
+
+    def test_restored_after_a_normal_run(self):
+        log, car, out, err = run(self.d, secs=30)
+        self.assertIsNone(err)
+        self.assert_restored_at_end(car, out)
+
+    def test_restored_after_ctrl_c_during_a_mode_22_read(self):
+        car = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
+        car.raise_on, car.after = {"22 1E1C": KeyboardInterrupt()}, 10
+        log, car, out, err = run(self.d, secs=60, car=car)
+        self.assertIsNone(err)
+        i = len(car.sent) - 1 - car.sent[::-1].index("22 1E1C")
+        self.assertEqual(car.sent[i + 1:i + 4], RESTORE)           # the batch restored at once
+        self.assert_restored_at_end(car, out)
+        self.assertLess(float(rows(log)[-1]["t_s"]), 15)           # stopped there, file kept
+        self.assertEqual(car.bad, [])
+
+    def test_restored_after_ctrl_c_between_batches(self):
+        car = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
+        car.raise_on, car.after = {"010C1006070809": KeyboardInterrupt()}, 10
+        log, car, out, err = run(self.d, secs=60, car=car)
+        self.assertIsNone(err)
+        self.assert_restored_at_end(car, out)
+
+    def test_restored_after_an_adapter_error(self):
+        for cmd in ("22 1E1C", "010C1006070809"):
+            with self.subTest(cmd=cmd), tempfile.TemporaryDirectory() as d:
+                ford_dir(d, supported=("0382", "1E1C"))
+                car = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
+                car.raise_on, car.after = {cmd: OSError("device disconnected")}, 10
+                log, car, out, err = run(d, secs=60, car=car)
+                self.assertIsInstance(err, OSError)                   # the error still ends the run, as today
+                self.assert_restored_at_end(car, out)
+                self.assertTrue(rows(log))
+
+    def test_restore_not_confirmed_mid_run_stops_enhanced_reads_and_captures_and_says_so(self):
+        s = make_golden.SCENARIOS["drive_fusion_codes"]
+        car = PcmCar(tc.Clock(), s["sc"], s["supported"])
+        orig = car.cmd
+
+        def flaky(c, wait=5.0):   # the second batch's ATSH 7DF isn't acknowledged
+            if c == "ATSH 7DF" and car.sent.count("ATSH 7DF") == 1:
+                car.sent.append(c)
+                return ["?"]
+            return orig(c, wait)
+        car.cmd = flaky
+        log, car, out, err = run(self.d, s["sc"], secs=s["secs"], name=s["name"], car=car)
+        self.assertIsNone(err)
+        self.assertIn("enhanced reads off", out)
+        self.assertIn("captures off", out)
+        self.assertEqual(len([c for c in car.sent if c == "ATSH 7E0"]), 2)     # no batch after that
+        rs = rows(log)
+        self.assertTrue(rs[0]["tft_C"])
+        self.assertTrue(all(not r["tft_C"] for r in rs[8:]))                  # never the last value after
+        self.assertEqual(rs[-1]["rpm"], rs[0]["rpm"])                         # Mode 01 logging carried on
+        self.assertEqual(tc.caps(log), [])                                    # no capture from shaky reads
+        self.assertEqual(car.sent[-3:], RESTORE)
+
+
+# ------------------------------------------------------------------------------------------ drive start
+class DriveStart(unittest.TestCase):
+    def start(self, enhanced):
+        calls = []
+
+        def fake_spawn(argv, out_path, stdin=False):
+            calls.append(argv)
+            if "--out" in argv:
+                Path(argv[argv.index("--out") + 1]).write_text("t_s,wall\n" + "1,10:59:00\n" * 40)
+            return 4242 + len(calls)
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                Path("logs").mkdir()
+                a = types.SimpleNamespace(mic=None, hours=0.01, no_watch=False, evap=False, enhanced=enhanced)
+                with mock.patch("drive.spawn", fake_spawn), mock.patch("drive.alive", return_value=True), \
+                        mock.patch("drive.time.sleep"), mock.patch.dict(os.environ, {"OBD_PORT": "/dev/null-test"}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with contextlib.suppress(SystemExit):
+                        drive.start(a)
+            finally:
+                os.chdir(cwd)
+        return calls[0]
+
+    def test_switch_passes_to_the_logger(self):
+        self.assertIn("--enhanced", self.start(True))
+        self.assertNotIn("--enhanced", self.start(False))
+
+    def test_parser_has_the_switch(self):
+        with mock.patch.object(sys, "argv", ["drive.py", "start", "--enhanced"]), \
+                mock.patch("drive.start") as st:
+            drive.main()
+        self.assertTrue(st.call_args[0][0].enhanced)
+
+
+# ------------------------------------------------------------------------------------------ analyzers
+class AnalyzersReadTheNewColumns(unittest.TestCase):
+    """The fixture log (make_enhanced_fixture.py) is lean_check's test-B fixture plus the twelve Ford columns,
+    with blank stretches. Every analyzer must say exactly the same about it as about the log without them."""
+    FIXTURE = FIX / "2026-12-02_warm_idle_2500_enhanced.csv"
+    EXTRA = [FORD.did(x).column for x in FORD.log_dids]
+
+    def pair(self, src, name):
+        """Two vehicle dirs with the same log name: one with the enhanced columns, one without."""
+        out = []
+        with src.open(newline="", encoding="utf-8") as f:
+            rs = list(csv.DictReader(f))
+        for keep in (True, False):
+            d = Path(self.tmp) / ("with" if keep else "without") / "car"   # same vehicle name in both
+            d.mkdir(parents=True)
+            (d / "logs").mkdir()
+            missing = [c for c in self.EXTRA if c not in rs[0]]   # add the columns to a log that lacks them
+            cols = [c for c in rs[0] if keep or c not in self.EXTRA] + (missing if keep else [])
+            with (d / "logs" / name).open("w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+                w.writeheader()
+                for i, r in enumerate(rs):
+                    extra = {c: ("" if 20 <= i < 28 else (i // 4) % 5) for c in missing}
+                    w.writerow({**r, **extra} if keep else r)
+            out.append(d)
+        return out
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def strip(self, x):
+        """A report may list the log's columns: leave the new names out of lists and keys, nothing else."""
+        if isinstance(x, dict):
+            return {k: self.strip(v) for k, v in x.items() if k not in self.EXTRA}
+        if isinstance(x, list):
+            return [self.strip(v) for v in x if v not in self.EXTRA]
+        return x
+
+    def same(self, fn, src, name):
+        a, b = self.pair(src, name)
+        ra = json.dumps(self.strip(json.loads(json.dumps(fn(a, a / "logs" / name), default=str))),
+                        sort_keys=True).replace(str(a), "D")
+        rb = json.dumps(fn(b, b / "logs" / name), default=str, sort_keys=True).replace(str(b), "D")
+        shutil.rmtree(a.parent), shutil.rmtree(b.parent)
+        self.assertEqual(ra, rb)
+        return json.loads(ra)
+
+    def test_fixture_has_the_columns_and_blank_cells(self):
+        rs = rows(self.FIXTURE)
+        self.assertTrue(set(self.EXTRA) <= set(rs[0]))
+        self.assertTrue(any(r["tft_C"] == "" for r in rs))
+
+    def test_lean_check_on_the_fixture_log(self):
+        import lean_check
+        r = self.same(lambda d, f: lean_check.analyse_trims(f), self.FIXTURE, "2026-12-02_warm_idle_2500.csv")
+        self.assertEqual(r["verdict"], lean_check.analyse_trims(ROOT / "tests/fixtures/lean_check/bank1_leak.csv")
+                         ["verdict"])
+
+    def test_every_log_analyzer_says_the_same_with_the_columns(self):
+        import charging
+        import cold_check
+        import cooling_check
+        import drive_notes
+        import drive_watch
+        import trend
+        lean = ROOT / "tests/fixtures/lean_check"
+        fusion = ROOT / "tests/fixtures/cooling/healthy_drive_fusion.csv"
+
+        def watch(d, f):
+            w = drive_watch.Watch(dict(drive_watch.DEFAULTS), evap=True)
+            msgs = []
+            with mock.patch("drive_watch.emit", msgs.append):
+                for r in csv.DictReader(f.open(newline="", encoding="utf-8")):
+                    w.add(r)
+                w.summary(300)
+            return [re.sub(r"\d\d:\d\d:\d\d", "T", m) for m in msgs]
+        cases = [
+            ("cold_check", lambda d, f: cold_check.analyse(f), lean / "cold_lean.csv", "2026-12-02_cold_start.csv"),
+            ("cooling_check", lambda d, f: cooling_check.analyse(f), fusion, "2026-12-02_test_drive_1634.csv"),
+            ("charging", lambda d, f: charging.analyse(f), ROOT / "tests/fixtures/charging/synthetic_healthy.csv",
+             "2026-12-02_charging.csv"),
+            ("drive_watch", watch, fusion, "2026-12-02_test_drive_1634.csv"),
+            ("drive_notes", lambda d, f: [{k: v for k, v in r.items() if k not in self.EXTRA}
+                                          for r in drive_notes.load_log(f)], fusion, "2026-12-02_test_drive_1634.csv"),
+            ("trend", lambda d, f: trend.build(d, warn=lambda s: None), self.FIXTURE, "2026-12-02_warm_idle_2500.csv"),
+            ("lean_check spray", lambda d, f: __import__("lean_check").analyse_spray(f, []),
+             lean / "2026-01-01_spray_hunt_inline4.csv", "2026-12-02_spray_hunt.csv"),
+        ]
+        for label, fn, src, name in cases:
+            with self.subTest(analyzer=label):
+                self.same(fn, src, name)
+
+    def test_capture_rows_carry_the_columns(self):
+        rec_rows = rows(self.FIXTURE)[:5]
+        self.assertTrue(all("tft_C" in r for r in rec_rows))
+        trig = capture.load_triggers()
+        self.assertTrue(trig)   # the shipped trigger list still loads; no rule names an enhanced column
+
+
+class Docs(unittest.TestCase):
+    def test_docs_say_what_the_logger_sends(self):
+        doc = obd_log.__doc__
+        self.assertNotIn("only sends mode 01", doc.lower())
+        self.assertIn("--enhanced", doc)
+        self.assertIn("Mode 22", doc)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        claude = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("### Enhanced log columns", readme)
+        self.assertIn("drive start [--enhanced]", readme)
+        row = next(ln for ln in claude.splitlines() if ln.startswith("| `obd_log <test>"))
+        self.assertIn("--enhanced", row)
+        self.assertIn("[--enhanced]", next(ln for ln in claude.splitlines() if ln.startswith("| `drive start")))
+        self.assertIn("--enhanced", drive.__doc__)
+
+
+if __name__ == "__main__":
+    unittest.main()

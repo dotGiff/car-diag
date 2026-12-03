@@ -56,9 +56,9 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 |---|---|
 | `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report plus a JSON twin for other tools. Raw read-only commands. Guarded code clear. |
 | `module info / probe / read` | Manufacturer-enhanced values (Mode 22) from the engine computer through the car's make profile (Ford first: transmission temp, per-cylinder misfire, head temp, cam timing, generator command). Read-only: a core allow-list guard refuses writes, clears, sessions, security access and actuation, and no make profile can widen it. `probe` records which values this car answers; `read` saves a markdown report plus a JSON twin. Cars without a make profile stay generic OBD-II |
-| `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV |
+| `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV. `--enhanced` adds the make profile's Mode 22 values as extra columns ([Enhanced log columns](#enhanced-log-columns)) |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
-| `drive start / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` lists the drive's [captures](#captures-evidence-when-something-happens) and transcribes and lines the notes up with the log |
+| `drive start [--enhanced] / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` lists the drive's [captures](#captures-evidence-when-something-happens) and transcribes and lines the notes up with the log |
 | `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, logger stopped, and a new capture ("New engine code. Saved."). `--speak` says them out loud |
 | `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
 | `cold_check` | Cold-start verdict from a saved log: start captured or missed, soak, crank, flare, warm-up and thermostat, closed loop, cold vs warm trims, volts |
@@ -109,6 +109,15 @@ Triggers are a data-only list in `tools/triggers.json`, so a later trigger is a 
 | `condition` | `{"codes": "new_or_mil_on"}`, or `{"all": [clauses], "for_s": N}`: every clause (`column` from the `obd_log` CSV, `op` one of `< <= > >=`, numeric `value`) holds for N seconds; fires once per episode |
 | `before_s`, `after_s` | seconds of log rows kept before and after the moment (0–600) |
 | `say` | the spoken line (through `drive_watch`'s alerts, only when voice is on) |
+
+### Enhanced log columns
+
+`obd_log <test> [secs] --enhanced` (and `drive start --enhanced`) also logs manufacturer values that standard OBD-II doesn't have, so they line up with trims and λ in the same CSV. The logger stays make-neutral: the list comes from the car's make profile (`log_dids` in `tools/makes/<make>.py`). For Ford it's the PCM's per-cylinder misfire acceleration (`misf_c1`–`misf_c6`), misfire events in the latest cycle (`misf_events`), transmission fluid temp (`tft_C`), cylinder head temp (`cht_C`), knock sensors (`knock1`, `knock2`, raw) and commanded EVAP purge (`purge22_pct`), with decode tables from OBDb (CC BY-SA 4.0). Only the values `./diag <vehicle> module probe` marked supported on this car are asked; run the probe once with the engine running first.
+
+- They are read on the slow rows (every 4th row, after the Mode 01 and code reads) and forward-filled like the slow PIDs. A read that fails (no answer, "not supported", cut short) leaves the cell blank until the next good read: blank means unknown, never 0. The run carries on and the Mode 01 columns are unaffected. The end-of-run summary says how often each column was blank and why.
+- Mode 22 needs the module's own address. Around each batch the logger switches the adapter to it (`ATSH`/`ATCRA` through the same module guard `module` uses), then restores it (`ATCRA`, `ATSH 7DF`, `ATH0`) and turns headers back on. Every Mode 01, 03 and 07 request still goes to the functional address, so captures still hear every ECU's codes. If a restore can't be confirmed, enhanced reads and new-code captures stop for the rest of the run, said once. The run ends with the adapter restored, on Ctrl-C and errors too.
+- No make profile, never probed, nothing supported, or not CAN 11-bit: the switch says why and the log is exactly as without it. With the switch off, requests and columns are unchanged (`tests/test_enhanced_log.py` compares them with `tests/fixtures/obd_log/golden_off.json`).
+- Cost: one request per value. On the fake car (every command 0.12 s, the same fake as the captures numbers above) over a 10-minute warm idle with the Fusion's PIDs: 3.03 rows/s off, 1.11 rows/s with all twelve Ford values (63% fewer rows), 1.33 rows/s with seven (misfire 1–6 and transmission temp). With adapter commands at 0.02 s instead: 1.38 and 1.74 rows/s. The car will differ: measure it (issue #82) before relying on the rate.
 
 `CLAUDE.md` is the playbook Claude follows: ground rules, analysis rules (fuel trims, λ, catalyst, misfire, evap) and hard-won tooling lessons. It's worth reading even if you don't use Claude. `docs/purchase-check-spec.md` is the scorecard and grading contract.
 

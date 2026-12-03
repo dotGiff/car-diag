@@ -38,12 +38,10 @@ def blank_wall(text):
     return out
 
 
-def record(s, extra_argv=(), vdir=None):
+def record(s):
     """(sent, csv lines with wall blanked, capture new_codes) for one scenario."""
     with tempfile.TemporaryDirectory() as d:
-        d = vdir or d
-        log, car = tc.run_drive(d, s["sc"], secs=s["secs"], name=s["name"], supported=s["supported"],
-                                **({"extra": list(extra_argv)} if extra_argv else {}))
+        log, car = tc.run_drive(d, s["sc"], secs=s["secs"], name=s["name"], supported=s["supported"])
         caps = [c.get("new_codes") for c in tc.caps(log)]
         return car.sent, blank_wall(log.read_text(encoding="utf-8")), caps
 

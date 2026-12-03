@@ -52,6 +52,14 @@ DIDS = (  # CC BY-SA 4.0, from OBDb Ford-Fusion (see module docstring)
     _d("D137", "DTC count", 1, "count", "dtc_count22"),
 )
 
+# `obd_log --enhanced` / `drive start --enhanced` (#82): the PCM values for this car's open problems, as extra
+# log columns read on the slow rows. Only the ones `module probe` found supported on the car are asked.
+LOG_DIDS = ("0382", "0388", "038A", "038B", "038C", "0398",  # misfire acceleration, cylinders 1-6
+            "0345",                                           # misfire events, latest cycle
+            "1E1C", "0334",                                   # transmission fluid temp, cylinder head temp
+            "0403", "0404",                                   # knock sensors 1 and 2, raw
+            "1166")                                           # EVAP purge commanded
+
 PROFILE = MakeProfile(
     make="Ford",
     names=("Ford",),
@@ -66,4 +74,5 @@ PROFILE = MakeProfile(
     dids=DIDS,
     services=("22", "1901", "1902", "3E00"),
     attribution="DID table adapted from OBDb Ford-Fusion (github.com/OBDb/Ford-Fusion), CC BY-SA 4.0",
+    log_dids=LOG_DIDS,
 )

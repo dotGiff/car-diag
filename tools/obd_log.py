@@ -10,9 +10,13 @@
       --cue TEXT   speak TEXT once the first row is saved (follows `diag voice`). Tell the owner to crank
                    only after this cue: then the logger is guaranteed to catch the start.
       --out PATH   write exactly this CSV (used by `drive start`); refuses to overwrite an existing file.
+  ./diag <vehicle> obd_log warm_idle 300 --enhanced
+      --enhanced   also log the make profile's enhanced values (Mode 22, e.g. Ford PCM: per-cylinder misfire,
+                   transmission temp, head temp) as extra columns. Off by default; see "Enhanced columns" below.
 
 Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv (YYYY-MM-DD_HHMM_<test>.csv if that exists, then _2, _3 ...:
-a restart never overwrites a log). Read-only: only sends mode 01 requests (plus modes 03/07 on drive logs).
+a restart never overwrites a log). Read-only: sends Mode 01 requests, plus Modes 03/07 on drive logs, plus with
+--enhanced one-identifier Mode 22 reads through the make profile's module guard (tools/make_profile.py).
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
 
 Priority PIDs (rpm, MAF, trims, wideband, narrowband upstream O2 0x14/0x18 on cars without wideband,
@@ -28,6 +32,18 @@ triggers (tools/capture.py, tools/triggers.json), without adding a request to th
 room, else it is sent on its own only when the code watch needs it (start, every 30 s, retries).
 Modes 07 and 03 are read at the start, when the light or the count changes, and every 30 s; a new code saves
 logs/<log stem>_capture_<HHMMSS>_<trigger>.json with the rows 60 s before and after. Other logs are unchanged.
+
+Enhanced columns (--enhanced, issue #82). The logger stays make-neutral: the identifiers come from the car's make
+profile (`log_dids` in tools/makes/<make>.py; Ford: misf_c1..misf_c6, misf_events, tft_C, cht_C, knock1, knock2,
+purge22_pct), and only the ones `./diag <vehicle> module probe` marked supported in module_support.json are asked.
+They are read on the slow rows (every 4th) after the Mode 01 and code reads and forward-filled like the slow PIDs.
+Each slow row switches the adapter to the module (ATH1, ATSH <request ID>, ATCRA <response ID>), reads one
+identifier per request, then restores it (ATCRA, ATSH 7DF, ATH0) and turns headers back on (ATH1), so every Mode
+01/03/07 request still goes to the functional address and every ECU's codes are still heard. A read that fails
+(no answer, "not supported", cut short) leaves that cell blank until the next good read, never 0; the run carries
+on. If the adapter can't be confirmed restored, enhanced reads and new-code captures stop for the rest of the run
+(said once). The run ends with the adapter restored as `module` leaves it. No make profile, never probed, nothing
+supported, or not CAN 11-bit: the switch says why and the log is exactly as without it.
 """
 import csv
 import datetime as dt
@@ -40,6 +56,7 @@ import re
 from serial import SerialException
 
 import capture
+import make_profile as mp
 from obd_tool import open_adapter, wait_for_adapter
 from scan_data import ecu_messages, header_kind, pcm_payload
 from platform_util import open_new, speak, take_port_arg
@@ -70,6 +87,121 @@ def take_flags(args):
             out.append(a)
         i += 1
     return out, wait, cue, dest
+
+
+def take_enhanced(args):
+    """Strip --enhanced. Returns (args, on)."""
+    return [a for a in args if a != "--enhanced"], "--enhanced" in args
+
+
+class EnhancedLog:
+    """The --enhanced columns: the make profile's log DIDs this car answered, read once per slow row through a
+    make_profile.ModuleLink that is restored after every batch. Build it with EnhancedLog.setup()."""
+
+    def __init__(self, e, profile, dids):
+        self.e, self.profile, self.dids = e, profile, dids
+        self.link = mp.ModuleLink(e, profile)
+        self.columns = [d.column for d in dids]
+        self.reads = 0
+        self.blank = {}          # column -> (times blank, last reason)
+        self.broken = None       # why enhanced reads stopped for the rest of the run, else None
+        self.unsure = False      # the adapter couldn't be confirmed restored after a batch
+        self.restored = None
+
+    @classmethod
+    def setup(cls, e, vehicle_dir, taken):
+        """EnhancedLog, or None with the reason printed. Nothing is sent to the car unless there is something to
+        ask (then only ATDPN, to check the bus)."""
+        profile, how = mp.for_vehicle(vehicle_dir)
+        if profile is None:
+            print(f"--enhanced: no make profile for this car ({how}); logging generic OBD-II only.")
+            return None
+        if not profile.log_dids:
+            print(f"--enhanced: the {profile.make} profile names no log identifiers; logging generic OBD-II only.")
+            return None
+        sup = mp.supported_dids(vehicle_dir, profile)
+        if sup is None:
+            print("--enhanced: never probed on this car, so no identifier is known to answer. Run "
+                  "`./diag <vehicle> module probe` (engine running) first; logging generic OBD-II only.")
+            return None
+        bus = profile.default_bus()
+        on_bus = {m.name for m in profile.modules if m.bus == bus.name}
+        by_id = {d.did: d for d in sup if d.module in on_bus}
+        dids = [by_id[x] for x in map(mp.norm, profile.log_dids) if x in by_id]
+        clash = [d for d in dids if d.column in taken]
+        if clash:
+            print("--enhanced: skipping " + ", ".join(f"{d.did} ({d.column})" for d in clash) +
+                  ": that column name is already a Mode 01 column.")
+            dids = [d for d in dids if d not in clash]
+        if not dids:
+            print(f"--enhanced: none of the {profile.make} log identifiers answered at the last probe "
+                  f"({mp.load_support(vehicle_dir).get('checked', '?')}); logging generic OBD-II only.")
+            return None
+        dpn = " ".join(e.cmd("ATDPN")).strip().upper()
+        if dpn.lstrip("A") != bus.protocol:
+            print(f"--enhanced: needs protocol {bus.protocol} on {bus.name} (CAN 11-bit); the adapter reports "
+                  f"ATDPN {dpn or '?'}. Logging generic OBD-II only.")
+            return None
+        skipped = [x for x in map(mp.norm, profile.log_dids) if x not in by_id]
+        print(f"--enhanced ({profile.make}, {how}): {', '.join(d.column for d in dids)} on the slow rows"
+              + (f"; not supported at the last probe: {', '.join(skipped)}" if skipped else "") + ".")
+        return cls(e, profile, dids)
+
+    def read(self):
+        """One batch -> {column: value or None (blank)}. Always restores the adapter and turns headers back on,
+        also on an error or Ctrl-C (which then propagate). Sets self.broken when that can't be confirmed."""
+        out, why = {}, {}
+        self.reads += 1
+        try:
+            for d in self.dids:
+                try:
+                    r = mp.read_did(self.link, d)
+                except mp.LinkError as ex:   # a setup step didn't answer OK: nothing was asked
+                    why = {x.column: f"adapter setup failed: {ex}" for x in self.dids if x.column not in out}
+                    break
+                v = r["value"] if r["status"] == "ok" else None
+                out[d.column] = round(v, 6) if isinstance(v, float) else v
+                if v is None:
+                    why[d.column] = mp.STATUS_TEXT[r["status"]]
+        except mp.Refused as ex:   # a profile/guard mismatch: never retried
+            self.broken = f"refused by the module guard: {ex}"
+        finally:
+            ok = self.link.restore()
+            if ok:
+                h = self.e.cmd("ATH1")
+                ok = any(l.strip().upper() == "OK" for l in h)
+                if not ok:
+                    self.link.restore_problems.append(f"ATH1: expected OK, got {' | '.join(h) or 'no reply'}")
+            if not ok:
+                self.unsure = True
+            if not ok and not self.broken:
+                self.broken = ("couldn't confirm the adapter was restored ("
+                               + "; ".join(self.link.restore_problems or ["unknown"]) + ")")
+            for c in self.columns:
+                if out.get(c) is None:
+                    out[c] = None
+                    n, _ = self.blank.get(c, (0, ""))
+                    self.blank[c] = (n + 1, why.get(c, self.broken or "not asked"))
+        return out
+
+    def close(self):
+        """End of run: put the adapter back exactly as `module` leaves it (ATCRA, ATSH 7DF, ATH0)."""
+        self.restored = self.link.restore()
+        return self.restored
+
+    def summary(self):
+        lines = [f"Enhanced reads: {self.reads} batch(es) of {len(self.dids)}."]
+        for c, (n, why) in self.blank.items():
+            lines.append(f"  {c}: blank {n} of {self.reads} reads (last: {why})")
+        if self.broken:
+            lines.append(f"  stopped early: {self.broken}")
+        if self.restored:
+            lines.append("Adapter restored (receive filter off, header 7DF, headers off).")
+        else:
+            lines.append("WARNING: couldn't confirm the adapter was restored ("
+                         f"{'; '.join(self.link.restore_problems) or 'unknown'}). Unplug and replug the adapter "
+                         "before the next tool.")
+        return "\n".join(lines)
 
 
 def wait_for_car(limit):
@@ -235,6 +367,7 @@ def pids_per_request(lines):
 
 def main():
     args, wait, cue, out = take_flags(take_port_arg(sys.argv[1:]))
+    args, enhanced = take_enhanced(args)
     if wait:
         e = wait_for_car(wait)
     else:
@@ -290,6 +423,19 @@ def main():
         cols += columns([0x01])
         sec_cols |= set(columns([0x01]))
     can = per == 6
+    enh = EnhancedLog.setup(e, Path.cwd(), {"t_s", "wall"} | set(columns(list(PIDS)))) if enhanced else None
+    if enh:
+        cols += enh.columns
+        sec_cols |= set(enh.columns)
+
+    def codes_off(why):
+        """Stop the code watch (held events get their files first): its reads can no longer be trusted."""
+        nonlocal codes
+        if codes:
+            for ev in guarded(lambda: codes.finish(time.time() - t0)) or []:
+                guarded(lambda: rec.code_event(ev, {"t_s": rec.last_t, "wall": ""}))
+            codes = None
+            print(f"\ncaptures off: {why}", flush=True)
 
     def guarded(fn):
         """Run a capture step; on any error (bad trigger list, disk full, ...) print one warning and switch
@@ -329,8 +475,23 @@ def main():
                     print(f"\n{codes.notice}", flush=True)
                     codes.notice = None
                 row = flatten(vals)
+                stop_enh = False
+                if enh and not enh.broken and n % 4 == 0:  # slow rows, after the Mode 01 and code reads
+                    for col, v in enh.read().items():
+                        if v is None:
+                            last_sec.pop(col, None)  # a failed read is blank (unknown), not the last value
+                        else:
+                            row[col] = v
+                    if enh.broken:
+                        stop_enh = True
+                        print(f"\nenhanced reads off: {enh.broken}", flush=True)
+                        if enh.unsure:
+                            codes_off("the adapter may still be filtered to one module after the enhanced reads")
                 last_sec.update({k: v for k, v in row.items() if k in sec_cols})
                 row = {**last_sec, **row}  # forward-fill secondary PIDs between reads
+                if stop_enh:  # no more enhanced reads: later rows are blank, never the last value
+                    for col in enh.columns:
+                        last_sec.pop(col, None)
                 row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
                 w.writerow(row)
                 f.flush()
@@ -358,6 +519,9 @@ def main():
                 for ev in guarded(lambda: codes.finish(time.time() - t0)) or []:
                     guarded(lambda: rec.code_event(ev, {"t_s": rec.last_t, "wall": ""}))
             guarded(lambda: rec.close())  # captures still collecting: cut short with what was logged
+            if enh:
+                enh.close()
+                print("\n" + enh.summary(), flush=True)
     el = time.time() - t0
     print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / el:.1f} Hz)")
     e.close()
