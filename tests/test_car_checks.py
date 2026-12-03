@@ -57,6 +57,8 @@ class Car:
         self.scan_n = 0
         self.dec2 = False
         self.dec2_pending = True
+        self.plan_skip = []
+        self.stopped_early = None   # obd_log --enhanced prints "  stopped early: <why>" and fills few rows
         self.discover_garbage = False
         self.mod_result = None      # force every module's result (e.g. "no_answer")
         self.mc_error = None
@@ -201,13 +203,14 @@ class Car:
         return self._enhanced("enhanced_read", {"1E1C": self.tft, **{d: 0 for d in ENH[1:]}})
 
     # -------------------------------------------------------------- logs
-    def write_csv(self, path, rows, rate, cols=()):
+    def write_csv(self, path, rows, rate, cols=(), filled=None):
         path.parent.mkdir(exist_ok=True)
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["t_s", "wall", "rpm", *cols])
             for i in range(rows):
-                w.writerow([round(i / rate, 2), "10:00:00", 750, *(["3"] * len(cols))])
+                v = "3" if filled is None or i < filled else ""
+                w.writerow([round(i / rate, 2), "10:00:00", 750, *([v] * len(cols))])
 
     def obd_log(self, args):
         name = args[1]
@@ -215,11 +218,13 @@ class Car:
         hz = self.hz[1] if on else self.hz[0]
         rel = f"logs/{DAY}_{name}.csv"
         cols = (["tft_C"] + [f"misf_c{i}" for i in range(1, 7)]) if on and self.on_cols else ()
-        self.write_csv(self.vdir / rel, int(hz * 300), hz, cols)
+        self.write_csv(self.vdir / rel, int(hz * 300), hz, cols, filled=8 if on and self.stopped_early else None)
         out = f"\nSaved {rel}: {int(hz * 300)} rows in 300s ({hz:.1f} Hz)\n"
         if on:
-            out += ("\nEnhanced reads: 0 slow row(s), 7 DIDs every 4th row\n"
-                    "Adapter restored (receive filter off, header 7DF, headers off).\n")
+            out += "\nEnhanced reads: 0 slow row(s), 7 DIDs every 4th row\n"
+            if self.stopped_early:
+                out += f"  misf_c1: blank 3 time(s) in 8 reads (last: no reply)\n  stopped early: {self.stopped_early}\n"
+            out += "Adapter restored (receive filter off, header 7DF, headers off).\n"
         return 0, out
 
     def cat(self, args):
@@ -280,6 +285,8 @@ class Car:
         if self.dec2 and self.dec2_pending:
             lines = [json.dumps({"action": "create", "rel": f"scans/scan_{cc.DEC2}_1830.json"}),
                      json.dumps({"action": "create", "rel": f"logs/{cc.DEC2}_test_drive_1840.csv"})]
+        if self.plan_skip:
+            lines.append(json.dumps({"action": "skip", "rel": self.plan_skip, "note": "over 100 MB"}))
         return 0, "\n".join(lines + [json.dumps({"action": "none"})]) + "\n"
 
 
@@ -532,6 +539,34 @@ class PhaseB(Base):
         rc, st = self.run_("warm")
         self.assertEqual(self.grades(st)["82.columns"], cc.FAIL)
 
+    def test_enhanced_stopped_early_is_not_a_pass(self):
+        """Round 4 #3: the Ford reads stopped early: rate and columns need a look, restored says so."""
+        self.car.rpm = [750]
+        self.car.stopped_early = "no reply from the PCM 3 times in a row"
+        rc, st = self.run_("warm")
+        it = st["items"]
+        self.assertEqual(it["82.rate"]["grade"], cc.LOOK)
+        self.assertIn("Ford reads stopped early", it["82.rate"]["reason"])
+        self.assertIn("isn't an --enhanced rate; rerun", it["82.rate"]["reason"])
+        self.assertEqual(it["82.columns"]["grade"], cc.LOOK)
+        self.assertIn("under half the rows", it["82.columns"]["reason"])
+        ev = " | ".join(it["82.columns"]["evidence"])
+        self.assertIn("tft_C: 8 cells of", ev)
+        self.assertIn("stopped early: no reply", ev)
+        self.assertIn("misf_c1: blank 3 time(s)", ev)
+        self.assertEqual(it["82.restored"]["grade"], cc.PASS)
+        self.assertIn("stopped early", it["82.restored"]["reason"])
+
+    def test_sparse_enhanced_column_needs_a_look(self):
+        """Round 4 #3: a column filled in under half the rows, without "stopped early", still needs a look."""
+        self.car.rpm = [750]
+        orig = self.car.write_csv
+        self.car.write_csv = lambda path, rows, rate, cols=(), filled=None: orig(
+            path, rows, rate, cols, filled=10 if cols else None)
+        rc, st = self.run_("warm")
+        self.assertEqual(self.grades(st)["82.columns"], cc.LOOK)
+        self.assertEqual(self.grades(st)["82.rate"], cc.PASS)
+
     def test_odd_tft_needs_a_look(self):
         self.car.rpm = [750]
         self.car.tft = -40.0
@@ -646,12 +681,48 @@ class PhaseD(Base):
     def test_dec2_uploaded(self):
         (self.vdir / "scans").mkdir()
         rels = [f"scans/scan_{cc.DEC2}_1830.json", f"logs/{cc.DEC2}_test_drive_1840.csv"]
-        for r in rels:
-            (self.vdir / r).write_text("x")
-        (self.vdir / ".cloud.json").write_text(json.dumps({"files": {r: {"id": "1", "sha256": "ab"} for r in rels}}))
-        self.car.dec2, self.car.dec2_pending = True, False
+        self.upload(rels)
         rc, st = self.run_("pi")
         self.assertEqual(self.grades(st)["84.upload"], cc.PASS)
+
+    def upload(self, rels, sha=None):
+        import cloud
+        for r in rels:
+            (self.vdir / r).write_text("x")
+        (self.vdir / ".cloud.json").write_text(json.dumps(
+            {"files": {r: {"id": "1", "sha256": sha or cloud.sha256(self.vdir / r)} for r in rels}}))
+        self.car.dec2, self.car.dec2_pending = True, False
+
+    def test_dec2_partial_is_not_a_pass(self):
+        """Round 4 #1: only the Dec 2 scan here (no drive log): needs a look, naming what's missing."""
+        (self.vdir / "scans").mkdir()
+        self.upload([f"scans/scan_{cc.DEC2}_1830.json"])
+        rc, st = self.run_("pi")
+        r = st["items"]["84.upload"]
+        self.assertEqual(r["grade"], cc.LOOK)
+        self.assertIn(f"no {cc.DEC2} drive log here: check on the Pi", r["reason"])
+        self.assertIn("drive log", st["items"]["84.dec2"]["reason"])
+
+    def test_dec2_changed_since_upload(self):
+        """Round 4 #2: .cloud.json's sha256 no longer matches the file."""
+        (self.vdir / "scans").mkdir()
+        self.upload([f"scans/scan_{cc.DEC2}_1830.json", f"logs/{cc.DEC2}_test_drive_1840.csv"], sha="ab")
+        rc, st = self.run_("pi")
+        r = st["items"]["84.upload"]
+        self.assertEqual(r["grade"], cc.LOOK)
+        self.assertIn("changed since upload", r["reason"])
+
+    def test_dec2_skipped_by_plan(self):
+        """Round 4 #2: a file `cloud plan` skips (over its size limit) isn't uploaded, even with a matching entry."""
+        (self.vdir / "scans").mkdir()
+        log = f"logs/{cc.DEC2}_test_drive_1840.csv"
+        self.upload([f"scans/scan_{cc.DEC2}_1830.json", log])
+        self.car.plan_skip = [log]
+        rc, st = self.run_("pi")
+        r = st["items"]["84.upload"]
+        self.assertEqual(r["grade"], cc.LOOK)
+        self.assertIn(f"{log} (over 100 MB: copy by hand)", r["reason"])
+        self.assertNotIn("scan_", r["reason"].split("not done:")[1])
 
 
 class WholePass(Base):

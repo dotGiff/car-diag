@@ -59,7 +59,8 @@ GATE_EVERY_S, GATE_MAX_S, GATE_MORE_S = 30, 15 * 60, 10 * 60
 RUNNING_V = 13.0               # obd_tool clear's rule: 13.0 V or more = engine running
 TFT_SANE_C = (0.0, 130.0)      # transmission fluid at warm idle
 DRIVE_COVER = 0.8             # the drive log must span 80 % of the drive's start-to-stop minutes
-RATE_TOL = 0.05                # #86: drive rows per second within 5 % of the earlier drive
+RATE_TOL = 0.05
+COL_MIN_FILL = 0.5            # #82: each Ford column filled in at least half the 82on rows                # #86: drive rows per second within 5 % of the earlier drive
 BASELINE_MIN_S = 600           # the earlier drive must be 10+ minutes
 LOG_S = 300                    # #82: each warm idle log
 
@@ -869,7 +870,10 @@ class Session:
         return {"rc": rc, "hz": float(m.group(4)) if m else None, "rows": int(m.group(2)) if m else None,
                 "csv": self.rel(csvp) if csvp else None, "log": self.rel(log), "hz_line": m.group(0) if m else None,
                 "summary": [l for l in out.splitlines()
-                            if l.startswith(("Enhanced reads:", "Adapter restored", "WARNING", "--enhanced"))],
+                            if l.startswith(("Enhanced reads:", "Adapter restored", "WARNING", "--enhanced"))
+                            or (l.startswith("  ") and re.search(r"stopped early|: blank \d+ time|ended early", l))],
+                "stopped_early": next((l.split(":", 1)[1].strip() or "no reason given" for l in out.splitlines()
+                                       if l.startswith("  stopped early:")), None),
                 "has_summary": "Enhanced reads:" in out, "restored_line": "Adapter restored (" in out,
                 "adapter_ok": ok, "retry": not ok}
 
@@ -881,7 +885,11 @@ class Session:
                                                                  "log": None, "summary": [], "has_summary": False}}
         files = [self.vdir / r[k] for r in res.values() for k in ("log", "csv") if r.get(k)]
         on = res["warm_idle_82on"]
-        if off["hz"] and on["hz"]:
+        early = on.get("stopped_early")
+        if off["hz"] and on["hz"] and early:
+            self.grade("82.rate", LOOK, f"Ford reads stopped early ({early}): the on rate ({on['hz']:g} Hz) isn't an "
+                       "--enhanced rate; rerun", [off["hz_line"], on["hz_line"]] + on["summary"], files)
+        elif off["hz"] and on["hz"]:
             self.grade("82.rate", PASS, f"recorded: {off['hz']:g} Hz off, {on['hz']:g} Hz on (ratio "
                        f"{on['hz'] / off['hz']:.2f}); write both in PR #95", [off["hz_line"], on["hz_line"]], files)
         else:
@@ -890,17 +898,26 @@ class Session:
                                                             res.items()], files)
         cols = ("tft_C",) + MISF_COLS
         n = column_values(self.vdir / on["csv"], cols) if on["csv"] else None
+        rows = (csv_rate(self.vdir / on["csv"]) or {}).get("rows") if on["csv"] else None
         if n is None:
             self.grade("82.columns", FAIL, "couldn't read the 82on CSV", [], files)
         else:
+            ev = [f"{c}: {'missing' if n[c] is None else f'{n[c]} cells'} of {rows} rows" for c in cols] + on["summary"]
             empty = [c for c in cols if not n[c]]
-            self.grade("82.columns", FAIL if empty else PASS,
-                       ("no values in " + ", ".join(empty)) if empty else "all seven columns have values",
-                       [f"{c}: {'missing' if n[c] is None else f'{n[c]} cells'}" for c in cols], files)
+            thin = [c for c in cols if n[c] and rows and n[c] < COL_MIN_FILL * rows]
+            if empty:
+                self.grade("82.columns", FAIL, "no values in " + ", ".join(empty), ev, files)
+            elif early or thin:
+                self.grade("82.columns", LOOK, (f"Ford reads stopped early ({early}); " if early else "")
+                           + (f"filled in under half the rows: {', '.join(thin)}" if thin else "columns have values")
+                           + "; rerun warm_idle_82on", ev, files)
+            else:
+                self.grade("82.columns", PASS, "all seven columns have values in at least half the rows", ev, files)
         has_sum = on["has_summary"]
         ok = on.get("restored_line") and on.get("adapter_ok")
         self.grade("82.restored", PASS if has_sum and ok else FAIL,
-                   "Enhanced summary printed, adapter restored" if has_sum and ok else
+                   "Enhanced summary printed, adapter restored"
+                   + (f" (the Ford reads stopped early: {early})" if early else "") if has_sum and ok else
                    ("couldn't read: the --enhanced log didn't run" if not on.get("log") else
                     "couldn't read: no Enhanced summary (did --enhanced start?)" if not has_sum else
                     "adapter not confirmed restored"), on["summary"], files)
@@ -1193,25 +1210,54 @@ class Session:
             self.grade("84.dec2", FAIL, "couldn't read: cloud plan printed no plan lines", _tail(out2), files)
             self.grade("84.upload", FAIL, "couldn't read the upload state", [], files)
             return {}
+        import cloud
         planned = {x.get("rel"): x.get("action") for x in plan if x.get("action") in ("create", "update")}
-        rows = []
+        skipped = set()   # cloud plan never uploads these (over its size limit): not uploaded, whatever .cloud.json says
+        for x in plan:
+            if x.get("action") == "skip":
+                r = x.get("rel")
+                skipped.update(r if isinstance(r, list) else [r] if r else [])
+        state, rows = {}, []
         for p in dec2:
             rel = self.rel(p)
-            rows.append(f"{rel}: {'pending (' + planned[rel] + ')' if rel in planned else 'not pending'}; "
-                        f".cloud.json: {'entry, uploaded ' + str(done[rel].get('sha256', ''))[:12] if rel in done else 'no entry'}")
+            entry = done.get(rel) or {}
+            try:
+                now = cloud.sha256(p)
+            except OSError:
+                now = None
+            if rel in skipped:
+                state[rel] = "over 100 MB: copy by hand"
+            elif rel in planned:
+                state[rel] = f"pending ({planned[rel]})"
+            elif not entry:
+                state[rel] = "not uploaded"
+            elif not now or entry.get("sha256") != now:
+                state[rel] = "changed since upload" if now else "couldn't hash it"
+            else:
+                state[rel] = "uploaded, unchanged"
+            rows.append(f"{rel}: {state[rel]}; .cloud.json: "
+                        + (f"entry {str(entry.get('sha256') or '?')[:12]}, now {str(now or '?')[:12]}" if entry
+                           else "no entry"))
+        kinds = {"scan": [p for p in dec2 if p.parent.name == "scans"],
+                 "drive log": [p for p in dec2 if p.parent.name == "logs"]}
+        missing = [k for k, v in kinds.items() if not v]
         status_line = next((l for l in out1.splitlines() if l.startswith("Files:")), "")
         if not dec2:
             self.grade("84.dec2", SKIP, f"no {DEC2} scan or drive log on this machine (they're on the Pi): run "
                        f"`./diag {self.vdir.name} car_checks run --phase pi` there", [status_line], files)
             self.grade("84.upload", SKIP, f"no {DEC2} files here")
             return {"dec2": []}
+        miss_text = "; ".join(f"no {DEC2} {k} here: check on the Pi" for k in missing)
         self.grade("84.dec2", LOOK, "write the cause in PR #88 (session ended before upload, plan ran while the "
-                   "log was still growing, or something else)", [status_line] + rows, files + dec2)
-        left = [self.rel(p) for p in dec2 if self.rel(p) in planned or self.rel(p) not in done]
+                   "log was still growing, or something else)" + (f"; {miss_text}" if missing else ""),
+                   [status_line] + rows, files + dec2)
+        left = [f"{r} ({v})" for r, v in state.items() if v != "uploaded, unchanged"]
         if left:
             self.grade("84.upload", LOOK, "Claude does this: `cloud plan`, upload each line with the Google Drive "
-                       "connector, then `cloud mark <rel> <id> --sha256 <hex>`; pending: " + ", ".join(left),
-                       rows, files)
+                       "connector, then `cloud mark <rel> <id> --sha256 <hex>`; not done: " + ", ".join(left)
+                       + (f"; {miss_text}" if missing else ""), rows, files)
+        elif missing:
+            self.grade("84.upload", LOOK, f"the {DEC2} files here are uploaded, but {miss_text}", rows, files)
         else:
             self.grade("84.upload", PASS, f"every {DEC2} file is marked uploaded and unchanged", rows, files)
         return {"dec2": [self.rel(p) for p in dec2]}
