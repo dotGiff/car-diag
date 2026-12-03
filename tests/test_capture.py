@@ -77,6 +77,8 @@ class FakeCar:
 
     def cmd(self, c, wait=5.0):
         self.sent.append(c)
+        if hasattr(self, "when"):
+            self.when.append(self.clock.t - self.t0)
         self.clock.t += 0.12
         if c.startswith("AT"):
             return ["OK"]
@@ -119,6 +121,7 @@ def run_drive(vdir, scenario, secs=300, name="test_drive_1200"):
     """obd_log.main() on the fake car for `secs` fake seconds. Returns (csv path, car)."""
     clock = Clock()
     car = FakeCar(clock, scenario)
+    car.when = []  # fake seconds at which each command was sent
     out = Path(vdir) / "logs" / f"2026-12-02_{name}.csv"
     argv = ["obd_log.py", name, str(secs), "--out", str(out)]
     cwd = os.getcwd()
@@ -283,6 +286,54 @@ class FixtureDrive(unittest.TestCase):
     def test_codes_are_read_only_at_start_and_on_change(self):
         _, car = run_drive(self.v, misfire_at(120))
         self.assertEqual(sum(1 for c in car.sent if c == "03"), 2)  # baseline + the change
+
+    def test_pending_only_code_mid_drive_gives_one_capture(self):
+        def sc(t):  # PID 01 never changes: no light, count 0
+            return {"pending": ["P0171"]} if t >= 120 else {}
+        log, _ = run_drive(self.v, sc)
+        cs = caps(log)
+        self.assertEqual(len(cs), 1, [c["reason"] for c in cs])
+        self.assertEqual(cs[0]["new_codes"], ["P0171"])
+        self.assertIn("new pending code P0171", cs[0]["reason"])
+        self.assertGreater(cs[0]["t_s"], 120)
+        self.assertLess(cs[0]["t_s"], 120 + capture.PENDING_EVERY_S + 3)
+        self.assertEqual(cs[0]["status"], "complete")
+
+    def test_pending_then_stored_is_one_event(self):
+        def sc(t):
+            if t >= 200:
+                return {"mil": True, "count": 1, "stored": ["P0171"], "pending": ["P0171"]}
+            return {"pending": ["P0171"]} if t >= 100 else {}
+        log, _ = run_drive(self.v, sc, secs=400)
+        cs = caps(log)
+        self.assertEqual(len(cs), 1, [c["reason"] for c in cs])
+        self.assertEqual(cs[0]["new_codes"], ["P0171"])
+        ups = cs[0].get("followups") or []
+        self.assertEqual(len(ups), 1)
+        self.assertIn("check engine light came on", ups[0]["reason"])
+        self.assertEqual(ups[0]["codes_after"]["stored"], ["P0171"])
+
+    def test_partial_pending_reply_is_never_new_or_gone(self):
+        def sc(t):
+            s = {"pending": ["P0456"]}  # pending all along
+            if 60 <= t < 100:
+                s["garble"] = {"07"}
+            return s
+        log, _ = run_drive(self.v, sc)
+        self.assertEqual(caps(log), [])
+
+    def test_mode_07_cadence(self):
+        _, car = run_drive(self.v, lambda t: {}, secs=300)
+        at = [w for c, w in zip(car.sent, car.when) if c == "07"]
+        gaps = [b - a for a, b in zip(at, at[1:])]
+        self.assertTrue(all(g >= capture.PENDING_EVERY_S for g in gaps), gaps)
+        self.assertTrue(all(g < capture.PENDING_EVERY_S + 3 for g in gaps), gaps)
+        self.assertIn(len(at) - 1, (300 // capture.PENDING_EVERY_S - 1, 300 // capture.PENDING_EVERY_S))  # + baseline
+        self.assertEqual(sum(1 for c in car.sent if c == "03"), 1)  # 03 only at the start
+        # 07 polls ride on slow rows only (the request right before is the slow-group Mode 01 one)
+        for i, c in enumerate(car.sent):
+            if c == "07" and i > 0 and car.sent[i - 1] != "07":
+                self.assertTrue(car.sent[i - 1].startswith("0101"), car.sent[i - 1])
 
     def test_non_drive_logs_take_no_captures_and_read_no_codes(self):
         log, car = run_drive(self.v, misfire_at(120), name="warm_idle")

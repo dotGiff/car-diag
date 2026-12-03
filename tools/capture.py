@@ -7,11 +7,13 @@ Used by obd_log (drive logs only: test names containing "drive"), drive_watch (s
 
   new_engine_code  (live)  a pending or stored code that wasn't there at the start, or the check engine light
                            turning on. The logger reads Mode 01 PID 01 (MIL bit + code count) in its slow group;
-                           when either changes it reads Mode 07 and Mode 03 once. Codes present at the start of
-                           the drive never trigger. An unreadable or cut-short code reply is never "codes went
-                           away" and never a new code (scan_data.dtc_undecoded): it is re-read every 5 s, at most
-                           6 times. PID 01's count covers stored (confirmed) codes, so a pending-only code is
-                           seen when PID 01 changes.
+                           when either changes it reads Mode 07 and Mode 03 once. PID 01's count covers stored
+                           codes only, so Mode 07 alone is also read every PENDING_EVERY_S (30 s) on a slow row:
+                           a pending-only code is caught within about 30 s. Codes present at the start of the
+                           drive never trigger. An unreadable or cut-short code reply is never "codes went away"
+                           and never a new code (scan_data.dtc_undecoded): it is re-read every 5 s, at most 6
+                           times. A code that goes pending -> stored (light on) is one event: the later step is
+                           added to the first capture's "followups", not a second capture.
   column rules     (off)   {"all": [{column, op, value}, ...], "for_s": N} on the logged columns.
 
 Capture file: logs/<drive log stem>_capture_<HHMMSS>_<trigger>.json next to the drive log (so `cloud plan`
@@ -36,6 +38,7 @@ TAG = "_capture_"
 OPS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
 CODE_CONDITIONS = {"new_or_mil_on"}
 RETRY_EVERY_S, RETRIES = 5.0, 6
+PENDING_EVERY_S = 30.0  # Mode 07 poll while a drive log runs (one request; slow rows only)
 
 
 # ---------------------------------------------------------------------------------------------- triggers
@@ -76,21 +79,28 @@ def load_triggers(path=TRIGGERS_FILE):
 
 
 # ---------------------------------------------------------------------------------------------- codes
+def _codes(lines):
+    lines = [l for l in lines if l.strip()]
+    per = decode_dtcs(lines)
+    return None if not lines or dtc_undecoded(lines, per) else sorted({c for cs in per.values() for c in cs})
+
+
+def read_pending(e):
+    """Mode 07 only: [codes], or None when unreadable (never "no codes")."""
+    return _codes(e.cmd("07", wait=5))
+
+
 def read_codes(e):
     """Mode 07 then Mode 03, once each. {"pending": [codes] or None, "stored": [...] or None}; None = unreadable
     (dtc_undecoded, or no reply at all), never "no codes"."""
-    out = {}
-    for mode, kind in (("07", "pending"), ("03", "stored")):
-        lines = [l for l in e.cmd(mode, wait=5) if l.strip()]
-        per = decode_dtcs(lines)
-        bad = not lines or dtc_undecoded(lines, per)
-        out[kind] = None if bad else sorted({c for cs in per.values() for c in cs})
-    return out
+    return {kind: _codes(e.cmd(mode, wait=5)) for mode, kind in (("07", "pending"), ("03", "stored"))}
 
 
 class CodeWatch:
-    """The new_engine_code rule. Feed it every fresh PID 01 reading; it decides when to read codes and returns
-    an event dict (reasons, new_codes, before, after; "update": True when it adds codes to the event before)."""
+    """The new_engine_code rule. Feed it every fresh PID 01 reading (pid01) and call poll_pending on slow rows;
+    it decides when to read codes and returns an event dict (reasons, new_codes, before, after; "update": True
+    when a retry adds codes to the event just saved; "followup": True when it's a later step of a code already
+    captured this drive, e.g. pending -> stored with the light on)."""
 
     def __init__(self):
         self.state = None          # (mil, count) last processed
@@ -98,6 +108,8 @@ class CodeWatch:
         self.base_ok = {"stored": False, "pending": False}
         self.seen = set()          # every code read this drive (never shrinks: a short reply isn't "gone")
         self.retry_at, self.retries_left, self.open_event = None, 0, False
+        self.captured = set()      # codes that were "new" in an event this drive
+        self.next_pending = None   # t_s of the next Mode 07 poll
 
     def snapshot(self, mil, count, codes):
         return {"mil": mil, "count": count, "stored": codes.get("stored"), "pending": codes.get("pending")}
@@ -112,9 +124,37 @@ class CodeWatch:
             return None
         before = None if first else self.snapshot(*self.state, self.codes)
         mil_on = changed and mil and not self.state[0]
-        ready = all(self.base_ok.values())
         was_open = self.open_event
         codes = self._read(read, count)
+        new, ready = self._absorb(codes)
+        self.state = (mil, count)
+        self.next_pending = t + PENDING_EVERY_S  # 07 was just read
+        self._schedule(codes, t, fresh=first or changed)
+        if first:
+            return None
+        unreadable = any(v is None for v in codes.values())
+        ev = self._event(mil_on, new, ready, codes, before, self.snapshot(mil, count, codes), unreadable)
+        if ev and was_open and not mil_on and not changed:
+            ev["update"] = True   # a retry finished reading the codes of the event just saved
+        if ev or not unreadable:
+            self.open_event = bool(ev) and unreadable
+        return ev
+
+    def poll_pending(self, t, read):
+        """Mode 07 alone, at most every PENDING_EVERY_S (after the first PID 01 reading). read() -> [codes] or
+        None (unreadable: nothing is new, nothing is gone). Returns an event or None."""
+        if self.state is None or (self.next_pending is not None and t < self.next_pending):
+            return None
+        self.next_pending = t + PENDING_EVERY_S
+        before = self.snapshot(*self.state, self.codes)
+        codes = {"pending": read()}
+        new, ready = self._absorb(codes)
+        after = self.snapshot(*self.state, {**self.codes, "pending": codes["pending"]})
+        return self._event(False, new, ready, codes, before, after, codes["pending"] is None)
+
+    def _absorb(self, codes):
+        """Fold readable lists into what's known; returns (new codes, ready). Unreadable kinds change nothing."""
+        ready = all(self.base_ok.values())
         new = []
         for k, v in codes.items():
             if v is None:
@@ -124,25 +164,22 @@ class CodeWatch:
             self.codes[k] = v
             self.seen |= set(v)
             self.base_ok[k] = True  # a kind unreadable before: its first readable list becomes its baseline
-        self.state = (mil, count)
-        self._schedule(codes, t, fresh=first or changed)
-        if first:
-            return None
+        return new, ready
+
+    def _event(self, mil_on, new, ready, codes, before, after, unreadable):
         reasons = ["check engine light came on"] if mil_on else []
         for c in new:
             kinds = [k for k in ("pending", "stored") if c in (codes.get(k) or [])]
             reasons.append(f"new {' and '.join(kinds)} code {c}")
-        unreadable = any(v is None for v in codes.values())
         if not reasons:
-            if not unreadable:
-                self.open_event = False
             return None
-        ev = {"reasons": reasons, "new_codes": new, "before": before, "after": self.snapshot(mil, count, codes)}
+        ev = {"reasons": reasons, "new_codes": new, "before": before, "after": after}
         if not ready:
             ev["note"] = "the start-of-drive code list was unreadable, so new codes can't be told from old ones"
-        if was_open and not mil_on and not changed:
-            ev["update"] = True   # a retry finished reading the codes of the event just saved
-        self.open_event = unreadable
+        stored = codes.get("stored")
+        if mil_on and not new and not unreadable and self.captured and stored and set(stored) <= self.captured:
+            ev["followup"] = True  # the light came on for a code already captured this drive (pending -> stored)
+        self.captured |= set(new)
         return ev
 
     def _read(self, read, count):
@@ -249,7 +286,8 @@ def describe(rec):
     """One line: 12:01:30 new pending code P0301 (complete)."""
     st = rec.get("status", "?")
     st = "cut short" if st == "cut_short" else st
-    return f"{rec.get('time', '?')} {'; '.join(rec.get('reasons') or [rec.get('trigger', '?')])} ({st})"
+    later = "".join(f"; then {f.get('time', '?')} {f.get('reason', '')}" for f in rec.get("followups") or [])
+    return f"{rec.get('time', '?')} {'; '.join(rec.get('reasons') or [rec.get('trigger', '?')])}{later} ({st})"
 
 
 class Recorder:
@@ -273,6 +311,11 @@ class Recorder:
                 if mine:
                     self._amend(mine[-1], ev)
                     continue
+            if ev.get("followup"):
+                mine = [p for p in captures_for(self.log) if _trigger_of(p) == trig["name"]]
+                if mine:
+                    self._followup(mine[-1], ev, row)
+                    continue
             self.start(trig, row, reasons=ev["reasons"], extra={
                 "new_codes": ev["new_codes"], "codes_before": ev["before"], "codes_after": ev["after"],
                 **({"codes_note": ev["note"]} if ev.get("note") else {})})
@@ -283,6 +326,12 @@ class Recorder:
         rec["new_codes"] += [c for c in ev["new_codes"] if c not in rec["new_codes"]]
         rec["codes_after"] = ev["after"]
         rec["reason"] = "; ".join(rec["reasons"])
+        _write(path, rec)
+
+    def _followup(self, path, ev, row):
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec.setdefault("followups", []).append({"time": str(row.get("wall") or ""), "t_s": _num(row.get("t_s")),
+                                                "reason": "; ".join(ev["reasons"]), "codes_after": ev["after"]})
         _write(path, rec)
 
     def row(self, row):
@@ -338,6 +387,13 @@ class Recorder:
             except (OSError, ValueError, KeyError):
                 pass
         self.open = []
+
+
+def _trigger_of(p):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8")).get("trigger")
+    except (OSError, ValueError):
+        return None
 
 
 def _num(x):

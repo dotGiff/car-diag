@@ -25,7 +25,8 @@ accelerations and stops (and spoken drive notes, tools/drive_notes.py) line up t
 (Logs written before 2026-12-02 leave those cells blank between reads.)
 PID 0x01 (slow group) logs the check engine light and stored code count (dtc_mil, dtc_count). On drive logs it
 also feeds the capture triggers (tools/capture.py, tools/triggers.json): Modes 07 and 03 are read once at the
-start and again only when the light or the count changes, and a new code saves
+start and again when the light or the count changes, Mode 07 alone every 30 s (pending codes; PID 01 counts
+stored codes only), and a new code saves
 logs/<log stem>_capture_<HHMMSS>_<trigger>.json with the rows 60 s before and after.
 """
 import csv
@@ -287,6 +288,8 @@ def main():
                 if codes and 0x01 in vals:  # a fresh PID 01 reading (not forward-filled)
                     ev = codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
                                      lambda: capture.read_codes(e))
+                if codes and n % 4 == 0 and not ev:  # Mode 07 alone every ~30 s, on slow rows only
+                    ev = codes.poll_pending(time.time() - t0, lambda: capture.read_pending(e))
                 row = flatten(vals)
                 last_sec.update({k: v for k, v in row.items() if k in sec_cols})
                 row = {**last_sec, **row}  # forward-fill secondary PIDs between reads
