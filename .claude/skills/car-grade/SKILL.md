@@ -10,6 +10,7 @@ Run from the repo root. `D=vehicles/prospects/<dir>` (or `vehicles/<slug>` for a
 Reference case: `examples/2012-ford-fusion/` grades C− at $2,860 (ladder: B+ ≤ $1,200, B− ≤ $2,200, C− ≤ $2,900, D above).
 
 ## 1. Status
+If the driver narrated, first `./diag run drive_notes pending $D`: decide every remaining remark × check from the whole transcript (`drive_notes decide`, see `/test-drive` §5). Undecided remarks set nothing.
 `$SC status $D`. For each **pending** item, high severity first:
 - Can the data settle it? (e.g. re-run `fill-obd` with `--scan`/`--log` pointing at the right files.)
 - Can the owner answer it in one line? Ask, batching up to 3 questions in one message.
