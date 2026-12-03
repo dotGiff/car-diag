@@ -31,7 +31,9 @@ from test_module_discover import Car, f188, frames  # noqa: E402
 FORD = ford.PROFILE
 DET = tmc.DET
 REQ = tmc.REQ
-RESTORE_MS = ["ATCRA", "ATSH 7DF", "ATH0", "STP 33", "STPR"]
+RESTORE = ["ATCRA", "ATSH 7DF", "ATH0"]
+RESTORE_MS = RESTORE + ["STP 33", "STPR"]
+ENTER = ["STP 53", "STPR"]  # the profile's enter, then its enter_confirm (STPR = 53)
 MS_NAMES = ["SJB", "ACM", "IPC-MS", "APIM-MS", "FCIM", "FDIM", "HVAC", "PAM"]
 
 
@@ -88,7 +90,8 @@ class FordMsCanTable(unittest.TestCase):
 
     def test_profile_supplies_the_switch_and_core_hard_codes_none(self):
         ms = FORD.bus("MS-CAN")
-        self.assertEqual((ms.enter, ms.leave, ms.confirm, ms.default), (("STP 53",), ("STP 33",), ("STPR", "33"), False))
+        self.assertEqual((ms.enter, ms.leave, ms.confirm, ms.enter_confirm, ms.default),
+                         (("STP 53",), ("STP 33",), ("STPR", "33"), ("STPR", "53"), False))
         self.assertEqual([b.name for b in FORD.bus_order()], ["HS-CAN", "MS-CAN"])
         for f in ("module_codes.py", "module_discover.py", "module.py", "obd_tool.py"):
             src = (TOOLS / f).read_text(encoding="utf-8")  # docs may name it; code never sends a literal one
@@ -109,7 +112,7 @@ class FordMsCanTable(unittest.TestCase):
 class CodeReadSequence(unittest.TestCase):
     """The issue's sequence for one MS-CAN code read: STP 53, ATH1, ATSH 726, ATCRA 72E, 19 02 8F, then the
     restore (ATCRA ... STP 33, STPR), on every exit path."""
-    SEQ = ["ATDPN", "STP 53", "ATH1", "ATSH 726", "ATCRA 72E", REQ]
+    SEQ = ["ATDPN", *ENTER, "ATH1", "ATSH 726", "ATCRA 72E", REQ]
 
     def test_success(self):
         car = Car({}, ms={"726": {REQ: frames("72E", DET)}})
@@ -170,7 +173,7 @@ class CodeReadSequence(unittest.TestCase):
         car = Car({"760": {REQ: frames("768", DET)}}, ms={"726": {REQ: frames("72E", DET)},
                                                            "727": {REQ: ["72F 03 59 02 CA"]}})
         res = read(car, "ABS", "SJB", "ACM")
-        self.assertEqual(car.sent, ["ATDPN", "ATH1", "ATSH 760", "ATCRA 768", REQ, "STP 53", "ATSH 726", "ATCRA 72E",
+        self.assertEqual(car.sent, ["ATDPN", "ATH1", "ATSH 760", "ATCRA 768", REQ, *ENTER, "ATSH 726", "ATCRA 72E",
                                     REQ, "ATSH 727", "ATCRA 72F", REQ] + RESTORE_MS)
         self.assertEqual(car.sent.count("STP 53"), 1)
         self.assertEqual(res["modules"]["ACM"]["result"], "no_codes")
@@ -199,7 +202,7 @@ class Unavailable(unittest.TestCase):
     def test_code_read(self):
         car = Car({"760": {REQ: frames("768", DET)}}, stp53=["?"])
         res = read(car, "ABS", "SJB", "ACM")
-        self.assertEqual(car.sent, ["ATDPN", "ATH1", "ATSH 760", "ATCRA 768", REQ, "STP 53"] + RESTORE_MS)
+        self.assertEqual(car.sent, ["ATDPN", "ATH1", "ATSH 760", "ATCRA 768", REQ, "STP 53"] + RESTORE)
         self.assertTrue(res["restored"])
         self.assertIsNone(res["error"])
         self.assertEqual(res["modules"]["ABS"]["result"], "codes")  # HS-CAN results still stand
@@ -211,7 +214,8 @@ class Unavailable(unittest.TestCase):
         self.assertIn("MS-CAN not available on this adapter or firmware", res["bus_status"]["MS-CAN"])
         text = "\n".join(mc.markdown(res))
         self.assertIn("**MS-CAN not available on this adapter or firmware", text)
-        self.assertIn("Adapter restored: yes (back on HS-CAN: STPR confirmed)", text)
+        self.assertIn("Adapter restored: yes", text)
+        self.assertEqual(res["switched"], [])  # never left HS-CAN: no STP 33 / STPR needed
         rec = mc.record(res)
         self.assertIn("SJB", rec["unread"])
         self.assertIsNone(rec["modules"]["SJB"]["stored"])
@@ -223,7 +227,7 @@ class Unavailable(unittest.TestCase):
             rec = json.loads(Path(js).read_text())
             text = Path(mdp).read_text()
             inv = json.loads((Path(d) / md.INVENTORY_FILE).read_text())
-        self.assertEqual(car.sent[car.sent.index("STP 53"):], ["STP 53"] + RESTORE_MS)
+        self.assertEqual(car.sent[car.sent.index("STP 53"):], ["STP 53"] + RESTORE)
         self.assertTrue(rec["adapter_restored"])
         self.assertEqual(rec["not_asked"], MS_NAMES)
         self.assertIn("MS-CAN not available on this adapter or firmware", rec["bus_status"]["MS-CAN"])
@@ -238,6 +242,97 @@ class Unavailable(unittest.TestCase):
         self.assertEqual(car.sent, ["ATDPN", "STP 53"] + RESTORE_MS)
         self.assertIn("couldn't switch", res["error"])
         self.assertTrue(res["restored"])
+
+
+class Review1(unittest.TestCase):
+    """#81 review round 1: a plain ELM327 clone (every ST command answers ?) is never "not restored", a switch STPR
+    doesn't confirm is "not available" (not silence), and a bus where nobody answered never counts as silence."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def disc(self, car, day="2026-12-02", stamp="2026-12-02_1000"):
+        with mock.patch("builtins.print"):
+            mdp, js = md.run(car, FORD, self.d, today=day, stamp=stamp, chosen_by="t")
+        return Path(mdp).read_text(), json.loads(Path(js).read_text())
+
+    def test_clone_code_read_restored_without_st_commands(self):
+        car = Car({"760": {REQ: frames("768", DET)}}, st_unknown=True)
+        res = read(car, "ABS", "SJB")
+        self.assertEqual(car.sent, ["ATDPN", "ATH1", "ATSH 760", "ATCRA 768", REQ, "STP 53"] + RESTORE)
+        self.assertTrue(res["restored"])
+        self.assertEqual(res["restore_problems"], [])
+        self.assertIn("MS-CAN not available on this adapter or firmware", res["modules"]["SJB"]["result_text"])
+        self.assertEqual(res["modules"]["ABS"]["result"], "codes")
+
+    def test_clone_discovery_restored(self):
+        from test_module_discover import fusion
+        car = Car(fusion(), st_unknown=True)
+        text, rec = self.disc(car)
+        self.assertTrue(rec["adapter_restored"])
+        self.assertNotIn("STP 33", car.sent)
+        self.assertNotIn("STPR", car.sent)
+        self.assertIn("MS-CAN not available on this adapter or firmware", text)
+        self.assertIn("Adapter restored: yes", text)
+
+    @unittest.skipUnless(tmc.HAVE_OBD, "needs the repo venv (python-OBD, pyserial)")
+    def test_clone_scan_still_runs_python_obd(self):
+        text, rec, car = tmc.ScanWithModules.run_scan(None, True, st_unknown=True)
+        self.assertTrue(rec["module_codes"]["adapter_restored"])
+        self.assertNotIn("not_read", rec)  # python-OBD ran
+        self.assertIn("## Readiness", text)
+        self.assertIn("MS-CAN not available on this adapter or firmware", text)
+        self.assertNotIn("Unplug and replug", text)
+
+    def test_switch_not_confirmed_is_unavailable_and_still_left(self):
+        car = Car({}, ms={"726": {REQ: frames("72E", DET)}}, stp53_takes=False)
+        res = read(car, "SJB", "ACM")
+        self.assertEqual(car.sent, ["ATDPN", "STP 53", "STPR"] + RESTORE_MS)  # no module asked, bus left anyway
+        self.assertTrue(res["restored"])
+        for name in ("SJB", "ACM"):
+            self.assertIn("MS-CAN switch not confirmed", res["modules"][name]["result_text"])
+            self.assertFalse(mc.readable(res["modules"][name]))
+        self.assertIn("STPR: expected 53, got 33", res["bus_status"]["MS-CAN"])
+
+    def test_switch_not_confirmed_twice_never_skips(self):
+        from test_module_discover import fusion
+        for day, stamp in (("2026-12-01", "2026-12-01_0900"), ("2026-12-02", "2026-12-02_1000")):
+            text, rec = self.disc(Car(fusion(), stp53_takes=False), day, stamp)
+            self.assertEqual(rec["not_asked"], MS_NAMES)
+        st = md.module_states(self.d, FORD)
+        self.assertEqual({n: st[n] for n in MS_NAMES}, {n: "unknown" for n in MS_NAMES})
+
+    def test_silent_bus_two_runs_leaves_sjb_unknown(self):
+        """p2.py: STP 53 OK and confirmed, but nothing answers on pins 3/11, on two runs 25 h apart."""
+        from test_module_discover import fusion
+        for day, stamp in (("2026-12-01", "2026-12-01_0900"), ("2026-12-02", "2026-12-02_1000")):
+            text, rec = self.disc(Car(fusion()), day, stamp)
+            self.assertEqual(rec["silent_buses"], ["MS-CAN"])
+            self.assertIn("No module answered on MS-CAN this run", text)
+        st = md.module_states(self.d, FORD)
+        self.assertEqual({n: st[n] for n in MS_NAMES}, {n: "unknown" for n in MS_NAMES})
+        inv = json.loads((self.d / md.INVENTORY_FILE).read_text())
+        self.assertEqual(inv["bus_silent_at"], {"MS-CAN": ["2026-12-01T09:00", "2026-12-02T10:00"]})
+        self.assertEqual(inv["modules"]["SJB"]["no_answer_at"], [])
+        self.assertEqual(st["OCSM"], "no_answer")  # HS-CAN silence still counts: the PCM answered there
+        car = Car(fusion())
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = mc.read_all(car, FORD, self.d)
+        self.assertIn("726", car.headers())  # SJB still asked by the code read
+        self.assertNotEqual(res["modules"]["SJB"]["result_text"][:9], "not asked")
+
+    def test_silence_counts_when_another_module_on_the_bus_answered(self):
+        from test_module_discover import fusion
+        ms = {"727": {"3E 00": ["72F 02 7E 00"]}}  # the ACM answers: the bus is really there
+        for day, stamp in (("2026-12-01", "2026-12-01_0900"), ("2026-12-02", "2026-12-02_1000")):
+            text, rec = self.disc(Car(fusion(), ms=ms), day, stamp)
+            self.assertEqual(rec["silent_buses"], [])
+        st = md.module_states(self.d, FORD)
+        self.assertEqual((st["ACM"], st["SJB"]), ("present", "no_answer"))
 
 
 # ----------------------------------------------------------------------------------------------- discovery
@@ -293,7 +388,7 @@ class Discovery(unittest.TestCase):
                 car = Car({}, ms={"726": {"22 F188": reply}})
                 text, rec, _ = self.run_disc(car)
                 i = car.sent.index("STP 53")
-                self.assertEqual(car.sent[i:], ["STP 53", "ATSH 726", "ATCRA 72E", "22 F188"] + RESTORE_MS)
+                self.assertEqual(car.sent[i:], [*ENTER, "ATSH 726", "ATCRA 72E", "22 F188"] + RESTORE_MS)
                 self.assertTrue(rec["adapter_restored"])
                 self.assertEqual(car.bus, "33")
                 self.assertIn("SJB", rec["not_asked"])

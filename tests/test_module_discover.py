@@ -43,12 +43,16 @@ class Car:
     """Stateful fake adapter. answers[request_id][request] = reply lines (or a callable/exception) on HS-CAN;
     ms[request_id][request] the same on MS-CAN (after STP 53, #81). Tracks the header, receive filter, headers-on
     state and the bus (STP 53 / STP 33, STPR prints 53 / 33, as the OBDLink FRPM 8.6 says) so a test can see what
-    the next tool inherits. stp53: the reply to STP 53 (["?"] = an adapter without MS-CAN)."""
+    the next tool inherits. stp53: the reply to STP 53 (["?"] = an adapter without MS-CAN). stp53_takes=False:
+    STP 53 says OK but the adapter stays on HS-CAN (STPR keeps printing 33). st_unknown: a plain ELM327 clone,
+    every ST command answers "?" and changes nothing."""
 
-    def __init__(self, answers=None, more=None, protocol="6", ms=None, stp53=("OK",)):
+    def __init__(self, answers=None, more=None, protocol="6", ms=None, stp53=("OK",), stp53_takes=True,
+                 st_unknown=False):
         self.answers = answers or {}
         self.ms = ms or {}
         self.stp53 = list(stp53)
+        self.stp53_takes, self.st_unknown = stp53_takes, st_unknown
         self.more_lines = list(more or [])
         self.protocol = protocol
         self.sent = []
@@ -71,8 +75,10 @@ class Car:
             return ["OK"]
         if c == "ATDPN":
             return [self.protocol]
+        if c.startswith("ST") and self.st_unknown:
+            return ["?"]
         if c == "STP 53":
-            if self.stp53 == ["OK"]:
+            if self.stp53 == ["OK"] and self.stp53_takes:
                 self.bus = "53"
             return list(self.stp53)
         if c == "STP 33":

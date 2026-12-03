@@ -7,7 +7,10 @@ IDs and no adapter protocol command. Run it as `./diag <vehicle> module discover
 Buses: the default bus first, then each extra bus once (ModuleLink sends the profile's `enter` commands, e.g.
 STP 53, and on every exit the `leave` + confirm, e.g. STP 33 then STPR = 33). If the adapter answers "?" to the
 enter command, that bus's modules are "not asked: <bus> not available on this adapter or firmware" and the run
-carries on; a make with no extra bus never switches. Every module line names its bus.
+carries on (nothing to switch back: the adapter never left). If the profile's enter_confirm fails (Ford: STPR
+doesn't print 53) the bus counts as unavailable too, and is still left. A bus where no module answered this run
+(discovery or 0100) is "silent": its modules' silence doesn't count toward skipping them (bus_silent_at in the
+inventory). A make with no extra bus never switches. Every module line names its bus.
 
 Per candidate in the profile's module table (with a presence_did), through make_profile's guard and ModuleLink
 (ATSH / ATCRA, restored on every exit):
@@ -224,14 +227,25 @@ def obd_responders(profile, lines):
     return [m.name for m in profile.modules if m.bus == bus and m.response_id in ids]
 
 
+def silent_buses(profile, results, obd=()):
+    """Buses asked this run where no module answered (discovery or J1979 0100). Silence there can't be told from
+    a bus that isn't wired or didn't switch, so it never counts toward skipping a module."""
+    asked = {profile.module(r["module"]).bus for r in results}
+    heard = {profile.module(r["module"]).bus for r in results if answered(r["status"])}
+    heard |= {profile.module(n).bus for n in obd if profile.module(n)}
+    return [b.name for b in profile.bus_order() if b.name in asked - heard]
+
+
 def save_inventory(vehicle_dir, profile, results, checked, obd=(), when=None):
     """Merge this run into <vehicle>/module_inventory.json. Only modules asked this run get a status; a module
     in `obd` (answered J1979 0100 this run) gets answered_obd = today. An earlier answer is kept (last_answered,
     part number) when a module is silent today. A module that got plain NO DATA to every probe gets `when`
     (YYYY-MM-DDTHH:MM) added to no_answer_at, unless the module that answered 0100 had an adapter error this
-    run (then nobody's silence counts)."""
+    run (then nobody's silence counts), and unless no module on its bus answered this run (silent_buses(): that
+    run is recorded under bus_silent_at instead)."""
     when = when or f"{checked}T00:00"
     voided = any(r.get("adapter_error") for r in results if r["module"] in set(obd))
+    quiet_buses = silent_buses(profile, results, obd)
     inv = load_inventory(vehicle_dir)
     if inv.get("make") != profile.make:
         inv = {"schema": 1, "modules": {}}
@@ -245,7 +259,7 @@ def save_inventory(vehicle_dir, profile, results, checked, obd=(), when=None):
         now = answered(r["status"])
         last = checked if now else prev.get("last_answered")
         silent = [t.strftime(WHEN) for t in _times(prev)]
-        if r.get("silent") and not voided and when not in silent:
+        if r.get("silent") and not voided and m.bus not in quiet_buses and when not in silent:
             silent.append(when)
         mods[m.name] = dict(prev, **{
             "request_id": m.request_id, "response_id": m.response_id, "bus": m.bus,
@@ -253,6 +267,11 @@ def save_inventory(vehicle_dir, profile, results, checked, obd=(), when=None):
             "answered_by": r["answered_by"] if now else prev.get("answered_by"),
             "part_number": r["part_number"] or prev.get("part_number"),
             "source": m.source, "detail": r["detail"]})
+    bs = inv.get("bus_silent_at") if isinstance(inv.get("bus_silent_at"), dict) else {}
+    for b in quiet_buses:
+        bs[b] = sorted(set(x for x in bs.get(b, []) if isinstance(x, str)) | {when})
+    if bs:
+        inv["bus_silent_at"] = bs
     for name in obd:
         m = profile.module(name)
         mods[name] = dict(mods.get(name, {}), request_id=m.request_id, response_id=m.response_id, bus=m.bus,
@@ -411,10 +430,11 @@ def write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn):
     bus = profile.default_bus().name
     buses = [b.name for b in profile.bus_order() if any(m.bus == b.name for m in candidates(profile))]
     skipped = res.get("skipped_buses", {})
+    hushed = silent_buses(profile, res["results"], obd)
     rec = {"schema": 1, "kind": "module_discovery", "file": None,
            "taken_at": stamp.replace("_", "T")[:13] + ":" + stamp[-2:], "make": profile.make,
            "chosen_by": chosen_by, "protocol": dpn, "bus": bus, "buses": buses,
-           "bus_status": res.get("bus_status", {}), "switched": res.get("switched", []),
+           "bus_status": res.get("bus_status", {}), "switched": res.get("switched", []), "silent_buses": hushed,
            "interrupted": res["interrupted"],
            "error": res["error"], "adapter_restored": res["restored"], "restore_problems": res["restore_problems"],
            "not_asked": res["not_asked"], "answered_obd": res.get("answered_obd", []), "modules": {}}
@@ -445,6 +465,9 @@ def write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn):
              "|---|---|---|---|---|---|---|", *rows, ""]
     for why in skipped.values():
         lines.append(f"**{why}:** its modules were not asked (their presence is unknown, not absent).")
+    for b in hushed:
+        lines.append(f"**No module answered on {b} this run:** the bus may not be wired or reachable here, so this "
+                     "run's silence doesn't count toward skipping any of its modules later (still unknown).")
     if res["interrupted"]:
         lines.append("**Stopped early (Ctrl-C):** modules marked “not asked” were not probed.")
     if res["error"]:

@@ -114,13 +114,16 @@ class Bus:
     """name: e.g. "HS-CAN". protocol: ATDPN number this bus reads as (6 = ISO 15765-4 CAN 11/500).
     default: the bus OBD-II itself uses (no switch). enter/leave: adapter commands to switch to it and back
     (BUS_CMDS only; each must answer OK); confirm: (command, expected reply line) sent after `leave` to prove
-    the adapter is back, e.g. ("STPR", "33")."""
+    the adapter is back, e.g. ("STPR", "33"). enter_confirm: (command, expected reply) sent after `enter` to
+    prove the switch took, e.g. ("STPR", "53"); if it doesn't, the bus counts as unavailable (its modules
+    unknown, never silent) and the link still leaves it."""
     name: str
     protocol: str
     default: bool = False
     enter: tuple = ()
     leave: tuple = ()
     confirm: tuple = ()
+    enter_confirm: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -259,13 +262,20 @@ def validate(p):
     if sum(1 for b in p.buses if b.default) != 1:
         bad("needs exactly one default bus")
     for b in p.buses:
-        cmds = list(b.enter) + list(b.leave) + ([b.confirm[0]] if b.confirm else [])
+        cmds = (list(b.enter) + list(b.leave) + ([b.confirm[0]] if b.confirm else [])
+                + ([b.enter_confirm[0]] if b.enter_confirm else []))
         for c in cmds:
             if c not in BUS_CMDS:
                 bad(f"bus {b.name}: adapter command {c!r} is not exactly one of the core bus-switch commands "
                     f"({', '.join(BUS_CMDS)})")
         if b.confirm and (len(b.confirm) != 2 or not re.fullmatch(r"[0-9A-Z]{1,8}", str(b.confirm[1]))):
             bad(f"bus {b.name}: confirm must be (command, expected reply) with a plain expected reply")
+        if b.enter_confirm and (len(b.enter_confirm) != 2 or b.enter_confirm[0] != "STPR"
+                                or not re.fullmatch(r"[0-9A-Z]{1,8}", str(b.enter_confirm[1]))
+                                or (b.confirm and b.enter_confirm[1] == b.confirm[1])):
+            bad(f"bus {b.name}: enter_confirm must be ('STPR', <this bus's preset>), different from the default's")
+        if b.default and b.enter_confirm:
+            bad(f"default bus {b.name} can't have switch commands")
         if b.default and (b.enter or b.leave):
             bad(f"default bus {b.name} can't have switch commands")
         if not b.default and not (b.enter and b.leave):
@@ -517,18 +527,39 @@ class ModuleLink:
         if not self._bus.default:
             self._leave()
         if not bus.default:
+            changed = False  # has any enter command taken effect (or might it have)?
             for c in bus.enter:
-                self._bus = bus  # from here on, restore must leave it
-                if bus.name not in self.entered:
-                    self.entered.append(bus.name)
                 cmd = self._core(c)
-                r = self._send(cmd)
-                if not any(l.strip().upper() == "OK" for l in r):
-                    if any(l.strip() == "?" for l in r):
-                        raise BusError(f"{bus.name} {UNAVAILABLE} ({cmd} answered ?)", bus=bus.name,
-                                       unavailable=True)
-                    raise BusError(f"{bus.name}: couldn't switch ({cmd}: expected OK, got "
-                                   f"{' | '.join(r) if r else 'no reply'})", bus=bus.name)
+                try:
+                    r = self._send(cmd)
+                except BaseException:
+                    self._mark(bus)  # sent, reply unknown: it may have switched, so restore must leave it
+                    raise
+                if any(l.strip().upper() == "OK" for l in r):
+                    changed = True
+                    self._mark(bus)
+                    continue
+                if any(l.strip() == "?" for l in r) and not changed:
+                    # the adapter rejected the command: it never left the default bus, so there is nothing to
+                    # leave (a plain ELM327 answers ? to STP 33 / STPR as well: sending them would be a false
+                    # "not restored")
+                    raise BusError(f"{bus.name} {UNAVAILABLE} ({cmd} answered ?)", bus=bus.name,
+                                   unavailable=True)
+                self._mark(bus)  # an unexpected reply: state unknown, leave it to be safe
+                raise BusError(f"{bus.name}: couldn't switch ({cmd}: expected OK, got "
+                               f"{' | '.join(r) if r else 'no reply'})", bus=bus.name)
+            if bus.enter_confirm:
+                cmd, want = self._core(bus.enter_confirm[0]), str(bus.enter_confirm[1])
+                why = self._step(cmd, want)
+                if why:  # switched on paper only: nothing heard there would mean anything
+                    raise BusError(f"{bus.name} switch not confirmed ({why}): treated as not available, its "
+                                   "modules unknown", bus=bus.name, unavailable=True)
+
+    def _mark(self, bus):
+        """From here on the adapter is (or may be) on `bus`: restore must leave it and confirm the default."""
+        self._bus = bus
+        if bus.name not in self.entered:
+            self.entered.append(bus.name)
 
     def _leave_steps(self):
         steps = [(self._core(c), "OK") for c in self._bus.leave]

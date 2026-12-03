@@ -131,7 +131,8 @@ PROFILE = MakeProfile(
           "3FA", "3FE", "3FM", "3FT"),
     buses=(Bus(name="HS-CAN", protocol="6", default=True),  # OBD pins 6/14, ISO 15765-4 CAN 11/500 (STP 33)
            # OBD pins 3/11, ISO 15765 11-bit 125 kbps (OBDLink FRPM 8.6); protocol: ATDPN isn't read on this bus
-           Bus(name="MS-CAN", protocol="", enter=("STP 53",), leave=("STP 33",), confirm=("STPR", "33"))),
+           Bus(name="MS-CAN", protocol="", enter=("STP 53",), leave=("STP 33",), confirm=("STPR", "33"),
+               enter_confirm=("STPR", "53"))),  # FRPM 8.6: STPR prints 53 after the switch
     modules=MODULES,
     dids=DIDS,
     services=("22", "1901", "1902", "3E00"),
