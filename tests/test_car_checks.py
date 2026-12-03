@@ -1080,6 +1080,89 @@ class Round5(Base):
         self.assertEqual(g["86.no_old"], cc.PASS)
 
 
+class Round6(Base):
+    """Round 6: a logger that died or was forced is not a clean drive; Ctrl-C in `drive stop` keeps the drive."""
+
+    def drive(self):
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        return st["items"]
+
+    def assert_watch_cut(self, it):
+        for k in ("86.no_old", "86.captures"):
+            self.assertEqual(it[k]["grade"], cc.LOOK, k)
+            self.assertIn("code watch wasn't on for the whole drive", it[k]["reason"])
+            self.assertNotIn("while the code watch was on", it[k]["reason"])
+
+    def test_logger_already_stopped(self):
+        self.car.stop_log = "already stopped"
+        it = self.drive()
+        self.assertEqual(it["86.drive"]["grade"], cc.LOOK)
+        self.assertIn("the logger exited on its own before the stop", it["86.drive"]["reason"])
+        self.assert_watch_cut(it)
+
+    def test_logger_forced(self):
+        self.car.stop_log = "forced"
+        it = self.drive()
+        self.assertEqual(it["86.drive"]["grade"], cc.LOOK)
+        self.assertIn("had to be forced to stop", it["86.drive"]["reason"])
+        self.assert_watch_cut(it)
+
+    def test_logger_traceback(self):
+        self.car.logger_out = ("Logging 12 PIDs\nTraceback (most recent call last):\n  File \"obd_log.py\"\n"
+                               "serial.serialutil.SerialException: device disconnected\n")
+        it = self.drive()
+        self.assertEqual(it["86.drive"]["grade"], cc.LOOK)
+        self.assertIn("logger crashed: serial.serialutil.SerialException: device disconnected",
+                      it["86.drive"]["reason"])
+        self.assert_watch_cut(it)
+        self.assertTrue(any("logger crashed" in e for e in it["86.no_old"]["evidence"]))
+
+    def test_stop_result_parsing(self):
+        self.assertEqual(cc.stop_left_running("Drive x stopped: log already stopped, watch stopped"),
+                         "already stopped")
+        self.assertEqual(cc.stop_left_running("Drive x stopped: log forced, watch stopped"), "forced")
+        self.assertEqual(cc.stop_left_running("Drive x stopped: log left alone (PID 9 can't be confirmed; if it "
+                                              "is, stop it by hand), watch stopped")[:10], "left alone")
+
+    def test_ctrlc_during_drive_stop_keeps_the_drive(self):
+        real = self.car.dstop
+
+        def dstop(args):
+            real(args)                     # .drive.json marked stopped, then Ctrl-C reaches car_checks
+            raise KeyboardInterrupt
+        self.car.dstop = dstop
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        self.assertEqual(rc, 130)
+        self.assertTrue(st["context"]["drive_ungraded"])
+        self.car.dstop = real
+        n = self.car.calls.count("drive start")
+        rc, st = self.run_(parked=True, interactive=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls.count("drive start"), n)    # no new drive
+        r = st["items"]["86.drive"]
+        self.assertEqual(r["grade"], cc.LOOK)
+        self.assertIn("stopped by hand", r["reason"])
+
+    def test_ctrlc_during_drive_stop_then_resume(self):
+        real = self.car.dstop
+
+        def dstop(args):
+            real(args)
+            raise KeyboardInterrupt
+        self.car.dstop = dstop
+        self.answers = ["", ""]
+        self.run_("drive")
+        self.car.dstop = real
+        self.answers = ["skip"]
+        asked = len(self.asked)
+        rc, st = self.run_("drive", resume=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("Ready to drive", " ".join(self.asked[asked:]))
+        self.assertEqual(st["items"]["86.drive"]["grade"], cc.LOOK)
+
+
 class StoppedToolJson(Base):
     """Round 2 #3: no pass when a tool's JSON says it stopped on an error or Ctrl-C."""
 

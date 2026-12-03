@@ -975,7 +975,7 @@ class Session:
         print("\n== C. Drive ==")
         if self.ctx.get("drive_running") and not self.ctx.get("drive_ungraded") and not self.own_json() \
                 and not self.ctx.get("drive_log"):
-            self.ctx["drive_running"] = False   # interrupted before `drive start` wrote anything: nothing to stop
+            self.drive_not_running()   # interrupted before `drive start` wrote anything: nothing to stop
         if self.ctx.get("drive_running") or self.ctx.get("drive_ungraded"):
             return self.c_continue()
         if self.interactive and not self.parked:
@@ -1045,6 +1045,17 @@ class Session:
         st = self.own_json()
         return st if st and self.drive_live(st) else None
 
+    def drive_not_running(self):
+        """Clear drive_running without a grade. When .drive.json is this pass's drive and says stopped (a Ctrl-C
+        in or after `drive stop`), the drive happened: mark it ungraded so `parked` / --resume grade it (as a
+        stop nobody here saw) instead of asking for a new drive."""
+        self.ctx["drive_running"] = False
+        js = load_json(self.vdir / "logs" / ".drive.json") or {}
+        t0 = self.ctx.get("drive_t0")
+        if js.get("stopped") and t0 and str(js.get("started") or "") >= t0:
+            self.ctx["drive_ungraded"] = True
+        self.save()
+
     def stop_drive(self):
         rc, out, log = self.tool("drive_stop", ["drive", "stop"])
         self.ctx["drive_running"] = False
@@ -1080,6 +1091,27 @@ class Session:
         ev = [l for l in out.splitlines() if l.strip().startswith(("Drive ", "Log ", "Captures", "Alerts"))] \
             or _tail(out)
         ev += [f".drive.json: started {st.get('started')}, stopped {st.get('stopped')}"]
+        watch = []   # the code watch wasn't on for the whole drive, though no _codewatch_off file says so
+        left_why, left_cuts = logger_not_clean(left) if left else ("", False)
+        if left and left_cuts:
+            watch.append(f"drive stop: log {left} ({left_why})")
+        outp = st.get("out") or (str(csvp.with_suffix("")) + "_obd.out" if csvp else None)
+        outp = (self.vdir / outp) if outp and not Path(outp).is_absolute() else Path(outp) if outp else None
+        crashed = ""
+        if outp:
+            try:
+                lines = outp.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            hit = [l.strip() for l in lines if "captures off:" in l or "no new-code captures" in l]
+            watch += [f"{outp.name}: {l}" for l in hit]
+            if any(l.startswith("Traceback") for l in lines):
+                last = next((l.strip() for l in reversed(lines) if l.strip()), "Traceback")
+                crashed = f"logger crashed: {last}"
+                watch.append(f"{outp.name}: {crashed}")
+                ev.append(f"{outp.name}: {crashed}")
+            if hit or crashed:
+                files = files + [outp]
         still = ""
         try:
             mt = dt.datetime.fromtimestamp(csvp.stat().st_mtime) if csvp else None
@@ -1103,8 +1135,9 @@ class Session:
                        "alone or couldn't stop)" + (f"; {still}" if still else "") + (f"; {short}" if short else ""),
                        ev, files)
         elif left:
-            self.grade("86.drive", LOOK, f"drive stop left the logger running ({left}): stop it by hand, then "
-                       "re-check", ev, files)
+            self.grade("86.drive", LOOK, left_why + (f"; {crashed}" if crashed else ""), ev, files)
+        elif crashed:
+            self.grade("86.drive", LOOK, crashed, ev, files)
         elif still:
             self.grade("86.drive", LOOK, still + ": stop it by hand, then re-check", ev, files)
         elif short:
@@ -1121,7 +1154,6 @@ class Session:
             caps.append((p, load_json(p)))
         off = capture.read_codes_off(csvp) if csvp else None
         off_ev, off_why = [], ""
-        watch = []   # the code watch wasn't on for the whole drive, though no _codewatch_off file says so
         try:
             with open(csvp, newline="", encoding="utf-8", errors="replace") as f:
                 head = next(csv.reader(f), [])
@@ -1130,17 +1162,6 @@ class Session:
                 watch.append(f"{csvp.name}: no {', '.join(lack)} column (the code watch never ran)")
         except (OSError, TypeError, StopIteration):
             watch.append("drive log unreadable: can't tell whether the code watch ran")
-        outp = st.get("out") or (str(csvp.with_suffix("")) + "_obd.out" if csvp else None)
-        outp = (self.vdir / outp) if outp and not Path(outp).is_absolute() else Path(outp) if outp else None
-        if outp:
-            try:
-                lines = outp.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                lines = []
-            hit = [l.strip() for l in lines if "captures off:" in l or "no new-code captures" in l]
-            watch += [f"{outp.name}: {l}" for l in hit]
-            if hit:
-                files = files + [outp]
         if off:
             offp = capture.codes_off_path(csvp)
             files = files + [offp]
@@ -1391,10 +1412,12 @@ class Session:
                 try:
                     if self.own_json():   # drive stop signals only processes it confirms, finishes captures
                         self.stop_drive()
-                    else:
-                        self.ctx["drive_running"] = False
+                    else:   # e.g. Ctrl-C inside the after-parking `drive stop`: .drive.json already says stopped
+                        self.drive_not_running()
                 except KeyboardInterrupt:
                     print(f"drive stop was interrupted: run `./diag {self.vdir.name} drive stop` yourself.")
+                    if not self.own_json():
+                        self.drive_not_running()
             self.halt(current, "stopped (Ctrl-C)")
             return 130
         except Stop as ex:
@@ -1528,8 +1551,18 @@ def stop_left_running(out):
     line = next((l for l in (out or "").splitlines() if l.startswith("Drive ") and " stopped:" in l), None)
     if line is None:
         return "no \"Drive … stopped:\" line from drive stop"
-    m = re.search(r"\blog ((?:left alone|couldn't stop)[^)]*\)?)", line)
-    return m.group(1) if m else ""
+    m = re.search(r"\blog ((?:[^,(]|\([^)]*\))*)", line)
+    res = m.group(1).strip() if m else ""
+    return "" if res == "stopped" else (res or "no log result in the \"Drive … stopped:\" line")
+
+
+def logger_not_clean(left):
+    """(reason for 86.drive, also cuts the code watch) for drive stop's logger result other than `stopped`."""
+    if left == "already stopped":
+        return "the logger exited on its own before the stop", True
+    if left == "forced":
+        return "the logger had to be forced to stop; its last code checks may not have finished", True
+    return f"drive stop left the logger running ({left}): stop it by hand, then re-check", False
 
 
 def drive_pending(state):
