@@ -408,12 +408,13 @@ def title_of(c):
 
 
 def cleared(sc, files):
-    """(items, not_backed, by_hand): OBD passes with evidence on disk; OBD passes without it; and OBD passes a
-    person set (`set_by` other than obd; a missing stamp is an older scorecard, where fill-obd wrote them)."""
+    """(items, not_backed, by_hand, kept): OBD passes with evidence on disk; OBD passes without it; OBD passes a
+    fill-obd kept from an earlier scan because the newest couldn't read their section ((mm-dd, label)); and
+    OBD passes a person set (`set_by` other than obd; a missing stamp is an older scorecard, where fill-obd wrote them)."""
     rows = [c for c in sc.get("checks", []) if c.get("status") == "pass" and c.get("source") == "obd"
             and not S.is_assumed(c) and c["id"] not in SKIP_CLEARED]
     rows.sort(key=lambda c: S.SEV_RANK.get(c.get("severity"), 3))
-    out, unbacked, by_hand = [], [], []
+    out, unbacked, by_hand, kept = [], [], [], []
     for c in rows:
         if c.get("set_by") not in (None, "obd"):
             by_hand.append(c)
@@ -422,11 +423,15 @@ def cleared(sc, files):
         if not ev:
             unbacked.append(c)
             continue
+        if c.get("scan_note"):   # the newest scan couldn't read its section: never "no need to re-check" (#80)
+            day = (files.get("kept") or {}).get(c["id"]) or ("", "")
+            kept.append((day[1], label_of(c)))
+            continue
         label = re.sub(r"\s*\(Mode 06\)$", "", label_of(c))
         val = trusted_value(c.get("value"), c["id"])
         out.append({"id": c["id"], "text": label + (f": {val}" if val else ""), "evidence": ev,
                     "note": c.get("scan_note")})
-    return out, unbacked, by_hand
+    return out, unbacked, by_hand, kept
 
 
 def vin_warning(sc, backed, any_passes, files):
@@ -575,7 +580,7 @@ def lift_checks(sc):
     return [r[2] for r in rows]
 
 
-def also_lines(sc, unbacked, by_hand=()):
+def also_lines(sc, unbacked, by_hand=(), kept=()):
     """Pending things outside the three sections, one line each, so nothing is dropped silently. Each line holds
     at most ITEM_CAP whole items and says '+N more' for the rest."""
     checks = sc.get("checks", [])
@@ -585,6 +590,9 @@ def also_lines(sc, unbacked, by_hand=()):
         lines.append(join_items("Not checked by OBD: ", [label_of(c) for c in obd]))
     if by_hand:
         lines.append(join_items("Not checked by OBD (set by hand): ", [label_of(c) for c in by_hand]))
+    for day in dict.fromkeys(k for k, _ in kept):   # one line per earlier scan, its day first so it never clips
+        lines.append(join_items(f"Re-check, passed only on the {day or 'earlier'} scan (the newest couldn't read "
+                                "it): ", [label for k, label in kept if k == day]))
     vin = [area_of(mi, car_vin(sc)) for mi in sc.get("model_issues") or [] if mi.get("this_car") == "check_by_vin"]
     if vin:
         lines.append(join_items("Recall/TSB check by VIN: ", vin))
@@ -612,7 +620,7 @@ def handoff_data(sc, d=None, g=None):
     sub = [x for x in (f"{int(round(mileage)):,} mi" if real else None,
                        f"VIN …{vin6.upper()}" if vin6 else None) if x]
     files = data_files(sc, d)
-    c_all, unbacked, by_hand = cleared(sc, files)
+    c_all, unbacked, by_hand, kept = cleared(sc, files)
     warn = vin_warning(sc, bool(c_all), bool(c_all or unbacked), files)
     if warn:
         c_all = []
@@ -633,7 +641,7 @@ def handoff_data(sc, d=None, g=None):
             "cleared": c, "cleared_more": c_more, "cleared_total": len(c_all),
             "flags": f, "flags_more": f_more, "flags_total": len(f_all),
             "lift": lft, "lift_more": l_more, "lift_total": len(l_all),
-            "also": [m(x) for x in also_lines(sc, unbacked, by_hand)]}
+            "also": [m(x) for x in also_lines(sc, unbacked, by_hand, [] if warn else kept)]}
 
 
 def source_line(files):

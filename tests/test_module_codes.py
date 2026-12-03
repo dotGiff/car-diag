@@ -501,6 +501,33 @@ class NotReadReaders(unittest.TestCase):
             self.assertEqual(C["mil_off"]["status"], "fail")  # readiness was read: the fake's MIL is on
             self.assertNotIn("scan_note", C["mil_off"])
 
+    def test_md_only_scan_keeps_not_read(self):
+        """#80 review 4: with the .json gone, load_scan and scan_data convert recover not_read from the .md."""
+        import scan_data as sd
+        cases = [(NoConnect, list(sd.OBD_SECTIONS)), (MidCrash, ["mode06"]), (None, None)]
+        for cls, want in cases:
+            with self.subTest(obd=getattr(cls, "__name__", "full read")), tempfile.TemporaryDirectory() as t:
+                d = Path(t)
+                md, rec, _ = ScanWithModules().run_scan(modules=True, obd_cls=cls)
+                self.assertEqual(rec.get("not_read"), want)
+                p = d / "scans" / f"{self.STEM}.md"
+                p.parent.mkdir()
+                p.write_text(md, encoding="utf-8")   # no .json twin
+                self.assertEqual(sd.load_scan(p)["not_read"], want or [])
+                self.assertEqual(sd.from_markdown(md).get("not_read"), want)
+                if want is None:
+                    self.assertNotIn(sd.NOT_READ_LINE, md)   # a full read's .md is unchanged
+                with contextlib.redirect_stdout(io.StringIO()):
+                    sd.convert([str(p)])
+                self.assertEqual(json.loads(p.with_suffix(".json").read_text()).get("not_read"), want)
+
+    def test_md_legacy_couldnt_read_line_is_every_section(self):
+        import scan_data as sd
+        md = ("# Scan 2026-12-02_0900\n\n## Readiness monitors & live snapshot\n"
+              "python-obd could not connect (Not Connected); raw results above still valid. Readiness, freeze "
+              "frame and Mode 06: couldn't read.\n")
+        self.assertEqual(sd.from_markdown(md)["not_read"], list(sd.OBD_SECTIONS))
+
     def test_clear_check_says_couldnt_read(self):
         import clear_check as cc
         with tempfile.TemporaryDirectory() as t:

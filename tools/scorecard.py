@@ -476,7 +476,23 @@ def apply_scan(sc, scan, banks):
         bool(nr & {"readiness", "pids"})
     # Can't tell → leave it. Never replace a decided check (a fill-obd run or a hand-set value, e.g. from
     # FORScan) with a weaker verdict that has no since-clear counters behind it.
-    if cc["status"] != "pending" and not (weak and ch["status"] != "pending"):
+    # Codes read fine but gone since the last scan, with the clear counters unread: the classic cleared-codes
+    # sign, so a kept pass can't stand (#80). The previous stored/pending lists are on stored_codes.
+    if "codes" in C["stored_codes"]:
+        before = set(C["stored_codes"].get("codes") or []) | set(C["stored_codes"].get("pending_codes") or [])
+    else:   # an older scorecard without the exact lists: the previous scan's own
+        pc = (scan.get("prev_record") or {}).get("codes") or {}
+        before = set(pc.get("stored") or []) | set(pc.get("pending") or [])
+    now = set(scan["dtcs"].get("stored") or []) | set(scan["dtcs"].get("pending") or [])
+    gone = sorted(before - now) if not ({"stored", "pending"} & set(scan.get("dtcs_undecoded") or [])) else []
+    if nr & {"readiness", "pids"} and gone:
+        since = scan.get("prev_fill_scan") or "the last scan"
+        still = [c for c in gone if c in (scan["dtcs"].get("permanent") or [])]
+        setc(ch, "pending", None,
+             f"Can't judge: stored codes {', '.join(gone)} are gone since {since}"
+             + (f" ({', '.join(still)} still permanent)" if still else "")
+             + " and this scan couldn't read the clear counters (adapter/read failure). Re-scan with the key on")
+    elif cc["status"] != "pending" and not (weak and ch["status"] != "pending"):
         val = cc["value"].replace(" and ", " · ") if cc["value"] else None
         det = cc["text"]["buyer"] + (f" ({cc['engine_hours']:,.0f} engine hours since the clear)"
                                      if cc["engine_hours"] is not None and cc["verdict"] != "unknown" else "")
@@ -712,6 +728,8 @@ def cmd_fill_obd(a):
     rel = lambda p: str(p.resolve().relative_to(d.resolve())) if p.resolve().is_relative_to(d.resolve()) else str(p)
     prev_scan = (sc.get("drive") or {}).get("scan")
     if scan:
+        if prev_scan and prev_scan != rel(scan_p):
+            scan["prev_fill_scan"] = Path(prev_scan).name
         apply_scan(sc, scan, banks)
         C = check_map(sc)
         for cid in SCAN_CHECKS:

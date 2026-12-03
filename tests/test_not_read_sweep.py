@@ -34,7 +34,7 @@ import misfire  # noqa: E402
 import parts  # noqa: E402
 import scorecard  # noqa: E402
 import trend  # noqa: E402
-from scan_data import OBD_SECTIONS, load_scan  # noqa: E402
+from scan_data import NOT_READ_LINE, OBD_SECTIONS, load_scan  # noqa: E402
 
 EXAMPLE = ROOT / "examples" / "2012-ford-fusion"
 SRC = "scan_2026-12-01_1714"
@@ -50,7 +50,7 @@ def make_vehicle(t, secs):
     d = Path(t) / "2012-ford-fusion"
     shutil.copytree(EXAMPLE, d)
     rec = json.loads((d / "scans" / f"{SRC}.json").read_text(encoding="utf-8"))
-    rec.update(file=f"{NEW}.md", taken_at="2026-12-02T09:00:00", not_read=list(secs))
+    rec.update(file=NEW, taken_at="2026-12-02T09:00:00", not_read=list(secs))
     if "mode06" in secs:
         rec["mode06"] = []
     if "freeze_frame" in secs:
@@ -64,7 +64,10 @@ def make_vehicle(t, secs):
     drop = {"mode06": "## Mode 6", "freeze_frame": "## Freeze", "readiness": "## Readiness"}
     keep = [p for p in re.split(r"(?m)^(?=## )", md)
             if not any(sec in secs and p.startswith(h) for sec, h in drop.items())]
-    (d / "scans" / f"{NEW}.md").write_text("".join(keep), encoding="utf-8")
+    md = "".join(keep).replace(f"# Scan {SRC[5:]}", f"# Scan {NEW[5:]}", 1)
+    # obd_tool's own line for a failed read, so the .md alone (no .json) still says what wasn't read
+    md = md.replace("## Raw DTC replies", f"{NOT_READ_LINE}{', '.join(secs)}.\n\n## Raw DTC replies", 1)
+    (d / "scans" / f"{NEW}.md").write_text(md, encoding="utf-8")
     return d
 
 
@@ -81,7 +84,7 @@ def quiet(fn, *a, **kw):
 # ------------------------------------------------------------------ the readers: (name, sections it uses, run)
 # run(d) -> (verdict words to test, text that must say "couldn't read", {file: before/after} it may persist)
 def r_misfire_check(d):
-    a = misfire.analyse(load_scan(d / "scans" / f"{NEW}.json"))
+    a = misfire.analyse(load_scan(d / "scans" / f"{NEW}.md"))
     assert not a["misfires_ruled_out"]
     return a["verdict"], a["summary"]
 
@@ -94,7 +97,7 @@ def r_misfire_verdict(d):
     _, out = quiet(misfire.main, ["verdict", str(d)])
     saved = json.loads((d / misfire.PLAN).read_text(encoding="utf-8"))
     assert saved["results"] == [], saved["results"]          # nothing persisted from the blank scan
-    v = misfire.swap_verdict(plan, load_scan(d / "scans" / f"{NEW}.json"))
+    v = misfire.swap_verdict(plan, load_scan(d / "scans" / f"{NEW}.md"))
     return v["verdict"], v["text"] + out
 
 
@@ -140,9 +143,13 @@ def r_evap_monitor(d):
 def no_active_codes(d):
     """The codes stayed away on NEW (stored/pending empty, read fine): only readiness decides the fix."""
     p = d / "scans" / f"{NEW}.json"
-    rec = json.loads(p.read_text(encoding="utf-8"))
-    rec["codes"].update(stored=[], pending=[])
-    p.write_text(json.dumps(rec, indent=1), encoding="utf-8")
+    if p.exists():
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        rec["codes"].update(stored=[], pending=[])
+        p.write_text(json.dumps(rec, indent=1), encoding="utf-8")
+    m = p.with_suffix(".md")
+    m.write_text(re.sub(r"(?m)^(Stored \(confirmed\)|Pending)(\s+)PCM: .*$", r"\1\2none",
+                        m.read_text(encoding="utf-8")), encoding="utf-8")
 
 
 def r_fix_check(d):
@@ -158,6 +165,29 @@ def r_fix_check(d):
     return " ".join(c["verdict"] for c in res["codes"]), fix_check.render(res) + out
 
 
+def baseline_case(d, cleared):
+    """NEW (maybe unread) is the fix's baseline; a fully read copy of SRC follows it a day later."""
+    sd = d / "scans"
+    r = json.loads((sd / f"{SRC}.json").read_text(encoding="utf-8"))
+    r.update(file="scan_2026-12-03_0900", taken_at="2026-12-03T09:00:00")
+    (sd / "scan_2026-12-03_0900.json").write_text(json.dumps(r), encoding="utf-8")
+    shutil.copy(sd / f"{SRC}.md", sd / "scan_2026-12-03_0900.md")
+    return dict(id="x", date="2026-12-02", odometer=1, work="w", codes=["P0420"], baseline_scan=NEW,
+                cleared=cleared, cleared_at=None)
+
+
+def r_fix_check_baseline(d):
+    out = []
+    for cleared in (False, True):   # a noted clear doesn't make a Mode 06 pass new against an unread baseline
+        c = fix_check.evaluate(d, baseline_case(d, cleared))["codes"][0]
+        assert c["mode06"] != "pass" and c["reason"] != "mode06_pass", c
+        out.append((c["verdict"], " ".join(c["missing"]) + c["text"]))
+    # with no clear, nothing read shows the monitor ran after the repair: not held (with a clear, the latest
+    # scan's own complete readiness may say held: that is read data, not the blank baseline)
+    assert out[0][0] == "waiting", out
+    return out[0][0], " ".join(t for _, t in out)
+
+
 def r_clear_check(d):
     v = clear_check.verdict(*clear_check.pick(d / "scans" / f"{NEW}.md"))
     assert v["verdict"] == "unknown", v["verdict"]
@@ -166,7 +196,7 @@ def r_clear_check(d):
 
 def r_trend(d):
     res = trend.build(d, warn=lambda s: None)
-    assert f"{NEW}.md" in res["sources"]["not_read"]
+    assert NEW in res["sources"]["not_read"]
     return "", trend.render_text(res)
 
 
@@ -184,10 +214,7 @@ def r_scorecard(d):
     sheet = scorecard.sheet_text(scorecard.sheet_data(sc))
     h = handoff.handoff_data(sc, d)
     text = handoff.handoff_text(h)
-    for c in h["cleared"]:
-        if c["id"] in {k["id"] for k in kept}:
-            assert "12-01" in c["evidence"], c                # the scan that set it, never the unread one
-            assert COULDNT in (c.get("note") or ""), c
+    assert not {c["id"] for c in h["cleared"]} & {k["id"] for k in kept}   # never "no need to re-check"
     return "", "\n".join((status, sheet, text))
 
 
@@ -201,6 +228,7 @@ READERS = [
     ("evap_check scan", {"readiness", "mode06"}, r_evap_scan),
     ("evap_check monitor", {"readiness"}, r_evap_monitor),
     ("fix_check status --apply", {"readiness"}, r_fix_check),
+    ("fix_check, unread baseline", {"mode06"}, r_fix_check_baseline),
     ("clear_check", {"readiness", "pids"}, r_clear_check),
     ("trend", {"mode06"}, r_trend),
     ("scorecard fill-obd/status/sheet + handoff", {"mode06", "readiness", "pids"}, r_scorecard),
@@ -208,13 +236,15 @@ READERS = [
 
 
 class Sweep(unittest.TestCase):
-    def run_table(self, secs):
+    def run_table(self, secs, md_only=False):
         ran = 0
         for name, uses, fn in READERS:
             if not uses & set(secs):
                 continue
-            with self.subTest(reader=name, not_read=secs), tempfile.TemporaryDirectory() as t:
+            with self.subTest(reader=name, not_read=secs, md_only=md_only), tempfile.TemporaryDirectory() as t:
                 d = make_vehicle(t, secs)
+                if md_only:   # only the .md: from_markdown must recover not_read from obd_tool's line
+                    (d / "scans" / f"{NEW}.json").unlink()
                 verdict, text = fn(d)
                 self.assertIsNone(CONFIDENT.fullmatch(str(verdict or "").strip()), f"{name}: verdict {verdict!r}")
                 self.assertIn(COULDNT, text, f"{name}: no couldn't-read mention in:\n{text}")
@@ -223,6 +253,10 @@ class Sweep(unittest.TestCase):
 
     def test_all_four_sections_unread(self):
         self.assertEqual(self.run_table(ALL), len(READERS))
+
+    def test_md_only_scans(self):
+        self.assertEqual(self.run_table(ALL, md_only=True), len(READERS))
+        self.assertEqual(self.run_table(M06, md_only=True), sum(1 for _, u, _ in READERS if "mode06" in u))
 
     def test_only_mode06_unread(self):
         self.assertEqual(self.run_table(M06), sum(1 for _, u, _ in READERS if "mode06" in u))
@@ -239,14 +273,14 @@ class Findings(unittest.TestCase):
             h = handoff.handoff_data(sc, d)
             text = handoff.handoff_text(h)
             html = handoff.handoff_html(h, "Handoff")
-            kept = {c["id"] for c in sc["checks"] if c.get("scan_note")}
-            cleared = [c for c in h["cleared"] if c["id"] in kept]
-            self.assertTrue(cleared, "a kept pass should still be listed, backed by the earlier scan")
-            for c in cleared:
-                self.assertIn("12-01", c["evidence"])
-                self.assertNotIn("12-02", c["evidence"])
-            self.assertIn(COULDNT, text)
-            self.assertIn(COULDNT, html.replace("&#x27;", "'").replace("&#39;", "'"))
+            kept = {c["id"] for c in sc["checks"] if c.get("scan_note") and c["status"] == "pass"}
+            self.assertTrue(kept)
+            self.assertFalse(kept & {c["id"] for c in h["cleared"]})   # its own group, never "cleared"
+            line = next(x for x in h["also"] if x.startswith("Re-check, passed only on the"))
+            self.assertIn("12-01 scan", line)                         # the scan that set it
+            self.assertNotIn("12-02", line)
+            self.assertIn(COULDNT, line)
+            self.assertIn("passed only on the 12-01 scan", html)
 
     def test_handoff_kept_check_with_no_earlier_scan_is_not_backed(self):
         with tempfile.TemporaryDirectory() as t:
@@ -259,6 +293,58 @@ class Findings(unittest.TestCase):
             kept = {c["id"] for c in sc["checks"] if c.get("scan_note")}
             h = handoff.handoff_data(sc, d)
             self.assertFalse(kept & {c["id"] for c in h["cleared"]})
+
+    def test_fix_check_unread_baseline_never_mode06_pass(self):
+        for secs in (M06, ALL):
+            with self.subTest(not_read=secs), tempfile.TemporaryDirectory() as t:
+                d = make_vehicle(t, secs)
+                verdict, text = r_fix_check_baseline(d)
+                self.assertEqual(verdict, "waiting")
+                self.assertIn(COULDNT, text)
+
+    def test_fix_check_unread_baseline_anchors_on_a_later_read_scan(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = make_vehicle(t, M06)
+            fix = baseline_case(d, False)
+            sd = d / "scans"   # a second read scan: the 12-03 one becomes the comparison anchor
+            r = json.loads((sd / f"{SRC}.json").read_text(encoding="utf-8"))
+            r.update(file="scan_2026-12-04_0900", taken_at="2026-12-04T09:00:00")
+            (sd / "scan_2026-12-04_0900.json").write_text(json.dumps(r), encoding="utf-8")
+            shutil.copy(sd / f"{SRC}.md", sd / "scan_2026-12-04_0900.md")
+            c = fix_check.evaluate(d, fix)["codes"][0]
+            self.assertEqual(c["mode06"], "stale")   # same values as the anchor: not a new run
+            self.assertFalse(any(COULDNT in m for m in c["missing"]))
+
+    def test_fix_check_start_refuses_unread_baseline(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = make_vehicle(t, M06)
+            before = (d / "fixes.json").read_text(encoding="utf-8")
+            r, _ = quiet(fix_check.main, ["start", str(d), "--codes", "P0420", "--odometer", "1", "--no-log"])
+            self.assertIsInstance(r, SystemExit)
+            self.assertIn("re-scan with the key on", str(r.code).lower())
+            self.assertEqual((d / "fixes.json").read_text(encoding="utf-8"), before)
+            _, out = quiet(fix_check.main, ["start", str(d), "--codes", "P0420", "--odometer", "1", "--no-log",
+                                            "--anyway"])
+            self.assertIn("Warning", out)
+            self.assertEqual(fix_check.load_fixes(d)["fixes"][-1]["baseline_not_read"], ["mode06"])
+
+    def test_kept_codes_not_cleared_pass_drops_when_stored_codes_vanish(self):
+        for secs, drops in ((ALL, True), (["pids"], True), (M06, False)):
+            with self.subTest(not_read=secs), tempfile.TemporaryDirectory() as t:
+                d = make_vehicle(t, secs)
+                no_active_codes(d)   # codes read fine, and P0430/P0457 are gone since the 12-01 scan
+                quiet(scorecard.cmd_fill_obd, mock.Mock(dir=str(d), scan=str(d / "scans" / f"{NEW}.md"), log=None))
+                sc = json.loads((d / "scorecard.json").read_text(encoding="utf-8"))
+                ch = scorecard.check_map(sc)["codes_not_cleared"]
+                h = handoff.handoff_data(sc, d)
+                if drops:
+                    self.assertEqual(ch["status"], "pending")
+                    self.assertIn("gone since scan_2026-12-01_1714.md", ch["detail"])
+                    self.assertIn(COULDNT, ch["detail"])
+                    self.assertNotIn("codes_not_cleared", {c["id"] for c in h["cleared"]})
+                    self.assertFalse(any("Codes not recently cleared" in x and "passed only" in x for x in h["also"]))
+                else:   # the counters were read: clear_check decides as before
+                    self.assertNotEqual(ch["status"], "pending")
 
     def test_report_template_shows_scan_note(self):
         tpl = (ROOT / "templates" / "purchase-report.html").read_text(encoding="utf-8")

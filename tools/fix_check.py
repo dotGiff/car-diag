@@ -32,6 +32,8 @@ fixes.json (schema 1):
      "id": "YYYY-MM-DD_N", "date": "YYYY-MM-DD", "odometer": int, "work": str, "codes": [code],
      "baseline_scan": scan stem, "cleared": bool, "cleared_at": "YYYY-MM-DDTHH:MM" | null (null + cleared =
      at the repair, after the baseline), "parts_cost": float, "created_at": "YYYY-MM-DDTHH:MM:SS",
+     "baseline_not_read": [section]   only when start --anyway took a baseline that couldn't read them; a
+                                      baseline without Mode 06 never makes a later Mode 06 result count as new,
      "status": "open" | "held" | "not_held"   open until every code is decided; not_held if any code didn't,
      "decided": {code: "held" | "not_held"}   written by status --apply; one repair-log row per new decision,
      "checks": [{"at": time of the run, "scan": stem, "odometer": int, "verdict": str,
@@ -282,15 +284,27 @@ def m6_rows(rec, mids):
     return [r for r in mode06_tests(rec) if r.get("mid") in mids]
 
 
+def mode06_anchor(base, post):
+    """The scan Mode 06 results are compared against: the baseline, or when the baseline couldn't read Mode 06
+    the first later scan before the latest that did. None: no read scan to compare with (#80)."""
+    if "mode06" not in not_read(base):
+        return base
+    return next((r for _, r in post[:-1] if "mode06" not in not_read(r)), None)
+
+
 def mode06_state(rec, base, mids, fresh):
     """pass / fail / partial / not_run / stale / None (no rows) for this code's Mode 06 tests.
-    pass needs every test to have run and passed; some still NOT RUN (none failed) is "partial"."""
+    pass needs every test to have run and passed; some still NOT RUN (none failed) is "partial".
+    `base` None (the baseline couldn't read Mode 06 and no later read scan stands in): any result that ran is
+    "stale", clear or no clear: nothing shows it came after the repair."""
     rows = m6_rows(rec, mids)
     if not rows:
         return None
     ran = [r for r in rows if r.get("status") != "NOT RUN"]
     if not ran:
         return "not_run"
+    if base is None:
+        return "stale"
     if not fresh:
         key = lambda r: (r.get("mid"), tuple(r.get("indexes") or ()))  # noqa: E731
         before = {key(r): (r.get("value"), r.get("status")) for r in m6_rows(base, mids)}
@@ -363,8 +377,13 @@ def judge_code(code, fix, base, post, clear_idx, drives):
     latest_fresh = fresh  # clear_idx always <= last index when set
     ready = (latest.get("readiness") or {}).get(M["readiness"]) if M["readiness"] else None
     out["readiness"] = ready
-    m6 = mode06_state(latest, base, mids, latest_fresh) if mids else None
+    anchor = mode06_anchor(base, post)
+    m6 = mode06_state(latest, anchor, mids, latest_fresh) if mids else None
     out["mode06"] = m6
+    if mids and anchor is None:
+        out["missing"].append("The baseline scan couldn't read Mode 06 (adapter/read failure), so a Mode 06 "
+                              "result can't be shown to be newer than the repair: the monitor completing after a "
+                              "clear decides instead.")
     still_set = code in codes_of(latest, "stored") + codes_of(latest, "pending")
 
     # 2. Its own Mode 06 test failed after the repair.
@@ -667,6 +686,10 @@ def cmd_start(a):
     if not scans:
         sys.exit("no scans yet: take the baseline scan first (`./diag <v> obd_tool scan`, key on, engine off)")
     bstem, base = find_scan(scans, a.baseline) if a.baseline else scans[-1]
+    unread = sorted(not_read(base))
+    if unread and not a.anyway:
+        sys.exit(f"baseline {bstem} couldn't read {', '.join(unread)} (adapter/read failure): later scans would "
+                 "have nothing to compare with. Re-scan with the key on first (or --anyway to use it).")
     codes = [c.upper() for c in a.codes]
     date = a.date or dt.date.today().isoformat()
     data = load_fixes(d)
@@ -674,6 +697,10 @@ def cmd_start(a):
     fix = dict(id=f"{date}_{n}", date=date, odometer=a.odometer, work=a.work or "", codes=codes,
                baseline_scan=bstem, cleared=bool(a.cleared), cleared_at=None, parts_cost=a.parts_cost,
                created_at=now_iso(), status="open", checks=[])
+    if unread:
+        fix["baseline_not_read"] = unread
+        print(f"Warning: baseline {bstem} couldn't read {', '.join(unread)}: Mode 06 results can't be shown new "
+              "against it; re-scan with the key on when you can.")
     data["fixes"].append(fix)
     save_fixes(d, data)
     if not a.no_log:
@@ -772,6 +799,7 @@ def main(argv=None):
     s.add_argument("--cleared", action="store_true", help="codes were cleared at the repair")
     s.add_argument("--parts-cost", type=float, default=0.0)
     s.add_argument("--no-log", action="store_true", help="don't add a repair-log row (it already exists)")
+    s.add_argument("--anyway", action="store_true", help="use a baseline scan that couldn't read some sections")
     s.set_defaults(func=cmd_start)
     c = sub.add_parser("cleared", help="note a code clear after the repair")
     c.add_argument("dir", nargs="?", default=".")

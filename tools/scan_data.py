@@ -705,7 +705,30 @@ def from_markdown(text, name=None):
                     rec["raw_dtc"][mm.group(1)] = list(ast.literal_eval(mm.group(2)))
                 except (ValueError, SyntaxError):
                     pass
+    nr = md_not_read(text)
+    if nr:   # a section the scan says it couldn't read carries nothing, as in obd_tool's own record
+        rec["not_read"] = nr
+        blank = new_scan(stamp)
+        for sec, keys in (("readiness", ("readiness", "mil", "dtc_count")), ("pids", ("pids", "since_clear", "mil_on")),
+                          ("freeze_frame", ("freeze_frame",)), ("mode06", ("mode06",))):
+            if sec in nr:
+                rec.update({k: blank[k] for k in keys})
     return finish(rec)
+
+
+NOT_READ_LINE = "Not read in this scan: "   # obd_tool writes it (failed scans only), then the sections, comma-joined
+NOT_READ_LEGACY = ("python-obd could not connect", "couldn't read: the adapter wasn't confirmed restored",
+                   "couldn't read: python-obd stopped")
+
+
+def md_not_read(text):
+    """not_read from a scan .md: obd_tool's "Not read in this scan: …" line, else (an .md written before that
+    line) any of its couldn't-read messages = every section, unknown rather than absent. [] for a full read."""
+    m = re.search(r"^" + re.escape(NOT_READ_LINE) + r"(.+?)\.?\s*$", text, re.M)
+    if m:
+        got = [x.strip() for x in m.group(1).split(",")]
+        return [x for x in OBD_SECTIONS if x in got] or list(OBD_SECTIONS)
+    return list(OBD_SECTIONS) if any(x in text for x in NOT_READ_LEGACY) else []
 
 
 # ----------------------------------------------------------------------------- files

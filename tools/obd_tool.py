@@ -469,6 +469,7 @@ def scan(modules=False, all_=False):
     if at[0] is not None:  # sections not read are unknown, not absent: readers must not take them as "none"
         rec["not_read"] = list(sd.OBD_SECTIONS[sd.OBD_SECTIONS.index(at[0]):] if at[0] in sd.OBD_SECTIONS
                                else sd.OBD_SECTIONS)
+        say(sd.NOT_READ_LINE + ", ".join(rec["not_read"]) + ".")   # so the .md alone keeps it (from_markdown)
 
     say("\n## Raw DTC replies")
     for m, l in raw.items():
