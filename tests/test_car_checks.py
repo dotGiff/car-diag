@@ -77,6 +77,9 @@ class Car:
         self.codes_off = None       # why the code watch went off mid-drive
         self.wall_s = None          # the drive's start-to-stop seconds when the log is shorter (logger died)
         self.json_error = {}        # tool -> error text written into its JSON ("probe", "read", "discover")
+        self.service = False        # systemctl --user is-active car-diag-autodrive.service says active
+        self.misf = None            # the six misfire DIDs' values (default all 0)
+        self.probe_fail = None      # (rc, output) for a failing obd_tool probe
 
     # -------------------------------------------------------------- runner
     def __call__(self, args, python=False):
@@ -103,6 +106,8 @@ class Car:
 
     # -------------------------------------------------------------- obd_tool
     def probe(self, args):
+        if self.probe_fail:
+            return self.probe_fail
         return 0, ("Serial ports: /dev/cu.usbserial-FAKE\n"
                    "Adapter answered on /dev/cu.usbserial-FAKE @ 115200: ELM327 v1.4b\n"
                    f"  {'Battery voltage at OBD port':28s} {self.volts}V\nAdapter OK.\n")
@@ -210,7 +215,8 @@ class Car:
 
     def mread(self, args):
         assert args[2:] == list(cc.ENHANCED_DIDS), args
-        return self._enhanced("enhanced_read", {"1E1C": self.tft, **{d: 0 for d in ENH[1:]}})
+        misf = self.misf or [0] * 6
+        return self._enhanced("enhanced_read", {"1E1C": self.tft, **{d: m for d, m in zip(ENH[1:], misf)}})
 
     # -------------------------------------------------------------- logs
     def write_csv(self, path, rows, rate, cols=(), filled=None):
@@ -335,7 +341,8 @@ class Base(unittest.TestCase):
                           pid_cmdline=lambda pid: self.car.cmdlines.get(pid, "python tools/obd_log.py test_drive")
                           if pid in self.car.alive_pids else "",
                           boot_id=lambda: self.car.boot, force_drive=self.force_drive,
-                          proc_ctime=lambda pid: self.car.ctimes.get(pid))
+                          proc_ctime=lambda pid: self.car.ctimes.get(pid),
+                          service_active=lambda: self.car.service)
 
     force_drive = False
 
@@ -1557,7 +1564,9 @@ class Round10(Base):
         return self.run_(redo="drive")
 
     def test_grade_text_uses_windows_commands(self):
-        self.assertIn('`tasklist /FI "PID eq 4242"`', self.grade_text)
+        self.assertIn('`Get-CimInstance Win32_Process -Filter "ProcessId=4242" | Select-Object CommandLine`',
+                      self.grade_text)
+        self.assertIn("(in PowerShell)", self.grade_text)
         self.assertIn("`taskkill /PID 4242 /T /F`", self.grade_text)
         self.assertIn(f"`.\\diag.cmd {self.vdir.name} car_checks run --resume --redo drive --only 86`",
                       self.grade_text)
@@ -1584,7 +1593,7 @@ class Round10(Base):
         with self.assertRaises(cc.Stop) as e:
             self.redo()
         msg = str(e.exception)
-        self.assertIn('`tasklist /FI "PID eq 4242"`', msg)
+        self.assertIn('`Get-CimInstance Win32_Process -Filter "ProcessId=4242" | Select-Object CommandLine`', msg)
         self.assertIn(f"`.\\diag.cmd {self.vdir.name} car_checks run --resume --redo drive --only 86 --force-drive`",
                       msg)
         self.assertNotIn("ps -p", msg)
@@ -1597,7 +1606,9 @@ class Round10(Base):
         self.car.ctimes = {4242: self.car.log_ctime + 1}
         with self.assertRaises(cc.Stop) as e:
             self.redo()
-        self.assertIn('tasklist /FI "IMAGENAME eq python.exe"', str(e.exception))
+        self.assertIn("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object CommandLine "
+                      "-match 'obd_log' | Select-Object ProcessId,CommandLine", str(e.exception))
+        self.assertIn("(in PowerShell)", str(e.exception))
 
 
 class StoppedToolJson(Base):
@@ -1719,3 +1730,139 @@ class Parsing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Round11(Base):
+    """Round 11: the auto_drive watcher owns the port, obd_tool's busy line, sane misfire values, one shell on
+    Windows."""
+    full_pass = Round8.full_pass
+
+    def fresh_watcher_state(self, age=0):
+        p = self.vdir / "logs" / ".auto_drive.json"
+        p.write_text(json.dumps({"state": "idle"}))
+        t = time.time() - age
+        os.utime(p, (t, t))
+
+    def assertWatcherStop(self, fn):
+        with self.assertRaises(cc.Stop) as e:
+            fn()
+        msg = str(e.exception)
+        self.assertIn("the auto_drive watcher is running", msg)
+        self.assertIn("systemctl --user stop car-diag-autodrive.service", msg)
+        self.assertIn("pi/autodrive.sh uninstall", msg)
+        self.assertIn("systemctl --user start car-diag-autodrive.service", msg)
+        self.assertEqual(self.car.calls, [])        # stopped before touching the adapter
+        return msg
+
+    def test_fresh_watcher_state_blocks_before_any_tool(self):
+        self.fresh_watcher_state(age=3)
+        msg = self.assertWatcherStop(lambda: self.run_())
+        self.assertIn(".auto_drive.json was updated", msg)
+
+    def test_active_service_blocks(self):
+        self.car.service = True
+        msg = self.assertWatcherStop(lambda: self.run_("warm"))
+        self.assertFalse((self.vdir / "logs" / ".car_checks.json").exists())
+        self.assertIn("car-diag-autodrive.service is active", msg)
+
+    def test_active_service_blocks_a_redo_before_clearing(self):
+        st = self.full_pass()
+        before = json.loads((self.vdir / "logs" / ".car_checks.json").read_text())
+        self.car.calls.clear()
+        self.car.service = True
+        for target in ("keyon", "warm", "drive", "86.rate"):
+            self.assertWatcherStop(lambda: self.run_(redo=target))
+        self.assertEqual(json.loads((self.vdir / "logs" / ".car_checks.json").read_text()), before)
+
+    def test_stale_watcher_state_does_not_block(self):
+        self.fresh_watcher_state(age=3600)
+        self.car.rpm = [750]
+        rc, st = self.run_("warm", only={78})
+        self.assertEqual(self.grades(st)["78.read"], cc.PASS)
+
+    def test_parked_is_not_blocked(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = ["", ""]
+        rc, st = self.run_(interactive=False)
+        self.assertIn("drive", st["phases"])
+        self.car.service = True                   # owner installed the watcher before grading: parked still grades
+        rc, st = self.run_(parked=True, interactive=False)
+        self.assertIn("86.drive", st["items"])
+        self.assertTrue(any(c.startswith("drive stop") for c in self.car.calls))
+
+    def test_pi_text_says_install_after_grading(self):
+        self.assertIn("only after this pass's drive is graded", cc.PI_85)
+        self.assertIn("systemctl --user stop car-diag-autodrive.service", cc.PI_85)
+
+    def test_busy_port_line_is_passed_through(self):
+        line = ("/dev/cu.usbserial-FAKE: can't open ([Errno 16] Resource busy). Another program may hold the port "
+                "(a logger, drive, auto_drive or screen session)")
+        self.car.probe_fail = (1, "Serial ports: /dev/cu.usbserial-FAKE\n" + line + "\n")
+        rc, st = self.run_("keyon")
+        self.assertEqual(rc, 2)
+        why = st["phases"]["keyon"]["reason"]
+        self.assertIn("can't open ([Errno 16] Resource busy). Another program may hold the port", why)
+        self.assertNotIn("is the adapter plugged", why)
+
+    def test_probe_failure_without_busy_line(self):
+        self.car.probe_fail = (1, "No adapter found\n")
+        rc, st = self.run_("keyon")
+        self.assertEqual(rc, 2)
+        self.assertIn("is the adapter plugged", st["phases"]["keyon"]["reason"])
+
+    def misfire_grade(self, misf):
+        self.car.rpm = [750]
+        self.car.misf = misf
+        rc, st = self.run_("warm", only={78})
+        return st["items"]["78.read"]
+
+    def test_misfire_out_of_range_needs_a_look(self):
+        it = self.misfire_grade([0, 0, 3.0, 0, 0, 0])
+        self.assertEqual(it["grade"], cc.LOOK, it)
+        self.assertIn("misfire values outside +/-2", it["reason"])
+        self.assertIn("3", it["reason"])
+
+    def test_misfire_all_identical_nonzero_needs_a_look(self):
+        it = self.misfire_grade([-2.0] * 6)
+        self.assertEqual(it["grade"], cc.LOOK, it)
+        self.assertIn("all six misfire values are -2: stuck?", it["reason"])
+
+    def test_misfire_all_zero_and_small_values_pass(self):
+        self.assertEqual(self.misfire_grade([0] * 6)["grade"], cc.PASS)
+        self.setUp()
+        self.assertEqual(self.misfire_grade([0, 0.5, -1.5, 2.0, 0, 0])["grade"], cc.PASS)
+
+    def test_running_v_comes_from_obd_tool(self):
+        import obd_tool
+        self.assertIs(cc.RUNNING_V, obd_tool.RUNNING_V)
+        self.assertEqual(obd_tool.RUNNING_V, 13.0)
+
+    def test_windows_full_pass_prints_one_shell(self):
+        import drive
+        from unittest import mock
+        with mock.patch.object(drive, "IS_WIN", True):
+            self.car.stopped_early = "no reply from the PCM 3 times in a row"   # rerun texts
+            Round8.left_alone(self)                                          # stray-logger texts
+            self.car.alive_pids = {4242}
+            self.car.ctimes = {4242: None}
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.car.rpm = [0, 0, 750]
+                self.answers = ["", ""]
+                rc, st = self.run_(interactive=False)
+                self.car.rpm = [750]
+                rc, st = self.run_(parked=True, interactive=False)
+                cc.main(["status"], vehicle_dir=self.vdir)
+                try:
+                    self.run_(redo="drive")
+                except cc.Stop as e:
+                    print(e)
+            text = buf.getvalue() + "\n".join(f"{v.get('reason', '')} {v.get('evidence', '')}"
+                                               for v in st["items"].values())
+        self.assertIn(".\\diag.cmd", text)
+        self.assertIn("on the Pi (Linux) run `./diag", text)       # the Pi's own commands stay Linux ones
+        for pi in [f"on the Pi (Linux) run `./diag {self.vdir.name} car_checks run --phase pi`"] + \
+                [l for l in cc.PI_85.replace("<vehicle>", self.vdir.name).splitlines() if "./diag" in l]:
+            text = text.replace(pi, "")
+        self.assertNotIn("./diag", text)
+        self.assertNotIn("ps -p", text)

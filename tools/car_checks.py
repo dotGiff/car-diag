@@ -62,14 +62,15 @@ ENHANCED_DIDS = ("1E1C", "0382", "0388", "038A", "038B", "038C", "0398")  # PR #
 MISF_COLS = tuple(f"misf_c{i}" for i in range(1, 7))
 WARM_RPM, WARM_COOLANT_C = 400, 80.0
 GATE_EVERY_S, GATE_MAX_S, GATE_MORE_S = 30, 15 * 60, 10 * 60
-RUNNING_V = 13.0               # obd_tool clear's rule: 13.0 V or more = engine running
+from obd_tool import RUNNING_V   # obd_tool clear's rule: 13.0 V or more = engine running
 TFT_SANE_C = (0.0, 130.0)      # transmission fluid at warm idle
+MISF_SANE = 2.0                # #78: a misfire DID is 1 byte signed / 64, so |value| <= 2
 DRIVE_MIN_S = 15 * 60         # #86 asks for a 15+ minute drive
 FRESH_S = 30                  # a drive log written this recently: its logger may still run, no new drive
 STOP_SLACK_S = 10             # drive CSV written this long after .drive.json's stop time: logger still running
 DRIVE_COVER = 0.8             # the drive log must span 80 % of the drive's start-to-stop minutes
-RATE_TOL = 0.05
-COL_MIN_FILL = 0.5            # #82: each Ford column filled in at least half the 82on rows                # #86: drive rows per second within 5 % of the earlier drive
+RATE_TOL = 0.05               # #86: drive rows per second within 5 % of the earlier drive
+COL_MIN_FILL = 0.5            # #82: each Ford column filled in at least half the 82on rows
 BASELINE_MIN_S = 600           # the earlier drive must be 10+ minutes
 LOG_S = 300                    # #82: each warm idle log
 
@@ -149,6 +150,9 @@ BRING = ("OBD adapter + USB, laptop charged with the lid open (or the Pi), phone
          "optional: FORScan's code report for the same day (to compare module codes)")
 
 PI_85 = """On the Pi (auto_drive, see docs/raspberry-pi.md; not installed by this tool):
+  Install it only after this pass's drive is graded (`car_checks parked`): the watcher takes the port between
+  polls and starts its own drive at key on. Before any later `car_checks run --redo` of phases A-C, stop it:
+  systemctl --user stop car-diag-autodrive.service (start it again: systemctl --user start car-diag-autodrive.service).
   1. pi/autodrive.sh install <vehicle>, then pi/autodrive.sh status and ./diag <vehicle> auto_drive status
      (expect "Watching for key on" and the resting volts).
   2. Normal drive: key on, start, drive 10+ min, park, key off. Check `drive status` shows the start reason,
@@ -236,6 +240,11 @@ def _is_win():
     return bool(drive.IS_WIN)
 
 
+def diag_cmd():
+    """The runner as the owner types it: `.\\diag.cmd` in Windows cmd/PowerShell, else `./diag`."""
+    return ".\\diag.cmd" if _is_win() else "./diag"
+
+
 def _proc_ctime(pid):
     """Windows: the process's creation time (a reused PID has another one); None if unknown or not Windows."""
     import drive
@@ -250,6 +259,33 @@ def _boot_id():
 def _same_boot(then, now):
     import drive
     return drive.same_boot(then, now)
+
+
+AUTODRIVE_UNIT = "car-diag-autodrive.service"   # pi/autodrive.sh's user service (#96)
+AUTODRIVE_STATE = "logs/.auto_drive.json"       # auto_drive rewrites it after every poll (poll_s, 5 s)
+
+
+def _autodrive_active():
+    """Linux: is the auto_drive user service active? False elsewhere or when systemctl can't tell."""
+    import shutil
+    if not sys.platform.startswith("linux") or not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", AUTODRIVE_UNIT], capture_output=True, text=True,
+                           timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.stdout.strip() == "active"
+
+
+def _autodrive_window():
+    """How recent logs/.auto_drive.json must be to count as a running watcher: 6 of its polls, at least 60 s."""
+    try:
+        import platform_util as pu
+        poll = float((pu.load_config().get("auto_drive") or {}).get("poll_s", 5))
+    except (ImportError, TypeError, ValueError, AttributeError):
+        poll = 5.0
+    return max(60.0, 6 * poll)
 
 
 def _say(text):
@@ -408,7 +444,7 @@ def earlier_drive(vdir, current, skip=()):
 class Session:
     def __init__(self, vehicle_dir, runner=None, ask=_input, say=_say, sleep=time.sleep, clock=time.time,
                  today=None, only=None, interactive=None, drive_live=None, pid_alive=None, pid_cmdline=None,
-                 boot_id=None, force_drive=False, proc_ctime=None):
+                 boot_id=None, force_drive=False, proc_ctime=None, service_active=None):
         self.vdir = Path(vehicle_dir).resolve()
         self.runner = runner or SubprocessRunner(self.vdir)
         self.ask, self._say, self.sleep, self.clock = ask, say, sleep, clock
@@ -425,6 +461,7 @@ class Session:
         self.pid_cmdline = pid_cmdline or _pid_cmdline
         self.boot_id = boot_id or _boot_id
         self.proc_ctime = proc_ctime or _proc_ctime
+        self.service_active = service_active or _autodrive_active
         self.force_drive = force_drive   # --force-drive: skip only the saved-PID check when its program is unknown
         self.parked = False
         self.prev = {}        # phase -> its status before this invocation
@@ -493,7 +530,7 @@ class Session:
         self.state["seq"] += 1
         slug = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
         log = self.out_dir() / f"{self.state['seq']:02d}_{slug}.txt"
-        shown = ("python " if python else f"./diag {self.vdir.name} ") + " ".join(args)
+        shown = ("python " if python else f"{self.diag()} {self.vdir.name} ") + " ".join(args)
         print(f"\n$ {shown}", flush=True)
         self.save()
         rc, out = None, ""
@@ -522,18 +559,19 @@ class Session:
         try:
             return (self.ask(text) or "").strip().lower()
         except EOFError:
-            raise Stop("no answer (no terminal?). Run it from a terminal, or add --no-prompt: ./diag "
+            raise Stop("no answer (no terminal?). Run it from a terminal, or add --no-prompt: "
+                       f"{self.diag()} "
                        f"{self.vdir.name} car_checks run --resume --no-prompt") from None
 
     def need_adapter(self, rc, out, what):
         """After an adapter tool: stop the run unless the adapter is believed back to normal."""
         if not adapter_ok(out):
             raise Stop(f"{what}: the adapter may not be back to normal. Unplug it from the car, plug it back in, "
-                       f"then: ./diag {self.vdir.name} car_checks run --resume")
+                       f"then: {self.diag()} {self.vdir.name} car_checks run --resume")
         if rc not in (0, None) and "Adapter restored: yes" not in out and "Adapter restored (" not in out \
                 and what.startswith("module"):
             raise Stop(f"{what} stopped (exit {rc}) without saying the adapter was restored. Unplug and replug "
-                       f"the adapter, then: ./diag {self.vdir.name} car_checks run --resume")
+                       f"the adapter, then: {self.diag()} {self.vdir.name} car_checks run --resume")
 
     # ------------------------------------------------------------------ shared steps
     def scan(self, label, modules=False):
@@ -562,7 +600,7 @@ class Session:
         got = (rec or {}).get("vin_last6")
         if rec is None:
             raise Stop("The scan didn't save a file, so the VIN couldn't be checked. Key ON (engine off is "
-                       f"fine), adapter plugged in, then: ./diag {self.vdir.name} car_checks run --resume")
+                       f"fine), adapter plugged in, then: {self.diag()} {self.vdir.name} car_checks run --resume")
         if not want:
             self.grade("vin", FAIL, "couldn't check: profile.md has no unmasked VIN line", [f"scan: ...{got}"],
                        [log])
@@ -608,20 +646,22 @@ class Session:
 
     def diag(self):
         """The runner as the owner types it: `.\\diag.cmd` in Windows cmd/PowerShell, else `./diag`."""
-        return ".\\diag.cmd" if _is_win() else "./diag"
+        return diag_cmd()
 
     def redo_cmd(self, phase, issue=None, extra=""):
         return (f"`{self.diag()} {self.vdir.name} car_checks run --resume --redo {phase}"
                 + (f" --only {issue}" if issue else "") + extra + "`")
 
     def check_cmd(self, pid):
-        return f'`tasklist /FI "PID eq {pid}"`' if _is_win() else f"`ps -p {pid}`"
+        return (f'(in PowerShell) `Get-CimInstance Win32_Process -Filter "ProcessId={pid}" | Select-Object '
+                'CommandLine`' if _is_win() else f"`ps -p {pid}`")
 
     def kill_cmd(self, pid):
         return f"`taskkill /PID {pid} /T /F`" if _is_win() else f"`kill {pid}`"
 
     def find_logger_cmd(self):
-        return ('`tasklist /FI "IMAGENAME eq python.exe"`' if _is_win()
+        return ("(in PowerShell) `Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object "
+                "CommandLine -match 'obd_log' | Select-Object ProcessId,CommandLine`" if _is_win()
                 else "`ps aux | grep '[o]bd_log'`")
 
     def stop_then_redo(self, pid=None):
@@ -667,6 +707,27 @@ class Session:
                         f"running. Check {self.find_logger_cmd()}, stop it, then try again")
         return ""
 
+    def watcher_running(self):
+        """Why the auto_drive watcher (#96) looks like it's running ('' if not): it opens the port every few
+        seconds between our tool calls and starts its own `drive start` at key on."""
+        try:
+            age = time.time() - (self.vdir / AUTODRIVE_STATE).stat().st_mtime
+        except OSError:
+            age = None
+        if age is not None and age < _autodrive_window():
+            return f"{AUTODRIVE_STATE} was updated {max(age, 0):.0f} s ago"
+        if self.service_active():
+            return f"{AUTODRIVE_UNIT} is active"
+        return ""
+
+    def check_watcher(self):
+        why = self.watcher_running()
+        if why:
+            raise Stop(f"the auto_drive watcher is running ({why}) and would take the port: pause it with "
+                       f"`systemctl --user stop {AUTODRIVE_UNIT}` (or `pi/autodrive.sh uninstall`; elsewhere stop "
+                       f"the `auto_drive run` you started), run the checks, then start it again: `systemctl --user "
+                       f"start {AUTODRIVE_UNIT}` (or `pi/autodrive.sh install {self.vdir.name}`)")
+
     def wants(self, *issues):
         return self.only is None or bool(self.only & set(issues))
 
@@ -674,8 +735,10 @@ class Session:
         while True:
             rc, out, log = self.tool("probe", ["obd_tool", "probe"])
             if rc != 0:
-                raise Stop("obd_tool probe failed: is the adapter plugged into the car's OBD port and the USB "
-                           f"cable in? Then: ./diag {self.vdir.name} car_checks run --resume")
+                busy = port_problem(out)
+                raise Stop("obd_tool probe failed: " + (busy + "." if busy else "is the adapter plugged into the "
+                           "car's OBD port and the USB cable in?")
+                           + f" Then: {self.diag()} {self.vdir.name} car_checks run --resume")
             volts = probe_volts(out)
             _rc, _out, rpm, _cool, _log = self.poll_gate("gate_keyon")
             print(f"Gate: {'no answer' if rpm is None else f'{rpm:.0f} rpm'}, "
@@ -687,7 +750,7 @@ class Session:
                    "couldn't read RPM or volts")
             self.say("Turn the engine off. Key stays on.")
             if not self.interactive:
-                raise Stop(f"phase A needs the engine OFF, key ON ({why}). Turn the engine off, then: ./diag "
+                raise Stop(f"phase A needs the engine OFF, key ON ({why}). Turn the engine off, then: {self.diag()} "
                            f"{self.vdir.name} car_checks run --resume (or --phase warm to leave phase A for later)")
             a = self.prompt(f"Phase A needs the engine OFF, key ON ({why}). Turn it off and press Enter, or type "
                             "'skip' to skip phase A: ")
@@ -921,7 +984,7 @@ class Session:
                                                         "10 min? [Y/n] ").startswith("n"):
                     limit += GATE_MORE_S
                     continue
-                raise Stop(f"engine not warm yet ({cold}): run `./diag {self.vdir.name} car_checks run --resume` "
+                raise Stop(f"engine not warm yet ({cold}): run `{self.diag()} {self.vdir.name} car_checks run --resume` "
                            "when warm")
             self.sleep(GATE_EVERY_S)
 
@@ -967,6 +1030,12 @@ class Session:
                   for d, v in dids.items()]
             missing = [d for d in ENHANCED_DIDS if (dids.get(d) or {}).get("value") is None]
             tft = (dids.get("1E1C") or {}).get("value")
+            misf = {d: (dids.get(d) or {}).get("value") for d in ENHANCED_DIDS[1:]}
+            vals = [v for v in misf.values() if v is not None]
+            out_r = [f"{d} {v:g}" for d, v in misf.items() if v is not None and abs(v) > MISF_SANE]
+            odd_misf = (("misfire values outside +/-" + f"{MISF_SANE:g}: " + ", ".join(out_r)) if out_r else
+                        (f"all six misfire values are {vals[0]:g}: stuck? (all 0 is normal at a smooth idle)"
+                         if len(vals) == 6 and len(set(vals)) == 1 and vals[0] != 0 else ""))
             broke = stopped_by(rec)
             if broke:
                 self.grade("78.read", FAIL, f"couldn't read: module read stopped ({broke})", ev, files)
@@ -975,6 +1044,8 @@ class Session:
             elif not TFT_SANE_C[0] <= tft <= TFT_SANE_C[1]:
                 self.grade("78.read", LOOK, f"transmission temp {tft:g} C is outside {TFT_SANE_C[0]:.0f}-"
                            f"{TFT_SANE_C[1]:.0f} C at warm idle", ev, files)
+            elif odd_misf:
+                self.grade("78.read", LOOK, odd_misf, ev, files)
             else:
                 self.grade("78.read", PASS, f"all seven read; transmission {tft:g} C", ev, files)
             ok = bool(rec.get("adapter_restored")) and adapter_ok(out)
@@ -1106,7 +1177,7 @@ class Session:
                 self.skip_phase_items("drive", "drive skipped by the owner")
                 return "skipped", "drive skipped by the owner"
         if self.parked:
-            raise Stop("no drive from this pass to stop: start one with ./diag "
+            raise Stop(f"no drive from this pass to stop: start one with {self.diag()} "
                        f"{self.vdir.name} car_checks run --phase drive --resume")
         self.ensure_vin()
         if not self.c_start():
@@ -1146,7 +1217,7 @@ class Session:
             self.say("Logging. Drive 15 minutes, then park and press Enter.")
         else:
             self.say("Logging. Drive 15 minutes, park, then run car checks parked.")
-            print(f"Logging. Drive 15 minutes, park, then run `./diag {self.vdir.name} car_checks parked`")
+            print(f"Logging. Drive 15 minutes, park, then run `{self.diag()} {self.vdir.name} car_checks parked`")
         print("Nobody touches the laptop while driving.")
         return True
 
@@ -1154,7 +1225,7 @@ class Session:
         """The drive is (or was) logging: wait for parking (interactive), or leave it to `parked`."""
         halted = self.prev.get("drive") == "stopped"   # a Ctrl-C or crash: stop it now, don't keep driving
         if self.ctx.get("drive_running") and self.own_drive() and not (self.parked or halted):
-            msg = f"the drive is logging: after parking, run `./diag {self.vdir.name} car_checks parked`"
+            msg = f"the drive is logging: after parking, run `{self.diag()} {self.vdir.name} car_checks parked`"
             if not self.interactive:
                 return "driving", msg
             try:
@@ -1267,7 +1338,7 @@ class Session:
             self.grade("86.drive", FAIL, f"couldn't read: drive log {'unreadable' if not rate else 'empty'} "
                        f"(drive stop exit {rc})", ev, files)
         elif not stopped:
-            self.grade("86.drive", LOOK, f"drive stop didn't confirm the stop (exit {rc}): run `./diag "
+            self.grade("86.drive", LOOK, f"drive stop didn't confirm the stop (exit {rc}): run `{self.diag()} "
                        f"{self.vdir.name} drive stop` and check its captures", ev, files)
         elif by_hand:
             self.grade("86.drive", LOOK, "stopped by hand: check that `drive stop` said `log stopped` (not left "
@@ -1466,8 +1537,8 @@ class Session:
         missing = [k for k, v in kinds.items() if not v]
         status_line = next((l for l in out1.splitlines() if l.startswith("Files:")), "")
         if not dec2:
-            self.grade("84.dec2", SKIP, f"no {DEC2} scan or drive log on this machine (they're on the Pi): run "
-                       f"`./diag {self.vdir.name} car_checks run --phase pi` there", [status_line], files)
+            self.grade("84.dec2", SKIP, f"no {DEC2} scan or drive log on this machine (they're on the Pi): on the Pi "
+                       f"(Linux) run `./diag {self.vdir.name} car_checks run --phase pi`", [status_line], files)
             self.grade("84.upload", SKIP, f"no {DEC2} files here")
             return {"dec2": []}
         miss_text = "; ".join(f"no {DEC2} {k} here: check on the Pi" for k in missing)
@@ -1511,6 +1582,8 @@ class Session:
         old = self.load()
         self.parked = parked
         if redo:
+            if (ITEM[redo][2] if redo in ITEM else redo) in ("keyon", "warm", "drive"):
+                self.check_watcher()   # before anything of the pass is cleared
             phase, old = self.open_redo(redo, old), old
             resume = True
         if parked and not drive_pending(old):
@@ -1518,18 +1591,22 @@ class Session:
         pending = drive_pending(old)
         cont = bool(old) and (resume or parked or pending)
         phases = ["drive", "pi"] if parked else [phase] if phase else list(PHASES)
+        todo = [p for p in phases if not (cont and old["phases"].get(p, {}).get("status") == "done")]
+        if any(p in ("keyon", "warm") for p in todo) or ("drive" in todo and not pending):
+            self.check_watcher()   # before anything is archived or touches the adapter (grading a drive doesn't)
         # before anything is archived: someone else's drive owns the port
         if self.drive_busy((old or {}).get("context") or {} if cont else {}) and any(p != "pi" for p in phases):
-            raise Stop(f"A drive is logging (logs/.drive.json): one process owns the port. `./diag "
+            raise Stop(f"A drive is logging (logs/.drive.json): one process owns the port. `{self.diag()} "
                        f"{self.vdir.name} drive stop` first.")
         if cont:
             self.state = old
             self.only = set(old["only"]) if old.get("only") and self.only is None else self.only
             print(f"Resuming the pass started {old['started']}."
                   + ("" if resume or parked else " Its drive isn't graded yet, so this run continues it (after "
-                     f"parking: ./diag {self.vdir.name} car_checks parked)."))
+                     f"parking: {self.diag()} {self.vdir.name} car_checks parked)."))
         elif parked:
-            raise Stop("no car checks pass here: nothing to stop. `./diag <vehicle> drive stop` stops any drive.")
+            raise Stop(f"no car checks pass here: nothing to stop. `{self.diag()} {self.vdir.name} drive stop` "
+                       "stops any drive.")
         else:
             if old and any(v.get("status") != "done" for v in old.get("phases", {}).values()):
                 keep = self.archive(old)
@@ -1549,7 +1626,7 @@ class Session:
                     continue
                 if ph in ("keyon", "warm") and self.ctx.get("drive_running") and self.own_drive():
                     print(f"{PHASE_TITLE[ph]}: not now, this pass's drive is logging (it owns the port). After "
-                          f"parking: ./diag {self.vdir.name} car_checks parked, then --resume.")
+                          f"parking: {self.diag()} {self.vdir.name} car_checks parked, then --resume.")
                     continue
                 current = ph
                 self.state["phases"][ph] = {"status": "running"}
@@ -1571,7 +1648,7 @@ class Session:
                     else:   # e.g. Ctrl-C inside the after-parking `drive stop`: .drive.json already says stopped
                         self.drive_not_running()
                 except KeyboardInterrupt:
-                    print(f"drive stop was interrupted: run `./diag {self.vdir.name} drive stop` yourself.")
+                    print(f"drive stop was interrupted: run `{self.diag()} {self.vdir.name} drive stop` yourself.")
                     if not self.own_json():
                         self.drive_not_running()
             self.halt(current, "stopped (Ctrl-C)")
@@ -1596,7 +1673,7 @@ class Session:
         else:
             raise Stop(f"--redo takes a phase ({', '.join(PHASES)}) or an item id (e.g. 82.columns), not {redo!r}")
         if not old:
-            raise Stop(f"no saved car checks pass to redo: start one with ./diag {self.vdir.name} car_checks run")
+            raise Stop(f"no saved car checks pass to redo: start one with {self.diag()} {self.vdir.name} car_checks run")
         phase_issues = {i[1] for i in ITEMS if i[2] == ph and i[1]}
         if self.only:
             issues = self.only
@@ -1612,7 +1689,7 @@ class Session:
                        f"{sorted(pass_only)}); start a new pass for them")
         ctx = old.setdefault("context", {})
         if ph != "pi" and drive_pending(old):   # checked before anything is cleared
-            raise Stop(f"this pass's drive isn't graded yet: grade it first with ./diag {self.vdir.name} "
+            raise Stop(f"this pass's drive isn't graded yet: grade it first with {self.diag()} {self.vdir.name} "
                        "car_checks parked (never two drives at once; a scan now would replace its start codes)")
         if ph == "drive":
             why = self.stray_logger(ctx)
@@ -1672,7 +1749,7 @@ class Session:
             self.state["phases"][phase] = {"status": "stopped", "reason": why}
         self.save()
         md = self.write_report()
-        print(f"State saved. Report so far: {self.rel(md)}. Continue with: ./diag {self.vdir.name} car_checks run "
+        print(f"State saved. Report so far: {self.rel(md)}. Continue with: {self.diag()} {self.vdir.name} car_checks run "
               "--resume", flush=True)
 
     # ------------------------------------------------------------------ report
@@ -1798,6 +1875,14 @@ def scan_ok(rec, out):
                   f"{rec.get('battery_v')} V"]
 
 
+def port_problem(out):
+    """obd_tool's own line about a port it couldn't open (busy, held by another program, permission), or ''."""
+    for l in (out or "").splitlines():
+        if re.search(r"can't open|stayed busy|hold the port|holds it|permission denied|[Pp]ort.*busy", l):
+            return l.strip().rstrip(".")
+    return ""
+
+
 def _tail(out, n=4):
     return [l for l in (out or "").splitlines() if l.strip()][-n:]
 
@@ -1817,7 +1902,7 @@ def cmd_status(vdir):
     s = Session(vdir)
     st = s.load()
     if not st:
-        print("No car checks pass here yet: ./diag <vehicle> car_checks run")
+        print(f"No car checks pass here yet: {diag_cmd()} {Path(vdir).name} car_checks run")
         return
     s.state = st
     s.only = set(st["only"]) if st.get("only") else None
@@ -1852,7 +1937,7 @@ def main(argv=None, vehicle_dir=None, **kw):
     r.add_argument("--resume", action="store_true")
     r.add_argument("--force-drive", action="store_true",
                    help="start the drive although a PID saved from the last drive is alive and its program can't "
-                        "be read (check `ps -p <PID>` first); never skips the other checks")
+                        "be told (check the PID first); never skips the other checks")
     r.add_argument("--redo", metavar="PHASE|ITEM", help="re-open a finished phase (or one item's steps) of the "
                    "saved pass and re-grade just those items, e.g. --redo warm --only 82 (implies --resume)")
     r.add_argument("--no-prompt", action="store_true", help="never ask (also when there's no terminal)")
@@ -1880,7 +1965,8 @@ def main(argv=None, vehicle_dir=None, **kw):
         if bad:
             sys.exit(f"--only: no checks for issue(s) {sorted(bad)}; known: {sorted(set(ISSUES) - {0})}")
     if not (vdir / "profile.md").is_file():
-        sys.exit("car_checks runs on an owned car's folder (profile.md with the VIN): ./diag <vehicle> car_checks run")
+        sys.exit("car_checks runs on an owned car's folder (profile.md with the VIN): "
+                 f"{diag_cmd()} <vehicle> car_checks run")
     if getattr(a, "force_drive", False):
         kw["force_drive"] = True
     s = Session(vdir, only=only, **kw)

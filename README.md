@@ -117,6 +117,13 @@ one now used by another program, no longer counts. When car_checks can't read th
 check `ps -p <PID>`, and if it isn't obd_log add `--force-drive` to the redo command. That skips only the saved-PID
 check, never the 30-second one or a drive that is still logging.
 
+On a Pi with the auto_drive watcher installed (`pi/autodrive.sh install`), pause it before the checks: it opens the
+port every few seconds and starts its own drive at key on. car_checks stops before phases A-C (and before a
+`--redo` of them) while the watcher looks active (`logs/.auto_drive.json` updated in the last minute, or
+`systemctl --user is-active car-diag-autodrive.service`). Pause it with `systemctl --user stop
+car-diag-autodrive.service`, run the checks, then `systemctl --user start car-diag-autodrive.service`. Install it
+for the first time only after the pass's drive is graded.
+
 ### Captures: evidence when something happens
 On a drive log (`drive start`, or any `obd_log` test name containing "drive"), the logger watches for trigger conditions and, when one fires, saves a small evidence file next to the log: `logs/<drive log>_capture_<HHMMSS>_<trigger>.json` with what triggered it, the time, the codes before and after, and the log rows from 60 s before to 60 s after (taken from the running CSV). The file is written at the moment (`"status": "collecting"`), finished once the after-window is logged (`"complete"`), or at stop with what exists (`"cut_short"`, with a note saying how much). `drive_watch` says the trigger's line ("New engine code. Saved.") if voice is on, `drive stop` lists the captures, and `cloud plan` uploads them with the rest of the vehicle folder.
 
