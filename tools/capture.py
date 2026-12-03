@@ -159,8 +159,8 @@ class CodeWatch:
     unreadable/NO DATA reply never makes a code "gone" or "new". On non-CAN buses NO DATA may mean "none" or a
     lost reply: it becomes a baseline only after NO DATA for PENDING_EVERY_S (stored: and PID 01 count 0), and
     a code first read over such a baseline is captured with a note that it may have been there at the start.
-    Per ECU (replies with headers): an ECU first heard after its kind's start list gives its start list then,
-    unless PID 01's count rose since the start (its codes are captured with a note); a silent ECU keeps its codes.
+    Per ECU (replies with headers): codes in the first reply of an ECU first heard after its kind's start list
+    are captured with a "may be an old code" note; a silent ECU keeps its codes.
     A count drop before a kind's start list was read: codes first read against it may be start codes returning.
 
     Polls read Mode 07 and Mode 03 every PENDING_EVERY_S (codes from ECUs that PID 01 doesn't count, and codes
@@ -197,7 +197,7 @@ class CodeWatch:
         self.nodata_base = {k: False for k in KINDS}  # the baseline itself came from NO DATA
         self.weak_codes = set()                    # codes first read over a NO DATA baseline
         self.heard = {k: set() for k in KINDS}     # ECU headers that have answered, per kind
-        self.late_ecu = set()                      # codes of an ECU first heard after the start, the count risen
+        self.late_ecu = set()                      # codes in the first reply of an ECU first heard after the start
         self.cleared = {k: False for k in KINDS}   # the count dropped before this kind's start list was read
         self.returning = set()                     # codes first read against such a list
         self.count0 = None                         # PID 01 count at the start
@@ -317,9 +317,10 @@ class CodeWatch:
     def _absorb(self, codes, ecus, t):
         """Fold accepted lists into what's known. Returns ({kind: accepted list or None}, new codes).
         ecus: {kind: headers that answered} when the reply had headers. An ECU first heard after its kind's start
-        list was read: its first reply is its start list (logged), unless PID 01's count rose since the start
-        (then its codes are captured with a note). An ECU heard before that is silent now keeps its codes."""
-        acc, new = {}, []
+        list was read: the codes in its first reply are captured with a note (they may be old: PID 01 counts only
+        the engine ECU's codes, so nothing tells old from new). An ECU heard before that is silent now keeps its
+        codes."""
+        acc, new, seen0 = {}, [], set(self.seen)
         for k, v in codes.items():
             real = isinstance(v, list)
             a = acc[k] = self._accept(k, v, t)
@@ -338,17 +339,9 @@ class CodeWatch:
                     late = hs - self.heard[k]
                     if late:
                         self.heard[k] |= late
-                        theirs = {c for c in a if ecu(c) in late and c not in self.seen}
-                        rose = isinstance(self.state[1], int) and isinstance(self.count0, int) and \
-                            self.state[1] > self.count0
-                        if rose:
-                            self.late_ecu |= theirs
-                        else:
-                            self.base[k] |= theirs
-                            if theirs:
-                                self.notice = (f"ECU {', '.join(sorted(late))} answered {MODE[k]} for the first time "
-                                               f"at {t:.0f} s: its codes ({', '.join(sorted(map(dtc, theirs)))}) "
-                                               f"count as start codes")
+                        # its first reply may hold old codes or new ones: captured (with this read's other
+                        # new codes, one capture) with a note, then known like any captured code
+                        self.late_ecu |= {c for c in a if ecu(c) in late and c not in seen0}
                 elif hs:
                     self.heard[k] |= hs
                 fresh = [c for c in a if c not in self.seen and c not in self.base[k] and c not in new]
@@ -632,8 +625,8 @@ NOTE_UNREAD_STORED = "stored codes unreadable at the time: the count rise isn't 
 NOTE_STORED_LATER = "stored codes unreadable at the time"
 NOTE_NO_BASE = "stored codes before this were unreadable: can't tell which stored code is new"
 NOTE_NOTHING = "codes read later show no stored code that explains this"
-NOTE_LATE_ECU = ("This ECU didn't answer at the start, so this may be an old code (the stored code count has "
-                 "risen since the start).")
+NOTE_LATE_ECU = ("This ECU didn't answer at the start, so this may be an old code: its first reply came after the "
+                 "start-of-drive codes were read.")
 NOTE_RETURNING = ("The stored code count dropped before the start codes were first read: this may be a start code "
                   "returning after a clear.")
 NOTE_GUESS = ("Codes were unreadable across more than one event: they were first read together at {t:.0f} s, so "

@@ -1528,17 +1528,30 @@ class EcuMissingAtTheStart(unittest.TestCase):  # round 5, finding 3 (hand.py S4
             return True, count(t), {"pending": {"7E8": []} | ({} if miss(t) else {"7E9": []}), "stored": st}
         return s
 
-    def test_ecu_silent_at_the_first_read_is_a_start_list_when_it_answers(self):
+    def test_ecu_silent_at_the_first_read_gives_one_noted_capture_when_it_answers(self):
         for name, miss in (("first read", lambda t: t < 4), ("every other read", lambda t: int(t) % 4 == 0),
                            ("first 60 s", lambda t: t < 60)):
             with self.subTest(name):
-                self.assertEqual(self.drive(self.s4(miss)), [])
+                cs = self.drive(self.s4(miss))   # old or new can't be told: captured, said so, once
+                self.assertEqual([cap_keys(c) for c in cs], [["7E9:U0100"]])
+                self.assertIn("didn't answer at the start", cs[0]["codes_note"])
+                self.assertIn("may be an old code", cs[0]["codes_note"])
 
-    def test_ecu_first_heard_after_the_count_rose_is_captured_with_a_note(self):
-        cs = self.drive(self.s4(lambda t: t < 60, count=lambda t: 2 if t >= 40 else 1))
-        u = [c for c in cs if "7E9:U0100" in cap_keys(c)]
-        self.assertEqual(len(u), 1)
-        self.assertIn("didn't answer at the start", u[0]["codes_note"])
+    def test_late_ecu_codes_whatever_the_count_did(self):   # r86h late.py A, B and the rise-then-clear variant
+        for name, count in (("flat", lambda t: 1), ("rose", lambda t: 2 if t >= 40 else 1),
+                            ("rose then cleared", lambda t: 2 if 40 <= t < 50 else 1)):
+            with self.subTest(name):
+                cs = self.drive(self.s4(lambda t: t < 60, count=count))
+                u = [c for c in cs if "7E9:U0100" in cap_keys(c)]
+                self.assertEqual(len(u), 1)
+                self.assertIn("didn't answer at the start", u[0]["codes_note"])
+
+    def test_late_ecu_first_reply_is_one_capture_for_all_its_codes(self):
+        def s(t):
+            late = {} if t < 60 else {"7E9": ["U0100", "U0121", "P0700"]}
+            return False, 0, {"pending": {"7E8": []} | ({} if t < 60 else {"7E9": []}), "stored": {"7E8": []} | late}
+        cs = self.drive(s)
+        self.assertEqual([sorted(cap_keys(c)) for c in cs], [["7E9:P0700", "7E9:U0100", "7E9:U0121"]])
 
     def test_ecu_with_no_codes_answers_and_a_new_code_from_it_is_new(self):
         def s(t):
@@ -1659,10 +1672,12 @@ def random_drive(seed, secs=900):
             return any(e[0] <= t and (e[1] is None or t < e[1]) and (e[2] is None or t < e[2]) for e in es)
         return on(es, t, 0)
 
+    counted = {"7E8:"}   # ECUs whose codes PID 01 counts (some cars count the TCM's too: set below)
+
     def view(t):
         pend = sorted(c for c, es in eps.items() if pending(c, es, t))
         stor = sorted(c for c, es in eps.items() if on(es, t, 1))
-        count = sum(1 for c in stor if c.startswith("7E8:") and c[4:] not in NOMIL)
+        count = sum(1 for c in stor if c[:4] in counted and c[4:] not in NOMIL)
         return count > 0, count, pend, stor
 
     def faults(t):
@@ -1690,6 +1705,8 @@ def random_drive(seed, secs=900):
     # fault. Drawn from their own generator so the drives above stay what they were for each seed.
     r2 = random.Random(f"{seed}-ecus")
     ecus = {"7E8"} | ({"7E9"} if any(k.startswith("7E9:") for k in eps) or r2.random() < 0.5 else set())
+    if "7E9" in ecus and r2.random() < 0.25:
+        counted.add("7E9:")
     silent = []
     if "7E9" in ecus and r2.random() < 0.35:
         a = 0.0 if r2.random() < 0.5 else r2.uniform(10, secs - 130)
@@ -1712,7 +1729,7 @@ def random_drive(seed, secs=900):
 
     first = {c: min(e[0] for e in es) for c, es in eps.items()}   # pending or stored, whichever first
     truth = {"start": set(start), "fresh": set(fresh), "first": first, "view": view, "noncan": noncan,
-             "spans": spans, "silent": silent, "ecus": ecus}
+             "spans": spans, "silent": silent, "ecus": ecus, "counted": counted}
     return codes_at, truth
 
 
@@ -1851,8 +1868,32 @@ def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
                         bad.append(f"followup at {e['t_s']} settled at {s} with others, no guess note")
                     if "best guess" not in (c.get("codes_note") or ""):
                         bad.append(f"capture at {c['t_s']} settled at {s} with others, no guess note")
-    in_base = set().union(*(b or set() for b in w.base.values()))
-    for key in truth["fresh"] - in_base:   # readable for a poll interval after its kind's baseline: must be caught
+    def in_start_read(key):   # the only exemption: the key was in a kind's start-of-drive read itself
+        return any(w.base_t[k] is not None and readable(w.base_t[k], k) and key in reads[w.base_t[k]][2][k]
+                   for k in ("pending", "stored"))
+    if read_at is not None:   # a late ECU's first reply: every code in it not read before is in a noted capture
+        before = set()
+        heard = {}
+        for t in sorted(read_at):
+            for k in ("pending", "stored"):
+                if not readable(t, k):
+                    continue
+                hs = reads[t][2].get("ecus", set())
+                if w.base_t[k] is not None and t > w.base_t[k] and not w.nodata_base[k]:
+                    if "7E9" in hs and "7E9" not in heard.setdefault(k, set()) and heard[k]:
+                        for key in reads[t][2][k]:
+                            if key.startswith("7E9:") and key not in before and not in_start_read(key) and not any(
+                                    key in cap_keys(c) and "didn't answer at the start" in (c.get("codes_note") or "")
+                                    for c in cs):
+                                bad.append(f"{key} in ECU 7E9's first reply ({k}, {t} s) without a noted capture")
+                if w.base_t[k] is not None and t >= w.base_t[k]:
+                    heard.setdefault(k, set()).update(hs)
+            for k in ("pending", "stored"):
+                if readable(t, k):
+                    before |= set(reads[t][2][k])
+    for key in truth["fresh"]:   # readable for a poll interval after its kind's baseline: must be caught
+        if in_start_read(key):
+            continue
         for k in ("pending", "stored"):
             bt = w.base_t[k]
             if bt is None or w.base[k] is None:
@@ -1877,7 +1918,7 @@ def oracle_run(seed, secs=900):
 
     def reader(c):   # records when the watcher read stored codes (a fact about the drive, not its verdicts)
         r = dec(c)
-        return lambda kinds: ("stored" in kinds and read_at.add(c["_t"])) or r(kinds)
+        return lambda kinds: (set(kinds) == {"pending", "stored"} and read_at.add(c["_t"])) or r(kinds)
     cs = drive_caps(timed, secs, w, reader)
     return cs, oracle(cs, truth, w, codes_at, secs, read_at)
 
@@ -1893,12 +1934,12 @@ class RandomDrives(unittest.TestCase):
                 noted[k] += any(k in (c.get("codes_note") or "") for c in cs)
         self.assertEqual(failed, {})
         self.assertTrue(noted["best guess"] >= 10 and noted["returning after a clear"] >= 3
-                        and noted["didn't answer at the start"] >= 1, noted)   # the required notes are exercised
+                        and noted["didn't answer at the start"] >= 5, noted)   # the required notes are exercised
 
     def test_the_simulator_covers_the_hard_cases(self):
         n = {k: 0 for k in ("unreadable", "unreadable_at_0", "nodata", "nodata03", "partial", "clear", "count_rise",
                             "start_codes", "two_new", "other_ecu", "same_dtc_two_ecus", "count_not_len", "noncan",
-                            "ecu_silent", "ecu_silent_at_0", "code_free_ecu")}
+                            "ecu_silent", "ecu_silent_at_0", "code_free_ecu", "tcm_in_pid01")}
         for seed in ORACLE_SEEDS:
             codes_at, truth = random_drive(seed)
             seen = [codes_at(t) for t in range(0, 900, 2)]
@@ -1918,6 +1959,7 @@ class RandomDrives(unittest.TestCase):
             n["noncan"] += truth["noncan"]
             n["ecu_silent"] += bool(truth["silent"])
             n["ecu_silent_at_0"] += any(a == 0 for a, _ in truth["silent"])
+            n["tcm_in_pid01"] += "7E9:" in truth["counted"]
             n["code_free_ecu"] += "7E9" in truth["ecus"] and not any(k.startswith("7E9:") for k in keys)
         self.assertTrue(all(v >= 10 for v in n.values()), n)
 
