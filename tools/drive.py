@@ -478,7 +478,9 @@ def stop(a):
             rc = subprocess.call(argv + (["--apply"] if a.apply else []))
     elif memo:
         print(f"  Recording {memo}: {'skipped (--no-notes)' if a.no_notes else 'empty or missing'}")
-    print(cloud_line())  # last, so the reminder shows right when the newest log is finished (#84)
+    line = cloud_line()  # last, so the reminder shows right when the newest log is finished (#84)
+    if line:  # None: a prospect (no profile.md, no Drive folder); the Drive copy is for owned cars
+        print(line)
     if rc:
         sys.exit(rc)
 

@@ -84,6 +84,15 @@ def make_vehicle(vdir, folder=True):
     return vdir
 
 
+BIG = 101_000_000   # just over cloud.MAX_MB (sparse: no 100 MB written)
+
+
+def big(p, size=BIG):
+    with open(p, "ab") as f:
+        f.truncate(size)
+    return p
+
+
 def upload_all(vdir):
     """What Claude does after a plan: upload each file and mark it with the plan line's sha256."""
     for x in plan(vdir):
@@ -183,6 +192,124 @@ class PendingCli(unittest.TestCase):  # issue #84: what pi/power.sh calls
         self.assertIn("logs/x.csv (new)", r.stdout)
 
 
+class CorruptState(unittest.TestCase):  # review #1: a state file that can't be read is an error, never "empty"
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "vehicles"
+        self.v = make_vehicle(self.root / "2012-test-car")
+        (self.v / "scans" / "scan_2026-12-01.md").write_text("# scan\n", encoding="utf-8")
+        upload_all(self.v)
+        self.state = self.v / ".cloud.json"
+
+    def tearDown(self):
+        if self.state.exists():
+            self.state.chmod(0o644)
+        self.tmp.cleanup()
+
+    def cli(self, *args, cwd=None):
+        return subprocess.run([sys.executable, str(ROOT / "tools" / "cloud.py"), *args], cwd=cwd or self.v,
+                              capture_output=True, text=True)
+
+    def corrupt(self):
+        self.state.write_text("{not json", encoding="utf-8")
+
+    def test_invalid_json_is_an_error(self):
+        self.corrupt()
+        with self.assertRaises(cloud.StateError):
+            cloud.pending(self.v)
+        with self.assertRaises(cloud.StateError):
+            cloud.pending_line(self.v)
+        r = self.cli("pending", "--all", "--vehicles", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("2012-test-car/.cloud.json", r.stdout + r.stderr)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "chmod 000 (POSIX, not root)")
+    def test_unreadable_state_is_an_error(self):
+        self.state.chmod(0)
+        r = self.cli("pending", "--all", "--vehicles", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(".cloud.json", r.stdout + r.stderr)
+
+    def test_plan_mark_status_and_car_file_refuse_and_keep_the_file(self):
+        self.corrupt()
+        for args in (["plan"], ["mark", "scans", "x"], ["mark", "scans/scan_2026-12-01.md", "x", "--sha256", "0" * 64],
+                     ["status"], ["car-file", "doc-id", "https://docs.google.com/x"]):
+            with self.subTest(args=args):
+                r = self.cli(*args)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(".cloud.json", r.stdout + r.stderr)
+                self.assertEqual(self.state.read_text(encoding="utf-8"), "{not json")
+
+    def test_missing_vehicles_dir_is_an_error(self):  # review #3
+        r = self.cli("pending", "--all", "--vehicles", str(Path(self.tmp.name) / "nope"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("nope", r.stdout + r.stderr)
+
+    def test_no_state_file_is_still_fine(self):
+        self.state.unlink()
+        self.assertFalse(cloud.has_folder(self.v))
+        self.assertEqual([x["reason"] for x in cloud.pending(self.v)], ["new"] * len(cloud.pending(self.v)))
+
+
+class Oversize(unittest.TestCase):  # review #2: over MAX_MB never uploads, so say so instead of hiding it
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "vehicles"
+        self.v = make_vehicle(self.root / "2012-test-car")
+        (self.v / "scans" / "scan_2026-12-01.md").write_text("# scan\n", encoding="utf-8")
+        upload_all(self.v)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, str(ROOT / "tools" / "cloud.py"), "pending", *args], cwd=self.v,
+                              capture_output=True, text=True)
+
+    def test_oversize_is_its_own_group_not_pending(self):
+        big(self.v / "logs" / "drive_memo.mka")
+        c = cloud.check(self.v)
+        self.assertEqual(c["pending"], [])
+        self.assertEqual([(x["rel"], x["size"]) for x in c["oversize"]], [("logs/drive_memo.mka", BIG)])
+
+    def test_uploaded_file_that_grew_past_the_limit_is_oversize_not_up_to_date(self):
+        memo = self.v / "logs" / "drive_memo.mka"
+        memo.write_bytes(b"short")
+        upload_all(self.v)
+        self.assertEqual(cloud.check(self.v)["oversize"], [])
+        big(memo)
+        c = cloud.check(self.v)
+        self.assertEqual(c["pending"], [])
+        self.assertEqual([x["rel"] for x in c["oversize"]], ["logs/drive_memo.mka"])
+
+    def test_cli_only_oversize_exits_4_with_size(self):
+        big(self.v / "logs" / "drive_memo.mka")
+        r = self.cli()
+        self.assertEqual(r.returncode, cloud.OVERSIZE_EXIT, r.stdout + r.stderr)
+        self.assertIn("too big to upload (1): logs/drive_memo.mka (101 MB)", r.stdout)
+
+    def test_cli_pending_and_oversize_exits_3_and_lists_both(self):
+        big(self.v / "logs" / "drive_memo.mka")
+        (self.v / "logs" / "drive.csv").write_text("t\n", encoding="utf-8")
+        r = self.cli()
+        self.assertEqual(r.returncode, cloud.PENDING_EXIT, r.stdout + r.stderr)
+        self.assertIn("logs/drive.csv (new)", r.stdout)
+        self.assertIn("too big to upload (1)", r.stdout)
+
+    def test_pending_line_counts_oversize_recordings(self):
+        big(self.v / "logs" / "drive_memo.mka")
+        self.assertIn("1 recording too big to upload, copy it by hand", cloud.pending_line(self.v))
+        (self.v / "logs" / "drive.csv").write_text("t\n", encoding="utf-8")
+        line = cloud.pending_line(self.v)
+        self.assertIn("1 file new or changed", line)
+        self.assertIn(" · 1 recording too big to upload, copy it by hand", line)
+
+    def test_plan_still_skips_oversize(self):
+        big(self.v / "logs" / "drive_memo.mka")
+        skips = [x for x in plan(self.v) if x["action"] == "skip"]
+        self.assertEqual(skips[0]["rel"], ["logs/drive_memo.mka"])
+
+
 BASH = shutil.which("bash")
 
 
@@ -240,12 +367,53 @@ class PowerOff(unittest.TestCase):  # issue #84: never really powers off: system
         self.assertIn("logs/2026-12-02_test_drive_1700.csv", r.stdout)   # still says what it leaves behind
 
     def test_failed_check_refuses_too(self):  # never a false "nothing pending"
-        st = {"folders": {"": {"id": "top"}}, "files": "broken"}
-        (self.v / ".cloud.json").write_text(json.dumps(st), encoding="utf-8")
+        for bad in (json.dumps({"folders": {"": {"id": "top"}}, "files": "broken"}), "{not json"):
+            with self.subTest(bad=bad):
+                (self.v / ".cloud.json").write_text(bad, encoding="utf-8")
+                r = self.power("off")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(self.systemctl_calls(), [])
+                self.assertIn("couldn't check", r.stdout)
+                self.assertIn("--anyway", r.stdout)
+
+    def test_missing_vehicles_dir_refuses(self):  # review #3
+        shutil.rmtree(self.root)
         r = self.power("off")
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.systemctl_calls(), [])
-        self.assertIn("--anyway", r.stdout + r.stderr)
+        self.assertIn("couldn't check", r.stdout)
+
+    def test_no_drive_folder_anywhere_says_so_then_powers_off(self):  # review #3
+        shutil.rmtree(self.v)
+        r = self.power("off")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no vehicle has a Drive folder", r.stdout)
+        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
+
+    def test_anyway_with_failed_check_says_couldnt_check(self):  # review minor
+        (self.v / ".cloud.json").write_text("{not json", encoding="utf-8")
+        r = self.power("off", "--anyway")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("couldn't check", r.stdout)
+        self.assertNotIn("Left on the Pi", r.stdout)
+        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
+
+    def test_only_oversize_files_are_shown_but_do_not_block(self):  # review #2
+        big(self.v / "logs" / "2026-12-02_test_drive_1700_memo.mka")
+        r = self.power("off")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("too big to upload (1)", r.stdout)
+        self.assertIn("logs/2026-12-02_test_drive_1700_memo.mka", r.stdout)
+        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
+
+    def test_pending_plus_oversize_refuses_and_lists_both(self):  # review #2
+        big(self.v / "logs" / "2026-12-02_test_drive_1700_memo.mka")
+        (self.v / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")
+        r = self.power("off")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.systemctl_calls(), [])
+        self.assertIn("logs/2026-12-02_test_drive_1700.csv (new)", r.stdout)
+        self.assertIn("too big to upload (1)", r.stdout)
 
     def test_reboot_is_unchanged(self):
         (self.v / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")

@@ -21,35 +21,45 @@ say() {  # spoken if voice is on and a speaker is attached; always printed
   echo "$1"
 }
 
-uploads_pending() {  # 0 = nothing waiting; else prints what is (or why the check failed)
-  local out rc=0
-  out="$(cd "$REPO" && ./diag run cloud pending --all 2>&1)" || rc=$?
-  [ "$rc" -eq 0 ] && return 0
-  if [ "$rc" -eq 3 ]; then
-    echo "Not shutting down: these files haven't reached Google Drive yet."
-    echo "$out" | sed 's/^/  /'
-    echo "Upload them first (tell Claude \"update the car file\"), or power off anyway: pi/power.sh off --anyway"
-  else
-    echo "Not shutting down: couldn't check for files waiting to upload (exit $rc):"
-    echo "$out" | sed 's/^/  /'
-    echo "Power off anyway: pi/power.sh off --anyway"
-  fi
-  return 1
+check_uploads() {  # sets CHECK_RC / CHECK_OUT from `cloud pending --all` (0 ok, 3 pending, 4 only too big)
+  CHECK_RC=0
+  CHECK_OUT="$(cd "$REPO" && ./diag run cloud pending --all --quiet 2>&1)" || CHECK_RC=$?
 }
+
+indent() { if [ -n "$1" ]; then printf '%s\n' "$1" | sed 's/^/  /'; fi; }
 
 case "${1:-}" in
   off)
-    if [ "${2:-}" = "--anyway" ]; then
-      if ! out="$(cd "$REPO" && ./diag run cloud pending --all 2>&1)"; then
-        echo "Powering off anyway. Left on the Pi, not in Google Drive:"
-        echo "$out" | sed 's/^/  /'
-      fi
-    elif [ -n "${2:-}" ]; then
-      echo "unknown option: $2 (only --anyway)"; exit 2
-    elif ! uploads_pending; then
-      say "Files not uploaded yet. Not shutting down." >/dev/null
-      exit 1
+    anyway=""
+    if [ "${2:-}" = "--anyway" ]; then anyway=1
+    elif [ -n "${2:-}" ]; then echo "unknown option: $2 (only --anyway)"; exit 2
     fi
+    check_uploads
+    case "$CHECK_RC" in
+      0|4)  # nothing to upload; too-big files can't be uploaded by Claude, so show them but don't block
+        if [ -n "$CHECK_OUT" ]; then printf '%s\n' "$CHECK_OUT"; fi ;;
+      3)
+        if [ -n "$anyway" ]; then
+          echo "Powering off anyway. Left on the Pi, not in Google Drive:"
+          indent "$CHECK_OUT"
+        else
+          echo "Not shutting down: these files haven't reached Google Drive yet."
+          indent "$CHECK_OUT"
+          echo "Upload them first (tell Claude \"update the car file\"), or power off anyway: pi/power.sh off --anyway"
+          say "Files not uploaded yet. Not shutting down." >/dev/null
+          exit 1
+        fi ;;
+      *)
+        if [ -n "$anyway" ]; then
+          echo "Powering off anyway; couldn't check for files waiting to upload (exit $CHECK_RC):"
+          indent "$CHECK_OUT"
+        else
+          echo "Not shutting down: couldn't check for files waiting to upload (exit $CHECK_RC):"
+          indent "$CHECK_OUT"
+          echo "Power off anyway: pi/power.sh off --anyway"
+          exit 1
+        fi ;;
+    esac
     say "Shutting down. Unplug when the green light stops blinking."
     exec systemctl poweroff --no-ask-password ;;
   reboot)

@@ -116,8 +116,9 @@ class StaleDrivePids(InTempDir):
 
 # ------------------------------------------------------------------------------------------- #84
 class DriveStopCloudLine(InTempDir):  # the upload reminder appears right when the newest log is finished
-    def stop_output(self):
-        Path("profile.md").write_text("# test car\n", encoding="utf-8")
+    def stop_output(self, profile=True):
+        if profile:
+            Path("profile.md").write_text("# test car\n", encoding="utf-8")
         Path("logs/2026-12-02_test_drive_1700.csv").write_text("t_s,rpm\n0,800\n", encoding="utf-8")
         st = {"started": "2026-12-02 17:00:00", "start_hms": "17:00:00",
               "log": "logs/2026-12-02_test_drive_1700.csv", "boot_id": drive.boot_id()}
@@ -138,10 +139,17 @@ class DriveStopCloudLine(InTempDir):  # the upload reminder appears right when t
         self.assertIn("Drive upload:", last)
         self.assertIn("no Drive folder", last)
 
-    def test_broken_cloud_state_still_prints_the_line(self):  # never a false "up to date"
-        Path(".cloud.json").write_text(json.dumps({"folders": {"": {"id": "top"}}, "files": "broken"}), encoding="utf-8")
-        last = self.stop_output()[-1]
-        self.assertIn("couldn't check", last)
+    def test_broken_cloud_state_still_prints_the_line(self):  # never a false "up to date" or "no folder"
+        for bad in (json.dumps({"folders": {"": {"id": "top"}}, "files": "broken"}), "{not json"):
+            with self.subTest(bad=bad):
+                Path(".cloud.json").write_text(bad, encoding="utf-8")
+                last = self.stop_output()[-1]
+                self.assertIn("couldn't check", last)
+                self.assertNotIn("no Drive folder", last)
+
+    def test_prospect_without_profile_is_not_told_to_cloud_plan(self):  # review minor
+        out = self.stop_output(profile=False)
+        self.assertFalse(any("cloud plan" in l for l in out), out)
 
 
 # ------------------------------------------------------------------------------------------- #54
