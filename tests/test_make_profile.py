@@ -645,13 +645,18 @@ class ReviewRound2(unittest.TestCase):
 
     def test_bus_enter_reply_must_be_ok(self):
         prof = mp.validate(self.bus_profile())
-        e = FakeElm({"STP 53": ["?"], "STPR": ["33"]})
-        with self.assertRaises(mp.LinkError):
-            with mp.ModuleLink(e, prof) as link:
-                link.request(prof.module("BODY"), "22 ABCD")
-        self.assertNotIn("22 ABCD", e.sent)
-        self.assertNotIn("ATSH 726", e.sent)
-        self.assertEqual(e.sent[-2:], ["STP 33", "STPR"])  # still leaves the half-switched bus
+        for reply, leaves in ((["?"], False), (["STOPPED"], True), ([], True)):
+            with self.subTest(reply=reply):
+                e = FakeElm({"STP 53": reply, "STPR": ["33"]})
+                with self.assertRaises(mp.LinkError):
+                    with mp.ModuleLink(e, prof) as link:
+                        link.request(prof.module("BODY"), "22 ABCD")
+                self.assertNotIn("22 ABCD", e.sent)
+                self.assertNotIn("ATSH 726", e.sent)
+                # "?" = rejected, still on the default bus: nothing to leave (#81 review). Anything else: state
+                # unknown, so it still leaves the half-switched bus.
+                self.assertEqual(e.sent[-2:] == ["STP 33", "STPR"], leaves)
+                self.assertTrue(link.restored)
 
     def test_run_stops_with_reason_and_no_value(self):
         with tempfile.TemporaryDirectory() as d, mock.patch("sys.stdout"):

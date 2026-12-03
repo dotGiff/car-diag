@@ -26,7 +26,7 @@ Worked example: `examples/2012-ford-fusion/reports/2026-11-28_report.md`. Trims 
 
 ## 2. Connect and snapshot (key on, engine off)
 1. `./diag $V obd_tool probe`. A healthy battery reads 12.4–12.7 V at rest. Below 12.2 V, charge it before trusting anything, because low voltage sets random codes.
-2. `./diag $V obd_tool scan` writes `$D/scans/scan_*.md`. **The VIN must match the profile.** If it doesn't, stop and ask.
+2. `./diag $V obd_tool scan --modules` writes `$D/scans/scan_*.md` (`--modules` adds ABS, airbag, cluster... codes when the car has a make profile; `module info` says. A module marked "couldn't read" has unknown codes, not none). **The VIN must match the profile.** If it doesn't, stop and ask.
 3. **Freeze frame:** the scan's own section usually says `None`. Read it raw (reference §Freeze frame) for RPM, speed, load, coolant temperature, trims and loop status when the code set. That tells you *when* the fault happens (cold idle, hot cruise), and so which test to run.
 4. **Diff** against the last scan or report (`./diag $V latest "scans/scan_*.md" -n 2`): which codes are new, which are gone, which changed type (pending → confirmed, or only permanent left). Note readiness and distance/warm-ups since the last clear: small numbers with incomplete monitors mean a recent clear. Note MIL on or off, and every Mode 06 row that fails or sits near its limit.
    `./diag $V clear_check --for owner` gives the cleared-codes verdict in owner words ("monitors not ready yet, the light may come back"). Show its first line, and lead with it when it says recently cleared.
@@ -67,7 +67,7 @@ After every test, post `Found / Next / After that`, then run the next test this 
 ## 5. Stop and escalate
 - **A likely cause is named** when two independent pieces of evidence agree (a trim pattern plus a confirmed spray hit; a misfire that follows the swap) or a physical check shows it. State your confidence (high, medium, low).
 - **Needs a shop or a scope:** compression or leak-down tests, fuel pressure with no gauge, smoke tests, crank/cam waveforms, intermittent wiring faults, internal transmission faults, airbags (never probe SRS wiring).
-- **Needs OEM software** (FORScan for Ford, others in reference §Escalation): B, C and U codes in other modules, Mode 22 data the car's make profile doesn't declare (`./diag <v> module info`; VCT actual vs desired, transmission temperature, live per-cylinder misfire), relearns after a part swap. Ask the owner to export the report and read it. Actuator tests run only at the owner's explicit request.
+- **Needs OEM software** (FORScan for Ford, others in reference §Escalation): B, C and U codes in modules `scan --modules` couldn't read or doesn't list, Mode 22 data the car's make profile doesn't declare (`./diag <v> module info`; VCT actual vs desired, transmission temperature, live per-cylinder misfire), relearns after a part swap. Ask the owner to export the report and read it. Actuator tests run only at the owner's explicit request.
 
 ## 6. Before any part
 Get the exact part for this VIN and engine, check fitment and stock near the owner, and say plainly if it's likely dealer-only or discontinued. State the price, the difficulty, and whether it needs special tools or a helper. Give the cheapest check that would prove the part wrong first.

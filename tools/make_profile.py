@@ -25,6 +25,14 @@ Safety (core, a profile can't widen it):
   - Bus-switch commands a profile supplies must be exactly one of BUS_CMDS (STP 33, STP 53, STPR); the
     transport sends core's own string, never the profile's text, and refuses any command with a control
     character (a CR would split it into two commands).
+  - The transport itself is an allow-list too (LINK_CMDS): ModuleLink only ever writes ATH1 / ATH0, ATSH and
+    ATCRA with a 3-digit ID (or ATCRA alone), STP 33 / STP 53 / STPR, and a request the guard passed. Any other
+    protocol preset (STP 51 / 52 raw CAN, STP 54 29-bit...), a bus monitor (STMA, STM, ATMA), STPX, ATCAF0 or
+    anything else is refused before a byte is written.
+  - An extra bus (#81, Ford MS-CAN on pins 3/11 via STP 53) is entered only by the profile's own `enter`
+    commands, read with the car parked and key on, and always left with STP 33 + STPR 33 (restore, every exit).
+    "?" to the enter command = that bus is not available on this adapter or firmware (BusError.unavailable):
+    callers skip that bus's modules and say so. Drive logging (obd_log, drive, leak_hunt) never switches bus.
   - Module IDs: request in 700-7F7 (not 7DF or the J1979 response IDs), response = request + 8, matching the
     adapter's automatic ISO-TP flow control (sent to response - 8), so flow control only goes to a declared
     request ID.
@@ -88,7 +96,17 @@ class LinkError(RuntimeError):
 
 
 class BusError(LinkError):
-    """A bus switch the adapter didn't accept."""
+    """A bus switch the adapter didn't accept. unavailable: the enter command answered "?" (the adapter or its
+    firmware doesn't have that bus); bus: the bus it tried to enter (None when leaving failed)."""
+
+    def __init__(self, msg, bus=None, unavailable=False):
+        super().__init__(msg)
+        self.bus, self.unavailable = bus, unavailable
+
+
+UNAVAILABLE = "not available on this adapter or firmware"
+# Everything ModuleLink may write, as sent (one space where the adapter expects it). A request passes guard() first.
+LINK_CMDS = re.compile(r"ATH[01]|ATSH [0-9A-F]{3}|ATCRA( [0-9A-F]{3})?|STP 33|STP 53|STPR|[0-9A-F]{2}( [0-9A-F]+)?")
 
 
 # ----------------------------------------------------------------------------------------------- interface
@@ -97,13 +115,16 @@ class Bus:
     """name: e.g. "HS-CAN". protocol: ATDPN number this bus reads as (6 = ISO 15765-4 CAN 11/500).
     default: the bus OBD-II itself uses (no switch). enter/leave: adapter commands to switch to it and back
     (BUS_CMDS only; each must answer OK); confirm: (command, expected reply line) sent after `leave` to prove
-    the adapter is back, e.g. ("STPR", "33")."""
+    the adapter is back, e.g. ("STPR", "33"). enter_confirm: (command, expected reply) sent after `enter` to
+    prove the switch took, e.g. ("STPR", "53"); if it doesn't, the bus counts as unavailable (its modules
+    unknown, never silent) and the link still leaves it."""
     name: str
     protocol: str
     default: bool = False
     enter: tuple = ()
     leave: tuple = ()
     confirm: tuple = ()
+    enter_confirm: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -159,6 +180,12 @@ class MakeProfile:
     dids: tuple
     services: tuple         # keys of ENABLEABLE this make uses, e.g. ("22", "1901", "1902", "3E00")
     attribution: str = ""   # where the tables come from, with licence
+    # Module trouble codes (UDS 19 02 <mask>, #80; the read itself is make-neutral, module_codes.py). dtc_mask: the
+    # status mask this make's own tools send (2 hex digits; "" = no module code read). dtc_form: how this make's
+    # tools print a code, from {code} (letter + 4) and {ft} (failure type, 2 hex). dtc_source: where both came from.
+    dtc_mask: str = ""
+    dtc_form: str = "{code}:{ft}"
+    dtc_source: str = ""
     log_dids: tuple = ()    # DIDs `obd_log --enhanced` adds as log columns (each needs a column), in column order
 
     def bus(self, name):
@@ -166,6 +193,15 @@ class MakeProfile:
 
     def default_bus(self):
         return next(b for b in self.buses if b.default)
+
+    def bus_order(self):
+        """Buses in the order reads visit them: the default first (no switch), then each extra bus once."""
+        return [self.default_bus()] + [b for b in self.buses if not b.default]
+
+    def modules_in_bus_order(self, modules=None):
+        """Modules grouped by bus in bus_order(), profile order within a bus: one switch per extra bus."""
+        mods = list(self.modules if modules is None else modules)
+        return [m for b in self.bus_order() for m in mods if m.bus == b.name]
 
     def module(self, name):
         return next((m for m in self.modules if m.name == name), None)
@@ -191,6 +227,30 @@ def _hex(s, n=None):
     return bool(s) and re.fullmatch(r"[0-9A-F]+", s) is not None and (n is None or len(s) == n)
 
 
+DTC_MASK_REQUIRED = 0x0D  # ISO 14229-1 status bits 0 (testFailed), 2 (pending), 3 (confirmed): what reports show
+
+
+def _dtc_form_ok(form):
+    """Exactly one {code} and one {ft}, plain fields only; literal text safe in a markdown table cell."""
+    import string
+    try:
+        parts = list(string.Formatter().parse(form)) if isinstance(form, str) else None
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    fields = []
+    for text, name, spec, conv in parts:
+        if re.search(r"[|`{}\x00-\x1f\x7f]", text):
+            return False
+        if name is None:
+            continue
+        if name not in ("code", "ft") or spec or conv:
+            return False
+        fields.append(name)
+    return sorted(fields) == ["code", "ft"]
+
+
 def validate(p):
     """Raise ProfileError if the profile would widen the core rules or is malformed; else return it."""
     def bad(msg):
@@ -204,13 +264,20 @@ def validate(p):
     if sum(1 for b in p.buses if b.default) != 1:
         bad("needs exactly one default bus")
     for b in p.buses:
-        cmds = list(b.enter) + list(b.leave) + ([b.confirm[0]] if b.confirm else [])
+        cmds = (list(b.enter) + list(b.leave) + ([b.confirm[0]] if b.confirm else [])
+                + ([b.enter_confirm[0]] if b.enter_confirm else []))
         for c in cmds:
             if c not in BUS_CMDS:
                 bad(f"bus {b.name}: adapter command {c!r} is not exactly one of the core bus-switch commands "
                     f"({', '.join(BUS_CMDS)})")
         if b.confirm and (len(b.confirm) != 2 or not re.fullmatch(r"[0-9A-Z]{1,8}", str(b.confirm[1]))):
             bad(f"bus {b.name}: confirm must be (command, expected reply) with a plain expected reply")
+        if b.enter_confirm and (len(b.enter_confirm) != 2 or b.enter_confirm[0] != "STPR"
+                                or not re.fullmatch(r"[0-9A-Z]{1,8}", str(b.enter_confirm[1]))
+                                or (b.confirm and b.enter_confirm[1] == b.confirm[1])):
+            bad(f"bus {b.name}: enter_confirm must be ('STPR', <this bus's preset>), different from the default's")
+        if b.default and b.enter_confirm:
+            bad(f"default bus {b.name} can't have switch commands")
         if b.default and (b.enter or b.leave):
             bad(f"default bus {b.name} can't have switch commands")
         if not b.default and not (b.enter and b.leave):
@@ -256,6 +323,18 @@ def validate(p):
         seen.add((m.bus, m.request_id))
         if m.presence_did and not _hex(m.presence_did, 4):
             bad(f"module {m.name}: presence DID must be 4 hex digits")
+    if p.dtc_mask:
+        if not _hex(norm(p.dtc_mask), 2) or norm(p.dtc_mask) != p.dtc_mask:
+            bad("dtc_mask must be one status-mask byte (2 upper-case hex digits)")
+        if int(p.dtc_mask, 16) & DTC_MASK_REQUIRED != DTC_MASK_REQUIRED:
+            # a narrower mask (00, 04, 08...) gets "59 02 <avail>" with no records back: a false "no codes"
+            bad(f"dtc_mask {p.dtc_mask} must include bits 0, 2 and 3 (failing now, pending, confirmed): "
+                f"mask & {DTC_MASK_REQUIRED:02X} == {DTC_MASK_REQUIRED:02X}")
+        if "1902" not in map(norm, p.services):
+            bad("dtc_mask needs service 1902 (DTCs by status mask) in services")
+    if not _dtc_form_ok(p.dtc_form):
+        bad("dtc_form must be literal text plus exactly one {code} and one {ft} (no attribute, index, conversion "
+            "or format spec; no | ` { } or control characters in the text)")
     for d in p.dids:
         if not _hex(d.did, 4):
             bad(f"DID {d.did}: must be 4 hex digits")
@@ -433,6 +512,7 @@ class ModuleLink:
         self._bus, self._target, self._h1 = self.default, None, False
         self.restored = None
         self.restore_problems = []
+        self.entered = []  # extra buses this link switched to (restore then leaves and confirms the default)
 
     def __enter__(self):
         return self
@@ -446,6 +526,8 @@ class ModuleLink:
         corrupt the command, so it is refused before anything is written."""
         if re.search(r"[\x00-\x1f\x7f]", cmd):
             raise Refused(f"adapter command {cmd!r} contains a control character")
+        if not LINK_CMDS.fullmatch(cmd):
+            raise Refused(f"adapter command {cmd!r} is not one the module link sends (LINK_CMDS allow-list)")
         return self.elm.cmd(cmd, wait=self.wait)
 
     @staticmethod
@@ -460,11 +542,39 @@ class ModuleLink:
         if not self._bus.default:
             self._leave()
         if not bus.default:
+            changed = False  # has any enter command taken effect (or might it have)?
             for c in bus.enter:
-                self._bus = bus  # from here on, restore must leave it
-                why = self._step(self._core(c), "OK")
-                if why:
-                    raise BusError(f"{bus.name}: {why}: not available on this adapter or firmware")
+                cmd = self._core(c)
+                try:
+                    r = self._send(cmd)
+                except BaseException:
+                    self._mark(bus)  # sent, reply unknown: it may have switched, so restore must leave it
+                    raise
+                if any(l.strip().upper() == "OK" for l in r):
+                    changed = True
+                    self._mark(bus)
+                    continue
+                if any(l.strip() == "?" for l in r) and not changed:
+                    # the adapter rejected the command: it never left the default bus, so there is nothing to
+                    # leave (a plain ELM327 answers ? to STP 33 / STPR as well: sending them would be a false
+                    # "not restored")
+                    raise BusError(f"{bus.name} {UNAVAILABLE} ({cmd} answered ?)", bus=bus.name,
+                                   unavailable=True)
+                self._mark(bus)  # an unexpected reply: state unknown, leave it to be safe
+                raise BusError(f"{bus.name}: couldn't switch ({cmd}: expected OK, got "
+                               f"{' | '.join(r) if r else 'no reply'})", bus=bus.name)
+            if bus.enter_confirm:
+                cmd, want = self._core(bus.enter_confirm[0]), str(bus.enter_confirm[1])
+                why = self._step(cmd, want)
+                if why:  # switched on paper only: nothing heard there would mean anything
+                    raise BusError(f"{bus.name} switch not confirmed ({why}): treated as not available, its "
+                                   "modules unknown", bus=bus.name, unavailable=True)
+
+    def _mark(self, bus):
+        """From here on the adapter is (or may be) on `bus`: restore must leave it and confirm the default."""
+        self._bus = bus
+        if bus.name not in self.entered:
+            self.entered.append(bus.name)
 
     def _leave_steps(self):
         steps = [(self._core(c), "OK") for c in self._bus.leave]

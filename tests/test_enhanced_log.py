@@ -525,6 +525,16 @@ class Rotation(unittest.TestCase):
         self.assertEqual(rs[-1]["tft_C"], "81.6875")
         self.assertIn("tft_C: blank", out)
 
+    def test_only_the_default_bus_never_a_bus_switch(self):
+        """#81 put MS-CAN modules in the Ford profile. A log DID on an MS-CAN module is never asked while
+        logging, and no STP (bus switch) is ever sent."""
+        ford_dir(self.d, supported=FORD.log_dids)
+        log, car, out, err = run(self.d, secs=30)
+        self.assertFalse([c for c in car.sent if c.upper().startswith("STP")])
+        bus = FORD.default_bus().name
+        self.assertTrue(all(FORD.module(FORD.did(x).module).bus == bus for x in FORD.log_dids))
+        self.assertEqual({c for b in batches(car.sent) for c in b if c.startswith("ATSH")}, {"ATSH 7E0", "ATSH 7DF"})
+
     def test_only_not_supported_lets_the_batch_carry_on(self):
         """7F 22 31 is a clean answer from the PCM: the batch goes on. No answer ends it (straight to the
         restore) and the rest of its slice is asked first on the next slow row."""

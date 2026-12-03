@@ -55,6 +55,30 @@ Schema (SCHEMA = 1). Bump it on any change a reader must know about; add fields 
   raw_dtc       {"03": [line], "07": [...], "0A": [...]}  ATH1 reply lines as received
   dtc_undecoded ["03" | "07" | "0A"]  modes whose reply carried data that no ECU's codes could be read from
                 (optional; absent = none). Their code lists are unknown, not empty: never read them as "no codes"
+  not_read      ["readiness" | "pids" | "freeze_frame" | "mode06"]  (optional; absent or [] = all read; load_scan
+                defaults it to []). Sections obd_tool couldn't read this scan (python-OBD didn't connect or stopped,
+                or the adapter wasn't restored after --modules): from the failing section on, in this order.
+                readiness covers readiness/mil/dtc_count, pids covers pids/since_clear/mil_on. Their empty values
+                are unknown, never "the car doesn't report it" or "no results".
+  module_codes  (optional; only on `obd_tool scan --modules`, absent otherwise; tools/module_codes.py). Other modules'
+                codes by UDS 19 02 <mask>, kept apart from `codes`/`ecus` (engine Mode 03/07/0A):
+                  read bool: false = not read at all, with reason str (no make profile, profile names no code
+                    read, stopped); then every module's codes are unknown. When true:
+                  make, chosen_by, bus (the default bus), buses [bus name] (default first, then extra buses such as
+                    MS-CAN, #81), bus_status {bus: "read" | why not, e.g. "MS-CAN not available on this adapter or
+                    firmware (STP 53 answered ?)", or "no module answered (...)" when every module asked there was
+                    silent}, silent_buses [bus name] (those buses; same rule as module discover), switched [extra bus entered], request ("19 02 8F"), protocol
+                    (ATDPN), interrupted bool, error str|null,
+                  adapter_restored bool (false = unplug and replug; the scan then skips python-OBD and says so),
+                  restore_problems [str], unread [module name]: every module whose codes are unknown (any result
+                  but codes / no_codes), status_bits_source, dtc_source,
+                  modules {module name: {request_id, response_id, bus, note, result, result_text, nrc "xx"|null,
+                    availability_mask "xx"|null, codes [{code (profile form, e.g. "B1A89:13"), dtc "B1A89",
+                    failure_type "13", status "0A", stored, pending, failing_now, failed_this_cycle, lamp bool,
+                    description}], stored / pending / failing_now [code] | null, raw [line]}}
+                  result: "codes" | "no_codes" (only a complete 59 02 from the module's own ID) | "unsupported"
+                    (7F 19 11/12/31) | "refused" (other 7F) | "no_answer" | "unreadable" | "adapter_error" |
+                    "not_asked". stored / pending / failing_now are null when the codes are unknown, never [].
 """
 import ast
 import json
@@ -63,6 +87,7 @@ import sys
 from pathlib import Path
 
 SCHEMA = 1
+OBD_SECTIONS = ["readiness", "pids", "freeze_frame", "mode06"]  # python-OBD sections of a scan, in read order
 KM_PER_MI = 1.609344
 
 # ----------------------------------------------------------------------------- tables (SAE J1979 / python-OBD)
@@ -684,7 +709,30 @@ def from_markdown(text, name=None):
                     rec["raw_dtc"][mm.group(1)] = list(ast.literal_eval(mm.group(2)))
                 except (ValueError, SyntaxError):
                     pass
+    nr = md_not_read(text)
+    if nr:   # a section the scan says it couldn't read carries nothing, as in obd_tool's own record
+        rec["not_read"] = nr
+        blank = new_scan(stamp)
+        for sec, keys in (("readiness", ("readiness", "mil", "dtc_count")), ("pids", ("pids", "since_clear", "mil_on")),
+                          ("freeze_frame", ("freeze_frame",)), ("mode06", ("mode06",))):
+            if sec in nr:
+                rec.update({k: blank[k] for k in keys})
     return finish(rec)
+
+
+NOT_READ_LINE = "Not read in this scan: "   # obd_tool writes it (failed scans only), then the sections, comma-joined
+NOT_READ_LEGACY = ("python-obd could not connect", "couldn't read: the adapter wasn't confirmed restored",
+                   "couldn't read: python-obd stopped")
+
+
+def md_not_read(text):
+    """not_read from a scan .md: obd_tool's "Not read in this scan: …" line, else (an .md written before that
+    line) any of its couldn't-read messages = every section, unknown rather than absent. [] for a full read."""
+    m = re.search(r"^" + re.escape(NOT_READ_LINE) + r"(.+?)\.?\s*$", text, re.M)
+    if m:
+        got = [x.strip() for x in m.group(1).split(",")]
+        return [x for x in OBD_SECTIONS if x in got] or list(OBD_SECTIONS)
+    return list(OBD_SECTIONS) if any(x in text for x in NOT_READ_LEGACY) else []
 
 
 # ----------------------------------------------------------------------------- files
@@ -712,9 +760,19 @@ def load_scan(path):
     p = Path(path)
     j = json_path(p)
     if j.exists():
-        return json.loads(j.read_text(encoding="utf-8"))
-    md = p.with_suffix(".md")
-    return from_markdown(md.read_text(encoding="utf-8", errors="replace"), md.name)
+        rec = json.loads(j.read_text(encoding="utf-8"))
+    else:
+        md = p.with_suffix(".md")
+        rec = from_markdown(md.read_text(encoding="utf-8", errors="replace"), md.name)
+    if isinstance(rec, dict):
+        rec.setdefault("not_read", [])
+    return rec
+
+
+def not_read(rec):
+    """Set of scan sections that couldn't be read (see `not_read` in the schema)."""
+    nr = (rec or {}).get("not_read") or []
+    return {x for x in nr if x in OBD_SECTIONS} if isinstance(nr, list) else set(OBD_SECTIONS)
 
 
 def scan_files(vehicle_dir):
