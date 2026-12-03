@@ -213,13 +213,32 @@ def _drive_live(st):
 
 
 def _pid_alive(pid):
+    """drive.py's liveness check (Windows-safe: os.kill(pid, 0) would send CTRL_C_EVENT there)."""
+    import drive
     try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
+        return drive.alive(int(pid))
+    except (TypeError, ValueError):
         return False
-    except (PermissionError, OSError, ValueError, TypeError):
-        return True   # can't tell: assume it runs (safe side: no second logger)
-    return True
+
+
+def _pid_cmdline(pid):
+    """The process's command line, "" if it's gone, None if it can't be read. Windows only gives the image name
+    (python.exe says nothing about which script), so that counts as unreadable."""
+    import drive
+    cmd = drive.proc_cmdline(int(pid))
+    if cmd and drive.IS_WIN and "obd_log" not in cmd:
+        return None
+    return cmd
+
+
+def _boot_id():
+    import drive
+    return drive.boot_id()
+
+
+def _same_boot(then, now):
+    import drive
+    return drive.same_boot(then, now)
 
 
 def _say(text):
@@ -377,7 +396,8 @@ def earlier_drive(vdir, current, skip=()):
 # ---------------------------------------------------------------------------------------------- session
 class Session:
     def __init__(self, vehicle_dir, runner=None, ask=_input, say=_say, sleep=time.sleep, clock=time.time,
-                 today=None, only=None, interactive=None, drive_live=None, pid_alive=None):
+                 today=None, only=None, interactive=None, drive_live=None, pid_alive=None, pid_cmdline=None,
+                 boot_id=None, force_drive=False):
         self.vdir = Path(vehicle_dir).resolve()
         self.runner = runner or SubprocessRunner(self.vdir)
         self.ask, self._say, self.sleep, self.clock = ask, say, sleep, clock
@@ -391,6 +411,9 @@ class Session:
         self.interactive = _isatty() if interactive is None else interactive
         self.drive_live = drive_live or _drive_live
         self.pid_alive = pid_alive or _pid_alive
+        self.pid_cmdline = pid_cmdline or _pid_cmdline
+        self.boot_id = boot_id or _boot_id
+        self.force_drive = force_drive   # --force-drive: skip only the saved-PID check when its program is unknown
         self.parked = False
         self.prev = {}        # phase -> its status before this invocation
 
@@ -586,11 +609,21 @@ class Session:
         """Why no drive may start now ('' when one may): a logger this pass left running is still alive, or the
         last drive log was written in the last FRESH_S seconds."""
         pid = ctx.get("left_running_pid")
-        if pid and self.pid_alive(pid):
-            return (f"the last drive's logger (PID {pid}) may still be running: check `ps -p {pid}`; if it's "
-                    f"obd_log, `kill {pid}`, then try again (one process owns the port)")
         if pid:
-            ctx.pop("left_running_pid", None)
+            gone = (not _same_boot(ctx.get("left_running_boot"), self.boot_id())   # rebooted: a reused PID
+                    or not self.pid_alive(pid))
+            cmd = None if gone else self.pid_cmdline(pid)
+            if gone or (cmd is not None and "obd_log" not in cmd):   # gone, or plainly another program
+                ctx.pop("left_running_pid", None)
+                ctx.pop("left_running_boot", None)
+            elif cmd:
+                return (f"the last drive's logger (PID {pid}, obd_log) is still running: `kill {pid}`, then try "
+                        "again (one process owns the port)")
+            elif not self.force_drive:
+                return (f"the last drive's logger (PID {pid}) may still be running (its command line can't be "
+                        f"read): check `ps -p {pid}`; if it's obd_log, `kill {pid}` and try again; if `ps -p {pid}` "
+                        f"doesn't show obd_log, run `./diag {self.vdir.name} car_checks run --resume --redo drive "
+                        "--only 86 --force-drive`")
         last = ctx.get("drive_log")
         if last:
             p = Path(last) if Path(last).is_absolute() else self.vdir / last
@@ -1192,6 +1225,7 @@ class Session:
             m = re.search(r"PID (\d+)", left or "")
             stray = int(m.group(1)) if m else self.ctx.get("drive_pid")
             self.ctx["left_running_pid"] = stray
+            self.ctx["left_running_boot"] = st.get("boot_id") or self.boot_id()   # the logger's boot
         length = wall or (rate or {}).get("seconds") or 0
         short = (f"drive was {length / 60:.1f} min, the check needs {DRIVE_MIN_S // 60}+; drive again: "
                  + self.redo_cmd("drive", 86)
@@ -1783,6 +1817,9 @@ def main(argv=None, vehicle_dir=None, **kw):
     r.add_argument("--phase", choices=PHASES)
     r.add_argument("--only", help="issue numbers, e.g. 80,81")
     r.add_argument("--resume", action="store_true")
+    r.add_argument("--force-drive", action="store_true",
+                   help="start the drive although a PID saved from the last drive is alive and its program can't "
+                        "be read (check `ps -p <PID>` first); never skips the other checks")
     r.add_argument("--redo", metavar="PHASE|ITEM", help="re-open a finished phase (or one item's steps) of the "
                    "saved pass and re-grade just those items, e.g. --redo warm --only 82 (implies --resume)")
     r.add_argument("--no-prompt", action="store_true", help="never ask (also when there's no terminal)")
@@ -1811,6 +1848,8 @@ def main(argv=None, vehicle_dir=None, **kw):
             sys.exit(f"--only: no checks for issue(s) {sorted(bad)}; known: {sorted(set(ISSUES) - {0})}")
     if not (vdir / "profile.md").is_file():
         sys.exit("car_checks runs on an owned car's folder (profile.md with the VIN): ./diag <vehicle> car_checks run")
+    if getattr(a, "force_drive", False):
+        kw["force_drive"] = True
     s = Session(vdir, only=only, **kw)
     try:
         if a.cmd == "parked":

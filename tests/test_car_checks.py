@@ -64,6 +64,8 @@ class Car:
         self.dec2_pending = True
         self.plan_skip = []
         self.alive_pids = set()     # PIDs the fake system reports as running
+        self.cmdlines = {}          # pid -> command line (None = can't read); default: an obd_log process
+        self.boot = "boot-1"        # the fake computer's boot id
         self.stopped_early = None   # obd_log --enhanced prints "  stopped early: <why>" and fills few rows
         self.discover_garbage = False
         self.mod_result = None      # force every module's result (e.g. "no_answer")
@@ -327,7 +329,12 @@ class Base(unittest.TestCase):
         return cc.Session(self.vdir, runner=self.car, ask=self.ask, say=self.said.append, sleep=self.sleep,
                           clock=lambda: self.t[0], today=DAY, only=only, interactive=interactive,
                           drive_live=lambda st: not st.get("stopped"),
-                          pid_alive=lambda pid: pid in self.car.alive_pids)
+                          pid_alive=lambda pid: pid in self.car.alive_pids,
+                          pid_cmdline=lambda pid: self.car.cmdlines.get(pid, "python tools/obd_log.py test_drive")
+                          if pid in self.car.alive_pids else "",
+                          boot_id=lambda: self.car.boot, force_drive=self.force_drive)
+
+    force_drive = False
 
     def age_logs(self, seconds=120):
         """Make every drive log older than car_checks' "a logger may still be writing it" window."""
@@ -1419,6 +1426,92 @@ class Round8(Base):
         rc, st = self.run_(redo="keyon")
         self.assertEqual(rc, 0)
         self.assertEqual(st["context"]["stored_at_start"], keep)
+
+
+class Round9(Round8):
+    """Round 9: a reused PID (reboot, another program) must not block every drive; --force-drive is narrow."""
+
+    def setUp(self):
+        super().setUp()
+        self.left_alone()
+        self.car.alive_pids = {4242}
+        st = self.full_pass()
+        self.assertEqual(st["context"]["left_running_pid"], 4242)
+        self.assertEqual(st["context"]["left_running_boot"], "boot-1")
+        self.car.stop_log = "stopped"
+        self.n = self.car.calls.count("drive start")
+
+    def redo(self):
+        self.answers = ["", ""]
+        return self.run_(redo="drive")
+
+    def saved(self):
+        return json.loads((self.vdir / "logs" / ".car_checks.json").read_text())["context"]
+
+    def test_pid_from_another_boot_does_not_block(self):
+        self.car.boot = "boot-2"
+        self.age_logs()
+        rc, st = self.redo()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls.count("drive start"), self.n + 1)
+        self.assertNotIn("left_running_pid", st["context"])
+
+    def test_live_pid_of_another_program_does_not_block(self):
+        self.car.cmdlines = {4242: "/usr/sbin/cupsd -l"}
+        self.age_logs()
+        rc, st = self.redo()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls.count("drive start"), self.n + 1)
+        self.assertNotIn("left_running_pid", st["context"])
+
+    def test_live_obd_log_pid_blocks(self):
+        self.age_logs()
+        with self.assertRaises(cc.Stop) as e:
+            self.redo()
+        self.assertIn("PID 4242, obd_log", str(e.exception))
+        self.assertEqual(self.car.calls.count("drive start"), self.n)
+        self.assertEqual(self.saved()["left_running_pid"], 4242)
+
+    def test_live_obd_log_pid_blocks_even_with_force(self):
+        self.age_logs()
+        self.force_drive = True
+        with self.assertRaises(cc.Stop):
+            self.redo()
+        self.assertEqual(self.car.calls.count("drive start"), self.n)
+
+    def test_unreadable_cmdline_blocks_then_force_lets_one_drive_through(self):
+        self.car.cmdlines = {4242: None}
+        self.age_logs()
+        with self.assertRaises(cc.Stop) as e:
+            self.redo()
+        msg = str(e.exception)
+        self.assertIn("ps -p 4242", msg)
+        self.assertIn(f"./diag {self.vdir.name} car_checks run --resume --redo drive --only 86 --force-drive", msg)
+        self.assertEqual(self.car.calls.count("drive start"), self.n)
+        self.force_drive = True
+        rc, st = self.redo()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls.count("drive start"), self.n + 1)
+
+    def test_force_does_not_skip_the_fresh_log_guard(self):
+        self.car.cmdlines = {4242: None}
+        self.force_drive = True
+        with self.assertRaises(cc.Stop) as e:       # the drive log was just written
+            self.redo()
+        self.assertIn("a logger may still be running", str(e.exception))
+        self.assertEqual(self.car.calls.count("drive start"), self.n)
+
+    def test_main_has_force_drive_flag(self):
+        self.car.cmdlines = {4242: None}
+        self.age_logs()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cc.main(["run", "--resume", "--redo", "drive", "--only", "86", "--force-drive", "--no-prompt"],
+                         vehicle_dir=self.vdir, runner=self.car, ask=self.ask, say=self.said.append, today=DAY,
+                         pid_alive=lambda pid: pid in self.car.alive_pids, pid_cmdline=lambda pid: None,
+                         boot_id=lambda: "boot-1", drive_live=lambda st: not st.get("stopped"))
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(self.car.calls.count("drive start"), self.n + 1)
 
 
 class StoppedToolJson(Base):

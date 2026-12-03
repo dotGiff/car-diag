@@ -111,7 +111,11 @@ the adapter, then `--resume`. If the engine isn't warm after 15 minutes it asks 
 no terminal, stops); `--resume` picks up the skipped or stopped phases in the same report. When a check says to
 rerun or drive again, it prints the command: `car_checks run --resume --redo warm --only 82` re-does only the warm
 idle steps for #82 and re-grades those items, keeping the rest of the pass (`--redo drive` for a new drive, once
-the last one is graded).
+the last one is graded). A drive won't start while the last drive's logger may still be running (its log was
+written in the last 30 s, or the PID it left behind is still an obd_log process). A PID from before a reboot, or
+one now used by another program, no longer counts. When car_checks can't read that PID's command line it says so:
+check `ps -p <PID>`, and if it isn't obd_log add `--force-drive` to the redo command. That skips only the saved-PID
+check, never the 30-second one or a drive that is still logging.
 
 ### Captures: evidence when something happens
 On a drive log (`drive start`, or any `obd_log` test name containing "drive"), the logger watches for trigger conditions and, when one fires, saves a small evidence file next to the log: `logs/<drive log>_capture_<HHMMSS>_<trigger>.json` with what triggered it, the time, the codes before and after, and the log rows from 60 s before to 60 s after (taken from the running CSV). The file is written at the moment (`"status": "collecting"`), finished once the after-window is logged (`"complete"`), or at stop with what exists (`"cut_short"`, with a note saying how much). `drive_watch` says the trigger's line ("New engine code. Saved.") if voice is on, `drive stop` lists the captures, and `cloud plan` uploads them with the rest of the vehicle folder.
