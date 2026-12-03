@@ -224,6 +224,7 @@ class CodeWatch:
         self.resume_nobase = set()                 # during resume(): kinds whose start list was never read
         self.nobase_codes = set()                  # codes first read by such a resume (may be old)
         self.nobase_kinds = set()                  # kinds whose start list that resume stood in for
+        self.proven_new = set()                    # codes new against a start list that was really read
 
     def snapshot(self, mil, count, codes):
         out = {"mil": mil, "count": count, "stored": _show(codes.get("stored")),
@@ -403,6 +404,8 @@ class CodeWatch:
                 if fresh and self.weak[k]:
                     self.weak_codes |= set(fresh)
                 new += fresh
+                if k not in self.nobase_kinds:   # a read start list shows these are new: never "maybe old"
+                    self.proven_new |= {c for c in a if c in new and c not in self.base[k]}
                 if real:
                     self.weak[k] = False   # a real reply: the NO DATA baseline is settled either way
             self.known[k] = a
@@ -493,7 +496,7 @@ class CodeWatch:
         notes = []
         if set(codes) & self.late_ecu:
             notes.append(NOTE_LATE_ECU)
-        if set(codes) & self.nobase_codes:
+        if set(codes) & self.nobase_codes - self.proven_new:
             notes.append(NOTE_NOBASE_OUTAGE)
         if set(codes) & self.returning:
             notes.append(NOTE_RETURNING)
@@ -742,7 +745,10 @@ def read_codes_off(log):
 
 
 PAUSED_TAG = "_paused"
-PAUSED_FRESH_S = 15.0   # a heartbeat older than this: the logger isn't retrying any more (killed, crashed)
+# The logger beats before each retry step; the longest step is one adapter command's full wait (5 s, obd_tool
+# ELM.cmd) or the 1 s retry pause. A heartbeat older than this (3 missed beats): the logger isn't retrying any
+# more (killed, crashed).
+PAUSED_FRESH_S = 15.0
 
 
 def paused_path(log):
@@ -853,8 +859,9 @@ def fill(path, log=None, last_t=None, final=False):
     if gaps:
         notes.append(f"No rows for {sum(b - a for a, b in gaps):.0f} s during an adapter outage (" +
                      ", ".join(f"{a:.0f}–{b:.0f} s" for a, b in gaps) + "): those seconds weren't logged.")
-    if rec["before_logged_s"] < w["before_s"] - 2:  # rows come every ~0.5 s: allow a little slack
-        notes.append(f"Logging started {rec['before_logged_s']:.0f} s before the trigger: the before-window "
+    started = rec["t_s"] - max(first, w["from_t_s"])   # from the first row: a gap is named above, not here
+    if started < w["before_s"] - 2:  # rows come every ~0.5 s: allow a little slack
+        notes.append(f"Logging started {started:.0f} s before the trigger: the before-window "
                      f"({w['before_s']:.0f} s) is short.")
     if final:
         want = w["to_t_s"] - rec["t_s"]

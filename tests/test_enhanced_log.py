@@ -759,7 +759,7 @@ class CapturesAcrossAnOutage(unittest.TestCase):
         self.assertEqual([c["new_codes"] for c in caps], [["P0302"]])
         note = caps[0]["codes_note"]
         self.assertIn(capture.NOTE_NOBASE_OUTAGE, note)
-        self.assertIn("between the start of the drive, the last full code read, and", note)
+        self.assertIn("between the start of the drive and", note)
         self.assertNotIn("count as start codes", note)   # would contradict the capture
 
     def test_a_code_after_a_recovered_outage_is_captured(self):
@@ -851,6 +851,76 @@ class EngineModuleOnly(unittest.TestCase):
         cols = rows(log)[0].keys()
         self.assertNotIn("body_x", cols)
         self.assertNotIn("abs_x", cols)
+
+
+class HeartbeatThroughASilentAdapter(unittest.TestCase):
+    """Review round 5 #1: an adapter that lost power answers nothing (every command waits its full 5 s). The
+    heartbeat comes before each retry step, so it stays fresh for drive_watch; it isn't a capture step, so it
+    is written with captures off too."""
+
+    def drive(self, captures_fail=False):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        ford_dir(d, supported=FORD.log_dids)
+        car = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
+        orig, st = car.cmd, {"until": None}
+
+        def silent(c, wait=5.0):
+            if c == "ATSH 7DF" and st["until"] is None and car.sent.count("ATSH 7DF") == 2:
+                st["until"] = car.clock.t + 120
+                car.reset()
+            if st["until"] and car.clock.t < st["until"]:
+                car.sent.append(c)
+                car.clock.t += wait        # no reply: the full wait
+                return []
+            return orig(c, wait)
+        car.cmd = silent
+        beats, real = [], capture.mark_paused
+        patches = [mock.patch.object(capture, "mark_paused",
+                                     side_effect=lambda log, since: (beats.append(car.clock.t), real(log, since)))]
+        if captures_fail:
+            patches.append(mock.patch.object(capture, "Recorder", side_effect=OSError("disk full")))
+        with contextlib.ExitStack() as stack:
+            for x in patches:
+                stack.enter_context(x)
+            log, car, out, err = run(d, secs=200, name="test_drive", car=car)
+        self.assertIsNone(err)
+        return beats, out
+
+    def test_beats_stay_inside_the_freshness_window(self):
+        beats, out = self.drive()
+        self.assertGreater(len(beats), 10)
+        gaps = [b - a for a, b in zip(beats, beats[1:])]
+        self.assertLessEqual(max(gaps), 5.0 + 0.01)   # one command's full wait, at most
+        self.assertLess(max(gaps), capture.PAUSED_FRESH_S / 2)
+
+    def test_beats_with_captures_off(self):
+        beats, out = self.drive(captures_fail=True)
+        self.assertIn("captures off", out)
+        self.assertGreater(len(beats), 10)
+
+
+class InvalidProfileNeverStopsTheLog(unittest.TestCase):
+    """Review round 5 #4: a make profile that fails validation (here a log DID on an MS-CAN module) turns
+    --enhanced off with one line; the log runs with generic OBD-II only, no bus switch, no module header."""
+
+    def test_invalid_profile_logs_generic_only(self):
+        p = EngineModuleOnly.profile(None)
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        (Path(d) / "profile.md").write_text("# x\n- Make: Ford\n", encoding="utf-8")
+        mp.record_support(Path(d), p, [{"did": x.did, "module": x.module, "status": "ok"} for x in p.dids],
+                          "2026-12-02")
+        with mock.patch.object(mp, "for_vehicle", return_value=(p, "test")):
+            log, car, out, err = run(d, secs=30)
+        self.assertIsNone(err)
+        self.assertRegex(out, r"--enhanced: the make profile is invalid \(Ford profile: log DID DD01: .*\); "
+                              r"enhanced off, logging generic OBD-II only\.")
+        self.assertEqual([c for c in car.sent if c.startswith("STP")], [])
+        self.assertEqual({c for c in car.sent if c.startswith("ATSH")} - {"ATSH 7DF"}, set())
+        rs = rows(log)
+        self.assertGreater(len(rs), 10)
+        self.assertNotIn("misf_c1", rs[0])
 
 
 # ------------------------------------------------------------------------------------------ drive start

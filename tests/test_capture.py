@@ -2265,3 +2265,40 @@ class AdapterOutageRound4(unittest.TestCase):
         self.assertEqual(c["status"], "complete")
         self.assertAlmostEqual(c["after_logged_s"], 60 - 12.5, delta=0.6)
         self.assertRegex(c["note"], r"No rows for 1[23] s during an adapter outage \(50–62 s\)")
+
+
+class AdapterOutageRound5(unittest.TestCase):
+    """Review round 5: #2 "may be old" only when no read start list shows the code is new; #3 a gap before the
+    trigger is named as a gap, not as logging starting late."""
+
+    def test_a_code_new_against_the_other_kinds_start_list_is_not_maybe_old(self):
+        w = capture.CodeWatch()
+        start = R({"pending": None, "stored": []})   # pending start list unreadable, stored read (empty)
+        for t in (0.0, 2.0):
+            w.pid01(False, 0, t, start)
+            w.poll(t, start)
+        evs = w.resume(20.0, True, 1, R({"pending": ["7E8:P0302"], "stored": ["7E8:P0302"]}), "N")
+        new = [e for e in evs if e["action"] == "new"]
+        self.assertEqual(len(new), 1)
+        self.assertNotIn(capture.NOTE_NOBASE_OUTAGE, new[0]["note"])
+        # only in the unread kind: nothing shows it's new, so it is noted
+        w = capture.CodeWatch()
+        for t in (0.0, 2.0):
+            w.pid01(False, 0, t, start)
+            w.poll(t, start)
+        evs = w.resume(20.0, False, 0, R({"pending": ["7E8:P0302"], "stored": []}), "N")
+        self.assertIn(capture.NOTE_NOBASE_OUTAGE, [e for e in evs if e["action"] == "new"][0]["note"])
+
+    def test_a_gap_before_the_trigger_is_not_a_late_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "logs" / "2026-12-02_test_drive_1200.csv"
+            log.parent.mkdir()
+            ts = [i * 0.5 for i in range(0, 400) if not 20 <= i * 0.5 < 32]   # no rows 20-32 s
+            log.write_text("t_s,wall,rpm\n" + "".join(f"{t},12:00:00,800\n" for t in ts), encoding="utf-8")
+            rec = capture.Recorder(log, triggers=capture.load_triggers())
+            rec.code_event({"reasons": ["new pending code P0301"], "new_codes": ["P0301"], "before": {},
+                            "after": {}, "action": "new", "item": 1}, {"t_s": 60.0, "wall": "12:01:00"})
+            c = capture.fill(capture.captures_for(log)[0], log, final=True)
+        self.assertNotIn("Logging started", c["note"])
+        self.assertRegex(c["note"], r"No rows for 1[23] s during an adapter outage \(20–32 s\)")
+        self.assertAlmostEqual(c["before_logged_s"], 60 - 12.5, delta=0.6)

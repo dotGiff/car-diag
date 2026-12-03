@@ -139,6 +139,11 @@ class EnhancedLog:
         if profile is None:
             print(f"--enhanced: no make profile for this car ({how}); logging generic OBD-II only.")
             return None
+        try:   # the module guard refuses an invalid profile: say so and log without it, never stop the log
+            mp.validate(profile)
+        except mp.ProfileError as ex:
+            print(f"--enhanced: the make profile is invalid ({ex}); enhanced off, logging generic OBD-II only.")
+            return None
         if not profile.log_dids:
             print(f"--enhanced: the {profile.make} profile names no log identifiers; logging generic OBD-II only.")
             return None
@@ -170,7 +175,11 @@ class EnhancedLog:
                   f"ATDPN {dpn or '?'}. Logging generic OBD-II only.")
             return None
         skipped = [x for x in map(mp.norm, profile.log_dids) if x not in by_id and x not in off_engine]
-        me = cls(e, profile, dids)
+        try:
+            me = cls(e, profile, dids)
+        except mp.ProfileError as ex:   # validated above; kept so no profile problem can stop the log
+            print(f"--enhanced: the make profile is invalid ({ex}); enhanced off, logging generic OBD-II only.")
+            return None
         print(f"--enhanced ({profile.make}, {how}): {', '.join(d.column for d in dids)}, {min(PER_ROW, len(dids))} "
               f"per slow row in turn (each about every {me.stale_after // STALE_ROTATIONS * 4} rows)"
               + (f"; not supported at the last probe: {', '.join(skipped)}" if skipped else "")
@@ -233,10 +242,13 @@ class EnhancedLog:
             out[c] = g[0] if g else None
         return out
 
-    def recover(self):
-        """While unsure: put the logger state back (ATCRA, ATSH 7DF, ATH1). True once every step answered OK."""
+    def recover(self, beat=None):
+        """While unsure: put the logger state back (ATCRA, ATSH 7DF, ATH1). True once every step answered OK.
+        beat(): called before each step (a silent adapter costs a full wait per step)."""
         ok = True
         for cmd in ("ATCRA", f"ATSH {mp.DEFAULT_HEADER}", "ATH1"):
+            if beat:
+                beat()
             r = self.e.cmd(cmd)
             ok = any(l.strip().upper() == "OK" for l in r) and ok
         if ok:
@@ -525,9 +537,11 @@ def main():
         v = query(e, [0x01]).get(0x01)
 
         def note(last_read_t):   # the window starts at the last full code read before the outage, not the pause
-            frm = wall_at(last_read_t) if last_read_t is not None else "the start of the drive"
-            return (f"Set while the adapter wasn't answering or just before (between {frm}, the last full code "
-                    f"read, and {now}): exact time unknown")
+            if last_read_t is None:
+                return (f"Set while the adapter wasn't answering or before (between the start of the drive and "
+                        f"{now}; the codes were never fully read before the outage): exact time unknown")
+            return (f"Set while the adapter wasn't answering or just before (between {wall_at(last_read_t)}, the "
+                    f"last full code read, and {now}): exact time unknown")
         codes = watch
         evs = guarded(lambda: watch.resume(time.time() - t0, bool(v["mil"]) if v else None,
                                            v["count"] if v else None, read, note))
@@ -536,6 +550,14 @@ def main():
             return evs
         codes_off("couldn't read the codes after the adapter came back", since=since)
         return evs or []
+
+    def beat():
+        """Heartbeat while no rows are written: drive_watch stays on (and still says "Data stopped"). Not a
+        capture step: written whether or not captures are on, and a failed write never stops the log."""
+        try:
+            capture.mark_paused(path, paused[1] if paused else "")
+        except Exception:  # noqa: BLE001
+            pass
 
     def guarded(fn):
         """Run a capture step; on any error (bad trigger list, disk full, ...) print one warning and switch
@@ -560,9 +582,9 @@ def main():
                 if enh and enh.unsure:
                     # Mode 01 replies may come without headers (unreadable): no row at all, so drive_watch's
                     # "data stopped" alert fires, and the logger state is retried about once a second.
-                    if not enh.recover():
-                        if drive:   # heartbeat: drive_watch stays on (and still says "Data stopped")
-                            guarded(lambda: capture.mark_paused(path, paused[1] if paused else ""))
+                    if not enh.recover(beat if drive else None):
+                        if drive:
+                            beat()
                         time.sleep(LOST_RETRY_S)
                         continue
                     if drive:
