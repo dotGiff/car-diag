@@ -69,6 +69,9 @@ class Car:
         return self.at()[3]
 
 
+NOPACE = {"charger_check_s": 0}  # tests of the charger budget itself, without the paced checks (ReviewRound5)
+
+
 class FakeAdapter:
     """The OBDLink EX: ATRV always answers (it's powered from the OBD port); 0100 only with the key on."""
 
@@ -541,10 +544,10 @@ class ReviewFindings(unittest.TestCase):
         self.assertEqual([e[2] for e in r2.starts()], ["engine_running"])
 
     def test_saved_backoffs_and_probe_count_survive_a_restart(self):
-        r = Rig([seg(10**6, (13.6, False, 0))])  # charger: backs off
+        r = Rig([seg(10**6, (13.6, False, 0))], settings=NOPACE)  # charger: backs off
         r.run_until(60)
         saved = json.loads(json.dumps(r.w.status()))  # as written to logs/.auto_drive.json
-        r2 = Rig([seg(10**6, (13.6, False, 0))])
+        r2 = Rig([seg(10**6, (13.6, False, 0))], settings=NOPACE)
         r2.clock.t = r.clock.t
         r2.w = ad.Watcher(r2.w.s, open_adapter=r2.open_adapter, drive=r2, now=r2.clock.now, wall=r2.clock.wall,
                           sleep=r2.clock.sleep, log=r2.lines.append, saved=saved)
@@ -553,8 +556,8 @@ class ReviewFindings(unittest.TestCase):
 
     def test_saved_state_from_another_boot_is_ignored(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / ".auto_drive.json"):
-            ad.STATE.write_text(json.dumps({"armed": False, "boot_id": "old"}))
-            self.assertIsNone(ad.saved_state("new"))
+            ad.STATE.write_text(json.dumps({"armed": False, "boot_id": "old", "missed": [["t", "why"]]}))
+            self.assertEqual(ad.saved_state("new"), {"reboot": True, "missed": [["t", "why"]]})  # only the misses
             self.assertEqual(ad.saved_state("old")["armed"], False)
             ad.STATE.write_text("[1]")
             self.assertIsNone(ad.saved_state("old"))
@@ -672,7 +675,7 @@ class ReviewRound2(unittest.TestCase):
             segs = [seg(60, (12.6, False, 0)), seg(c, (13.6, False, 0)), seg(c + 300, (rest_v, False, 0)),
                     seg(c + 315, (key_on_v, True, 0)), seg(c + 317, CRANK), seg(c + 2100, RUN),
                     seg(10**7, (12.6, False, 0))]
-            r = Rig(segs)
+            r = Rig(segs, settings=NOPACE)  # (paced checks under the charger: ReviewRound5)
             r.run_until(c + 2400)
             with self.subTest(charge_min=charge_min, rest_v=rest_v, key_on_v=key_on_v):
                 self.assertEqual(len(r.starts()), 1, r.lines)
@@ -840,7 +843,7 @@ class ReviewRound3(unittest.TestCase):
         def maint(t):  # 13.6 V for 3 min, then 13.3 V decaying to 12.9 V over 3 min: 10 climbs an hour
             p = t % 360
             return 13.6 if p < 180 else max(12.9, 13.3 - (p - 180) / 180 * 0.4)
-        r = Rig([seg(1, OFF)])
+        r = Rig([seg(1, OFF)], settings=NOPACE)
         r.car = VoltsCar(r.clock, maint)
         r.run_until(6 * 3600)
         self.assertEqual(r.starts(), [])
@@ -947,7 +950,7 @@ class ReviewRound3(unittest.TestCase):
         self.assertLessEqual(max_per_hour(probes_with_key_off(r)), r.w.s["confirm_cap_per_h"])
 
     def test_a_regular_maintainer_is_learned_once_not_rechecked_every_hour(self):
-        r = Rig([seg(1, OFF)])
+        r = Rig([seg(1, OFF)], settings=NOPACE)
         r.car = VoltsCar(r.clock, lambda t: 13.7 if t % 400 < 200 else 12.9)
         r.run_until(4 * 3600)
         self.assertEqual(r.starts(), [])
@@ -1057,7 +1060,7 @@ class ReviewRound4(unittest.TestCase):
         segs = [seg(300, (13.7, False, 0))]
         for t in range(300, 3000, 600):  # a 0.4 V dome-light dip (still over 13.2 V) every 10 min
             segs += [seg(t + 20, (13.3, False, 0)), seg(t + 600, (13.7, False, 0))]
-        r = Rig(segs + [seg(10**7, (13.7, False, 0))])
+        r = Rig(segs + [seg(10**7, (13.7, False, 0))], settings=NOPACE)
         r.run_until(3000)
         self.assertEqual(len(r.w.confirms), 1, r.lines[-4:])  # the first check only: no re-entry after each dip
 
@@ -1066,7 +1069,7 @@ class ReviewRound4(unittest.TestCase):
         while t < 3600:
             segs += [seg(t + 200, (13.7, False, 0)), seg(t + 400, (12.9, False, 0))]
             t += 400
-        r = Rig(segs)
+        r = Rig(segs, settings=NOPACE)
         r.run_until(1810)  # its cycle learned; now in an off phase
         saved = json.loads(json.dumps(r.w.status()))
         w = ad.Watcher(r.w.s, open_adapter=r.open_adapter, drive=r, now=r.clock.now, wall=r.clock.wall,
@@ -1138,6 +1141,121 @@ class ReviewRound4(unittest.TestCase):
         r.run_until(2600)
         self.assertTrue(r.starts() and 2500 <= r.starts()[0][1] <= 2530, r.lines[-6:])
         self.assertLessEqual(max_per_hour(r.w.confirms), 6)
+
+
+class ReviewRound5(unittest.TestCase):
+    """Round-5 review: a key on hidden by a charger is asked about on a 20-min timer (inside the 6/h cap); a dip
+    under a charger's level is recorded; `missed` survives restarts and reboots; restarts keep probe pacing."""
+
+    CHG = (13.6, False, 0)
+    HIDDEN = (13.6, True, 760)  # the engine running at the charger's voltage: nothing on ATRV shows it
+
+    def restart(self, r, saved=None):
+        st = json.loads(json.dumps(r.w.status())) if saved is None else saved
+        r.w = ad.Watcher(r.w.s, open_adapter=r.open_adapter, drive=r, now=r.clock.now, wall=r.clock.wall,
+                         sleep=r.clock.sleep, log=r.lines.append, saved=st)
+
+    def test_a_drive_hidden_by_a_charger_starts_within_the_paced_check(self):  # seeds 16, 8729, 9884, 6156
+        for key_on in (1300, 2000, 3500):
+            r = Rig([seg(key_on, self.CHG), seg(10**7, self.HIDDEN)])
+            r.run_until(key_on + 1500)
+            with self.subTest(key_on=key_on):
+                self.assertEqual(len(r.starts()), 1, r.lines[-4:])
+                self.assertLessEqual(r.starts()[0][1], key_on + ad.DEFAULTS["charger_check_s"] + 10)
+                self.assertIn("paced PCM check", r.starts()[0][4])
+
+    def test_paced_checks_stay_inside_the_hourly_cap(self):
+        r = Rig([seg(10**7, self.CHG)])
+        r.run_until(4 * 3600)
+        self.assertEqual(r.starts(), [])
+        self.assertLessEqual(max_per_hour(probes_with_key_off(r)), 1 + 3600 // ad.DEFAULTS["charger_check_s"])
+        self.assertLessEqual(max_per_hour(r.w.confirms), ad.DEFAULTS["confirm_cap_per_h"])
+
+    def test_paced_check_waits_for_a_free_slot_and_says_so(self):
+        r = Rig([seg(10**7, self.CHG)])
+        r.run_until(1000)
+        r.w.confirms += [r.clock.t - i for i in range(1, 6)]  # the cap is used
+        n = len(probes_with_key_off(r))
+        r.run_until(1400)
+        self.assertEqual(len(probes_with_key_off(r)), n)
+        self.assertTrue(any("paced check waits" in why for _t, why in r.w.missed), r.lines[-3:])
+
+    def test_a_single_poll_dip_under_a_charger_is_recorded(self):
+        # key on under a charger: one poll at 13.3 V (the key-on load), then the engine at the charger's voltage
+        r = Rig([seg(600, self.CHG), seg(605, (13.3, True, 0)), seg(10**7, self.HIDDEN)], settings=NOPACE)
+        r.run_until(900)
+        why = [w for _t, w in r.w.missed]
+        self.assertTrue(any("dip under a charger" in w for w in why), r.lines[-4:])
+
+    def test_a_short_drive_seen_only_as_surface_charge_is_recorded(self):  # seed 9326 (smart alternator)
+        # key-on drop under wake_drop_v, crank between polls, 3.5 min at 12.9 V: only the surface charge after it shows
+        r = Rig([seg(1000, OFF), seg(1002, (12.55, True, 0)), seg(1004, (12.55, True, 220)),
+                 seg(1212, (12.9, True, 760)), seg(1800, (13.25, False, 0)), seg(10**7, OFF)])
+        r.run_until(2000)
+        self.assertEqual(r.starts(), [])
+        self.assertTrue(any("surface charge after a short drive" in w for _t, w in r.w.missed), r.lines[-4:])
+
+    def test_missed_keeps_the_last_20(self):  # mutation X5
+        r = Rig([seg(10**7, OFF)])
+        for i in range(30):
+            r.w._missed(f"k{i}", f"why {i}")
+        self.assertEqual(len(r.w.missed), ad.MISSED_KEEP)
+        self.assertEqual(ad.MISSED_KEEP, 20)
+        self.assertEqual(r.w.missed[-1][1], "why 29")
+        st = json.loads(json.dumps(r.w.status()))
+        st["missed"] = [["t", f"old {i}"] for i in range(30)]
+        self.restart(r, st)
+        self.assertEqual(len(r.w.missed), 20)
+        self.assertEqual(r.w.missed[-1][1], "old 29")
+
+    def test_missed_survives_a_restart(self):  # mutation X6
+        r = Rig([seg(10**7, OFF)])
+        r.w._missed("k", "a possible drive")
+        before = list(r.w.missed)
+        self.restart(r)
+        self.assertEqual(r.w.missed, before)
+        self.assertTrue(r.w.status()["missed"])
+
+    def test_missed_survives_a_reboot_but_timing_does_not(self):
+        r = Rig([seg(10**7, OFF)])
+        r.w._missed("k", "a possible drive")
+        r.w.confirms = [r.clock.t]
+        r.w.armed = False
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"):
+            st = r.w.status()
+            st["boot_id"] = "old"
+            ad.STATE.write_text(json.dumps(st))
+            self.restart(r, ad.saved_state("new"))
+        self.assertEqual([m[1] for m in r.w.missed], ["a possible drive"])
+        self.assertEqual((r.w.confirms, r.w.armed), ([], True))  # a fresh start apart from the record
+
+    def _restart_loop(self, settings, segs, every):
+        r = Rig(segs, settings=settings)
+        r.lines = []
+        nxt = every
+        while r.clock.t < 3 * 3600:
+            if r.clock.t >= nxt:
+                nxt += every
+                self.restart(r)
+            r.clock.sleep(r.w.tick())
+        return r
+
+    def test_a_restart_loop_keeps_the_hourly_bound(self):  # restartloop.py 300/120 and 300/30
+        for every in (120, 30):
+            r = self._restart_loop({"probe_every_s": 300}, [seg(1, OFF)], every)
+            with self.subTest(every=every):
+                self.assertLessEqual(max_per_hour([t for t, c in r.obd_requests_with_key_off()]), 4 + 6 + 12)
+
+    def test_restarts_keep_the_paced_check_due(self):
+        # restarted every 10 min: a fresh 20-min timer each time would never ask
+        r = self._restart_loop({}, [seg(2000, self.CHG), seg(10**7, self.HIDDEN)], 600)
+        self.assertTrue(r.starts() and r.starts()[0][1] <= 2000 + ad.DEFAULTS["charger_check_s"] + 10, r.lines[-4:])
+
+    def test_a_restart_loop_under_a_charger_keeps_the_confirm_cap(self):
+        for every in (120, 30):
+            r = self._restart_loop({}, [seg(10**7, self.CHG)], every)
+            with self.subTest(every=every):
+                self.assertLessEqual(max_per_hour(probes_with_key_off(r)), ad.DEFAULTS["confirm_cap_per_h"])
 
 
 class SettingsValidation(unittest.TestCase):
