@@ -55,6 +55,9 @@ ENABLEABLE = {"22": 6,      # read data by identifier: 22 + one 2-byte DID
               "1902": 6,    # DTCs by status mask: 19 02 <mask>
               "3E00": 4}    # tester present, no sub-function bits
 BUS_CMDS = ("STP 33", "STP 53", "STPR")  # OBDLink FRPM 8.6: HS-CAN ISO 15765 11/500, MS-CAN ISO 15765 11/125, query
+# How to get back to each default bus, by its ATDPN protocol: (STN command, STPR reply that proves it).
+# A non-default bus must leave with exactly this command and confirm with exactly ("STPR", reply).
+DEFAULT_BUS_RETURN = {"6": ("STP 33", "33")}  # ISO 15765-4 CAN 11/500 on HS-CAN (OBDLink FRPM 8.6)
 DEFAULT_HEADER = "7DF"  # SAE J1979 functional request ID, CAN 11-bit: what every other tool sends to
 # Module IDs a profile may use (CAN 11-bit diagnostic range). Requests: 700-7F7 minus the functional broadcast and
 # the J1979 response IDs (OBD_RESPONSE_IDS); responses: 700-7FF minus the broadcast, never equal to a request. Anything else
@@ -210,6 +213,15 @@ def validate(p):
             bad(f"default bus {b.name} can't have switch commands")
         if not b.default and not (b.enter and b.leave):
             bad(f"bus {b.name} needs enter and leave commands")
+        if not b.default:
+            ret = DEFAULT_BUS_RETURN.get(p.default_bus().protocol)
+            if ret is None:
+                bad(f"bus {b.name}: core doesn't know how to return to default protocol "
+                    f"{p.default_bus().protocol}, so no bus switch is allowed")
+            if tuple(b.leave) != (ret[0],):
+                bad(f"bus {b.name}: leave must be exactly {ret[0]!r} (back to the default bus)")
+            if tuple(b.confirm) != ("STPR", ret[1]):
+                bad(f"bus {b.name}: confirm must be ('STPR', {ret[1]!r}) to prove the adapter is back")
     seen, names = set(), set()
     responses = {m.response_id for m in p.modules}
     for m in p.modules:

@@ -674,6 +674,35 @@ class ReviewRound2(unittest.TestCase):
         mp.validate(mk(None, ("7E0", "7E8"), ("720", "728"), ("7D0", "7D8")))
 
 
+class ReviewRound3(unittest.TestCase):
+    """#78 review round 3: a non-default bus must leave to the default bus and confirm it."""
+
+    def prof(self, **bus_kw):
+        kw = dict(enter=("STP 53",), leave=("STP 33",), confirm=("STPR", "33"))
+        kw.update(bus_kw)
+        return ReviewRound2.bus_profile(None).__class__(**dict(ReviewRound2.bus_profile(None).__dict__, buses=(
+            mp.Bus(name="BUS-A", protocol="6", default=True), mp.Bus(name="BUS-B", protocol="6", **kw))))
+
+    def test_leave_must_return_to_the_default_bus(self):
+        for kw in (dict(leave=("STP 53",), confirm=("STPR", "53")),   # stays on the other bus
+                   dict(leave=("STP 53",)),
+                   dict(confirm=()),                                   # no confirm
+                   dict(confirm=("STPR", "53")),                       # confirms the wrong bus
+                   dict(confirm=("STP 33", "OK")),
+                   dict(leave=("STP 33", "STPR"))):
+            with self.subTest(kw):
+                with self.assertRaises(mp.ProfileError):
+                    mp.validate(self.prof(**kw))
+        mp.validate(self.prof())
+
+    def test_default_bus_needs_a_known_return_command(self):
+        p = mp.MakeProfile(**dict(self.prof().__dict__, buses=(
+            mp.Bus(name="BUS-A", protocol="7", default=True),
+            mp.Bus(name="BUS-B", protocol="6", enter=("STP 53",), leave=("STP 33",), confirm=("STPR", "33")))))
+        with self.assertRaises(mp.ProfileError):
+            mp.validate(p)
+
+
 def dataclasses_replace(obj, **kw):
     import dataclasses
     return dataclasses.replace(obj, **kw)
