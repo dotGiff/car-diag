@@ -4,38 +4,47 @@ Every Fusion log has `cat_b1_C` = `cat_b2_C` in every row. The logger keeps dist
 (`tests/test_obd_log_cat_temp.py`, fake PCM). Only the car's own replies can say whether the PCM sends one
 value for both banks. This folder holds those replies.
 
-## Capture (at the car, about 2 minutes)
+## Capture (at the car, about 1 minute)
 
 Engine warm (coolant 85 °C or more) and idling, outdoors. No logger running: one process owns the port.
-Read-only: modes 01 and `ATH1` only, which `obd_tool raw` already allows.
 
 ```
-./diag <vehicle> obd_tool raw ATH1 0100 0105 013C 013D 013C3D 013C 013D 013C3D 013C 013D 013C3D \
-  | tee tests/fixtures/cat_temp/$(date +%F)_<vehicle>.txt
+./diag <vehicle> cat_temp_capture            # Windows cmd/PowerShell: .\diag.cmd <vehicle> cat_temp_capture
 ```
 
-Windows PowerShell: `.\diag.cmd <vehicle> obd_tool raw ... | Tee-Object tests\fixtures\cat_temp\<date>_<vehicle>.txt`.
-Optionally repeat once at a steady 2,500 RPM (a helper holds it) into a second file, so the values move.
+It sends only read-only requests (`ATH1`, `0100`, `0105`, then 3 rounds of `013C`, `013D`, `013C3D`), each
+checked against `obd_tool raw`'s allow-list. It writes only the replies, UTF-8, one
+`<request>: ['<reply line>', ...]` per line, to `vehicles/<vehicle>/scans/<date>_cat_temp_capture.txt`, with
+no port name or adapter serial, and prints the verdict. Copy that file here as `<date>_<vehicle>.txt`.
+Optionally repeat at a steady 2,500 RPM (a helper holds it) so the values move.
 
-Each line of the file is `<request>: ['<reply line>', ...]` with headers on. `0100` absorbs `SEARCHING...`,
-`0105` shows the engine was warm (coolant = byte − 40 °C).
+Re-read a saved file any time: `./diag run cat_temp_capture verdict tests/fixtures/cat_temp/<file>.txt`.
+(`load_capture` also reads UTF-16 files and skips any line that isn't a reply, but a fixture must not
+contain the port or adapter serial: a test checks.)
 
 ## Reading it
 
 PIDs 3C and 3D: (256A + B) / 10 − 40 °C (SAE J1979). In a `013C3D` reply such as
 `7E8 07 41 3C 11 7D 3D 11 7D` the two values are the bytes after `3C` and after `3D`.
 
-- **Car:** in every `013C3D` reply the bytes after 3C and 3D are the same, and the single `013C` / `013D`
-  replies asked back to back agree too. The PCM sends one value for both banks. Add this line to the
-  vehicle's `profile.md` under **Engine facts** (date of the capture):
-  `- **Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks** (checked on this car YYYY-MM-DD: 013C, 013D and 013C3D replies identical; fixture tests/fixtures/cat_temp/<file>).`
-  `cat_check` then says so instead of flagging the columns as unexplained.
-- **Logger:** the replies differ (bank 1 and bank 2 bytes not the same) but the logs show them equal.
-  `tests/test_obd_log_cat_temp.py` `RealCapture` runs the logger's decoder on every saved capture and fails
-  if it doesn't read what the bytes say: fix `tools/obd_log.py` until it passes. If it already passes, log
-  60 s with today's logger (`./diag <vehicle> obd_log cat_temp_check 60`) and compare its columns to the
-  capture: the old logs came from a logger version before git.
+Decide on the **paired** `013C3D` reply first: its two values come from one message, the same instant. The
+single `013C` and `013D` replies are about 100 ms apart, so one shared value can tick by 0.1 °C between them
+(they agree when within 0.5 °C).
 
-Either way, run the tests after saving the file:
-`CAR_DIAG_VOICE=0 .venv/bin/python -m unittest tests.test_obd_log_cat_temp -v`.
+- **car:** every paired reply has 3C = 3D, and the singles agree. The PCM sends one value for both banks.
+  Add this line to the vehicle's `profile.md` under **Engine facts** (the marker is what tools read; the date
+  is required):
+  `- **Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks** [cat_temp:shared checked YYYY-MM-DD] (fixture tests/fixtures/cat_temp/<file>).`
+  `cat_check` then says so instead of flagging the columns as unexplained.
+- **logger, multi-PID path:** every paired reply has 3C = 3D, but the singles differ. The PCM copies one
+  value into a multi-PID reply. `RealCapture.test_pcm_does_not_copy_values_in_a_multi_pid_reply` fails on
+  this capture. Fix `tools/obd_log.py` to ask 3C and 3D in separate requests until it passes.
+- **logger, decode:** a paired reply has 3C ≠ 3D, yet the logs show them equal.
+  `RealCapture.test_logger_decodes_real_replies_like_the_bytes_say` runs the logger's decoder on the saved
+  bytes and fails if it doesn't read what they say: fix `tools/obd_log.py`. If it already passes, log 60 s
+  with today's logger (`./diag <vehicle> obd_log cat_temp_check 60`) and compare: the old logs came from a
+  logger version before git.
+- **inconclusive:** no paired reply with both values, or the singles are mixed. Capture again.
+
+Then run `CAR_DIAG_VOICE=0 .venv/bin/python -m unittest tests.test_obd_log_cat_temp -v`.
 Old logs stay as they are.

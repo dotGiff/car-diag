@@ -9,10 +9,8 @@ the reply walk, the forward-fill and the CSV columns, so identical columns come 
 Real replies: tests/fixtures/cat_temp/README.md has the capture step. Once a capture is saved there, the
 RealCapture test checks the logger decodes the car's own paired reply exactly like the single-PID replies.
 """
-import ast
 import csv
 import itertools
-import re
 import sys
 import tempfile
 import unittest
@@ -196,46 +194,110 @@ class WholeLogger(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------------- real capture (from the car)
-LINE = re.compile(r"^\s*(0[0-9A-Fa-f]+|AT\w+):\s*(\[.*\])\s*$")
+import cat_temp_capture as ctc  # noqa: E402
 
 
-def load_capture(path):
-    """`obd_tool raw` output (one `<cmd>: ['line', ...]` per request) -> [(cmd, lines)]."""
-    out = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        m = LINE.match(line)
-        if m:
-            out.append((m.group(1).upper(), ast.literal_eval(m.group(2))))
+def capture_lines(rounds):
+    """A capture file's lines: rounds = [(single 3C, single 3D, paired 3C, paired 3D)] in deg C."""
+    out = ["ATH1: ['OK']", "0100: ['SEARCHING...', '7E8 06 41 00 BE 3F A8 13']", "0105: ['7E8 03 41 05 7B']"]
+    for c, d, pc, pd in rounds:
+        out += [f"013C: {isotp([0x41, 0x3C] + raw_of(c))}", f"013D: {isotp([0x41, 0x3D] + raw_of(d))}",
+                f"013C3D: {isotp([0x41, 0x3C] + raw_of(pc) + [0x3D] + raw_of(pd))}"]
     return out
 
 
-def decode_cat(lines):
-    """{0x3C/0x3D: deg C} straight from the reply bytes (independent of obd_log.query)."""
-    from scan_data import pcm_payload
-    p, out, i = pcm_payload(lines, 0x41), {}, 1
-    while i + 2 < len(p) and p[i] in (0x3C, 0x3D):
-        out[p[i]] = round((256 * p[i + 1] + p[i + 2]) / 10 - 40, 1)
-        i += 3
-    return out
+class CaptureVerdict(unittest.TestCase):
+    """The decision rule: the paired reply (one instant) first, then the singles (~100 ms apart)."""
+
+    def run_rule(self, rounds, text_wrap=None):
+        d = Path(tempfile.mkdtemp())
+        f = d / "cap.txt"
+        body = "\n".join(capture_lines(rounds)) + "\n"
+        if text_wrap == "utf16":
+            f.write_bytes(body.encode("utf-16"))  # PowerShell 5.1 Tee-Object: UTF-16 LE with BOM
+        elif text_wrap == "noise":
+            f.write_text("Adapter answered on /dev/cu.usbserial-XXXX @ 115200: ['ELM327 v1.4b']\n" + body,
+                         encoding="utf-8")
+        else:
+            f.write_text(body, encoding="utf-8")
+        return ctc.verdict(ctc.load_capture(f))
+
+    def test_car(self):
+        # one shared value: pair equal, singles tick by 0.1 between requests
+        r = self.run_rule([(450.0, 450.1, 450.1, 450.1), (451.0, 451.0, 451.2, 451.2), (452.3, 452.4, 452.4, 452.4)])
+        self.assertEqual(r["verdict"], "car")
+        self.assertIn("[cat_temp:shared checked", r["text"])
+
+    def test_logger_multi_pid(self):
+        # the issue's logger case: singles differ, pair equal (PCM copies one value into a multi-PID reply)
+        r = self.run_rule([(450.0, 520.0, 450.0, 450.0), (451.0, 521.0, 451.0, 451.0)])
+        self.assertEqual(r["verdict"], "logger_multi_pid")
+        self.assertIn("separate requests", r["text"])
+
+    def test_logger_decode(self):
+        r = self.run_rule([(450.0, 520.0, 450.0, 520.0)])
+        self.assertEqual(r["verdict"], "logger_decode")
+
+    def test_inconclusive(self):
+        self.assertEqual(self.run_rule([(450.0, 520.0, 450.0, 450.0), (451.0, 451.0, 451.0, 451.0)])["verdict"],
+                         "inconclusive")  # singles mixed
+        self.assertEqual(ctc.verdict([("013C", isotp([0x41, 0x3C] + raw_of(450.0)))])["verdict"], "inconclusive")
+
+    def test_utf16_and_adapter_line(self):
+        rounds = [(450.0, 450.0, 450.0, 450.0)]
+        self.assertEqual(self.run_rule(rounds, "utf16")["verdict"], "car")
+        self.assertEqual(self.run_rule(rounds, "noise")["verdict"], "car")
+
+    @unittest.skipUnless(HAVE_SERIAL, "needs the repo venv (pyserial)")
+    def test_capture_writes_only_replies_and_refuses_writes(self):
+        import io
+        e = FakePCM(FUSION_PIDS, itertools.repeat(450.0), itertools.repeat(450.0))
+        buf = io.StringIO()
+        ctc.capture(e, ctc.commands(2), buf)
+        self.assertEqual(e.sent, ctc.commands(2))
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), len(ctc.commands(2)))
+        self.assertTrue(all(ctc.LINE.match(l) for l in lines), lines)
+        self.assertNotIn("usbserial", buf.getvalue())
+        for bad in (["04"], ["ATCAF0"], ["2E F1 90"]):
+            with self.assertRaises(SystemExit):
+                ctc.capture(e, bad, io.StringIO())
 
 
 @unittest.skipUnless(HAVE_SERIAL, "needs the repo venv (pyserial)")
 class RealCapture(unittest.TestCase):
     """Runs on every capture saved in tests/fixtures/cat_temp/*.txt (none until the car is checked)."""
 
-    def test_logger_decodes_real_replies_like_the_bytes_say(self):
+    def caps(self):
         caps = sorted(CAPTURES.glob("*.txt"))
         if not caps:
             self.skipTest("no capture yet: see tests/fixtures/cat_temp/README.md (needs the car)")
-        for cap in caps:
+        return caps
+
+    def test_logger_decodes_real_replies_like_the_bytes_say(self):
+        for cap in self.caps():
             with self.subTest(cap.name):
-                pairs = [(c, l) for c, l in load_capture(cap) if c in ("013C", "013D", "013C3D")]
+                pairs = [(c, l) for c, l in ctc.load_capture(cap) if c in ("013C", "013D", "013C3D")]
                 self.assertTrue(any(c == "013C3D" for c, _ in pairs), "capture has no paired 013C3D reply")
                 for c, lines in pairs:
-                    want = decode_cat(lines)
+                    want = ctc.decode_cat(lines)
                     got = obd_log.query(mock.Mock(cmd=lambda _c, wait=5.0, _l=lines: _l),
                                         [int(c[i:i + 2], 16) for i in range(2, len(c), 2)])
                     self.assertEqual(got, want, f"{c}: {lines}")
+
+    def test_pcm_does_not_copy_values_in_a_multi_pid_reply(self):
+        """Fails when the car shows the issue's logger case: singles differ, the paired reply has them equal.
+        Then obd_log must ask 3C and 3D in separate requests."""
+        for cap in self.caps():
+            with self.subTest(cap.name):
+                r = ctc.verdict(ctc.load_capture(cap))
+                self.assertNotEqual(r["verdict"], "logger_multi_pid", ctc.render(r))
+
+    def test_no_port_or_serial_in_fixtures(self):
+        for cap in sorted(CAPTURES.glob("*")):
+            with self.subTest(cap.name):
+                t = ctc.read_text(cap) if cap.suffix == ".txt" else ""
+                self.assertNotRegex(t, r"(?i)usbserial|/dev/tty|\bCOM\d|Adapter answered")
 
 
 if __name__ == "__main__":

@@ -617,8 +617,8 @@ class AgreesWithParts(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
-SHARED_NOTE = ("- **Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks** (checked on this car "
-               "2026-12-05: 013C, 013D and 013C3D replies identical; fixture tests/fixtures/cat_temp/).")
+SHARED_NOTE = ("- **Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks** "
+               "[cat_temp:shared checked 2026-12-05] (013C3D replies identical; fixture tests/fixtures/cat_temp/).")
 
 
 class CatTempNote(unittest.TestCase):
@@ -631,16 +631,23 @@ class CatTempNote(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
-    def test_profile_note_says_one_shared_value(self):
+    def with_line(self, line):
         d = self.tmp / "car"
+        if d.exists():
+            shutil.rmtree(d)
         shutil.copytree(FUSION, d)
         prof = d / "profile.md"
-        txt = prof.read_text(encoding="utf-8").replace("## Engine facts\n", "## Engine facts\n" + SHARED_NOTE + "\n", 1)
+        txt = prof.read_text(encoding="utf-8").replace("## Engine facts\n", "## Engine facts\n" + line + "\n", 1)
         prof.write_text(txt, encoding="utf-8")
+        return d, txt
+
+    def test_profile_note_says_one_shared_value(self):
+        d, txt = self.with_line(SHARED_NOTE)
         r = cc.analyse(d)
         ct = r["cat_temp"]
         self.assertIs(ct["shared"], True)
         self.assertEqual(ct["source"], "profile")
+        self.assertEqual(ct["checked"], "2026-12-05")
         self.assertIn("one shared", ct["note"])
         self.assertIn("not evidence", ct["note"])
         out = cc.render(r)
@@ -649,6 +656,30 @@ class CatTempNote(unittest.TestCase):
         # the note is not a converter location line
         self.assertFalse(any("3C/3D" in s for s in cc.converter_lines(txt)))
         self.assertEqual(r["converter"]["location_kind"], cc.analyse(FUSION)["converter"]["location_kind"])
+
+    def test_prose_never_sets_shared(self):
+        """Only the typed marker says shared. Prose about catalyst temps (any wording) stays unexplained (None)."""
+        probes = [
+            "- Catalyst temps (PIDs 3C/3D) are NOT shared: separate per bank.",
+            "- Catalyst temps: shared or logger? not checked yet.",
+            "- Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks (checked on this car 2026-12-05).",
+            "- Catalyst temp marker without a date [cat_temp:shared checked]",
+            "- Catalyst temp marker with a bad date [cat_temp:shared checked 2026-13-45]",
+            "- Catalyst temp marker misspelled [cat_temp:shared 2026-12-05]",
+        ]
+        for line in probes:
+            with self.subTest(line):
+                d, _ = self.with_line(line)
+                ct = cc.analyse(d, d / "logs" / "2026-11-28_cruise.csv")["cat_temp"]
+                self.assertIsNone(ct["shared"])
+                self.assertEqual(ct["source"], "log")
+
+    def test_location_line_mentioning_shared_still_a_location(self):
+        """A converter location line that says "shared" is still read as a location (parts.category uses it)."""
+        line = "- The rear catalyst sits in the shared exhaust Y-pipe, underbody, behind the flex joint."
+        d, txt = self.with_line(line)
+        self.assertIn(cc.plain(line).lstrip("-• ").strip(), cc.converter_lines(txt))
+        self.assertIsNone(cc.analyse(d, d / "logs" / "2026-11-28_cruise.csv")["cat_temp"]["shared"])
 
     def test_identical_columns_without_note_are_unexplained_not_evidence(self):
         r = cc.analyse(FUSION, FUSION / "logs" / "2026-11-28_cruise.csv")

@@ -56,10 +56,10 @@ saved files, so it's safe while a logger runs. Five parts:
    exists). Part lookups go through /parts.
 
 Catalyst temps (obd_log cat_b1_C / cat_b2_C, PIDs 3C/3D) are never a verdict input. Cars without catalyst
-temperature sensors report a PCM model, and on some it is one value for both banks (#83). A profile line that
-says "catalyst temp ... shared" (e.g. "Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks
-(checked on this car <date>)") is shown as a note; with no such line, columns identical in every row of the
-log are flagged as unexplained, not evidence.
+temperature sensors report a PCM model, and on some it is one value for both banks (#83). Only a profile line carrying
+the typed marker [cat_temp:shared checked YYYY-MM-DD] (CAT_TEMP_TAG) says "one shared value" (shown as a note,
+cat_temp.shared = true); free text about catalyst temps is never parsed. With no marker, columns identical in
+every row of the log are flagged as unexplained, not evidence (shared = null).
 
 Bank verdict: "failing" (Mode 06 FAIL now, or the O2 ratio says not storing), "weak" (Mode 06 at >= 80% of
 its limit, an O2 ratio in the weak band, or a catalyst code with no other evidence), "ok" (Mode 06 PASS
@@ -74,7 +74,8 @@ below that and no worse O2 evidence), "unknown".
    "o2": {"log", "cruise_s", "segments", "banks": [{"bank", "upstream": {"col", "kind", "crossings",
           "per_min"} | null, "downstream": {"col", "crossings", "per_min", "median_V", "low_share"} | null,
           "ratio", "verdict"}], "compare", "note"} | null,
-   "cat_temp": {"shared": true | null | false, "source": "profile" | "log", "profile_line", "note"} | null,
+   "cat_temp": {"shared": true | null | false, "source": "profile" | "log", "profile_line", "checked", "note"}
+               | null,
    "banks": [{"bank", "position", "verdict", "evidence": [str]}],
    "gate": {"clear": bool, "fix_first": "/misfire" | "/lean-vacuum" | "/check-engine" | null, "order": [...],
             "misfire": {"status": "clear" | "caution" | "blocked", "verdict", "summary", "route", "reasons", ...},
@@ -174,7 +175,7 @@ def converter_lines(text):
     for line in text.splitlines():
         s = plain(line).lstrip("-• ").strip()
         low = s.lower()
-        if not re.search(r"converter|catalyst|\bcats?\b", low) or s.startswith("|") or SHARED_CAT_TEMP.search(s):
+        if not re.search(r"converter|catalyst|\bcats?\b", low) or s.startswith("|"):
             continue
         if re.search(r"manifold|underbody|under the car|downpipe|close[- ]coupled|front pipe|y-pipe|located|"
                      r"behind|ahead of|dealer|aftermarket", low) and not re.search(r"fail|don't buy|mode 06", low):
@@ -197,18 +198,26 @@ def converter_location(d):
     return location_kind(converter_lines(profile_text(Path(d))))
 
 
-SHARED_CAT_TEMP = re.compile(r"catalyst temp.*\bshared\b|\bshared\b.*catalyst temp", re.I)
+# Typed marker, read exactly (like repair-log's [maint:<item>] / [clear] tags; prose is never parsed for it):
+# a profile line carrying "[cat_temp:shared checked YYYY-MM-DD]" = bank 1 and bank 2 catalyst temps were
+# checked on the car (tests/fixtures/cat_temp/README.md) and are one shared PCM value. The date is required.
+CAT_TEMP_TAG = re.compile(r"\[cat_temp:shared checked (\d{4}-\d{2}-\d{2})\]")
 CAT_TEMP_COLS = ("cat_b1_C", "cat_b2_C")
 
 
 def cat_temp_note_line(text):
-    """The profile line that says bank 1 and bank 2 catalyst temps (PIDs 3C/3D) are one shared PCM value, or
-    None. One line in Engine facts, e.g. '- **Catalyst temps (PIDs 3C/3D): one shared PCM value for both
-    banks** (checked on this car <date>: ...)'."""
+    """(line, date) for the profile line carrying a valid [cat_temp:shared checked YYYY-MM-DD] marker, else
+    None. Anything else ("not shared", "shared? not checked") stays None: no claim either way."""
+    import datetime as dt
     for line in text.splitlines():
-        s = plain(line).lstrip("-• ").strip()
-        if SHARED_CAT_TEMP.search(s) and not s.startswith("|"):
-            return s
+        m = CAT_TEMP_TAG.search(line)
+        if not m:
+            continue
+        try:
+            dt.date.fromisoformat(m.group(1))
+        except ValueError:
+            continue
+        return plain(line).lstrip("-• ").strip(), m.group(1)
     return None
 
 
@@ -217,11 +226,12 @@ def cat_temp_part(text, log):
     shared True: the profile says one shared PCM value (checked on the car). None: identical in every row of
     this log but not checked on the car (#83). False: they differ in this log. None overall: no note and no
     cat temp columns."""
-    line = cat_temp_note_line(text)
-    if line:
-        return {"shared": True, "source": "profile", "profile_line": line,
-                "note": "bank 1 and bank 2 catalyst temps are one shared PCM value on this car (profile), so a "
-                        "bank difference, or none, is not evidence."}
+    hit = cat_temp_note_line(text)
+    if hit:
+        line, date = hit
+        return {"shared": True, "source": "profile", "profile_line": line, "checked": date,
+                "note": f"bank 1 and bank 2 catalyst temps are one shared PCM value on this car (checked {date}), "
+                        "so a bank difference, or none, is not evidence."}
     if not log:
         return None
     cols, rows = load_log(log)
@@ -232,11 +242,11 @@ def cat_temp_part(text, log):
     if not pairs:
         return None
     if all(a == b for a, b in pairs):
-        return {"shared": None, "source": "log", "profile_line": None,
+        return {"shared": None, "source": "log", "profile_line": None, "checked": None,
                 "note": f"bank 1 and bank 2 catalyst temps are identical in all {len(pairs)} rows of "
                         f"{Path(log).name}. Why (one PCM value for both banks, or the logger) isn't checked on "
                         "this car yet (tests/fixtures/cat_temp/README.md), so they're not evidence either way."}
-    return {"shared": False, "source": "log", "profile_line": None, "note": None}
+    return {"shared": False, "source": "log", "profile_line": None, "checked": None, "note": None}
 
 
 def dealer_note(lines, text, kind):
