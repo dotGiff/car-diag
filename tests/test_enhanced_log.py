@@ -923,6 +923,39 @@ class InvalidProfileNeverStopsTheLog(unittest.TestCase):
         self.assertNotIn("misf_c1", rs[0])
 
 
+class InvalidProfileInTheRegistry(unittest.TestCase):
+    """Review round 6: loading the car's profile checks every make profile under tools/makes, so a bad one of
+    any make used to crash --enhanced setup after the CSV was created (0-byte log, drive_watch waiting forever).
+    Now it turns --enhanced off with one line and the log carries on, warm idle and drive logs alike."""
+
+    def run_with(self, name, **patch):
+        import makes
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        ford_dir(d, supported=FORD.log_dids)
+        with mock.patch.object(makes, "profiles", **patch):
+            log, car, out, err = run(d, secs=30, name=name)
+            rs = rows(log)
+        self.assertIsNone(err)
+        self.assertGreater(len(rs), 10)
+        self.assertNotIn("misf_c1", rs[0])
+        self.assertEqual([c for c in car.sent if c.startswith("STP")], [])
+        self.assertEqual({c for c in car.sent if c.startswith("ATSH")} - {"ATSH 7DF"}, set())
+        return out
+
+    def test_an_invalid_registry_profile_logs_generic_only(self):
+        bad = EngineModuleOnly.profile(None)
+        for name in ("warm_idle", "test_drive_1200"):   # obd_log, and the drive path `drive start` runs
+            with self.subTest(name):
+                out = self.run_with(name, return_value=[bad])
+                self.assertRegex(out, r"--enhanced: the make profile is invalid \(Ford profile: log DID DD01: "
+                                      r".*\); enhanced off, logging generic OBD-II only\.")
+
+    def test_any_other_setup_error_logs_generic_only(self):
+        out = self.run_with("test_drive_1200", side_effect=ImportError("makes/foo.py: boom"))
+        self.assertIn("--enhanced: couldn't start (ImportError: makes/foo.py: boom); enhanced off", out)
+
+
 # ------------------------------------------------------------------------------------------ drive start
 class DriveStart(unittest.TestCase):
     def start(self, enhanced):

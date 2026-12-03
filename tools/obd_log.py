@@ -135,7 +135,11 @@ class EnhancedLog:
     def setup(cls, e, vehicle_dir, taken):
         """EnhancedLog, or None with the reason printed. Nothing is sent to the car unless there is something to
         ask (then only ATDPN, to check the bus)."""
-        profile, how = mp.for_vehicle(vehicle_dir)
+        try:   # loading checks every make profile under tools/makes: a bad one (any make) lands here too
+            profile, how = mp.for_vehicle(vehicle_dir)
+        except mp.ProfileError as ex:
+            print(f"--enhanced: the make profile is invalid ({ex}); enhanced off, logging generic OBD-II only.")
+            return None
         if profile is None:
             print(f"--enhanced: no make profile for this car ({how}); logging generic OBD-II only.")
             return None
@@ -498,7 +502,15 @@ def main():
         cols += columns([0x01])
         sec_cols |= set(columns([0x01]))
     can = per == 6
-    enh = EnhancedLog.setup(e, Path.cwd(), {"t_s", "wall"} | set(columns(list(PIDS)))) if enhanced else None
+    enh = None
+    if enhanced:
+        try:
+            enh = EnhancedLog.setup(e, Path.cwd(), {"t_s", "wall"} | set(columns(list(PIDS))))
+        except SerialException:
+            raise
+        except Exception as ex:  # noqa: BLE001  the switch is optional: a problem with it never stops the log
+            print(f"--enhanced: couldn't start ({type(ex).__name__}: {ex}); enhanced off, logging generic "
+                  "OBD-II only.")
     if enh:
         cols += enh.columns
         sec_cols |= set(enh.columns)
