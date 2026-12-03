@@ -7,7 +7,9 @@ Run: CAR_DIAG_VOICE=0 python -m unittest discover -s tests
 import contextlib
 import io
 import json
+import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -1271,7 +1273,7 @@ class ReviewRound6(unittest.TestCase):
         self.assertEqual(len(r.starts()), 1)
         self.assertEqual(r.w.missed, [])
 
-    def test_a_charger_plugged_in_takes_its_surface_line_back(self):
+    def test_a_charger_plugged_in_keeps_its_surface_line_annotated(self):
         for name, segs in (("steady", [seg(600, OFF), seg(10**7, (13.6, False, 0))]),
                            ("maintainer", [seg(600, OFF)] + [seg(600 + 400 * i + d, v) for i in range(12)
                                                              for d, v in ((200, (13.7, False, 0)), (400, OFF))]),
@@ -1279,9 +1281,10 @@ class ReviewRound6(unittest.TestCase):
             r = Rig(segs + [seg(10**7, OFF)])
             r.run_until(600 + ad.SURFACE_HOLD_S + 30)
             with self.subTest(name):
-                self.assertTrue(any("surface charge" in l for l in r.lines), r.lines[-4:])  # said at the time
-                self.assertFalse(any("surface charge" in w for w in self.missed(r)), r.lines[-4:])  # then taken back
-                self.assertTrue(any("was a charger" in l for l in r.lines), r.lines[-4:])
+                line = [w for w in self.missed(r) if "surface charge" in w]
+                self.assertEqual(len(line), 1, r.lines[-4:])  # kept (round 7: never taken back)
+                # a maintainer coming back after a real fall, or a ramp rising: marked as probably a charger
+                self.assertEqual("probably a battery charger" in line[0], name != "steady", line)
 
     def test_decaying_surface_charge_keeps_its_line(self):
         decay = [seg(1000 + 60 * i, (13.35 - 0.03 * i, False, 0)) for i in range(1, 16)]
@@ -1319,9 +1322,10 @@ class ReviewRound6(unittest.TestCase):
     def test_a_charger_never_pushes_a_real_miss_out(self):  # evict.py
         r = Rig([seg(10**7, OFF)])
         r.w._missed("disarmed", "a real possible drive")
-        for i in range(40):  # a day of charger noise (each key once, as if from new sessions)
+        for i in range(40):  # a day of a maintainer's usual cycle (once per session: many sessions)
             r.clock.t += 400
-            r.w._missed(f"chg-back{i}", f"charger line {i}")
+            r.w.session.clear()
+            r.w._missed("charger", f"charger line {i}")
         self.assertIn("a real possible drive", self.missed(r))
         self.assertEqual(len(r.w.missed), ad.MISSED_KEEP)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"), \
@@ -1331,7 +1335,109 @@ class ReviewRound6(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 ad.cmd_status()
         self.assertIn("a real possible drive", out.getvalue())
-        self.assertIn("19 with a charger connected", out.getvalue())
+        self.assertIn("+ 19 of a battery maintainer's usual cycle", out.getvalue())
+
+
+def quantized(v):
+    return round(round(v / 0.1) * 0.1, 1)  # ATRV reads in 0.1 V steps
+
+
+def decay(t0, v0, tau, rest=12.75):
+    return lambda t: quantized(rest + (v0 - rest) * math.exp(-(t - t0) / tau))
+
+
+class FnCar(Car):
+    def __init__(self, clock, f):
+        self.clock, self.f = clock, f
+
+    def at(self, t=None):
+        t = self.clock.t if t is None else t
+        return (None, *self.f(t))
+
+
+class ReviewRound7(unittest.TestCase):
+    """Round-7 review: a surface-charge line is never taken back (only annotated); only a maintainer's usual
+    cycle is folded in `status`; a restart keeps the previous poll."""
+
+    def rig(self, f, busy=(100, 410)):
+        r = Rig([seg(1, OFF)], busy=lambda: busy[0] <= r.clock.t < busy[1])
+        r.car = FnCar(r.clock, f)
+        return r
+
+    def surface_lines(self, r):
+        return [m[1] for m in r.w.missed if "surface charge" in m[1]]
+
+    @staticmethod
+    def missed_drive(then):  # a short drive while another program held the port (100-410 s), then `then`
+        return lambda t: (12.6, False, 0) if t < 100 else (14.2, True, 760) if t < 400 else then(t)
+
+    def test_a_second_drive_soon_after_keeps_the_first_drives_line(self):
+        def then(t):
+            if t < 1000:
+                return decay(400, 13.4, 1200)(t), False, 0
+            if t < 1003:
+                return 12.3, True, 0
+            if t < 1004:
+                return 10.4, True, 220
+            return (14.2, True, 760) if t < 1600 else (decay(1600, 13.4, 1200)(t), False, 0)
+        r = self.rig(self.missed_drive(then))
+        r.run_until(4000)
+        self.assertEqual(len(r.starts()), 1)
+        self.assertEqual(len(self.surface_lines(r)), 1, r.lines[-6:])
+        self.assertNotIn("charger:", self.surface_lines(r)[0])  # the drive's 14.2 V isn't a charger's evidence
+
+    def test_slow_cold_decay_and_atrv_jitter_keep_the_line(self):
+        rnd = random.Random(1)
+        noise = {}
+
+        def jitter(t):
+            if t not in noise:
+                noise[t] = rnd.uniform(-0.06, 0.06)
+            return quantized(12.7 + 0.6 * math.exp(-(t - 400) / 3600) + noise[t]), False, 0
+        for name, then in (("cold", lambda t: (decay(400, 13.43, 6 * 3600, rest=12.7)(t), False, 0)),
+                           ("jitter", jitter)):
+            r = self.rig(self.missed_drive(then))
+            r.run_until(4000)
+            with self.subTest(name):
+                self.assertEqual(len(self.surface_lines(r)), 1, r.lines[-6:])
+                self.assertNotIn("probably a battery charger", self.surface_lines(r)[0])
+
+    def test_a_charger_plugged_in_after_a_missed_drive_keeps_its_line_annotated(self):
+        r = self.rig(self.missed_drive(lambda t: (decay(400, 13.4, 300)(t), False, 0) if t < 1000 else
+                                       (13.6, False, 0)))
+        r.run_until(4000)
+        lines = self.surface_lines(r)
+        self.assertTrue(lines, r.lines[-6:])
+        self.assertIn("probably a battery charger", lines[0])
+
+    def test_status_shows_every_possible_drive_under_a_charger(self):  # the reviewer's scenario
+        r = Rig([seg(10**7, OFF)])
+        r.clock.t = 1800  # 08:00
+        r.w._missed("chg-back13.6", "13.6 V, back at a charger's level after 900 s away ...")
+        r.clock.t = 2400  # 08:10
+        r.w._missed("chg-dip", "a 5 s dip under a charger's 13.6 V (key on?) ...")
+        r.clock.t = 3000
+        r.w._missed("charger", "13.6 V, back at the charger's level after 300 s: taken as its usual cycle")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"), \
+                mock.patch.object(ad, "LOG", Path(d) / "a.log"), mock.patch.object(ad, "alternator_advice", lambda: None):
+            ad.STATE.write_text(json.dumps(r.w.status()))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ad.cmd_status()
+        text = out.getvalue()
+        self.assertIn("08:00  not logged: 13.6 V, back at a charger's level", text)
+        self.assertIn("08:10  not logged: a 5 s dip under a charger's", text)
+        self.assertIn("+ 1 of a battery maintainer's usual cycle (the PCM not asked), at 08:20", text)
+
+    def test_a_restart_during_a_short_drive_still_records_its_surface_charge(self):  # restart_surface.py
+        r = self.rig(self.missed_drive(lambda t: (decay(400, 13.4, 1800)(t), False, 0)), busy=(0, 0))
+        r.run_until(100)
+        st = json.loads(json.dumps(r.w.status()))
+        r.clock.t = 420  # the service was down for the drive
+        r.w = ad.Watcher(r.w.s, open_adapter=r.open_adapter, drive=r, now=r.clock.now, wall=r.clock.wall,
+                         sleep=r.clock.sleep, log=r.lines.append, saved=st)
+        r.run_until(3000)
+        self.assertEqual(len(self.surface_lines(r)), 1, r.lines[-4:])
 
 
 class SettingsValidation(unittest.TestCase):

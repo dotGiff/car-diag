@@ -1,7 +1,8 @@
 """auto_drive: randomized whole-day scenarios with an oracle (#85 review rounds 2 and 3).
 
 Each seed builds one deterministic "day" for a parked car with a Pi watching it:
-  - a battery resting at 12.1-13.1 V with surface charge that decays after every drive or charge;
+  - a battery resting at 12.1-13.1 V with surface charge that decays after every drive or charge (in 2-25 min,
+    or 1-6 h on COLD_DAYS), read in ATRV's 0.1 V steps;
   - errands: key-on dips of 0.05-0.4 V held 2-20 s, cranks dipping to 9-10 V for 1-4 s, key on and no start;
   - per-run voltage traces: a conventional alternator stepping +-0.5 V between 13.5 and 14.8 V, or a smart
     alternator alternating low (12.6-13.1 V) and high (14.0-14.8 V) phases; start-stop cars auto-stop at
@@ -16,7 +17,7 @@ The watcher runs against it through the same fakes as test_auto_drive.py, and th
   - every engine run gets a drive by the crank + START_BOUND_S (smart-alternator days: + probe_every_s; a
     charger pushing at key on: + charger_check_s + CHARGER_SLACK_S, the paced PCM check);
   - a run with no drive, or a later one, is never silent: a "Possible drive ... not logged" line about this run
-    (from its key on - 30 s, not one repeating since before it, not taken back as a charger) before the late
+    (from its key on - 30 s, not one repeating since before it) before the late
     start, or by key off + MISS_TRACE_S. The one named exception (the documented limit): a drive
     under a charger shorter than that bound can be missed with no line; it's counted, not failed;
   - no drive starts with the key off, and never again in a run the owner stopped by hand;
@@ -57,6 +58,7 @@ STALL_SLACK_S = 60  # stall noticed (no_answer_s) -> PCM check -> restarted driv
 SEEDS = int(os.environ.get("AUTO_DRIVE_SIM_SEEDS", "300"))
 HOURS = float(os.environ.get("AUTO_DRIVE_SIM_HOURS", "6"))
 SMART_PROBE_EVERY_S = 300
+COLD_DAYS = 0.3  # share of days with a slow (1-6 h) surface-charge decay
 # seeds that once failed (review rounds 4-6): a stall with the PCM checks used (9589, 9651), drives hidden by a
 # charger (16, 8140, 8729, 9410, 9653, 9884), a smart-alternator drive seen only as surface charge (9326)
 REGRESSION_SEEDS = (16, 8140, 8729, 9326, 9410, 9589, 9651, 9653, 9884)
@@ -70,6 +72,9 @@ class Day:
         self.seed = seed
         self.rest = rng.uniform(12.1, 13.1)
         self.tau = rng.uniform(120, 1500)        # surface-charge decay time constant
+        cold = random.Random(seed * 7 + 1)       # (its own stream: the other draws stay as they were)
+        if cold.random() < COLD_DAYS:            # a cold battery: surface charge that takes 1-6 h to decay
+            self.tau = cold.uniform(3600, 6 * 3600)
         self.surface = rng.uniform(13.1, 13.4)   # right after a drive / charge
         self.smart = rng.random() < 0.3          # smart alternator: running volts often under 13.2
         self.start_stop = rng.random() < 0.3
@@ -224,7 +229,7 @@ class SimCar(T.Car):
     def at(self, t=None):
         t = self.clock.t if t is None else t
         v, key, rpm = self.day.at(t)
-        return (None, round(v, 2), key, rpm)
+        return (None, round(v, 1), key, rpm)  # ATRV reads in 0.1 V steps
 
 
 class SimRig(T.Rig):
@@ -241,14 +246,11 @@ class SimRig(T.Rig):
         self.w.log = self._log
 
     def excuses(self):
-        """(t, reason) of each "Possible drive" line that still stands: not taken back as a charger later."""
+        """(t, reason) of each "Possible drive" line (none is ever taken back)."""
         out = []
         for t, m in self.timed:
             if m.startswith("Possible drive at"):
                 out.append([t, m.split("not logged: ", 1)[1], m[len("Possible drive at "):][:5]])
-            elif m.startswith("The possible drive at") and "was a charger" in m:
-                hhmm = m[len("The possible drive at "):][:5]
-                out = [x for x in out if not (x[2] == hhmm and "surface charge" in x[1])]
         return [(t, why) for t, why, _ in out]
 
     def free_check_at(self, t):
@@ -362,9 +364,11 @@ def run_day(seed, hours=HOURS, limits=None):
 
     def about(e, until):
         """Lines about this run: from its key on (-30 s), and not one repeating since before it (a charger's cycle,
-        a dome-light probe cap: the digits aside, the same reason in the MISSED_EVERY_S + 60 s before)."""
-        def norm(why):
-            return re.sub(r"[0-9.:]+", "#", why)
+        a dome-light probe cap: the same reason, and the same leading voltage if any, in the MISSED_EVERY_S + 60 s
+        before)."""
+        def norm(why):  # the reason without its numbers, except a leading voltage (a new level is a new event)
+            m = re.match(r"\d+\.\d V", why)
+            return (m.group(0) if m else "") + re.sub(r"[0-9.:]+", "#", why[m.end() if m else 0:])
         before = {norm(w) for t, w in lines if e["key_on"] - 30 - ad.MISSED_EVERY_S - 60 <= t < e["key_on"] - 30}
         return [t for t, w in lines if e["key_on"] - 30 <= t <= until and norm(w) not in before]
 
