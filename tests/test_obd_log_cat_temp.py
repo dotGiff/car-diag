@@ -230,23 +230,59 @@ class CaptureVerdict(unittest.TestCase):
 
     def test_logger_multi_pid(self):
         # the issue's logger case: singles differ, pair equal (PCM copies one value into a multi-PID reply)
-        r = self.run_rule([(450.0, 520.0, 450.0, 450.0), (451.0, 521.0, 451.0, 451.0)])
+        r = self.run_rule([(450.0, 520.0, 450.0, 450.0), (451.0, 521.0, 451.0, 451.0), (452.0, 522.0, 452.0, 452.0)])
         self.assertEqual(r["verdict"], "logger_multi_pid")
         self.assertIn("separate requests", r["text"])
 
     def test_logger_decode(self):
-        r = self.run_rule([(450.0, 520.0, 450.0, 520.0)])
+        r = self.run_rule([(450.0, 520.0, 450.0, 520.0)] * 3)
         self.assertEqual(r["verdict"], "logger_decode")
 
     def test_inconclusive(self):
-        self.assertEqual(self.run_rule([(450.0, 520.0, 450.0, 450.0), (451.0, 451.0, 451.0, 451.0)])["verdict"],
-                         "inconclusive")  # singles mixed
+        self.assertEqual(self.run_rule([(450.0, 520.0, 450.0, 450.0), (451.0, 451.0, 451.0, 451.0),
+                                        (452.0, 452.0, 452.0, 452.0)])["verdict"], "inconclusive")  # singles mixed
         self.assertEqual(ctc.verdict([("013C", isotp([0x41, 0x3C] + raw_of(450.0)))])["verdict"], "inconclusive")
 
     def test_utf16_and_adapter_line(self):
-        rounds = [(450.0, 450.0, 450.0, 450.0)]
+        rounds = [(450.0, 450.0, 450.0, 450.0)] * 3
         self.assertEqual(self.run_rule(rounds, "utf16")["verdict"], "car")
         self.assertEqual(self.run_rule(rounds, "noise")["verdict"], "car")
+
+    def test_impossible_values_are_inconclusive(self):
+        """Review r2: 00 00 (-40 C at warm idle) and FF FF (6513.5 C) in every reply came back "car"."""
+        def raw_rounds(b):
+            out = []
+            for _ in range(3):
+                out += [("013C", isotp([0x41, 0x3C] + b)), ("013D", isotp([0x41, 0x3D] + b)),
+                        ("013C3D", isotp([0x41, 0x3C] + b + [0x3D] + b))]
+            return out
+        for name, b in (("0000", [0x00, 0x00]), ("FFFF", [0xFF, 0xFF]), ("1300 C", raw_of(1300.0)),
+                        ("-10 C", raw_of(-10.0))):
+            with self.subTest(name):
+                r = ctc.verdict(raw_rounds(b))
+                self.assertEqual(r["verdict"], "inconclusive")
+                self.assertIn("not a plausible", r["text"])
+
+    def test_too_few_rounds_are_inconclusive(self):
+        """Review r2: one round, a capture cut short, or duplicated pair lines gave "car"."""
+        one = capture_lines([(450.0, 450.0, 450.0, 450.0)])
+        two_and_cut = capture_lines([(450.0, 450.0, 450.0, 450.0)] * 3)[:-1]  # last pair missing
+        pair = capture_lines([(450.0, 450.0, 450.0, 450.0)])[-1]
+        single = capture_lines([(450.0, 450.0, 450.0, 450.0)])[3:5]
+        dup = capture_lines([])[:3] + [pair] * 5 + single
+        for name, lines, n in (("one round", one, 1), ("cut short", two_and_cut, 2), ("duplicated pairs", dup, 0)):
+            with self.subTest(name):
+                d = Path(tempfile.mkdtemp()) / "cap.txt"
+                d.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                r = ctc.verdict(ctc.load_capture(d))
+                self.assertEqual(r["verdict"], "inconclusive")
+                self.assertIn(f"capture again ({n} of 3 rounds)", r["text"])
+
+    def test_malformed_reply_line_is_skipped(self):
+        lines = capture_lines([(450.0, 450.0, 450.0, 450.0)] * 3)
+        d = Path(tempfile.mkdtemp()) / "cap.txt"
+        d.write_text("013C: [oops]\n013D: ['unterminated\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        self.assertEqual(ctc.verdict(ctc.load_capture(d))["verdict"], "car")
 
     @unittest.skipUnless(HAVE_SERIAL, "needs the repo venv (pyserial)")
     def test_capture_writes_only_replies_and_refuses_writes(self):

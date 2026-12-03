@@ -13,14 +13,17 @@ tests/fixtures/cat_temp/<date>_<vehicle>.txt and run tests.test_obd_log_cat_temp
 
 Verdict (PIDs 3C/3D = (256A + B) / 10 - 40 deg C, SAE J1979). The paired 013C3D reply decides first: both
 values come from one message, the same instant. Single 013C / 013D replies are ~100 ms apart, so a shared
-value can tick by 0.1 deg C between them; they agree when within SINGLE_TOL_C.
+value can tick by 0.1 deg C between them; they agree when within SINGLE_TOL_C. Only complete rounds count
+(a single 013C, a single 013D and a paired 013C3D, in that order); any verdict needs MIN_ROUNDS (3) of them.
+  inconclusive first  any value outside PLAUSIBLE_C (0-1,200 deg C) or raw 0x0000 / 0xFFFF; or fewer than 3
+                      complete rounds ("capture again (N of 3 rounds)").
   car                 every paired reply has 3C = 3D, and every round's singles agree.
                       -> add "[cat_temp:shared checked YYYY-MM-DD]" to the profile line about it.
   logger_multi_pid    every paired reply has 3C = 3D, but every round's singles differ: the PCM copies one
                       value into a multi-PID reply. Fix: obd_log asks 3C and 3D in separate requests.
   logger_decode       a paired reply has 3C != 3D, yet the logs show them equal: the logger's decode or column
                       path. RealCapture (tests/test_obd_log_cat_temp.py) checks the decoder on these bytes.
-  inconclusive        no paired reply with both PIDs, or the singles are mixed (some agree, some differ).
+  inconclusive        also: the singles are mixed (some agree, some differ).
 """
 import datetime as dt
 import ast
@@ -31,6 +34,8 @@ from pathlib import Path
 from scan_data import pcm_payload
 
 SINGLE_TOL_C = 0.5
+MIN_ROUNDS = 3              # complete rounds (single 3C, single 3D, pair, in that order) needed for any verdict
+PLAUSIBLE_C = (0.0, 1200.0)  # a warm engine's catalyst; outside it (or raw 0x0000 / 0xFFFF) = no verdict
 COMMANDS_HEAD = ["ATH1", "0100", "0105"]
 ROUND = ["013C", "013D", "013C3D"]
 LINE = re.compile(r"^\s*(0[0-9A-Fa-f]+|AT[0-9A-Z@?]+):\s*(\[.*\])\s*$")
@@ -55,51 +60,90 @@ def load_capture(path):
     out = []
     for line in read_text(path).splitlines():
         m = LINE.match(line)
-        if m:
-            out.append((m.group(1).upper(), [str(x) for x in ast.literal_eval(m.group(2))]))
+        if not m:
+            continue
+        try:
+            lines = ast.literal_eval(m.group(2))
+        except (ValueError, SyntaxError):
+            continue  # malformed reply line: skipped, like any non-reply line
+        if isinstance(lines, list):
+            out.append((m.group(1).upper(), [str(x) for x in lines]))
+    return out
+
+
+def decode_raw(lines):
+    """{0x3C/0x3D: raw 16-bit value} straight from the reply bytes."""
+    p, out, i = pcm_payload(lines, 0x41), {}, 1
+    while i + 2 < len(p) and p[i] in (0x3C, 0x3D):
+        out[p[i]] = 256 * p[i + 1] + p[i + 2]
+        i += 3
     return out
 
 
 def decode_cat(lines):
     """{0x3C/0x3D: deg C} straight from the reply bytes (independent of obd_log.query)."""
-    p, out, i = pcm_payload(lines, 0x41), {}, 1
-    while i + 2 < len(p) and p[i] in (0x3C, 0x3D):
-        out[p[i]] = round((256 * p[i + 1] + p[i + 2]) / 10 - 40, 1)
-        i += 3
+    return {k: round(v / 10 - 40, 1) for k, v in decode_raw(lines).items()}
+
+
+def implausible(raw):
+    """Reason string when a raw 3C/3D value can't be a warm catalyst, else None."""
+    if raw in (0x0000, 0xFFFF):
+        return f"raw {raw:04X}"
+    c = round(raw / 10 - 40, 1)
+    return None if PLAUSIBLE_C[0] <= c <= PLAUSIBLE_C[1] else f"{c} °C"
+
+
+def rounds_of(pairs):
+    """Complete rounds in file order: a 013C reply with 3C, then 013D with 3D, then 013C3D with both, back to
+    back. Returns [(single3C, single3D, pair3C, pair3D)] as raw values; partial or out-of-order ones are dropped."""
+    seq = [(c, decode_raw(lines)) for c, lines in pairs if c in ROUND]
+    out, i = [], 0
+    while i + 2 < len(seq):
+        (c1, a), (c2, b), (c3, p) = seq[i:i + 3]
+        if (c1, c2, c3) == tuple(ROUND) and 0x3C in a and 0x3D in b and 0x3C in p and 0x3D in p:
+            out.append((a[0x3C], b[0x3D], p[0x3C], p[0x3D]))
+            i += 3
+        else:
+            i += 1
     return out
 
 
 def verdict(pairs):
-    """pairs: load_capture output. Returns {"verdict", "paired": [(b1, b2)], "singles": [(b1, b2)], "text"}."""
-    paired, singles, pend = [], [], None
-    for c, lines in pairs:
-        v = decode_cat(lines)
-        if c == "013C3D" and 0x3C in v and 0x3D in v:
-            paired.append((v[0x3C], v[0x3D]))
-        elif c == "013C" and 0x3C in v:
-            pend = v[0x3C]
-        elif c == "013D" and 0x3D in v and pend is not None:
-            singles.append((pend, v[0x3D]))
-            pend = None
+    """pairs: load_capture output. Returns {"verdict", "rounds", "paired": [(b1, b2)], "singles": [(b1, b2)],
+    "text"} with values in deg C. Only complete rounds count (rounds_of)."""
+    rounds = rounds_of(pairs)
+    deg = lambda r: round(r / 10 - 40, 1)
+    paired = [(deg(r[2]), deg(r[3])) for r in rounds]
+    singles = [(deg(r[0]), deg(r[1])) for r in rounds]
+    res = {"rounds": len(rounds), "paired": paired, "singles": singles}
+    bad = sorted({why for r in rounds for x in r if (why := implausible(x))})
+    if bad:
+        return {**res, "verdict": "inconclusive",
+                "text": f"not a plausible warm catalyst temperature ({', '.join(bad)}; expected "
+                        f"{PLAUSIBLE_C[0]:.0f}–{PLAUSIBLE_C[1]:.0f} °C): is the engine warm, does the PCM support "
+                        "3C/3D? Capture again."}
+    if len(rounds) < MIN_ROUNDS:
+        return {**res, "verdict": "inconclusive",
+                "text": f"capture again ({len(rounds)} of {MIN_ROUNDS} rounds): each round needs a single 013C, "
+                        "a single 013D and a paired 013C3D reply, in that order."}
     agree = [abs(a - b) <= SINGLE_TOL_C for a, b in singles]
-    if not paired:
-        v, t = "inconclusive", "no paired 013C3D reply with both values: capture again with the engine warm."
-    elif any(a != b for a, b in paired):
+    if any(a != b for a, b in paired):
         v, t = "logger_decode", ("the paired reply carries two different values, so the PCM sends one per bank. "
                                  "If the logs show them equal, the logger's decode or columns are wrong.")
-    elif agree and all(agree):
+    elif all(agree):
         v, t = "car", ("the paired reply has 3C = 3D every time and the single replies agree: one shared PCM "
                        "value. Add [cat_temp:shared checked <date>] to the profile line about it.")
-    elif agree and not any(agree):
+    elif not any(agree):
         v, t = "logger_multi_pid", ("the singles differ but the paired reply has them equal: the PCM copies one "
                                     "value in a multi-PID reply. Fix obd_log: ask 3C and 3D in separate requests.")
     else:
         v, t = "inconclusive", "the single replies are mixed (some agree, some differ): capture again."
-    return {"verdict": v, "paired": paired, "singles": singles, "text": t}
+    return {**res, "verdict": v, "text": t}
 
 
 def render(r):
-    return "\n".join([f"Paired 013C3D (bank 1, bank 2 °C): {r['paired'] or 'none'}",
+    return "\n".join([f"Complete rounds: {r['rounds']} (need {MIN_ROUNDS})",
+                      f"Paired 013C3D (bank 1, bank 2 °C): {r['paired'] or 'none'}",
                       f"Single 013C / 013D: {r['singles'] or 'none'}",
                       f"Verdict: {r['verdict']}: {r['text']}"])
 

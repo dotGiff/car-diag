@@ -657,6 +657,41 @@ class CatTempNote(unittest.TestCase):
         self.assertFalse(any("3C/3D" in s for s in cc.converter_lines(txt)))
         self.assertEqual(r["converter"]["location_kind"], cc.analyse(FUSION)["converter"]["location_kind"])
 
+    def test_marker_kept_intact_in_profile_line(self):
+        d, _ = self.with_line(SHARED_NOTE)
+        self.assertIn("[cat_temp:shared checked 2026-12-05]", cc.analyse(d)["cat_temp"]["profile_line"])
+
+    def test_log_that_clearly_differs_contradicts_the_marker(self):
+        """Review r2: marker present but the analysed log's banks clearly differ -> a conflict, not shared."""
+        d, _ = self.with_line(SHARED_NOTE)
+        src = d / "logs" / "2026-11-28_cruise.csv"
+        with src.open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        cols = list(rows[0].keys())
+        for r in rows:
+            if r["cat_b2_C"]:
+                r["cat_b2_C"] = str(round(float(r["cat_b2_C"]) + cc.CAT_TEMP_DIFF_C + 5, 1))
+        diff = self.tmp / "diff.csv"
+        with diff.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        ct = cc.analyse(d, diff)["cat_temp"]
+        self.assertIsNone(ct["shared"])
+        self.assertEqual(ct["source"], "conflict")
+        self.assertIn("contradicts", ct["note"])
+        self.assertIn("[cat_temp:shared checked 2026-12-05]", ct["note"])
+        self.assertIn("cat_temp_capture", ct["note"])
+        # a small difference (under the threshold) doesn't overturn a checked marker
+        for r in rows:
+            if r["cat_b2_C"]:
+                r["cat_b2_C"] = str(round(float(r["cat_b2_C"]) - cc.CAT_TEMP_DIFF_C - 5 + 1.0, 1))
+        with diff.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        self.assertIs(cc.analyse(d, diff)["cat_temp"]["shared"], True)
+
     def test_prose_never_sets_shared(self):
         """Only the typed marker says shared. Prose about catalyst temps (any wording) stays unexplained (None)."""
         probes = [

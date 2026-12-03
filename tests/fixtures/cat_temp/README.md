@@ -31,6 +31,11 @@ Decide on the **paired** `013C3D` reply first: its two values come from one mess
 single `013C` and `013D` replies are about 100 ms apart, so one shared value can tick by 0.1 °C between them
 (they agree when within 0.5 °C).
 
+No verdict ("inconclusive") without evidence:
+- fewer than **3 complete rounds**, each a single `013C`, a single `013D` and a paired `013C3D`, in that
+  order (a capture cut short, duplicated lines or `NO DATA` don't count): "capture again (N of 3 rounds)";
+- any value outside a plausible warm-engine range, **0–1,200 °C**, or the raw bytes `00 00` / `FF FF`.
+
 - **car:** every paired reply has 3C = 3D, and the singles agree. The PCM sends one value for both banks.
   Add this line to the vehicle's `profile.md` under **Engine facts** (the marker is what tools read; the date
   is required):
@@ -44,7 +49,10 @@ single `013C` and `013D` replies are about 100 ms apart, so one shared value can
   bytes and fails if it doesn't read what they say: fix `tools/obd_log.py`. If it already passes, log 60 s
   with today's logger (`./diag <vehicle> obd_log cat_temp_check 60`) and compare: the old logs came from a
   logger version before git.
-- **inconclusive:** no paired reply with both values, or the singles are mixed. Capture again.
+- **inconclusive:** too few rounds, an implausible value (above), or the singles are mixed. Capture again.
+
+If the marker is in the profile but a later log's banks clearly differ (median difference over 10 °C),
+`cat_check` reports a conflict instead of "shared": re-check with `cat_temp_capture`.
 
 Then run `CAR_DIAG_VOICE=0 .venv/bin/python -m unittest tests.test_obd_log_cat_temp -v`.
 Old logs stay as they are.
