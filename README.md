@@ -56,6 +56,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 |---|---|
 | `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report plus a JSON twin for other tools. Raw read-only commands. Guarded code clear. |
 | `module info / probe / read / discover` | Manufacturer-enhanced values (Mode 22) from the engine computer through the car's make profile (Ford first: transmission temp, per-cylinder misfire, head temp, cam timing, generator command). Read-only: a core allow-list guard refuses writes, clears, sessions, security access and actuation, and no make profile can widen it. `probe` records which values this car answers; `read` saves a markdown report plus a JSON twin. `module discover` lists which of the make profile's modules answer, with part numbers, and saves that with the vehicle. `obd_tool scan --modules` adds every module's trouble codes (ABS, airbag, cluster...; UDS 19 02) to the scan, next to the engine codes. On a Ford both also reach the MS-CAN body bus (pins 3/11: body module, audio, climate, front controls) through the OBDLink EX's own transceiver switch, car parked, and always put the adapter back on HS-CAN. Cars without a make profile stay generic OBD-II |
+| `car_checks` | One guided pass at the car through the open hardware checks (#78–#86): key on, warm idle, a 15-minute drive, then the upload and Pi checks. It runs the existing tools one at a time, grades each check pass / fail / needs a look / skipped from their own output, and writes `reports/<date>_car-checks.md`. `--resume` continues after a replug or Ctrl-C. See [Car checks](#car-checks) |
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV. `--enhanced` adds the make profile's Mode 22 values as extra columns ([Enhanced log columns](#enhanced-log-columns)) |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
 | `drive start [--enhanced] / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` lists the drive's [captures](#captures-evidence-when-something-happens) and transcribes and lines the notes up with the log |
@@ -85,6 +86,43 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `maintenance` | Maintenance due list: overdue / due / unknown / ok for the car's engine at the owner's odometer (`due --odometer N`), from a cited per-vehicle schedule (`maintenance.json`) and `repair-log.csv`. `--explain` shows which log row each item matched (log one done job per row, named plainly in `work_done`, e.g. "Oil change"). `log <item> --odometer N` appends a `[maint:<item>]` row that is read exactly. `show` prints the schedule and sources |
 | `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG, with EXIF/GPS removed |
 | `inspection` | Used-car photo walkthrough: an ordered checklist per model (fluids, leaks, tires, brakes, body, rust, plus that model's weak spots, e.g. the Fusion's transmission seal). Claude reads each photo; the tool records pass / concern / fail / not checked into the scorecard. Unanswered steps show as not checked, never as a pass. Overruling a photo's concern or fail by hand (`scorecard set`) needs a `--supersede` reason |
+
+### Car checks
+
+`./diag <vehicle> car_checks run` walks through every open car check in one visit, in the order that changes the
+car least, roughly 35–45 minutes plus warm-up:
+
+1. **Key on, engine off** (about 8 min): adapter probe, a scan that checks the VIN, module discovery (HS-CAN and
+   MS-CAN), `scan --modules`, and a plain scan to show the adapter is back to normal.
+2. **Warm idle** (about 20 min): it says "Start the engine and let it idle" and waits until RPM is over 400 and
+   coolant is 80 °C, then runs `module probe` and `read`, two 5-minute idle logs (plain and `--enhanced`), the
+   catalyst-temperature capture and its test, and a plain scan.
+3. **Drive** (15–20 min): it starts the drive log and says when to go; press Enter after parking. Run from
+   chat or the Pi (no terminal, or `--no-prompt`), it starts the drive and exits; after parking run
+   `./diag <vehicle> car_checks parked`.
+4. **Uploads and Pi** (2 min, no adapter): which Dec 2 files are still waiting for Drive, and the Pi auto-start
+   steps to do by hand.
+
+Bring the adapter and laptop (lid open) or the Pi, park outdoors or somewhere ventilated, and plan a 15-minute
+route. A FORScan code report from the same day is useful for comparing module codes. `car_checks list` shows every
+check; `--phase warm` or `--only 80,81` runs part of it; `status` and `report` read the saved results. A wrong VIN
+stops everything. If a tool can't confirm the adapter is back to normal, it stops and asks you to unplug and replug
+the adapter, then `--resume`. If the engine isn't warm after 15 minutes it asks whether to keep waiting (or, with
+no terminal, stops); `--resume` picks up the skipped or stopped phases in the same report. When a check says to
+rerun or drive again, it prints the command: `car_checks run --resume --redo warm --only 82` re-does only the warm
+idle steps for #82 and re-grades those items, keeping the rest of the pass (`--redo drive` for a new drive, once
+the last one is graded). A drive won't start while the last drive's logger may still be running (its log was
+written in the last 30 s, or the PID it left behind is still an obd_log process). A PID from before a reboot, or
+one now used by another program, no longer counts. When car_checks can't read that PID's command line it says so:
+check `ps -p <PID>`, and if it isn't obd_log add `--force-drive` to the redo command. That skips only the saved-PID
+check, never the 30-second one or a drive that is still logging.
+
+On a Pi with the auto_drive watcher installed (`pi/autodrive.sh install`), pause it before the checks: it opens the
+port every few seconds and starts its own drive at key on. car_checks stops before phases A-C (and before a
+`--redo` of them) while the watcher looks active (`logs/.auto_drive.json` updated in the last minute, or
+`systemctl --user is-active car-diag-autodrive.service`). Pause it with `systemctl --user stop
+car-diag-autodrive.service`, run the checks, then `systemctl --user start car-diag-autodrive.service`. Install it
+for the first time only after the pass's drive is graded.
 
 ### Captures: evidence when something happens
 On a drive log (`drive start`, or any `obd_log` test name containing "drive"), the logger watches for trigger conditions and, when one fires, saves a small evidence file next to the log: `logs/<drive log>_capture_<HHMMSS>_<trigger>.json` with what triggered it, the time, the codes before and after, and the log rows from 60 s before to 60 s after (taken from the running CSV). The file is written at the moment (`"status": "collecting"`), finished once the after-window is logged (`"complete"`), or at stop with what exists (`"cut_short"`, with a note saying how much). `drive_watch` says the trigger's line ("New engine code. Saved.") if voice is on, `drive stop` lists the captures, and `cloud plan` uploads them with the rest of the vehicle folder.

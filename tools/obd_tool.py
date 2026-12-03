@@ -124,6 +124,9 @@ def _close_quietly(e):
         pass
 
 
+RUNNING_V = 13.0  # at the OBD port: this or more means the engine (alternator) is running; clear refuses
+
+
 def open_error_help(port, ex):
     """Plain words for a port that exists but won't open, and whether waiting can fix it."""
     txt = str(ex)
@@ -625,8 +628,8 @@ def clear(confirmed):
         print(f"Key-on check: RPM {rpm}, battery {volts} V")
         if rpm is None or volts is None:
             sys.exit("Refused: couldn't read RPM or voltage, so can't confirm engine is off.")
-        if rpm != 0 or volts >= 13.0:
-            sys.exit("Refused: engine appears to be running (RPM > 0 or voltage >= 13.0 V). "
+        if rpm != 0 or volts >= RUNNING_V:
+            sys.exit(f"Refused: engine appears to be running (RPM > 0 or voltage >= {RUNNING_V} V). "
                      "Turn the engine OFF, leave the key ON, and retry.")
         e.cmd("ATH1")
         lines = e.cmd("04", wait=15)

@@ -23,7 +23,7 @@ How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\
 <vehicle> is a name under vehicles/ (2012-ford-fusion, prospects/<dir>), or a path such as examples/2012-ford-fusion.
 <glob> is relative to the vehicle dir (quote it), e.g. "logs/*test_drive*.csv". *_annotated.csv and *_capture_*.json never match.
 Tools run with the repo's venv Python (.venv/bin/python or .venv\\Scripts\\python.exe), else this Python.
-obd_log, leak_hunt, obd_tool live and charging log keep the computer awake while they run (macOS caffeinate, Linux
+obd_log, leak_hunt, obd_tool live, charging log and car_checks run/parked keep the computer awake while they run (macOS caffeinate, Linux
 systemd-inhibit, Windows SetThreadExecutionState); a laptop lid must still stay open.
 """
 import glob
@@ -90,7 +90,8 @@ KEEP_AWAKE = {"obd_log", "leak_hunt"}
 
 
 def needs_awake(tool, args):
-    return tool in KEEP_AWAKE or (tool == "obd_tool" and args[:1] == ["live"]) or (tool == "charging" and args[:1] == ["log"])
+    return tool in KEEP_AWAKE or (tool == "obd_tool" and args[:1] == ["live"]) or (tool == "charging" and args[:1] == ["log"]) \
+        or (tool == "car_checks" and args[:1] in (["run"], ["parked"]))
 
 
 def run_tool(tool, args, cwd):
