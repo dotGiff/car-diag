@@ -61,6 +61,8 @@ class Car:
         self.mod_result = None      # force every module's result (e.g. "no_answer")
         self.mc_error = None
         self.stop_rc = 0
+        self.stop_log = "stopped"   # what drive stop says it did to the logger
+        self.codes_off = None       # why the code watch went off mid-drive
         self.wall_s = None          # the drive's start-to-stop seconds when the log is shorter (logger died)
         self.json_error = {}        # tool -> error text written into its JSON ("probe", "read", "discover")
 
@@ -260,7 +262,14 @@ class Car:
                                      "new_codes": codes, "new_codes_ecu": [f"7E8:{c}" for c in codes],
                                      "note": "pending code seen in Mode 07", "status": "complete",
                                      "rows": [{"t_s": 240}], "columns": ["t_s"]}), encoding="utf-8")
-        return 0, f"Drive {DAY} 11:00 stopped\n  Log logs/{self.drive_csv.name}: rows\n  Captures: {len(self.captures)}\n"
+        out = (f"Drive {st['started']} stopped: log {self.stop_log}, watch stopped\n"
+               f"  Log logs/{self.drive_csv.name}: rows\n  Captures: {len(self.captures)}\n")
+        if self.codes_off:
+            import capture
+            rec = capture.write_codes_off(self.drive_csv, "11:05:10", self.codes_off)
+            out += (f"  Captures stopped: {rec['line']}. Codes that set after that weren't captured: run "
+                    "`obd_tool scan` to see them.\n")
+        return 0, out
 
     # -------------------------------------------------------------- cloud
     def cstatus(self, args):
@@ -951,6 +960,69 @@ class StoppedToolJson(Base):
         g = self.grades(st)
         for iid in ("79.discover", "81.switch", "81.answer", "81.saved"):
             self.assertEqual(g[iid], cc.FAIL, iid)
+
+
+class Round3(Base):
+    """Round 3: no false pass for #86 from a stale baseline, a code watch that went off, or a stop that left the
+    logger running."""
+
+    def test_code_stored_during_warm_phase_is_old_at_drive_start(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = []
+        rc, st = self.run_("keyon")                # phase A: stored P0456
+        self.car.stored = ["P0456", "P0301"]       # P0301 goes stored during the warm idle
+        rc, st = self.run_("warm", resume=True)
+        self.car.captures = [("P0301", ["P0301"])]
+        self.answers = ["", ""]
+        rc, st = self.run_("drive", resume=True)
+        self.assertEqual(st["context"]["stored_at_start"]["codes"], ["P0301", "P0456"])
+        self.assertEqual(self.grades(st)["86.no_old"], cc.FAIL)
+
+    def test_no_scan_in_this_pass_is_a_look(self):
+        s = self.session()
+        s.state = s.new_state()
+        self.assertIsNone(s.latest_stored()["scan"])
+
+    def test_code_watch_off_is_not_clean(self):
+        self.car.codes_off = "adapter stopped answering Mode 07"
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        g = self.grades(st)
+        self.assertEqual(g["86.no_old"], cc.LOOK)
+        self.assertEqual(g["86.captures"], cc.LOOK)
+        r = st["items"]["86.captures"]
+        self.assertIn("code watch off from 11:05:10", r["reason"])
+        self.assertIn("weren't captured", r["reason"])
+        self.assertTrue(any("_codewatch_off" in f for f in r["files"]))
+        self.assertTrue(any("Captures stopped" in e for e in r["evidence"]))
+
+    def test_stop_that_left_the_logger_alone(self):
+        self.car.stop_log = "left alone (PID 4242 can't be confirmed as this drive's; if it is, stop it by hand)"
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
+        self.assertIn("left the logger running", st["items"]["86.drive"]["reason"])
+
+    def test_stop_that_couldnt_stop(self):
+        self.car.stop_log = "couldn't stop ([Errno 1] Operation not permitted)"
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
+
+    def test_left_running_parser(self):
+        self.assertEqual(cc.stop_left_running("Drive 2026-12-03 11:00:00 stopped: log stopped, watch forced"), "")
+        self.assertTrue(cc.stop_left_running("Drive x stopped: log left alone (PID 9 can't be confirmed as this "
+                                             "drive's; if it is, stop it by hand)"))
+        self.assertTrue(cc.stop_left_running("Traceback"))
+
+    def test_cloud_plan_unreadable_is_not_uploaded(self):
+        (self.vdir / "scans").mkdir()
+        rel = f"scans/scan_{cc.DEC2}_1830.json"
+        (self.vdir / rel).write_text("x")
+        (self.vdir / ".cloud.json").write_text(json.dumps({"files": {rel: {"id": "1", "sha256": "ab"}}}))
+        self.car.cplan = lambda args: (0, "Traceback: something odd\n")
+        rc, st = self.run_("pi")
+        self.assertEqual(self.grades(st)["84.upload"], cc.FAIL)
 
 
 class KeepAwake(unittest.TestCase):

@@ -487,6 +487,9 @@ class Session:
                 rec = sd.load_scan(js[0])
             except (OSError, ValueError):
                 rec = None
+        if rec is not None:   # #86's "stored at the drive start" comes from the newest of these
+            self.ctx.setdefault("pass_scans", []).append(self.rel(js[0]))
+            self.save()
         self.check_vin(rec, log)
         return rec, rc, out, log, files
 
@@ -971,8 +974,7 @@ class Session:
     def c_start(self):
         """drive start. The drive is marked possibly running (with the time) before the call, so a Ctrl-C or crash
         in the middle still stops it: only a .drive.json started at or after that time is this run's drive."""
-        if not self.ctx.get("stored_at_start"):
-            self.ctx["stored_at_start"] = self.latest_stored()
+        self.ctx["stored_at_start"] = self.latest_stored()   # always the newest scan before this drive
         self.ctx["drive_t0"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.ctx["drive_running"] = True
         self.save()
@@ -1043,7 +1045,9 @@ class Session:
             out = log.read_text(encoding="utf-8", errors="replace") if log and log.exists() else ""
             js = load_json(self.vdir / "logs" / ".drive.json") or {}
             t0 = self.ctx.get("drive_t0")
-            stopped = rc == 0 or bool(js.get("stopped") and t0 and str(js.get("started") or "") >= t0)
+            ours = bool(js.get("stopped") and t0 and str(js.get("started") or "") >= t0)
+            stopped = ours if not out else rc == 0   # stopped by hand: .drive.json; by us: that stop's output
+        left = stop_left_running(out) if stopped and out else ""
         st = load_json(self.vdir / "logs" / ".drive.json") or {}
         csvp = st.get("log") or self.ctx.get("drive_log")
         csvp = (self.vdir / csvp) if csvp and not Path(csvp).is_absolute() else Path(csvp) if csvp else None
@@ -1061,6 +1065,9 @@ class Session:
         elif not stopped:
             self.grade("86.drive", LOOK, f"drive stop didn't confirm the stop (exit {rc}): run `./diag "
                        f"{self.vdir.name} drive stop` and check its captures", ev, files)
+        elif left:
+            self.grade("86.drive", LOOK, f"drive stop left the logger running ({left}): stop it by hand, then "
+                       "re-check", ev, files)
         elif wall and rate["seconds"] < DRIVE_COVER * wall:
             self.grade("86.drive", LOOK, f"the log covers {rate['seconds'] / 60:.1f} of the drive's {wall / 60:.1f} "
                        "min: the logger stopped early (power cut, unplugged adapter?)", ev, files)
@@ -1071,6 +1078,15 @@ class Session:
         caps = []
         for p in (capture.captures_for(csvp) if csvp else []):
             caps.append((p, load_json(p)))
+        off = capture.read_codes_off(csvp) if csvp else None
+        off_ev, off_why = [], ""
+        if off:
+            offp = capture.codes_off_path(csvp)
+            files = files + [offp]
+            off_why = (f"code watch off from {off.get('since') or '?'}: {off.get('why') or 'no reason given'}; codes "
+                       "after that weren't captured")
+            off_ev = [f"{offp.name}: {off.get('line') or off_why}"] + [l.strip() for l in out.splitlines()
+                                                                       if "Captures stopped" in l]
         start = self.ctx.get("stored_at_start") or {}
         old = set(start.get("codes") or [])
         hits = [(p, r) for p, r in caps if r and old & set(r.get("new_codes") or [])]
@@ -1084,6 +1100,9 @@ class Session:
             self.grade("86.no_old", FAIL, "capture for a code stored at the start: " + ", ".join(
                 f"{p.name} ({', '.join(old & set(r.get('new_codes') or []))})" for p, r in hits),
                 [f"stored at start ({start.get('scan')}): {sorted(old) or 'none'}"], files + [p for p, _ in hits])
+        elif off:
+            self.grade("86.no_old", LOOK, off_why, off_ev + [f"stored at start ({start.get('scan')}): "
+                                                             f"{sorted(old) or 'none'}"], files)
         else:
             self.grade("86.no_old", PASS, f"{len(caps)} capture(s), none for the {len(old)} code(s) stored at the "
                        "start", [f"stored at start ({start.get('scan')}): {sorted(old) or 'none'}"], files)
@@ -1100,8 +1119,11 @@ class Session:
             self.grade("86.rate", PASS if abs(d) <= RATE_TOL else FAIL, f"{d:+.1%} vs {base.name}", ev,
                        files + [base])
         new = [(p, r) for p, r in caps if (p, r) not in hits]
-        if not new:
-            self.grade("86.captures", SKIP, "no new engine code set on this drive: nothing captured")
+        if off and not new:
+            self.grade("86.captures", LOOK, off_why, off_ev, files)
+        elif not new:
+            self.grade("86.captures", SKIP, "no new engine code set on this drive while the code watch was on: "
+                       "nothing captured")
         else:
             bad, ev = [], []
             for p, r in new:
@@ -1117,16 +1139,23 @@ class Session:
                 if miss:
                     bad.append(f"{p.name} lacks {', '.join(miss)}")
             self.grade("86.captures", FAIL if bad else LOOK, "; ".join(bad) if bad else
-                       f"{len(new)} new capture(s): read each one", ev, files + [p for p, _ in new])
+                       f"{len(new)} new capture(s): read each one" + (f"; {off_why}" if off else ""),
+                       ev + off_ev, files + [p for p, _ in new])
         self.ctx["drive_ungraded"] = False
         return {"csv": self.rel(csvp) if csvp else None, "captures": [p.name for p, _ in caps]}
 
     def latest_stored(self):
+        """Stored codes from the newest scan taken in this pass (B's scan after, or the VIN check scan right
+        before the drive). None from this pass: scan None, so 86.no_old is "needs a look", never a pass."""
         import scan_data as sd
-        for rec in reversed(sd.load_scans(self.vdir)):
-            if rec.get("codes") is not None:
-                return {"codes": sorted(set((rec.get("codes") or {}).get("stored") or [])),
-                        "scan": f"scans/{rec.get('file')}", "undecoded": "stored" in sd.unreadable(rec)}
+        for rel in reversed(self.ctx.get("pass_scans") or []):
+            try:
+                rec = sd.load_scan(self.vdir / rel)
+            except (OSError, ValueError):
+                continue
+            if rec and rec.get("codes") is not None:
+                return {"codes": sorted(set((rec.get("codes") or {}).get("stored") or [])), "scan": rel,
+                        "undecoded": "stored" in sd.unreadable(rec)}
         return {"codes": [], "scan": None}
 
     # ------------------------------------------------------------------ phase D
@@ -1159,6 +1188,10 @@ class Session:
             self.grade("84.dec2", FAIL, f"couldn't read: cloud status exit {rc1}, cloud plan exit {rc2}",
                        _tail(out1) + _tail(out2), files)
             self.grade("84.upload", FAIL, "couldn't check the upload state", [], files)
+            return {}
+        if not plan:
+            self.grade("84.dec2", FAIL, "couldn't read: cloud plan printed no plan lines", _tail(out2), files)
+            self.grade("84.upload", FAIL, "couldn't read the upload state", [], files)
             return {}
         planned = {x.get("rel"): x.get("action") for x in plan if x.get("action") in ("create", "update")}
         rows = []
@@ -1390,6 +1423,16 @@ def _when(text):
         return dt.datetime.strptime(str(text), "%Y-%m-%d %H:%M:%S")
     except (TypeError, ValueError):
         return None
+
+
+def stop_left_running(out):
+    """What `drive stop` said about the logger when it didn't stop it ('' when it did). drive.stop_one exits 0
+    and marks the drive stopped even when it left the log process alone or couldn't stop it."""
+    line = next((l for l in (out or "").splitlines() if l.startswith("Drive ") and " stopped:" in l), None)
+    if line is None:
+        return "no \"Drive … stopped:\" line from drive stop"
+    m = re.search(r"\blog ((?:left alone|couldn't stop)[^)]*\)?)", line)
+    return m.group(1) if m else ""
 
 
 def drive_pending(state):
