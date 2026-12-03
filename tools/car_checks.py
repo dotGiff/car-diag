@@ -1103,7 +1103,8 @@ class Session:
                 lines = outp.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 lines = []
-            hit = [l.strip() for l in lines if "captures off:" in l or "no new-code captures" in l]
+            hit = [l.strip() for l in lines
+                   if "captures off:" in l or "no new-code captures" in l or "captures limited:" in l]
             watch += [f"{outp.name}: {l}" for l in hit]
             if any(l.startswith("Traceback") for l in lines):
                 last = next((l.strip() for l in reversed(lines) if l.strip()), "Traceback")
@@ -1170,7 +1171,11 @@ class Session:
             off_ev = [f"{offp.name}: {off.get('line') or off_why}"] + [l.strip() for l in out.splitlines()
                                                                        if "Captures stopped" in l]
         if watch:
-            off_why = (off_why + "; " if off_why else "") + "code watch wasn't on for the whole drive"
+            lim = [w for w in watch if "captures limited:" in w]
+            why = ([] if len(lim) == len(watch) else ["code watch wasn't on for the whole drive"]) + (
+                ["code watch limited: start codes were unreadable, so a code that set before they were read "
+                 "counts as old"] if lim else [])
+            off_why = "; ".join(([off_why] if off_why else []) + why)
             off_ev = off_ev + watch
         off = off or bool(watch)
         start = self.ctx.get("stored_at_start") or {}
@@ -1470,7 +1475,11 @@ class Session:
 
     # ------------------------------------------------------------------ report
     def scope_items(self):
-        return [i for i in ITEMS if self.in_scope(i[0])]
+        """Items of the pass's saved scope (state["only"], None = everything): the report and summary always
+        cover the whole pass, even when this run (`--resume --only N`) re-does just one issue."""
+        st = getattr(self, "state", None) or {}
+        only = set(st["only"]) if st.get("only") else None if "only" in st else self.only
+        return [i for i in ITEMS if only is None or i[1] in only or i[1] == 0]
 
     def print_summary(self):
         counts = {g: 0 for g in GRADES}

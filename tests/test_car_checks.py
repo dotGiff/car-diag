@@ -1163,6 +1163,37 @@ class Round6(Base):
         self.assertEqual(st["items"]["86.drive"]["grade"], cc.LOOK)
 
 
+class Round7(Base):
+    """Round 7: "captures limited" isn't a clean code watch; --resume --only N keeps the whole report."""
+
+    def test_captures_limited(self):
+        self.car.logger_out = ("Logging 12 PIDs\ncaptures limited: start codes unreadable (stored); codes that "
+                               "appear before they're read count as start codes; re-reading every 30 s\n")
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        for k in ("86.no_old", "86.captures"):
+            r = st["items"][k]
+            self.assertEqual(r["grade"], cc.LOOK, k)
+            self.assertIn("code watch limited: start codes were unreadable", r["reason"])
+            self.assertNotIn("while the code watch was on", r["reason"])
+            self.assertTrue(any("captures limited: start codes unreadable" in e for e in r["evidence"]))
+
+    def test_resume_only_keeps_the_whole_report(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = ["", ""]
+        rc, st = self.run_()
+        rep = (self.vdir / st["report"]).with_suffix(".json")
+        before = sorted(json.loads(rep.read_text())["issues"])
+        self.assertIn("86", before)
+        self.car.rpm = [750]
+        rc, st = self.run_("warm", resume=True, only={82})
+        js = json.loads(rep.read_text())
+        self.assertEqual(sorted(js["issues"]), before)
+        md = (self.vdir / st["report"]).read_text()
+        for n in ("#79", "#84", "#86"):
+            self.assertIn(n, md)
+
+
 class StoppedToolJson(Base):
     """Round 2 #3: no pass when a tool's JSON says it stopped on an error or Ctrl-C."""
 
