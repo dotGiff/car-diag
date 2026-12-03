@@ -441,7 +441,7 @@ class HeaderHandling(unittest.TestCase):
                 self.assert_restored_at_end(car, out)
                 self.assertTrue(rows(log))
 
-    def test_restore_not_confirmed_mid_run_stops_enhanced_reads_and_captures_and_says_so(self):
+    def test_restore_not_confirmed_mid_run_stops_enhanced_reads_and_pauses_captures(self):
         s = make_golden.SCENARIOS["drive_fusion_codes"]
         car = PcmCar(tc.Clock(), s["sc"], s["supported"])
         orig = car.cmd
@@ -455,13 +455,16 @@ class HeaderHandling(unittest.TestCase):
         log, car, out, err = run(self.d, s["sc"], secs=s["secs"], name=s["name"], car=car)
         self.assertIsNone(err)
         self.assertIn("enhanced reads off", out)
-        self.assertIn("captures off", out)
+        self.assertIn("captures paused", out)                                 # not ended: see below
+        self.assertIn("captures on again", out)
         self.assertEqual(len([c for c in car.sent if c == "ATSH 7E0"]), 2)     # no batch after that
         rs = rows(log)
         self.assertTrue(rs[0]["tft_C"])
         self.assertTrue(all(not r["tft_C"] for r in rs[8:]))                  # never the last value after
         self.assertEqual(rs[-1]["rpm"], rs[0]["rpm"])                         # Mode 01 logging carried on
-        self.assertEqual(tc.caps(log), [])                                    # no capture from shaky reads
+        caps = [json.loads(p.read_text()) for p in capture.captures_for(log)]
+        self.assertEqual([c["new_codes"] for c in caps], [["P0301", "U0100"]])  # the code at 60 s, after it
+        self.assertNotIn("wasn't answering", caps[0].get("codes_note") or "")
         self.assertEqual(car.sent[-3:], RESTORE)
 
 
@@ -657,6 +660,99 @@ class HeadersLostMidRun(unittest.TestCase):
         self.assertGreater(len(bs), 3)                    # enhanced reads carried on after the reset
         self.assertNotEqual(rs[-1]["misf_c1"], "")
         self.assertEqual(car.sent[-3:], RESTORE)
+
+
+class CapturesAcrossAnOutage(unittest.TestCase):
+    """Review round 3: while the adapter isn't answering the code watch is paused, not ended. When the adapter
+    answers again it restarts with a fresh PID 01 + Mode 07/03 read: codes that set meanwhile are captured with a
+    note, start codes stay start codes, later codes are captured as usual. An unreadable restart read keeps
+    captures off and says so through drive_watch (the _codewatch_off.json file) and `drive stop`."""
+
+    def drive(self, scenario, outage=(5.0,), restart_codes=None):
+        """A drive log with one outage starting at the 2nd batch's restore, lasting outage[0] fake seconds.
+        restart_codes: what Mode 03 answers on the first read after the outage ("garble" = unreadable)."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        ford_dir(d, supported=FORD.log_dids)
+        st = {"until": None, "back": None, "after": None}
+
+        def sc(t):
+            out = dict(scenario(t))
+            if restart_codes and st["back"] is not None and st["after"] is None and t >= st["back"]:
+                out.update(restart_codes)
+            return out
+        car = PcmCar(tc.Clock(), sc, tc.FUSION)
+        orig = car.cmd
+
+        def flaky(c, wait=5.0):
+            if c == "ATSH 7DF" and car.sent.count("ATSH 7DF") == 2 and st["until"] is None:
+                car.reset()
+                st["until"] = car.clock.t + outage[0]
+                car.sent.append(c)
+                car.clock.t += 0.12
+                return ["?"]
+            if c == "ATH1" and st["until"] and car.clock.t < st["until"]:
+                car.sent.append(c)
+                car.clock.t += 0.12
+                return ["?"]
+            if st["until"] and car.clock.t >= st["until"] and st["back"] is None:
+                st["back"] = car.clock.t - car.t0
+                st["lost_at"] = st["until"] - outage[0] - car.t0
+            r = orig(c, wait)
+            if c == "03" and st["back"] is not None and st["after"] is None:
+                st["after"] = True   # the restart's stored read done: restart_codes applied to it only
+            return r
+        car.cmd = flaky
+        log, car, out, err = run(d, sc, secs=200, name="test_drive_1200", car=car)
+        self.assertIsNone(err)
+        caps = [json.loads(p.read_text()) for p in capture.captures_for(log)]
+        return log, out, caps, st
+
+    def test_a_code_after_a_recovered_outage_is_captured(self):
+        log, out, caps, st = self.drive(lambda t: {"pending": ["P0302"]} if t > 100 else {})
+        self.assertIsNotNone(st["back"])
+        self.assertIn("captures on again", out)
+        self.assertEqual([c["new_codes"] for c in caps], [["P0302"]])
+        self.assertNotIn("adapter wasn't answering", caps[0].get("codes_note") or "")
+        self.assertFalse(capture.codes_off_path(log).exists())
+
+    def test_a_code_that_set_during_the_outage_is_captured_with_the_note(self):
+        holder = {}
+
+        def sc(t):   # P0302 sets in the middle of the outage
+            return {"pending": ["P0302"]} if holder.get("mid") is not None and t > holder["mid"] else {}
+        # the outage starts at the 2nd batch restore (~8 s on this fake) and lasts 6 s: P0302 sets at 11 s
+        holder["mid"] = 11.0
+        log, out, caps, st = self.drive(sc, outage=(6.0,))
+        self.assertLess(st["lost_at"], 11.0)
+        self.assertGreater(st["back"], 11.0, st)
+        self.assertEqual([c["new_codes"] for c in caps], [["P0302"]])
+        self.assertGreaterEqual(caps[0]["t_s"], st["back"] - 1)
+        note = caps[0]["codes_note"]
+        self.assertRegex(note, r"set while the adapter wasn't answering \(between \d\d:\d\d:\d\d and "
+                               r"\d\d:\d\d:\d\d\): exact time unknown")
+
+    def test_a_start_code_is_not_captured_again_after_the_restart(self):
+        log, out, caps, st = self.drive(lambda t: {"stored": ["P0456"], "mil": False, "count": 1})
+        self.assertIn("captures on again", out)
+        self.assertEqual(caps, [])
+
+    def test_unreadable_restart_read_keeps_captures_off_and_says_so(self):
+        log, out, caps, st = self.drive(lambda t: {"pending": ["P0302"]} if t > 100 else {},
+                                        restart_codes={"garble": {"03", "07"}})
+        self.assertIn("captures off: couldn't read the codes after the adapter came back", out)
+        self.assertEqual(caps, [])     # P0302 at 100 s isn't captured: the watch is off
+        off = capture.read_codes_off(log)
+        self.assertRegex(off["say"], r"^Code watch off\. Codes after \d\d:\d\d aren't captured\.$")
+        # drive_watch turns the file into a spoken alert
+        import drive_watch
+        w = drive_watch.Watch(dict(drive_watch.DEFAULTS), speak=True)
+        with mock.patch("drive_watch.pu.speak") as sp, contextlib.redirect_stdout(buf := io.StringIO()):
+            w.codes_off(off)
+        sp.assert_called_once_with(off["say"])
+        self.assertIn("ALERT code watch off from", buf.getvalue())
+        src = Path(drive_watch.__file__).read_text(encoding="utf-8")
+        self.assertIn("capture.read_codes_off(a.csv)", src)   # the watch loop reads the file
 
 
 # ------------------------------------------------------------------------------------------ drive start

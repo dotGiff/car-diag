@@ -43,10 +43,13 @@ first), reads one identifier per request, then puts back the logger's state (ATC
 every Mode 01/03/07 request still goes to the functional address and every ECU's codes are still heard. A read
 that fails (no answer, "not supported", cut short) blanks that column until its next good read, never 0; the
 others keep their last good value. Any failure other than "not supported" also ends the batch (the adapter may
-have reset onto 7DF): the rest are asked first on the next slow row, and a value not read again within STALE_ROTATIONS (3) full rotations is
-blanked. The run carries on. If the logger's state can't be confirmed after a batch, enhanced reads and new-code
-captures stop for the rest of the run, and no row is written (so drive_watch says the data stopped) until ATCRA,
-ATSH 7DF and ATH1 all answer OK again, retried every LOST_RETRY_S (1 s) (said once, with "unplug and replug"). The run
+have reset onto 7DF): the rest are asked first on the next slow row, and a value not read again within
+STALE_ROTATIONS (3) full rotations is blanked. The run carries on. If the logger's state can't be confirmed after a
+batch, enhanced reads stop for the rest of the run, new-code captures pause, and no row is written (so drive_watch
+says the data stopped) until ATCRA, ATSH 7DF and ATH1 all answer OK again, retried every LOST_RETRY_S (1 s) (said
+once, with "unplug and replug"). Then the codes are read again: a code that set meanwhile is captured with a note
+that its time is unknown, and if that read fails captures stay off (<log>_codewatch_off.json, which drive_watch says
+out loud and `drive stop` lists). The run
 ends with the adapter restored as `module` leaves it (ATCRA, ATSH 7DF, ATH0). No make profile, never probed, nothing
 supported, or not CAN 11-bit: the switch says why and the log is exactly as without it.
 """
@@ -483,14 +486,43 @@ def main():
         cols += enh.columns
         sec_cols |= set(enh.columns)
 
-    def codes_off(why):
-        """Stop the code watch (held events get their files first): its reads can no longer be trusted."""
+    paused = None   # (code watch, HH:MM:SS) while the adapter state is unconfirmed: no reads, no rows
+
+    def codes_off(why, since=None):
+        """Stop the code watch for the rest of the drive (held events get their files first). since: from when
+        codes aren't captured; then it's also written where drive_watch says it and `drive stop` lists it."""
         nonlocal codes
         if codes:
             for ev in guarded(lambda: codes.finish(time.time() - t0)) or []:
                 guarded(lambda: rec.code_event(ev, {"t_s": rec.last_t, "wall": ""}))
             codes = None
             print(f"\ncaptures off: {why}", flush=True)
+            if since:
+                guarded(lambda: capture.write_codes_off(path, since, why))
+
+    def codes_resume(since):
+        """The adapter answers again: restart the paused code watch with a fresh PID 01 + Mode 07/03 read. Codes
+        that set meanwhile are captured with a note; an unreadable restart read keeps captures off (said out
+        loud through drive_watch). Returns the events, for the next row."""
+        nonlocal codes, paused
+        watch, paused = paused[0], None
+        now = dt.datetime.now().strftime("%H:%M:%S")
+        reads = []
+
+        def read(kinds):
+            r = capture.read_kinds(e, kinds, can)
+            reads.append([r.get(k) for k in kinds])
+            return r
+        v = query(e, [0x01]).get(0x01)
+        note = f"set while the adapter wasn't answering (between {since} and {now}): exact time unknown"
+        codes = watch
+        evs = guarded(lambda: watch.resume(time.time() - t0, bool(v["mil"]) if v else None,
+                                           v["count"] if v else None, read, note))
+        if codes and evs is not None and v and reads and all(x is not None for r in reads for x in r):
+            print(f"\ncaptures on again: codes read at {now}.", flush=True)
+            return evs
+        codes_off("couldn't read the codes after the adapter came back", since=since)
+        return evs or []
 
     def guarded(fn):
         """Run a capture step; on any error (bad trigger list, disk full, ...) print one warning and switch
@@ -511,7 +543,7 @@ def main():
         w.writeheader()
         try:
             while time.time() - t0 < secs:
-                vals = {}
+                vals, back = {}, []
                 if enh and enh.unsure:
                     # Mode 01 replies may come without headers (unreadable): no row at all, so drive_watch's
                     # "data stopped" alert fires, and the logger state is retried about once a second.
@@ -520,6 +552,8 @@ def main():
                         continue
                     last_sec.clear()
                     print("\nadapter back to the logger's state: Mode 01 columns are logged again.", flush=True)
+                    if paused:
+                        back = codes_resume(paused[1])
                 for c in chunks(pri, per):
                     vals.update(query(e, c))
                 if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
@@ -527,7 +561,7 @@ def main():
                         vals.update(query(e, c))
                     if alone and codes and codes.due(time.time() - t0):
                         vals.update(query(e, [0x01]))
-                evs = []
+                evs = list(back)
                 if codes and 0x01 in vals:  # a fresh PID 01 reading (not forward-filled)
                     evs = guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
                                                       lambda kinds: capture.read_kinds(e, kinds, can))) or []
@@ -548,8 +582,11 @@ def main():
                     if enh.broken:
                         stop_enh = True
                         print(f"\nenhanced reads off: {enh.broken}", flush=True)
+                        if enh.unsure and codes:   # its reads can't be trusted until the adapter answers again
+                            paused, codes = (codes, dt.datetime.now().strftime("%H:%M:%S")), None
+                            print("\ncaptures paused until the adapter answers again; then the codes are read "
+                                  "and any that set meanwhile are captured.", flush=True)
                         if enh.unsure:
-                            codes_off("the adapter may still be filtered to one module after the enhanced reads")
                             print("No rows are logged until the adapter answers OK to ATCRA, ATSH 7DF and ATH1 "
                                   f"(retried every {LOST_RETRY_S:g} s). If the log stays stopped, stop it (Ctrl-C) "
                                   "and unplug and replug the adapter.", flush=True)
@@ -581,6 +618,9 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            if paused:   # the run ended while the adapter wasn't answering
+                codes = paused[0]
+                codes_off("the adapter wasn't answering when the log stopped", since=paused[1])
             if codes:  # an event still held for its codes gets its file with the honest note
                 for ev in guarded(lambda: codes.finish(time.time() - t0)) or []:
                     guarded(lambda: rec.code_event(ev, {"t_s": rec.last_t, "wall": ""}))

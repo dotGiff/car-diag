@@ -472,6 +472,10 @@ def stop(a):
     caps = capture.finish_open(st["log"])  # a logger that was killed leaves one "collecting": cut it short
     if caps:
         print(f"  Captures: {len(caps)}" + "".join(f"\n    {capture.describe(r)} → {p}" for p, r in caps))
+    off = capture.read_codes_off(st["log"])
+    if off:
+        print(f"  Captures stopped: {off.get('line')}. Codes that set after that weren't captured: run "
+              "`obd_tool scan` to see them.")
 
     rc = 0
     memo = st.get("memo")

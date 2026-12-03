@@ -490,6 +490,21 @@ class AroundTheLogger(unittest.TestCase):
         self.assertEqual(c["status"], "cut_short")
         self.assertIn("cut short", text)
 
+    def test_drive_stop_says_when_the_code_watch_stopped(self):
+        log, _ = write_capture(self.v)
+        capture.write_codes_off(log, "12:03:10", "couldn't read the codes after the adapter came back")
+        state = {"started": "2026-12-02 12:00:00", "log": str(log.relative_to(self.v))}
+        (self.v / "logs" / ".drive.json").write_text(json.dumps(state), encoding="utf-8")
+        cwd, out = os.getcwd(), io.StringIO()
+        os.chdir(self.v)
+        try:
+            with mock.patch("drive.pu.speak"), contextlib.redirect_stdout(out):
+                drive.stop(types.SimpleNamespace(no_notes=True, apply=False, model=None))
+        finally:
+            os.chdir(cwd)
+        self.assertIn("Captures stopped: code watch off from 12:03:10: couldn't read the codes after the adapter "
+                      "came back. Codes that set after that weren't captured", out.getvalue())
+
     def test_cloud_plan_uploads_captures(self):
         _, p = write_capture(self.v)
         out = io.StringIO()

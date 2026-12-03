@@ -219,6 +219,7 @@ class CodeWatch:
         self.retry_at, self.retries_left = None, 0
         self.next_poll = self.next_reread = None
         self.notice, self._noticed = None, False
+        self.outage_note = None                    # set during resume(): new codes then get this note
 
     def snapshot(self, mil, count, codes):
         out = {"mil": mil, "count": count, "stored": _show(codes.get("stored")),
@@ -284,6 +285,24 @@ class CodeWatch:
             self.retry_at = None
         return evs + self._step(t, acc, new, prev_stored, False, 0, self.state[1], False, before,
                                 self.snapshot(*self.state, acc))
+
+    def resume(self, t, mil, count, read, note):
+        """After an outage (the logger couldn't read anything, so neither could the watch): read the codes now,
+        PID 01 (mil, count; None when unreadable) first, then Modes 07 and 03 if that didn't read them. Codes
+        new against the start lists and not captured yet get a capture with `note` (when they set is unknown);
+        start codes and captured ones stay as they are. Returns the events; read() results are the caller's to
+        judge (an unreadable restart read means the watch can't go on)."""
+        self.outage_note = note
+        try:
+            evs, polled = [], self.next_poll
+            if mil is not None:
+                evs += self.pid01(mil, count, t, read)
+            if self.next_poll == polled:   # pid01 didn't read the codes (no change): read them now
+                self.next_poll = t
+                evs += self.poll(t, read)
+            return evs
+        finally:
+            self.outage_note = None
 
     def finish(self, t=None):
         """Drive over: a held event never settled gets its file with the honest note."""
@@ -470,7 +489,7 @@ class CodeWatch:
             self.owner[c] = it["id"]
             it["codes"].append(c)
         if codes:
-            it["note"] = _join(it["note"], self._limits(codes, it["t"]))
+            it["note"] = _join(it["note"], self._limits(codes, it["t"]), self.outage_note)
         reasons = [r for r in it["reasons"] if not (drop_count and r.startswith("stored code count rose"))]
         ev = {"action": "new", "item": it["id"], "reasons": reasons + self._code_reasons(codes, acc),
               "new_codes": _show(codes), "new_codes_ecu": list(codes), "before": it["before"], "after": after}
@@ -553,7 +572,7 @@ class CodeWatch:
                 for c in take:
                     self.owner[c] = it["id"]
                     it["codes"].append(c)
-                it["note"] = _join(it["note"], gnote, self._limits(take, it["t"]))
+                it["note"] = _join(it["note"], gnote, self._limits(take, it["t"]), self.outage_note)
                 updates[it["id"]] = ev = {"action": "update", "item": it["id"], "new_codes": _show(take),
                                           "new_codes_ecu": take, "reasons": self._code_reasons(take, acc),
                                           "after": after, "note": it["note"]}
@@ -668,6 +687,31 @@ NOTE_GUESS = ("Codes were unreadable across more than one event: they were first
 
 
 # ---------------------------------------------------------------------------------------------- files
+OFF_TAG = "_codewatch_off"
+
+
+def codes_off_path(log):
+    log = Path(log)
+    return log.with_name(f"{log.stem}{OFF_TAG}.json")
+
+
+def write_codes_off(log, since, why):
+    """The code watch stopped for the rest of the drive: <log stem>_codewatch_off.json, which drive_watch says
+    out loud and `drive stop` lists. since: HH:MM:SS from which codes aren't captured."""
+    hhmm = since[:5] if since else "now"
+    rec = {"since": since, "why": why, "line": f"code watch off from {since or 'now'}: {why}",
+           "say": f"Code watch off. Codes after {hhmm} aren't captured."}
+    _write(codes_off_path(log), rec)
+    return rec
+
+
+def read_codes_off(log):
+    try:
+        return json.loads(codes_off_path(log).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def is_capture(p):
     n = Path(p).name
     return TAG in n and n.endswith(".json") and not n.startswith(".")
