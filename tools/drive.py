@@ -19,6 +19,7 @@ stop   Stops all three cleanly (the logger saves its file), says "Drive stopped"
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
        --apply also saves your remarks into scorecard.json; they set no check until Claude reads them with
        `drive_notes pending` / `decide`). Same clock for log and memo, so no --start time is needed.
+       Ends with the Drive upload line: how many files (the new log among them) aren't in Google Drive yet.
 status What's running, how long, and the latest log row.
 
 Mic DEVICE (or env CAR_DIAG_MIC): macOS an AVFoundation audio index (default 0), Linux an ALSA device
@@ -43,6 +44,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import platform_util as pu  # noqa: E402
+import cloud  # noqa: E402
 
 STATE = Path("logs") / ".drive.json"   # cwd is the vehicle dir (diag runs us there)
 IS_WIN = os.name == "nt"
@@ -462,18 +464,32 @@ def stop(a):
         alerts = alerts_in(st["watch"])
         print(f"  Alerts during the drive: {len(alerts)}" + "".join(f"\n    {l}" for l in alerts[-10:]))
 
+    rc = 0
     memo = st.get("memo")
     if memo and Path(memo).exists() and Path(memo).stat().st_size > 4096 and not a.no_notes:
         if not s.get("rows"):
             print("  Recording kept, but the log is empty, so there's nothing to line it up with.")
-            return
-        model = a.model or default_model()
-        print(f"  Transcribing {memo} ({model}; a few minutes on a Pi)…")
-        argv = [sys.executable, str(ROOT / "tools" / "drive_notes.py"), "run", os.getcwd(), memo,
-                "--start", st["start_hms"], "--log", st["log"], "--model", model]
-        sys.exit(subprocess.call(argv + (["--apply"] if a.apply else [])))
+        else:
+            model = a.model or default_model()
+            print(f"  Transcribing {memo} ({model}; a few minutes on a Pi)…")
+            argv = [sys.executable, str(ROOT / "tools" / "drive_notes.py"), "run", os.getcwd(), memo,
+                    "--start", st["start_hms"], "--log", st["log"], "--model", model]
+            sys.stdout.flush()
+            rc = subprocess.call(argv + (["--apply"] if a.apply else []))
     elif memo:
         print(f"  Recording {memo}: {'skipped (--no-notes)' if a.no_notes else 'empty or missing'}")
+    line = cloud_line()  # last, so the reminder shows right when the newest log is finished (#84)
+    if line:  # None: a prospect (no profile.md, no Drive folder); the Drive copy is for owned cars
+        print(line)
+    if rc:
+        sys.exit(rc)
+
+
+def cloud_line():
+    try:
+        return cloud.pending_line(Path.cwd())
+    except Exception as ex:  # noqa: BLE001  (a broken state file must not hide the drive summary)
+        return f"Drive upload: couldn't check ({ex}); run `cloud status`"
 
 
 def main():
