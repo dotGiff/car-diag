@@ -18,6 +18,8 @@ Writes <vehicle dir>/logs/YYYY-MM-DD_<test>.csv (YYYY-MM-DD_HHMM_<test>.csv if t
 a restart never overwrites a log). Read-only: sends Mode 01 requests, plus Modes 03/07 on drive logs, plus with
 --enhanced one-identifier Mode 22 reads through the make profile's module guard (tools/make_profile.py).
 Ctrl-C stops early (file is flushed every row). Ctrl-C is also how to stop a drive log.
+Exits with an error (nothing logged) when the car answers no supported PIDs (key off). The duration uses a
+monotonic clock, so a clock sync mid-log (a Pi with no RTC) can't end it early.
 
 Priority PIDs (rpm, MAF, trims, wideband, narrowband upstream O2 0x14/0x18 on cars without wideband,
 downstream O2, coolant, MAP) are read every row (~2 Hz). Only PIDs the car supports are asked for.
@@ -449,6 +451,10 @@ def main():
         e.cmd("ATH1")
         e.cmd("0100", wait=10)  # first request triggers protocol search; absorb it here
     sup = supported(e)
+    if not sup and not (args and args[0] == "--watch"):
+        e.close()
+        sys.exit("The car answered no supported PIDs (key off, or the engine computer isn't answering): "
+                 "nothing to log. Turn the key on and retry.")
     per = pids_per_request(e.cmd("0100", wait=2))
     fast = [0x0D, 0x11] if args and "drive" in args[0] else []  # speed, throttle every row on drives
     pri = [p for p in PRIORITY + fast if p in sup]
@@ -473,7 +479,7 @@ def main():
     f, path = log_path(test, out)  # never overwrites an earlier run
     cols = ["t_s", "wall"] + columns(pri) + columns(sec)
     print(f"Logging {len(pri) + len(sec)} PIDs to {path} for {secs:.0f}s (Ctrl-C stops)")
-    t0, n = time.time(), 0
+    t0, n = time.monotonic(), 0  # monotonic: an NTP clock step (a Pi has no RTC) can't end the log early
     sec_cols, last_sec = set(columns(sec)), {}
     drive = bool(args) and "drive" in args[0]
     codes = rec = None
@@ -511,7 +517,7 @@ def main():
         sec_cols |= set(enh.columns)
 
     paused = None   # (code watch, HH:MM:SS) while the adapter state is unconfirmed: no reads, no rows
-    start_wall = dt.datetime.now() - dt.timedelta(seconds=time.time() - t0)
+    start_wall = dt.datetime.now() - dt.timedelta(seconds=time.monotonic() - t0)
 
     def wall_at(ts):   # one clock for the wall column and the outage notes
         return (start_wall + dt.timedelta(seconds=ts)).strftime("%H:%M:%S")
@@ -521,7 +527,7 @@ def main():
         codes aren't captured; then it's also written where drive_watch says it and `drive stop` lists it."""
         nonlocal codes
         if codes:
-            for ev in guarded(lambda: codes.finish(time.time() - t0)) or []:
+            for ev in guarded(lambda: codes.finish(time.monotonic() - t0)) or []:
                 guarded(lambda: rec.code_event(ev, {"t_s": rec.last_t, "wall": ""}))
             codes = None
             print(f"\ncaptures off: {why}", flush=True)
@@ -534,7 +540,7 @@ def main():
         loud through drive_watch). Returns the events, for the next row."""
         nonlocal codes, paused
         watch, paused = paused[0], None
-        now = wall_at(time.time() - t0)
+        now = wall_at(time.monotonic() - t0)
         reads = []
 
         def read(kinds):
@@ -550,7 +556,7 @@ def main():
             return (f"Set while the adapter wasn't answering or just before (between {wall_at(last_read_t)}, the "
                     f"last full code read, and {now}): exact time unknown")
         codes = watch
-        evs = guarded(lambda: watch.resume(time.time() - t0, bool(v["mil"]) if v else None,
+        evs = guarded(lambda: watch.resume(time.monotonic() - t0, bool(v["mil"]) if v else None,
                                            v["count"] if v else None, read, note))
         if codes and evs is not None and v and reads and all(x is not None for r in reads for x in r):
             print(f"\ncaptures on again: codes read at {now}.", flush=True)
@@ -584,7 +590,7 @@ def main():
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         try:
-            while time.time() - t0 < secs:
+            while time.monotonic() - t0 < secs:
                 vals, back = {}, []
                 if enh and enh.unsure:
                     # Mode 01 replies may come without headers (unreadable): no row at all, so drive_watch's
@@ -605,18 +611,20 @@ def main():
                 if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
                     for c in chunks(sec, per):
                         vals.update(query(e, c))
-                    if alone and codes and codes.due(time.time() - t0):
+                    if alone and codes and codes.due(time.monotonic() - t0):
                         vals.update(query(e, [0x01]))
                 evs = list(back)
                 if codes and 0x01 in vals:  # a fresh PID 01 reading (not forward-filled)
-                    evs += guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
+                    evs += guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.monotonic() - t0,
                                                       lambda kinds: capture.read_kinds(e, kinds, can))) or []
                 if codes and n % 4 == 0:  # Modes 07 + 03 every ~30 s, on slow rows only
-                    evs += guarded(lambda: codes.poll(time.time() - t0,
+                    evs += guarded(lambda: codes.poll(time.monotonic() - t0,
                                                       lambda kinds: capture.read_kinds(e, kinds, can))) or []
                 if codes and codes.notice:
                     print(f"\n{codes.notice}", flush=True)
                     codes.notice = None
+                if not vals:  # no answer this row (engine just shut off, bus busy): never a tight loop
+                    time.sleep(0.5)
                 row = flatten(vals)
                 stop_enh = False
                 if enh and not enh.broken and n % 4 == 0:  # slow rows, after the Mode 01 and code reads
@@ -629,7 +637,7 @@ def main():
                         stop_enh = True
                         print(f"\nenhanced reads off: {enh.broken}", flush=True)
                         if enh.unsure and codes:   # its reads can't be trusted until the adapter answers again
-                            paused, codes = (codes, wall_at(time.time() - t0)), None
+                            paused, codes = (codes, wall_at(time.monotonic() - t0)), None
                             print("\ncaptures paused until the adapter answers again; then the codes are read "
                                   "and any that set meanwhile are captured.", flush=True)
                         if enh.unsure:
@@ -641,7 +649,7 @@ def main():
                 if stop_enh:  # later rows are blank, never the last value
                     for col in enh.columns:
                         last_sec.pop(col, None)
-                row.update(t_s=round(time.time() - t0, 2), wall=wall_at(time.time() - t0))
+                row.update(t_s=round(time.monotonic() - t0, 2), wall=wall_at(time.monotonic() - t0))
                 w.writerow(row)
                 f.flush()
                 for ev in evs:
@@ -670,13 +678,13 @@ def main():
                 codes = paused[0]
                 codes_off("the adapter wasn't answering when the log stopped", since=paused[1])
             if codes:  # an event still held for its codes gets its file with the honest note
-                for ev in guarded(lambda: codes.finish(time.time() - t0)) or []:
+                for ev in guarded(lambda: codes.finish(time.monotonic() - t0)) or []:
                     guarded(lambda: rec.code_event(ev, {"t_s": rec.last_t, "wall": ""}))
             guarded(lambda: rec.close())  # captures still collecting: cut short with what was logged
             if enh:
                 enh.close()
                 print("\n" + enh.summary(), flush=True)
-    el = time.time() - t0
+    el = max(time.monotonic() - t0, 1e-6)
     print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / el:.1f} Hz)")
     e.close()
 

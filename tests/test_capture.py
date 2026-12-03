@@ -60,6 +60,8 @@ class Clock:
     def time(self):
         return self.t
 
+    monotonic = time  # obd_log times the log on time.monotonic: one clock for the whole logger
+
     def sleep(self, s):
         self.t += s
 

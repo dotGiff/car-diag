@@ -60,6 +60,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV. `--enhanced` adds the make profile's Mode 22 values as extra columns ([Enhanced log columns](#enhanced-log-columns)) |
 | `leak_hunt [min]` | Spoken vacuum-leak detector for carb-cleaner spraying ("Hit, bank 2"). Currently needs two banks with wideband sensors. |
 | `drive start [--enhanced] / status / stop` | One command for a no-screen drive: logger, spoken alerts and a cabin-mic recording; `stop` lists the drive's [captures](#captures-evidence-when-something-happens) and transcribes and lines the notes up with the log |
+| `auto_drive run / status / settings` | Pi key-on watcher: starts `drive start` when the car turns on and `drive stop` after it's off; `status` shows missed drives and advice ([setup](docs/raspberry-pi.md#start-the-log-automatically-optional)) |
 | `drive_watch` | Live drive watcher: alert lines for overheating, charging, lean at speed, logger stopped, and a new capture ("New engine code. Saved."). `--speak` says them out loud |
 | `drive_notes` | Phone voice-recording narration: local transcription, lined up with the drive log; checks what you said against the data |
 | `cold_check` | Cold-start verdict from a saved log: start captured or missed, soak, crank, flare, warm-up and thermostat, closed loop, cold vs warm trims, volts |
@@ -186,7 +187,7 @@ setup.sh, setup.ps1  venv + dependencies (macOS/Linux, Windows)
 tools/               Python tools
 templates/           HTML purchase report template
 docs/                purchase-check spec, Raspberry Pi guide
-pi/                  Raspberry Pi autostart and power scripts
+pi/                  Raspberry Pi autostart, key-on drive log (autodrive.sh) and power scripts
 tests/               unit tests (python -m unittest discover -s tests)
 .claude/skills/      Claude Code skills
 examples/            a real (sanitized) Fusion: profile, scans, logs, reports, scorecard
