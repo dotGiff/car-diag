@@ -67,7 +67,8 @@ contradicted.
 
 --json (schema 1; add fields freely, bump SCHEMA on any change a reader must know about):
   {"schema": 1, "vehicle": dir name, "generated_at": "YYYY-MM-DDTHH:MM:SS",
-   "sources": {"scans": [stem], "logs": [file name], "history": [file name]},
+   "sources": {"scans": [stem], "logs": [file name], "history": [file name],
+               "not_read": [scan file]},   scans that couldn't read Mode 06 (scan_data not_read): no points
    "flags": [measure id],                       measures with "flag": true, in output order
    "measures": [{
      "id", "name", "kind": "mode06" | "log", "units",
@@ -118,7 +119,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan_data import MID_NAMES, load_scans, mode06_tests  # noqa: E402
+from scan_data import MID_NAMES, load_scans, mode06_tests, not_read  # noqa: E402
 from scorecard import is_cruise, is_warm_idle, load_log  # noqa: E402
 
 SCHEMA = 1
@@ -354,6 +355,9 @@ def collect_scans(vdir, measures, sources):
     for rec in load_scans(vdir):  # oldest first, so a later run scan of the same day replaces an earlier one
         if not rec.get("taken_at"):
             continue
+        if "mode06" in not_read(rec):   # no readings, not "no change": named so the trend isn't read as current
+            sources.setdefault("not_read", []).append(rec.get("file"))
+            continue
         date = rec["taken_at"][:10]
         rows = {(r.get("mid"), r.get("index", 0)): r for r in rec.get("mode06") or []}
         # one result per real test: an evap split-limit pair is one test, judged on its passing range
@@ -570,7 +574,7 @@ def order_key(m):
 
 def build(vdir, warn=lambda s: print(s, file=sys.stderr)):
     vdir = Path(vdir)
-    measures, sources = {}, {"scans": [], "logs": [], "history": []}
+    measures, sources = {}, {"scans": [], "logs": [], "history": [], "not_read": []}
     if (vdir / "scans").is_dir():
         collect_scans(vdir, measures, sources)
     if (vdir / "logs").is_dir():
@@ -641,6 +645,9 @@ def render_text(res, show_all=False):
     out = [f"Trends for {res['vehicle']}: {len(res['sources']['scans'])} scan dates, "
            f"{len(res['sources']['logs'])} logs" + (f", earlier readings from {', '.join(res['sources']['history'])}"
                                                      if res["sources"]["history"] else "")]
+    for f in res["sources"].get("not_read") or []:
+        out.append(f"Skipped {f}: it couldn't read Mode 06 (adapter/read failure), so its readings are missing, "
+                   "not unchanged. Re-scan with the key on.")
     hidden = 0
     for m in res["measures"]:
         if not show_all and not interesting(m):

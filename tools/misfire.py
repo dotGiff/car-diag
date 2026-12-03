@@ -54,7 +54,9 @@ verdict Reads the newest scan taken after the plan's before-scan (last-drive cou
         outside the swap newly misfires); not quiet + 1 hit "mixed" (held) or "partly" (re-drive to confirm);
         not quiet + 0 hits "stayed" (next: injector, then compression). Cylinders flagged before the swap and
         not part of it take no part in this and are listed in "still_misfiring" (they need their own swap
-        test). Appends the verdict to the plan's results.
+        test). Appends the verdict to the plan's results, except two non-verdicts that are never saved:
+        "no_new_scan" (the scan isn't newer than the swap) and "not_read" (the scan couldn't read Mode 06, so
+        there are no counts: re-scan). swap refuses to plan from a scan that couldn't read Mode 06.
 say     Speaks step N's cue (follows ./diag voice; prints `CUE HH:MM:SS text` either way).
 
 --json (check) schema 1, for /catalyst and other skills:
@@ -140,6 +142,7 @@ def analyse(rec):
     has_counts = any(c["current"] is not None or c["avg10"] is not None for c in cyls.values())
     cleared = clear_check.verdict(rec)
     recently_cleared = cleared["verdict"] == "recent" and cleared["level"] == "fail"
+    m6_unread = "mode06" in not_read(rec)
 
     basis = None
     for b in ("current", "avg10"):
@@ -181,12 +184,21 @@ def analyse(rec):
     elif active_codes:
         r.update(verdict="code_only", route="/misfire swap" if code_cyls else None, confidence="medium",
                  worst_cylinders=code_cyls,
-                 summary=f"Misfire code {', '.join(active_codes)} but no counts in Mode 06 (codes or counts "
-                         "were cleared, or this drive didn't misfire).",
+                 summary=f"Misfire code {', '.join(active_codes)}; " + (
+                     "this scan couldn't read Mode 06 (adapter/read failure), so there are no per-cylinder counts."
+                     if m6_unread else "no counts in Mode 06 (codes or counts were cleared, or this drive didn't "
+                     "misfire)."),
                  next=("Drive the kind of drive that sets it (15-20 min, warm idle and steady cruise), then "
                        "re-scan for per-cylinder counts." + (f" The code names cylinder {code_cyls[0]}: the swap "
                                                              "test can start from it." if code_cyls else "")),
                  ruled_out_basis="misfire code stored or pending")
+    elif m6_unread:   # counts weren't read: "clean", "no counts" or a cleared/monitor story can't be told (#80)
+        why = "this scan couldn't read Mode 06 (adapter/read failure)"
+        perm = f"Permanent misfire code {', '.join(codes['permanent'])}; " if codes["permanent"] else ""
+        r.update(verdict="unknown", confidence="low",
+                 summary=f"{perm or 'No misfire codes, but '}{why}, so misfires can't be ruled out.",
+                 next="Re-scan (key on, engine off) so Mode 06 is read.",
+                 ruled_out_basis=why)
     elif codes["permanent"]:
         r.update(verdict="clearing", confidence="medium",
                  summary=f"Only a permanent misfire code ({', '.join(codes['permanent'])}); counts are clean.",
@@ -395,6 +407,9 @@ def build_steps(cyl, moves, layout, coil_type="unknown", veh="<vehicle>"):
 
 def make_plan(d, scan_path, cyl=None, parts=None, dest=None, banks=None, coil_type=None):
     rec = load_scan(scan_path)
+    if "mode06" in not_read(rec):   # the plan's before counts would all be blank and later read as zero (#80)
+        sys.exit(f"{Path(scan_path).name} couldn't read Mode 06 (adapter/read failure): no misfire counts to plan "
+                 "a swap from. Re-scan (key on, engine off), then run misfire swap.")
     a = analyse(rec)
     coil_type = coil_type or profile_coil_type(d)
     parts = list(parts or DEFAULT_PARTS[coil_type])
@@ -444,6 +459,9 @@ def before_flagged(plan):
     vals = {int(n): (c or {}).get(b) or 0 for n, c in plan.get("before_counts", {}).items()}
     top = max(vals.values(), default=0)
     return [n for n, x in vals.items() if x >= MIN_COUNT[b] and x >= SHARE * top]
+
+
+NOT_A_VERDICT = ("no_new_scan", "not_read")   # swap_verdict results that are never saved to the plan
 
 
 def swap_verdict(plan, rec):
@@ -503,6 +521,12 @@ def swap_verdict(plan, rec):
     injector_left = "injector" not in moves
     if rec.get("file") and plan.get("before_scan") and rec["file"] <= plan["before_scan"]:
         v.update(verdict="no_new_scan", text="This scan isn't newer than the swap. Drive, then re-scan.")
+        return v
+    if "mode06" in not_read(rec):   # no counts were read: zero counts here would say "gone" (#80)
+        v.update(verdict="not_read", worst_after=[], hits={}, counts_after={},
+                 old_cylinder={"before": was, "after": None, "quiet": None},
+                 text=f"{rec.get('file') or 'This scan'} couldn't read Mode 06 (adapter/read failure), so there are "
+                      "no misfire counts to judge the swap by. Re-scan (key on, engine off).")
         return v
     if a["verdict"] == "spread" and a["basis"] == "current":
         v.update(verdict="spread", text=f"After the swap the misfires are on {len(a['worst_cylinders'])} cylinders "
@@ -638,7 +662,7 @@ def main(argv=None):
         if not f:
             sys.exit(f"no scan newer than {plan['before_scan']}: drive, then `./diag <vehicle> obd_tool scan`")
         v = swap_verdict(plan, load_scan(f))
-        if v["verdict"] != "no_new_scan":
+        if v["verdict"] not in NOT_A_VERDICT:
             plan["results"] = [r for r in plan.get("results", []) if r.get("after_scan") != v["after_scan"]] + [v]
             pp.write_text(json.dumps(plan, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         if a.json:

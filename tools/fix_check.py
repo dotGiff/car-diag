@@ -47,8 +47,10 @@ status --json (schema 1): {"schema", "vehicle", "fix": {the record}, "baseline":
   "permanent_unreadable": bool}  true: the latest scan couldn't decode its permanent-code reply, so "permanent"
                                  and "permanent_cleared" are unknown (empty), never "erased"
 Reason ids (stable): back_stored, back_pending, mode06_fail, monitor_complete, mode06_pass, went_away,
-  drives_ok, no_scan, monitor_incomplete, not_cleared, few_drives, no_counter, codes_unreadable.
-Permanent reason ids: fault_back, monitor_not_run, needs_another_pass, not_cleared_never_erases, other_fault.
+  drives_ok, no_scan, monitor_incomplete, not_cleared, few_drives, no_counter, codes_unreadable,
+  readiness_unread (the latest scan couldn't read readiness: never monitor_incomplete or held from a blank).
+Permanent reason ids: fault_back, monitor_not_run, monitor_unknown, needs_another_pass, not_cleared_never_erases,
+  other_fault.
 """
 import argparse
 import csv
@@ -270,7 +272,8 @@ def clear_info(fix, base, post):
     for i, (_, rec) in enumerate(post):
         if counters_dropped(prev, rec):
             return i, "counters"
-        prev = rec
+        if "pids" not in not_read(rec):   # a scan that couldn't read the counters can't anchor the next compare
+            prev = rec
     return None, None
 
 
@@ -387,6 +390,14 @@ def judge_code(code, fix, base, post, clear_idx, drives):
         return out
 
     # 3. Did the monitor run since the repair?
+    rd_unread = "readiness" in not_read(latest)
+    if not M["continuous"] and rd_unread and m6 != "pass":
+        # no monitor status was read: "hasn't run" / "complete" can't be said from a blank (#80)
+        out.update(reason="readiness_unread",
+                   text="can't tell: the latest scan couldn't read readiness (adapter/read failure), so whether the "
+                        f"{M['name']} has run is unknown. Re-scan with the key on.")
+        out["missing"].append("A key-on scan that reads readiness (`obd_tool scan`).")
+        return out
     if not M["continuous"]:
         if ready == "complete" and latest_fresh:
             out.update(verdict="held", reason="monitor_complete",
@@ -463,6 +474,7 @@ def judge_permanent(latest, results, targets):
     out = []
     by_code = {r["code"]: r for r in results}
     ready = (latest or {}).get("readiness") or {}
+    rd_unread = "readiness" in not_read(latest)
     for code in codes_of(latest or {}, "permanent"):
         r = by_code.get(code)
         key, _ = code_monitor(code)
@@ -471,13 +483,18 @@ def judge_permanent(latest, results, targets):
         if r is None:
             reason = "other_fault"
             text = (f"it stays until the {M['name']} passes"
-                    + (" (not run since the clear)." if mstate == "incomplete" else "."))
+                    + (" (couldn't read readiness in the latest scan: whether it has run is unknown)." if rd_unread
+                       else " (not run since the clear)." if mstate == "incomplete" else "."))
         elif r["verdict"] == "not_held":
             reason, text = "fault_back", "the fault is back; it stays until a repair works and the monitor passes."
         elif r["verdict"] == "held":
             reason = "needs_another_pass"
             text = ("the monitor passed; most cars erase a permanent code after one more complete passing drive "
                     "(some need 3, some a key-off after it). Re-scan after the next drive.")
+        elif r["reason"] in ("readiness_unread", "no_counter") and (rd_unread or "pids" in not_read(latest)):
+            reason = "monitor_unknown"
+            text = (f"it stays until the {M['name']} passes; the latest scan couldn't read whether it has run "
+                    "(adapter/read failure). Re-scan with the key on.")
         elif r["reason"] in ("not_cleared",):
             reason = "not_cleared_never_erases"
             text = "a clear never erases a permanent code; only a passing monitor run does."

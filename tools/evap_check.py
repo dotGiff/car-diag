@@ -320,12 +320,17 @@ def interpret(rows, unread=False):
             + (f"; not run yet: {', '.join(notrun)}" if notrun else "") + ".")
 
 
+def scan_not_read(path):
+    """Sections this scan couldn't read (scan_data not_read); empty for an unreadable or older twin."""
+    try:
+        return not_read(load_scan(path))
+    except (OSError, ValueError):
+        return set()
+
+
 def scan_report(d, path):
     s = parse_scan(path)
-    try:
-        unread = not_read(load_scan(path))
-    except (OSError, ValueError):
-        unread = set()
+    unread = scan_not_read(path)
     raw = evap_rows(path)
     rows = evap_tests(raw)
     codes = {k: [c for c in v if c in EVAP_CODES] for k, v in s["dtcs"].items()}
@@ -588,7 +593,8 @@ def monitor_report(d, now=None):
                       "evap_codes": sorted({c for v in s["dtcs"].values() for c in v if c in EVAP_CODES}),
                       "codes_unreadable": list(s.get("dtcs_undecoded") or []),
                       "gross_090": mid_verdict(rows).get(0x3A),
-                      "gross_090_values": [x["value"] for x in rows if x["mid"] == 0x3A and x["status"] != "NOT RUN"]})
+                      "gross_090_values": [x["value"] for x in rows if x["mid"] == 0x3A and x["status"] != "NOT RUN"],
+                      "not_read": sorted(scan_not_read(p))})
     logs = [x for x in (log_span(p) for p in (d / "logs").glob("*.csv") if "annotated" not in p.name) if x]
     logs.sort(key=lambda x: x["start"])
     for s in scans:  # a key-on look at a still-cold engine (standard procedure: scan, then logger) isn't a run
@@ -605,16 +611,28 @@ def monitor_report(d, now=None):
     for s in scans:  # a scan within 10 min of a log's end is a hot scan
         s["hot"] = bool(s["time"] and any(x["start"] <= s["time"] <= x["end"] + dt.timedelta(minutes=10) for x in logs))
     changes, clears = [], []
-    for a, b in zip(scans, scans[1:]):
+
+    def read(sec):   # scans that read this section: a blank one is never compared as a change (#80)
+        return [s for s in scans if sec not in s["not_read"]]
+    skipped = [f"{s['scan']} couldn't read {' and '.join(x for x in ('readiness', 'mode06', 'pids') if x in s['not_read'])}"
+               " (adapter/read failure): left out of the comparisons below" for s in scans
+               if {"readiness", "mode06", "pids"} & set(s["not_read"])]
+    m6 = read("mode06")
+    for a, b in zip(m6, m6[1:]):
         if a["gross_090_values"] and b["gross_090_values"] and a["gross_090_values"] != b["gross_090_values"] \
                 and b["gross_090"] == "FAIL":
             changes.append(f"0.090\" value changed {a['gross_090_values'][0]:g} → {b['gross_090_values'][0]:g} Pa "
                            f"and still fails: the test re-ran between these scans and failed again")
+    rd = read("readiness")
+    for a, b in zip(rd, rd[1:]):
         if a["evap"] != b["evap"]:
             changes.append(f"{a['scan']} {a['evap']} → {b['scan']} {b['evap']}")
+    pd = read("pids")
+    for a, b in zip(pd, pd[1:]):
         if a["warmups"] is not None and b["warmups"] is not None and b["warmups"] < a["warmups"]:
             clears.append(f"between {a['scan']} and {b['scan']} (warm-ups {a['warmups']:.0f} → {b['warmups']:.0f})")
     last = scans[-1] if scans else None
+    rd_unread = bool(last and "readiness" in last["not_read"])
     possible = possible_clears_from_repair_log(d)
     log_clears = clears_after(clears_from_repair_log(d), last, scans[-2] if len(scans) > 1 else None, possible)
     last_day = last["time"].date().isoformat() if last and last["time"] else ""
@@ -625,6 +643,9 @@ def monitor_report(d, now=None):
     ambient = next((x["iat_start_C"] for x in reversed(logs) if x["iat_start_C"] is not None), None)
 
     blockers = []
+    if rd_unread:
+        blockers.append(f"Monitor blockers from the scan skipped: {last['scan']} couldn't read readiness "
+                        "(adapter/read failure), so the evap monitor's state is unknown. Re-scan with the key on.")
     if last and last["evap"] == "incomplete":
         if log_clears:
             blockers.append(f"Codes were cleared on {log_clears[-1][0]} (repair-log), after the latest scan: "
@@ -652,6 +673,9 @@ def monitor_report(d, now=None):
         blockers.append(f"Intake air at the last log start was {ambient:.0f} °C: outside ≈ 4–35 °C.")
     if last is None:
         headline = "No scans yet: run `obd_tool scan` (key on, engine off) first."
+    elif rd_unread:
+        headline = (f"Evap monitor: couldn't read readiness at {last['scan']} (adapter/read failure); re-scan with "
+                    "the key on.")
     elif last["evap"] == "complete" and not log_clears:
         headline = (f"Evap monitor COMPLETE at {last['scan']}"
                     + (" but the 0.090\" test fails" if last["gross_090"] == "FAIL" else "")
@@ -664,7 +688,7 @@ def monitor_report(d, now=None):
                                            f"'{maybe_clears[-1][1]}')" if maybe_clears else "") + "."
     return {"headline": headline, "blockers": blockers, "do_this": DO_THIS, "enable_conditions": ENABLE,
             "scans": [{**s, "time": s["time"].isoformat() if s["time"] else None} for s in scans],
-            "readiness_changes": changes, "clears_seen_in_scans": clears,
+            "readiness_changes": changes, "clears_seen_in_scans": clears, "skipped_unread": skipped,
             "clears_in_repair_log_since_latest_scan": log_clears,
             "possible_clears_in_repair_log_since_latest_scan": maybe_clears,
             "last_fuel": {"log": fuel_log["log"], "last_pct": fuel_log["fuel_last_pct"],
@@ -696,6 +720,8 @@ def print_monitor(r):
         fr = f"{x['fuel_range'][0]:.0f}–{x['fuel_range'][1]:.0f}%" if x["fuel_range"] else "?"
         print(f"  Drive {x['log']:34s} {x['start'][:16].replace('T', ' ')} {x['minutes']:3d} min  soak before {soak:9s} "
               f"fuel {fr}")
+    for c in r.get("skipped_unread", []):
+        print(f"  Skipped: {c}")
     for c in r["readiness_changes"]:
         print(f"  Readiness change: {c}")
     for c in r["clears_seen_in_scans"]:

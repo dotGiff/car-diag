@@ -426,6 +426,12 @@ NOT_READ_CHECKS = {"readiness": ("readiness", "mil_off", "codes_not_cleared", "e
                    "mode06": ("misfires", "cam_timing", "catalyst_b1", "catalyst_b2", "evap")}
 
 
+# Checks apply_scan decides from the key-on scan: each records the scan that set it (evidence_scan), so a check
+# kept because a newer scan couldn't read its section still names its real evidence (handoff, #80).
+SCAN_CHECKS = ("codes_not_cleared", "readiness", "mil_off", "stored_codes", "permanent_codes", "misfires",
+               "cam_timing", "catalyst_b1", "catalyst_b2", "evap")
+
+
 def keep_unread(C, scan, sections):
     """Mark each check fed by a section the scan couldn't read: its result is kept as it was, with a note (never
     downgraded to pending/na because the data is missing). -> {check id: note}."""
@@ -704,8 +710,18 @@ def cmd_fill_obd(a):
         banks = bank_count(sc, scan, extra)
         sc.setdefault("vehicle", {})["banks"] = banks
     rel = lambda p: str(p.resolve().relative_to(d.resolve())) if p.resolve().is_relative_to(d.resolve()) else str(p)
+    prev_scan = (sc.get("drive") or {}).get("scan")
     if scan:
         apply_scan(sc, scan, banks)
+        C = check_map(sc)
+        for cid in SCAN_CHECKS:
+            ch = C.get(cid)
+            if ch is None:
+                continue
+            if not ch.get("scan_note"):
+                ch["evidence_scan"] = rel(scan_p)
+            elif "evidence_scan" not in ch:   # kept: the scan that set it is the one fill-obd used before
+                ch["evidence_scan"] = prev_scan if prev_scan and prev_scan != rel(scan_p) else None
     if drive:
         apply_log(sc, drive, extra, banks)
         for k in ("idle_samples", "cruise_samples"):
@@ -1188,6 +1204,8 @@ def cmd_status(a):
             db = (" CAN'T JUDGE YET (key-on scan settles it)" if c is admitted_clear(sc) else
                   " DEALBREAKER" if c["status"] == "fail" and c.get("dealbreaker") else "")
             print(f" {mark} {FLAG_TITLES.get(c['id'], c['label'])}" + (f": {c['value']}" if c["value"] else "") + db)
+            if c.get("scan_note"):
+                print(f"     ({c['scan_note']})")
     pend = sorted((c for c in checks if c["status"] == "pending"), key=lambda c: SEV_RANK.get(c["severity"], 3))
     high = [c for c in pend if c["severity"] == "high"]
     rest = [c for c in pend if c["severity"] != "high"]
@@ -1201,6 +1219,11 @@ def cmd_status(a):
             print(f" ? {c['label']} ({c['severity']})")
     elif rest:
         print(f"+ {len(rest)} medium/low pending (status --all to list)")
+    kept = [c for c in checks if c.get("scan_note") and c["status"] not in ("fail", "warn")]
+    if kept:   # a newer scan couldn't read the section these come from: the result shown is the earlier one
+        print("Kept from an earlier scan:")
+        for c in kept:
+            print(f" {'✓' if c['status'] == 'pass' else '?'} {c['label']}: {c['status']} ({c['scan_note']})")
     ins = inspection_summary(sc)
     if ins:
         print(ins["line"])
@@ -1390,7 +1413,17 @@ def sheet_data(sc, g=None):
             "negotiation": negotiation(g), "flags": flags, "hidden": hidden,
             "cant_judge": bool(g.get("cant_judge")), "risk_reserve": g.get("risk_reserve") or 0,
             "repairs": g["repairs"], "as_is": g["as_is"], "codes": vin_tail_masker(sc)(codes[0]) if codes else None,
-            "inspection": inspection_summary(sc)}
+            "inspection": inspection_summary(sc), "kept": kept_line(sc)}
+
+
+def kept_line(sc):
+    """One line naming the checks fill-obd kept from an earlier scan because the newest couldn't read their
+    section (scan_note), or None."""
+    kept = [c for c in sc.get("checks", []) if c.get("scan_note")]
+    if not kept:
+        return None
+    return ("Kept from an earlier scan (the newest couldn't read them, adapter/read failure): "
+            + ", ".join(f"{c['label'].lower()} {c['status']}" for c in kept))
 
 
 UPSIDE_DOWN = "Repairs cost more than the car is worth: walk away, or parts-car price only."
@@ -1447,6 +1480,8 @@ def sheet_text(s):
         lines.append(f"Show the seller: codes {s['codes']}")
     if s.get("inspection") and s["inspection"]["not_checked"]:
         lines.append(inspection_gap_text(s["inspection"]))
+    if s.get("kept"):
+        lines.append(s["kept"])
     return "\n".join(lines)
 
 
@@ -1547,6 +1582,8 @@ def sheet_html(s, title):
         notes.append("Not checked yet: " + ", ".join(x.lower() for x in s["pending_high"]) + ".")
     if s.get("inspection") and s["inspection"]["not_checked"]:
         notes.append(inspection_gap_text(s["inspection"]) + ".")
+    if s.get("kept"):
+        notes.append(s["kept"] + ".")
     for t in notes:
         out.append(f'<p class="muted">{e(t)}</p>')
     out += ["</main>", "</body>", "</html>"]

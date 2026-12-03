@@ -386,6 +386,7 @@ def bank_verdicts(scan, trend, o2, positions):
                    | {x["bank"] for x in (o2 or {}).get("banks", [])}
                    | {cat_bank(c) for k in ("stored", "pending") for c in (scan or {}).get("codes", {}).get(k, [])})
     out = []
+    m06_unread = "mode06" in not_read((scan or {}).get("rec"))
     for b in banks:
         ev, verdict = [], "unknown"
         m = next((x for x in (scan or {}).get("m06", []) if x["bank"] == b), None)
@@ -411,6 +412,9 @@ def bank_verdicts(scan, trend, o2, positions):
         elif {"stored", "pending"} & set((scan or {}).get("codes_unreadable") or []):
             verdict = "unknown"  # a catalyst code would make it weak: unknown codes never read as ok (#39)
             ev.append("codes unreadable in the newest scan")
+        elif m is None and m06_unread:
+            verdict = "unknown"  # the PCM's own test wasn't read: O2 alone never calls a converter ok (#80)
+            ev.append("newest scan couldn't read Mode 06 (adapter/read failure)")
         elif (m and m["status"] == "PASS") or (o and o["verdict"] == "ok"):
             verdict = "ok"
         out.append({"bank": b, "position": positions.get(b), "verdict": verdict, "evidence": ev})
@@ -526,7 +530,7 @@ def analyse(d, log=None, test_b=None):
             "taken_at": rec.get("taken_at"), "codes": (scan or {}).get("codes"),
             "codes_unreadable": (scan or {}).get("codes_unreadable") or [],
             "readiness": (scan or {}).get("readiness"), "mode06": (scan or {}).get("m06", []), "trend": trend,
-            "mode06_not_read": "mode06" in not_read(rec),
+            "mode06_not_read": "mode06" in not_read(rec), "readiness_not_read": "readiness" in not_read(rec),
             "o2": o2, "banks": banks, "gate": g, "converter": conv, "summary": summary, "next": nxt, "after": after}
 
 
@@ -551,7 +555,9 @@ def render(r):
     elif not codes:
         out.append("Codes: no catalyst codes.")
     rd = r.get("readiness") or {}
-    if rd.get("catalyst") and rd["catalyst"] != "complete":
+    if r.get("readiness_not_read"):
+        out.append("Catalyst monitor: couldn't read readiness in the newest scan (adapter/read failure); re-scan.")
+    elif rd.get("catalyst") and rd["catalyst"] != "complete":
         out.append(f"Catalyst monitor {rd['catalyst']}: Mode 06 may be old or not run (/fix-check has the drive).")
     out.append("")
     out.append("Mode 06 catalyst (lower is better; over the limit = FAIL):")

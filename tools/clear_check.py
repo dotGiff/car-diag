@@ -206,7 +206,17 @@ def previous_scan(path):
     files = scan_files(p.parent.parent) if p.parent.name == "scans" else []
     stems = [f.stem for f in files]
     i = stems.index(p.stem) if p.stem in stems else 0
-    return load_scan(files[i - 1]) if i > 0 else None
+    return _readable_before(files[:i])
+
+
+def _readable_before(files):
+    """The newest of these scans that read its since-clear counters: one that couldn't is no baseline for a
+    counter drop (#80)."""
+    for f in reversed(files):
+        rec = load_scan(f)
+        if "pids" not in not_read(rec):
+            return rec
+    return None
 
 
 def pick(path):
@@ -218,7 +228,7 @@ def pick(path):
     files = scan_files(d)
     if not files:
         sys.exit(f"no scans in {d / 'scans'}: run `./diag <vehicle> obd_tool scan` (key on) first")
-    return load_scan(files[-1]), (load_scan(files[-2]) if len(files) > 1 else None)
+    return load_scan(files[-1]), _readable_before(files[:-1])
 
 
 def main(argv=None):
