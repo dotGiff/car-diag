@@ -9,7 +9,7 @@ Supports `SKILL.md`. `tools/misfire.py` applies the numbers marked *; if this fi
 | 0xA2 + n−1 | Cylinder n (0xA2 = cylinder 1 … 0xAD = cylinder 12) | **0x0B** average count over the last 10 drives, **0x0C** count on the last/current drive |
 - Limits are 0–65535 on most cars, so PASS/FAIL means nothing here. Read the counts.
 - Counts update once per drive. Scan after the drive, key on, engine off. A clear zeroes them.
-- No 0xA2+ rows = the car doesn't report per-cylinder counts. Codes are then the only OBD evidence; live counts need OEM software (Mode 22, e.g. FORScan).
+- No 0xA2+ rows = the car doesn't report per-cylinder counts in Mode 06. Codes are then the only standard OBD evidence. Live per-cylinder data: on a car whose make profile lists it (`./diag <v> module info`; the Ford profile has "Misfire events, latest cycle" and "Misfire acceleration, cylinder 1–6"), read it with `./diag <v> module read`; otherwise it needs OEM software (Mode 22, e.g. FORScan).
 
 ## Verdict rules (`misfire check`)
 - **Floor*:** a cylinder counts at 5+ misfires on the last drive, or 2+ on the 10-drive average. The last drive is used when any cylinder reaches its floor, else the average.
