@@ -845,7 +845,8 @@ class OneCodeOneCapture(unittest.TestCase):  # round 2, finding 3 (p3 C1/C2)
         self.assertEqual((ev["action"], ev["item"]), ("update", first["item"]))
         self.assertEqual(ev["new_codes"], ["P0300"])
         self.assertIn("check engine light came on", ev["reasons"])
-        self.assertIsNone(ev["note"])   # settled: the "can't tell" note goes
+        self.assertIn("can't tell", ev["note"])   # a note is never cleared by a later step
+        self.assertIn("best guess", ev["note"])   # the count rise and the light both settled by one read
 
     def test_in_a_drive_it_is_one_file(self):
         def at(t):
@@ -933,9 +934,10 @@ class UnresolvedItems(unittest.TestCase):  # round 3, findings 2 and 3 (p1 B/C, 
         self.assertEqual([c["new_codes"] for c in cs], [["P0171"], ["P0420"]])
         self.assertEqual(cs[0]["t_s"], 100.0)
         self.assertIn("count rose 0 → 1", cs[0]["reason"])
-        self.assertNotIn("codes_note", cs[0])           # settled: the note is gone
+        self.assertIn("can't tell", cs[0]["codes_note"])   # never cleared
         self.assertEqual(cs[0]["codes_after"]["stored"], ["P0171"])
-        self.assertNotIn("codes_note", cs[1])
+        self.assertIn("best guess", cs[0]["codes_note"])   # P0171 and P0420 were first read together
+        self.assertIn("best guess", cs[1]["codes_note"])
 
     def test_b_codewatch_events_name_their_items(self):  # p2 B
         w, evs = capture.CodeWatch(), []
@@ -1041,7 +1043,8 @@ class TwoCodesTwoCaptures(unittest.TestCase):  # round 3, finding 4 (p3 F, G, G2
                 if gap == 10 and unread:   # both first read together at 135 s: the split is a guess, said so
                     self.assertTrue(all("best guess" in c["codes_note"] for c in cs))
                 else:
-                    self.assertTrue(all("codes_note" not in c for c in cs), (gap, unread))
+                    self.assertTrue(all("best guess" not in c.get("codes_note", "") for c in cs), (gap, unread))
+                    self.assertEqual(["can't tell" in c.get("codes_note", "") for c in cs], [unread, unread])
 
 
 class PendingToStoredWhileUnreadable(unittest.TestCase):  # round 3, finding 5 (p1 D, p4)
@@ -1200,13 +1203,26 @@ class HeldItemTakesItsOwnCode(unittest.TestCase):  # round 4, finding 1
     def test_known_codes_go_to_events_in_first_seen_order(self):
         w = capture.CodeWatch()
         w.pid01(False, 0, 0, R({"pending": [], "stored": []}))
-        w.poll(31, R({"pending": ["P0171"], "stored": []}))
-        w.poll(61, R({"pending": ["P0171", "P0300"], "stored": []}))     # P0171 seen first, P0300 later
+        w.poll(31, R({"pending": ["P0300"], "stored": []}))
+        w.poll(61, R({"pending": ["P0300", "P0171"], "stored": []}))     # P0300 seen first, P0171 later
         [h1] = w.pid01(True, 1, 70, R({"pending": None, "stored": None}))
         [h2] = w.pid01(True, 2, 80, R({"pending": None, "stored": None}))
         evs = w.pid01(True, 2, 85, R({"pending": ["P0171", "P0300"], "stored": ["P0171", "P0300"]}))
         fu = {e["codes"][0]: e["anchor"] for e in evs if e["action"] == "followup"}
-        self.assertEqual(fu, {"P0171": h1["item"], "P0300": h2["item"]})
+        self.assertEqual(fu, {"P0300": h1["item"], "P0171": h2["item"]})
+
+    def test_three_known_codes_go_in_first_seen_order_not_by_name(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, R({"pending": [], "stored": []}))
+        seen = []
+        for t, c in ((31, "P0300"), (61, "P0171"), (91, "P0420")):   # neither alphabetical nor reversed
+            seen.append(c)
+            w.poll(t, R({"pending": list(seen), "stored": []}))
+        hs = [w.pid01(True, n, t, R({"pending": None, "stored": None}))[0]["item"]
+              for n, t in ((1, 100), (2, 110), (3, 120))]
+        evs = w.pid01(True, 3, 125, R({"pending": seen, "stored": sorted(seen)}))
+        fu = {e["codes"][0]: e["anchor"] for e in evs if e["action"] == "followup"}
+        self.assertEqual(fu, dict(zip(seen, hs)))
 
     def test_unknown_order_keeps_a_note(self):
         w = capture.CodeWatch()
@@ -1384,6 +1400,189 @@ class Pid01CostsNoChunk(unittest.TestCase):  # round 4, finding 3
         self.assertLess(cs[0]["t_s"], 120 + capture.PENDING_EVERY_S + 3)
 
 
+# ------------------------------------------------------------------------------------------ review round 5
+def guess(ev):
+    return "best guess" in (ev.get("note") or "")
+
+
+class SharedReadIsAGuess(unittest.TestCase):  # round 5, findings 1 and 2
+    def test_followup_and_the_file_it_lands_on_say_best_guess(self):   # guess.py
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, R({"pending": [], "stored": []}))
+        evs = w.pid01(True, 1, 50, R({"pending": None, "stored": None}))          # light: held? no code known yet
+        evs += w.poll(55, R({"pending": ["P0300"], "stored": None}))
+        w.next_poll = 55
+        evs += w.poll(55, R({"pending": ["P0300"], "stored": None}))
+        evs += w.pid01(True, 2, 60, R({"pending": ["P0300"], "stored": None}))
+        evs += w.pid01(True, 2, 70, R({"pending": ["P0300"], "stored": ["P0300", "P0420"]}))
+        for e in evs:
+            if e["action"] == "followup":
+                self.assertTrue(guess(e), e)
+        notes = {}
+        for e in evs:
+            if e["action"] in ("new", "update") and "note" in e:
+                notes.setdefault(e["item"], []).append(e["note"])
+        for item, ns in notes.items():
+            for a, b in zip(ns, ns[1:]):   # a later update never clears or shortens a note
+                self.assertTrue(b and a in b if a else True, (item, ns))
+        last = {}
+        for e in evs:
+            if e["action"] in ("new", "update"):
+                last[e["item"]] = e.get("note", last.get(e["item"]))
+        self.assertTrue(all("best guess" in (n or "") for n in last.values()), last)
+
+    def test_in_a_logged_drive_the_followup_file_keeps_its_notes(self):
+        def g(t):   # P0300 pending at 54 with stored unreadable; the light at 50; stored read at 70
+            p = ["P0300"] if t >= 54 else []
+            if t < 50:
+                return False, 0, {"pending": [], "stored": []}
+            return True, 2, {"pending": p if t >= 54 else None, "stored": ["P0300", "P0420"] if t >= 70 else None}
+        cs = drive_caps(g, 300)
+        p0300 = next(c for c in cs if "P0300" in c["new_codes"])
+        self.assertIn("unreadable", p0300["codes_note"])   # its first note stays
+        for f in ups(p0300):
+            self.assertIn("best guess", f.get("note", ""))
+            self.assertIn("best guess", p0300["codes_note"])
+
+    def test_held_item_that_takes_a_code_says_best_guess(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, R({"pending": [], "stored": []}))
+        w.poll(31, R({"pending": ["P0171"], "stored": []}))
+        [h1] = w.pid01(True, 1, 70, R({"pending": None, "stored": None}))
+        [h2] = w.pid01(True, 2, 80, R({"pending": None, "stored": None}))
+        self.assertEqual((h1["action"], h2["action"]), ("hold", "hold"))
+        evs = w.pid01(True, 2, 85, R({"pending": ["P0171"], "stored": ["P0171", "P0300"]}))
+        [new] = [e for e in evs if e["action"] == "new"]
+        [fu] = [e for e in evs if e["action"] == "followup"]
+        self.assertEqual((new["item"], new["new_codes"]), (h2["item"], ["P0300"]))
+        self.assertTrue(guess(new), new)
+        self.assertTrue(guess(fu), fu)
+
+    def test_file_item_explained_by_known_codes_says_best_guess(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 1, 0, R({"pending": [], "stored": ["P0420"]}))
+        [a] = w.pid01(True, 1, 10, R({"pending": None, "stored": None}))   # light, no count change: a file
+        [b] = w.pid01(True, 2, 15, R({"pending": None, "stored": None}))
+        self.assertEqual((a["action"], b["action"]), ("new", "new"))
+        evs = w.pid01(True, 2, 20, R({"pending": [], "stored": ["P0300", "P0420"]}))
+        mine = [e for e in evs if e["item"] == a["item"]]
+        self.assertTrue(mine and all(guess(e) for e in mine), evs)
+        self.assertTrue(all(guess(e) for e in evs if e["action"] in ("new", "update", "followup")), evs)
+
+    def test_one_event_alone_is_not_a_guess(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, R({"pending": [], "stored": []}))
+        w.pid01(True, 1, 10, R({"pending": None, "stored": None}))
+        evs = w.pid01(True, 1, 15, R({"pending": [], "stored": ["P0300"]}))
+        self.assertFalse(any(guess(e) for e in evs), evs)
+
+    def test_recorder_never_drops_a_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "2026-12-02_test_drive.csv"
+            log.write_text("t_s,wall,rpm\n10,12:00:10,800\n", encoding="utf-8")
+            r = capture.Recorder(log)
+            row = {"t_s": 10.0, "wall": "12:00:10"}
+            r.code_event({"action": "new", "item": 1, "reasons": ["x"], "new_codes": ["P0300"], "before": {},
+                          "after": {}, "note": "first"}, row)
+            r.code_event({"action": "update", "item": 1, "after": {}, "note": None}, row)
+            r.code_event({"action": "followup", "item": 1, "anchor": 1, "reasons": ["y"], "codes": ["P0300"],
+                          "after": {}, "note": "Second."}, row)
+            [p] = capture.captures_for(log)
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            self.assertIn("first", rec["codes_note"])
+            self.assertIn("Second.", rec["codes_note"])
+            self.assertEqual(rec["followups"][0]["note"], "Second.")
+
+
+class NoDataNoteStays(unittest.TestCase):  # round 5, finding 2 (X5)
+    def test_no_data_note_survives_a_second_no_data_read(self):
+        w = capture.CodeWatch()
+        nd = capture.NODATA
+        w.pid01(False, 0, 0, R({"pending": nd, "stored": nd}))
+        for t in range(5, 31, 5):
+            w.pid01(False, 0, t, R({"pending": nd, "stored": nd}))
+        w.poll(31, R({"pending": nd, "stored": nd}))
+        self.assertEqual(w.poll(62, R({"pending": nd, "stored": nd})), [])   # still NO DATA after the baseline
+        [ev] = w.poll(93, R({"pending": ["P0301"], "stored": nd}))
+        self.assertIn("NO DATA", ev["note"])
+
+
+def ecu_lines(kind, per):
+    """CAN reply lines from {header: [DTCs]}: every listed ECU answers (an empty list is 43/47 00)."""
+    sid = 0x43 if kind == "stored" else 0x47
+    return [ln for h, cs in per.items() for ln in can_frames([sid, len(cs)] + [b for x in cs for b in dtc_bytes(x)], h)]
+
+
+class EcuMissingAtTheStart(unittest.TestCase):  # round 5, finding 3 (hand.py S4)
+    @staticmethod
+    def drive(s, secs=400):
+        def reader(c):
+            e = Ecus({"03": ecu_lines("stored", c["stored"]), "07": ecu_lines("pending", c["pending"])})
+            return lambda kinds: capture.read_kinds(e, kinds)
+        return drive_caps(s, secs, reader=reader)
+
+    @staticmethod
+    def s4(miss, count=lambda t: 1):
+        def s(t):   # the TCM (7E9) has U0100 all drive but doesn't always answer
+            st = {"7E8": ["P0456"]} | ({} if miss(t) else {"7E9": ["U0100"]})
+            return True, count(t), {"pending": {"7E8": []} | ({} if miss(t) else {"7E9": []}), "stored": st}
+        return s
+
+    def test_ecu_silent_at_the_first_read_is_a_start_list_when_it_answers(self):
+        for name, miss in (("first read", lambda t: t < 4), ("every other read", lambda t: int(t) % 4 == 0),
+                           ("first 60 s", lambda t: t < 60)):
+            with self.subTest(name):
+                self.assertEqual(self.drive(self.s4(miss)), [])
+
+    def test_ecu_first_heard_after_the_count_rose_is_captured_with_a_note(self):
+        cs = self.drive(self.s4(lambda t: t < 60, count=lambda t: 2 if t >= 40 else 1))
+        u = [c for c in cs if "7E9:U0100" in cap_keys(c)]
+        self.assertEqual(len(u), 1)
+        self.assertIn("didn't answer at the start", u[0]["codes_note"])
+
+    def test_ecu_with_no_codes_answers_and_a_new_code_from_it_is_new(self):
+        def s(t):
+            st = {"7E8": [], "7E9": ["U0100"] if t >= 100 else []}
+            return False, 0, {"pending": {"7E8": [], "7E9": []}, "stored": st}
+        cs = self.drive(s)
+        self.assertEqual([cap_keys(c) for c in cs], [["7E9:U0100"]])
+        self.assertNotIn("didn't answer", cs[0].get("codes_note", ""))
+
+    def test_silent_ecu_mid_drive_never_makes_its_codes_gone(self):
+        w = capture.CodeWatch()
+        both = lambda kinds: {"pending": ["7E9:U0100"], "stored": [], "stored_n": 0, "pending_ecus": ["7E8", "7E9"],
+                              "stored_ecus": ["7E8", "7E9"]}
+        one = lambda kinds: {"pending": [], "stored": [], "stored_n": 0, "pending_ecus": ["7E8"],
+                             "stored_ecus": ["7E8"]}
+        w.pid01(False, 0, 0, both)
+        w.poll(31, one)
+        self.assertEqual(w.known["pending"], ["7E9:U0100"])
+
+
+class StartCodeBackAfterAClear(unittest.TestCase):  # round 5, finding 4 (seed 6103)
+    def test_code_read_against_a_list_read_after_an_unread_clear_says_so(self):
+        def s(t):   # P0300 stored at the start; codes unreadable to 200 s; cleared at 100; back at 300
+            if t < 100:
+                return True, 1, {"pending": None, "stored": None}
+            if t < 200:
+                return False, 0, {"pending": None, "stored": None}
+            on = t >= 300
+            return on, int(on), {"pending": ["P0300"] if on else [], "stored": ["P0300"] if on else []}
+        cs = drive_caps(s)
+        [c] = [c for c in cs if c["new_codes"]]
+        self.assertEqual(c["new_codes"], ["P0300"])
+        self.assertIn("start code returning after a clear", c["codes_note"])
+
+    def test_no_clear_no_note(self):
+        def s(t):
+            if t < 200:
+                return True, 1, {"pending": None, "stored": None}
+            on = t >= 300
+            return True, 1 + on, {"pending": ["P0300"] if on else [], "stored": ["P0171"] + (["P0300"] if on else [])}
+        cs = drive_caps(s)
+        self.assertFalse(any("returning after a clear" in c.get("codes_note", "") for c in cs))
+
+
 # ------------------------------------------------------------------------------------------ randomized oracle
 POOL = ["P0101", "P0128", "P0171", "P0174", "P0300", "P0301", "P0302", "P0303", "P0420", "P0430", "P0442",
         "P0455", "P0456", "P0133", "U0100", "U0121"]
@@ -1426,8 +1625,10 @@ def random_drive(seed, secs=900):
             elif rng.random() < 0.3:
                 vanish.add(c)
         eps[c] = [[tp, ts, None]]
+    clears = []
     if eps and rng.random() < 0.4:   # a clear: one code or all, maybe coming back later
         tc = rng.uniform(60, secs - 220)
+        clears.append(tc)
         victims = list(eps) if rng.random() < 0.4 else [rng.choice(list(eps))]
         for c in victims:
             e = eps[c][-1]
@@ -1464,7 +1665,7 @@ def random_drive(seed, secs=900):
         count = sum(1 for c in stor if c.startswith("7E8:") and c[4:] not in NOMIL)
         return count > 0, count, pend, stor
 
-    def codes_at(t):
+    def faults(t):
         mil, count, p, st = view(t)
         if noncan:
             p, st = p or capture.NODATA, st or capture.NODATA
@@ -1485,9 +1686,33 @@ def random_drive(seed, secs=900):
             out["stored_n"] = len(st)
         return mil, count, out
 
+    # ECUs that answer Modes 03/07 (with 43/47 00 when they have no codes), and an "ECU silent for N reads"
+    # fault. Drawn from their own generator so the drives above stay what they were for each seed.
+    r2 = random.Random(f"{seed}-ecus")
+    ecus = {"7E8"} | ({"7E9"} if any(k.startswith("7E9:") for k in eps) or r2.random() < 0.5 else set())
+    silent = []
+    if "7E9" in ecus and r2.random() < 0.35:
+        a = 0.0 if r2.random() < 0.5 else r2.uniform(10, secs - 130)
+        silent.append((a, a + r2.choice([4, 60, 200, 400] if a == 0 else [2, 4, 10, 30, 60, 200])))
+    if clears and any(es[0][1] == -1.0 for es in eps.values()) and r2.random() < 0.5:   # a clear of start codes
+        spans.append((0.0, min(clears[0] + r2.uniform(5, 150), secs - 120), "both"))   # before they were read
+
+    def codes_at(t):
+        mil, count, out = faults(t)
+        quiet = {"7E9"} if any(a <= t < b for a, b in silent) else set()
+        for k in ("pending", "stored"):
+            if quiet and isinstance(out[k], list):
+                out[k] = [c for c in out[k] if not c.startswith("7E9:")] or (capture.NODATA if noncan else [])
+        if isinstance(out["stored"], list):
+            out["stored_n"] = len(out["stored"])
+        else:
+            out.pop("stored_n", None)
+        out["ecus"] = ecus - quiet
+        return mil, count, out
+
     first = {c: min(e[0] for e in es) for c, es in eps.items()}   # pending or stored, whichever first
     truth = {"start": set(start), "fresh": set(fresh), "first": first, "view": view, "noncan": noncan,
-             "spans": spans}
+             "spans": spans, "silent": silent, "ecus": ecus}
     return codes_at, truth
 
 
@@ -1495,13 +1720,14 @@ def cap_keys(c):
     return c.get("new_codes_ecu") or c["new_codes"]
 
 
-def reply_lines(kind, v):
-    """CAN reply lines for one Mode 03/07 answer: v = keys ("7E9:U0100"), None (garbled) or NODATA."""
+def reply_lines(kind, v, ecus=("7E8",)):
+    """CAN reply lines for one Mode 03/07 answer: v = keys ("7E9:U0100"), None (garbled) or NODATA. Every ECU in
+    ecus answers, with 43/47 00 when it has no codes."""
     if v is None:
         return ["CAN ERROR"]
     if v == capture.NODATA:
         return ["NO DATA"]
-    per = {"7E8": []}
+    per = {h: [] for h in sorted(ecus)}
     for k in v:
         h, code = k.split(":")
         per.setdefault(h, []).append(code)
@@ -1512,13 +1738,15 @@ def reply_lines(kind, v):
 def decoded(noncan):
     """A CodeWatch reader that sends the sim's lists through real reply lines and capture.read_kinds."""
     def reader(c):
-        e = Ecus({"03": reply_lines("stored", c["stored"]), "07": reply_lines("pending", c["pending"])})
+        ecus = c.get("ecus", ("7E8",))
+        e = Ecus({"03": reply_lines("stored", c["stored"], ecus), "07": reply_lines("pending", c["pending"], ecus)})
         return lambda kinds: capture.read_kinds(e, kinds, can=not noncan)
     return reader
 
 
-def oracle(cs, truth, w, codes_at, secs=900):
-    """Invariant violations for one drive's captures (empty list = fine). w: the drive's CodeWatch."""
+def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
+    """Invariant violations for one drive's captures (empty list = fine). w: the drive's CodeWatch. read_at: the
+    times the watcher read codes (stored included), when known."""
     bad, count = [], {}
     grid = [t * 2.0 for t in range(int(secs // 2))]   # watch_drive reads on these
     reads = {t: codes_at(t) for t in grid}
@@ -1544,19 +1772,38 @@ def oracle(cs, truth, w, codes_at, secs=900):
     def first_readable(k):
         return next((t for t in grid if readable(t, k)), float("inf"))
     late = {k: first_readable(k) for k in ("pending", "stored") if first_readable(k) > 12 and not no_data_start(k)}
+    count0 = reads[grid[0]][1]
+
+    def cleared_first(k):   # PID 01's count dropped before this kind's start list was first read
+        bt = w.base_t[k]
+        return bt is not None and isinstance(count0, int) and count0 > 0 and \
+            any(reads[b][1] < reads[a][1] for a, b in zip(grid, grid[1:]) if b <= bt)
+    returning = [k for k in ("pending", "stored") if cleared_first(k)]
+
+    def heard_at(k, key):   # when this key's ECU first answered with this kind's list (its start list)
+        h = key.split(":")[0]
+        return next((t for t in grid if t >= w.base_t[k] and readable(t, k) and h in reads[t][2].get("ecus", {h})),
+                    w.base_t[k])
     for c in cs:
         note = c.get("codes_note") or ""
         for key in cap_keys(c):
             count[key] = count.get(key, 0) + 1
-            gone_at_base = all(key not in truth["view"](w.base_t[k])[2 if k == "pending" else 3]
-                               for k in ("pending", "stored") if w.base_t[k] is not None)   # cleared before read
+            ft = w.first_t.get(key, c["t_s"])   # cleared before a start list read before it showed up
+            gone_at_base = any(key not in truth["view"](heard_at(k, key))[2 if k == "pending" else 3]
+                               for k in ("pending", "stored") if w.base_t[k] is not None and heard_at(k, key) <= ft)
             if key in truth["start"] and not gone_at_base and \
-                    not ("NO DATA" in note and any(map(no_data_start, ("pending", "stored")))):
+                    not ("NO DATA" in note and any(map(no_data_start, ("pending", "stored")))) and \
+                    not ("didn't answer at the start" in note and key.startswith("7E9:")) and \
+                    not ("returning after a clear" in note and returning):
                 bad.append(f"start code {key} called new")
             elif key not in truth["start"] and key not in truth["fresh"]:
                 bad.append(f"{key} was never on the car")
             if key in truth["first"] and c["t_s"] < truth["first"][key] - 0.5 and "best guess" not in note:
                 bad.append(f"{key} captured at {c['t_s']}, before it appeared ({truth['first'][key]:.1f})")
+            ft = w.first_t.get(key)
+            for k in returning:   # first read against a start list read after an unread clear: must say so
+                if ft in reads and readable(ft, k) and key in reads[ft][2][k] and "returning after a clear" not in note:
+                    bad.append(f"{key} first read at {ft} against a {k} list read after a clear, without the note")
         if c["new_codes"] and any(f > c["t_s"] for f in late.values()) and "weren't readable yet" not in note:
             bad.append(f"capture at {c['t_s']} before a late start list ({late}) without the note")
         if not c["new_codes"]:
@@ -1577,6 +1824,33 @@ def oracle(cs, truth, w, codes_at, secs=900):
     for key, n in count.items():
         if n > 1:
             bad.append(f"{key} in {n} captures")
+    at = [c["t_s"] for c in cs]
+    if len(set(at)) < len(at):   # one file per event: two captures never share a moment
+        bad.append(f"two captures at one moment: {sorted(at)}")
+    if read_at is not None:   # entries settled by one stored read: 2+ of them is a split, a guess on each
+        def complete(t):   # a stored list the watcher takes: readable, or non-CAN NO DATA over a known "none"
+            if readable(t, "stored"):
+                return True
+            last = next((reads[g][2]["stored"] for g in sorted(read_at, reverse=True) if g < t and readable(g, "stored")),
+                        [])
+            return reads[t][2]["stored"] == capture.NODATA and reads[t][1] == 0 and not last and \
+                w.base_t["stored"] is not None and w.base_t["stored"] <= t
+        stored_reads = sorted(t for t in read_at if complete(t))
+        groups = {}
+        for c in cs:
+            for e in [c] + ups(c):
+                s = next((r for r in stored_reads if r >= e["t_s"]), None)
+                closed = e is c and "dropped back before the codes were read" in (c.get("codes_note") or "")
+                if s is not None and not closed and s - e["t_s"] < capture.CLAIM_S:   # still claiming at s
+                    groups.setdefault(s, []).append((e, c))
+        for s, es in groups.items():
+            split = isinstance(reads[s][2]["stored"], list) and reads[s][2]["stored"] or any(c["new_codes"] and c["t_s"] == s for _, c in es)   # codes to split
+            if split and len({e["t_s"] for e, _ in es}) >= 2 and any(e["t_s"] < s for e, _ in es):   # 2+ moments
+                for e, c in es:
+                    if e is not c and "best guess" not in (e.get("note") or ""):
+                        bad.append(f"followup at {e['t_s']} settled at {s} with others, no guess note")
+                    if "best guess" not in (c.get("codes_note") or ""):
+                        bad.append(f"capture at {c['t_s']} settled at {s} with others, no guess note")
     in_base = set().union(*(b or set() for b in w.base.values()))
     for key in truth["fresh"] - in_base:   # readable for a poll interval after its kind's baseline: must be caught
         for k in ("pending", "stored"):
@@ -1595,23 +1869,36 @@ ORACLE_SEEDS = range(300)
 
 def oracle_run(seed, secs=900):
     codes_at, truth = random_drive(seed, secs)
-    w = capture.CodeWatch()
-    cs = drive_caps(codes_at, secs, w, decoded(truth["noncan"]))
-    return cs, oracle(cs, truth, w, codes_at, secs)
+    w, read_at, dec = capture.CodeWatch(), set(), decoded(truth["noncan"])
+
+    def timed(t):
+        mil, count, c = codes_at(t)
+        return mil, count, {**c, "_t": t}
+
+    def reader(c):   # records when the watcher read stored codes (a fact about the drive, not its verdicts)
+        r = dec(c)
+        return lambda kinds: ("stored" in kinds and read_at.add(c["_t"])) or r(kinds)
+    cs = drive_caps(timed, secs, w, reader)
+    return cs, oracle(cs, truth, w, codes_at, secs, read_at)
 
 
 class RandomDrives(unittest.TestCase):
     def test_oracle_over_seeded_drives(self):
-        failed = {}
+        failed, noted = {}, {"best guess": 0, "returning after a clear": 0, "didn't answer at the start": 0}
         for seed in ORACLE_SEEDS:
-            _, bad = oracle_run(seed)
+            cs, bad = oracle_run(seed)
             if bad:
                 failed[seed] = bad
+            for k in noted:
+                noted[k] += any(k in (c.get("codes_note") or "") for c in cs)
         self.assertEqual(failed, {})
+        self.assertTrue(noted["best guess"] >= 10 and noted["returning after a clear"] >= 3
+                        and noted["didn't answer at the start"] >= 1, noted)   # the required notes are exercised
 
     def test_the_simulator_covers_the_hard_cases(self):
         n = {k: 0 for k in ("unreadable", "unreadable_at_0", "nodata", "nodata03", "partial", "clear", "count_rise",
-                            "start_codes", "two_new", "other_ecu", "same_dtc_two_ecus", "count_not_len", "noncan")}
+                            "start_codes", "two_new", "other_ecu", "same_dtc_two_ecus", "count_not_len", "noncan",
+                            "ecu_silent", "ecu_silent_at_0", "code_free_ecu")}
         for seed in ORACLE_SEEDS:
             codes_at, truth = random_drive(seed)
             seen = [codes_at(t) for t in range(0, 900, 2)]
@@ -1629,6 +1916,9 @@ class RandomDrives(unittest.TestCase):
             n["same_dtc_two_ecus"] += len({k[4:] for k in keys}) < len(keys)
             n["count_not_len"] += any(len(truth["view"](t)[3]) != truth["view"](t)[1] for t in range(0, 900, 10))
             n["noncan"] += truth["noncan"]
+            n["ecu_silent"] += bool(truth["silent"])
+            n["ecu_silent_at_0"] += any(a == 0 for a, _ in truth["silent"])
+            n["code_free_ecu"] += "7E9" in truth["ecus"] and not any(k.startswith("7E9:") for k in keys)
         self.assertTrue(all(v >= 10 for v in n.values()), n)
 
 
