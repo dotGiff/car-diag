@@ -128,6 +128,8 @@ This workspace is a prototype of an **OBD AI product for mechanics and DIYers**.
 
 **Downstream O2 / catalytic converter:** at steady cruise a healthy converter holds the downstream sensor fairly steady at 0.6–0.8 V. Count how often it crosses 0.45 V: if the downstream sensor switches about as often as the upstream one, the converter isn't storing oxygen. Compare banks. Mode 06 catalyst MIDs 0x21/0x22 (lower is better). **Don't recommend a converter until misfires and lean running are fixed.**
 
+**Catalyst temps** (`cat_b1_C`/`cat_b2_C`, PIDs 3C/3D) are a PCM model on cars without catalyst temperature sensors, and may be one value for both banks (the Fusion's are identical in every log, #83). Never use a bank difference, or the lack of one, as evidence. A profile line "Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks (checked on this car <date>)" records it; `cat_check` shows it. Capture step: `tests/fixtures/cat_temp/README.md`.
+
 **Misfire:** Mode 06 MIDs 0xA2+ (per cylinder, TIDs 0x0B/0x0C). One cylinder → plug/coil swap test, then injector, then compression. Spread across cylinders → think lean mixture. Use **`/misfire`** (`misfire check`, `swap`, `verdict`).
 
 **Evap:** standard OBD can't actively test it. Use the Mode 06 evap MIDs (0x3A 0.090", 0x3B 0.040", 0x3C 0.020", 0x3D purge) and PID 0x32 behavior during purge. The monitor usually needs an overnight cold soak with the tank between ¼ and ¾ full.

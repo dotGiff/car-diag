@@ -617,6 +617,75 @@ class AgreesWithParts(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+SHARED_NOTE = ("- **Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks** (checked on this car "
+               "2026-12-05: 013C, 013D and 013C3D replies identical; fixture tests/fixtures/cat_temp/).")
+
+
+class CatTempNote(unittest.TestCase):
+    """#83: the Fusion logs cat_b1_C = cat_b2_C in every row. Until the car shows why, and after a profile note
+    says it's one shared PCM value, cat_check never treats a bank difference (or none) as evidence."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_profile_note_says_one_shared_value(self):
+        d = self.tmp / "car"
+        shutil.copytree(FUSION, d)
+        prof = d / "profile.md"
+        txt = prof.read_text(encoding="utf-8").replace("## Engine facts\n", "## Engine facts\n" + SHARED_NOTE + "\n", 1)
+        prof.write_text(txt, encoding="utf-8")
+        r = cc.analyse(d)
+        ct = r["cat_temp"]
+        self.assertIs(ct["shared"], True)
+        self.assertEqual(ct["source"], "profile")
+        self.assertIn("one shared", ct["note"])
+        self.assertIn("not evidence", ct["note"])
+        out = cc.render(r)
+        self.assertIn("Catalyst temp: ", out)
+        self.assertIn("one shared PCM value", out)
+        # the note is not a converter location line
+        self.assertFalse(any("3C/3D" in s for s in cc.converter_lines(txt)))
+        self.assertEqual(r["converter"]["location_kind"], cc.analyse(FUSION)["converter"]["location_kind"])
+
+    def test_identical_columns_without_note_are_unexplained_not_evidence(self):
+        r = cc.analyse(FUSION, FUSION / "logs" / "2026-11-28_cruise.csv")
+        ct = r["cat_temp"]
+        self.assertIsNone(ct["shared"])  # not checked on the car: no answer either way
+        self.assertEqual(ct["source"], "log")
+        self.assertIn("identical", ct["note"])
+        self.assertIn("not evidence", ct["note"])
+        self.assertIn("Catalyst temp: ", cc.render(r))
+
+    def test_differing_columns_and_no_columns(self):
+        src = FUSION / "logs" / "2026-11-28_cruise.csv"
+        with src.open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        cols = list(rows[0].keys())
+        for r in rows:
+            if r["cat_b2_C"]:
+                r["cat_b2_C"] = str(round(float(r["cat_b2_C"]) + 12.5, 1))
+        diff = self.tmp / "2026-11-28_cruise_diff.csv"
+        with diff.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+        ct = cc.analyse(FUSION, diff)["cat_temp"]
+        self.assertIs(ct["shared"], False)
+        self.assertIsNone(ct["note"])
+        nocat = self.tmp / "2026-11-28_cruise_nocat.csv"
+        keep = [c for c in cols if not c.startswith("cat_")]
+        with nocat.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=keep, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+        r = cc.analyse(FUSION, nocat)
+        self.assertIsNone(r["cat_temp"])
+        self.assertNotIn("Catalyst temp: ", cc.render(r))
+
+
 class Cli(unittest.TestCase):
     def test_json_cli(self):
         env = dict(os.environ, CAR_DIAG_VOICE="0")

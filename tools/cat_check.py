@@ -55,6 +55,12 @@ saved files, so it's safe while a logger runs. Five parts:
    rule by location: built into the manifold -> OEM usually dealer-only, aftermarket direct-fit often
    exists). Part lookups go through /parts.
 
+Catalyst temps (obd_log cat_b1_C / cat_b2_C, PIDs 3C/3D) are never a verdict input. Cars without catalyst
+temperature sensors report a PCM model, and on some it is one value for both banks (#83). A profile line that
+says "catalyst temp ... shared" (e.g. "Catalyst temps (PIDs 3C/3D): one shared PCM value for both banks
+(checked on this car <date>)") is shown as a note; with no such line, columns identical in every row of the
+log are flagged as unexplained, not evidence.
+
 Bank verdict: "failing" (Mode 06 FAIL now, or the O2 ratio says not storing), "weak" (Mode 06 at >= 80% of
 its limit, an O2 ratio in the weak band, or a catalyst code with no other evidence), "ok" (Mode 06 PASS
 below that and no worse O2 evidence), "unknown".
@@ -68,6 +74,7 @@ below that and no worse O2 evidence), "unknown".
    "o2": {"log", "cruise_s", "segments", "banks": [{"bank", "upstream": {"col", "kind", "crossings",
           "per_min"} | null, "downstream": {"col", "crossings", "per_min", "median_V", "low_share"} | null,
           "ratio", "verdict"}], "compare", "note"} | null,
+   "cat_temp": {"shared": true | null | false, "source": "profile" | "log", "profile_line", "note"} | null,
    "banks": [{"bank", "position", "verdict", "evidence": [str]}],
    "gate": {"clear": bool, "fix_first": "/misfire" | "/lean-vacuum" | "/check-engine" | null, "order": [...],
             "misfire": {"status": "clear" | "caution" | "blocked", "verdict", "summary", "route", "reasons", ...},
@@ -167,7 +174,7 @@ def converter_lines(text):
     for line in text.splitlines():
         s = plain(line).lstrip("-• ").strip()
         low = s.lower()
-        if not re.search(r"converter|catalyst|\bcats?\b", low) or s.startswith("|"):
+        if not re.search(r"converter|catalyst|\bcats?\b", low) or s.startswith("|") or SHARED_CAT_TEMP.search(s):
             continue
         if re.search(r"manifold|underbody|under the car|downpipe|close[- ]coupled|front pipe|y-pipe|located|"
                      r"behind|ahead of|dealer|aftermarket", low) and not re.search(r"fail|don't buy|mode 06", low):
@@ -188,6 +195,48 @@ def converter_location(d):
     """'manifold' / 'underbody' / None: where profile.md says the converter sits. parts.category() uses this
     to gate an exhaust manifold as a converter only when the converter is built into it."""
     return location_kind(converter_lines(profile_text(Path(d))))
+
+
+SHARED_CAT_TEMP = re.compile(r"catalyst temp.*\bshared\b|\bshared\b.*catalyst temp", re.I)
+CAT_TEMP_COLS = ("cat_b1_C", "cat_b2_C")
+
+
+def cat_temp_note_line(text):
+    """The profile line that says bank 1 and bank 2 catalyst temps (PIDs 3C/3D) are one shared PCM value, or
+    None. One line in Engine facts, e.g. '- **Catalyst temps (PIDs 3C/3D): one shared PCM value for both
+    banks** (checked on this car <date>: ...)'."""
+    for line in text.splitlines():
+        s = plain(line).lstrip("-• ").strip()
+        if SHARED_CAT_TEMP.search(s) and not s.startswith("|"):
+            return s
+    return None
+
+
+def cat_temp_part(text, log):
+    """What the logged catalyst temps (cat_b1_C / cat_b2_C, PIDs 3C/3D) may be used for. Never a verdict input.
+    shared True: the profile says one shared PCM value (checked on the car). None: identical in every row of
+    this log but not checked on the car (#83). False: they differ in this log. None overall: no note and no
+    cat temp columns."""
+    line = cat_temp_note_line(text)
+    if line:
+        return {"shared": True, "source": "profile", "profile_line": line,
+                "note": "bank 1 and bank 2 catalyst temps are one shared PCM value on this car (profile), so a "
+                        "bank difference, or none, is not evidence."}
+    if not log:
+        return None
+    cols, rows = load_log(log)
+    if not all(c in cols for c in CAT_TEMP_COLS):
+        return None
+    pairs = [(r.get("cat_b1_C"), r.get("cat_b2_C")) for r in rows]
+    pairs = [(a, b) for a, b in pairs if a is not None and b is not None]
+    if not pairs:
+        return None
+    if all(a == b for a, b in pairs):
+        return {"shared": None, "source": "log", "profile_line": None,
+                "note": f"bank 1 and bank 2 catalyst temps are identical in all {len(pairs)} rows of "
+                        f"{Path(log).name}. Why (one PCM value for both banks, or the logger) isn't checked on "
+                        "this car yet (tests/fixtures/cat_temp/README.md), so they're not evidence either way."}
+    return {"shared": False, "source": "log", "profile_line": None, "note": None}
 
 
 def dealer_note(lines, text, kind):
@@ -490,6 +539,7 @@ def analyse(d, log=None, test_b=None):
     if log and not log.exists() and (d / "logs" / log.name).exists():
         log = d / "logs" / log.name
     o2 = o2_switching(log) if log else None
+    cat_temp = cat_temp_part(text, log)
     banks = bank_verdicts(scan, trend, o2, positions)
     g, full = gate(d, test_b)
     conv = converter_part(d, text, banks, g, full)
@@ -526,7 +576,7 @@ def analyse(d, log=None, test_b=None):
             "taken_at": rec.get("taken_at"), "codes": (scan or {}).get("codes"),
             "codes_unreadable": (scan or {}).get("codes_unreadable") or [],
             "readiness": (scan or {}).get("readiness"), "mode06": (scan or {}).get("m06", []), "trend": trend,
-            "o2": o2, "banks": banks, "gate": g, "converter": conv, "summary": summary, "next": nxt, "after": after}
+            "o2": o2, "cat_temp": cat_temp, "banks": banks, "gate": g, "converter": conv, "summary": summary, "next": nxt, "after": after}
 
 
 # ----------------------------------------------------------------------------- text output
@@ -596,6 +646,8 @@ def render(r):
         if o2.get("compare"):
             out.append("  " + o2["compare"]["text"])
     out.append("")
+    if (r.get("cat_temp") or {}).get("note"):
+        out += ["Catalyst temp: " + r["cat_temp"]["note"], ""]
     out.append("Verdict: " + r["summary"] + " " + "; ".join(
         f"Bank {x['bank']} {x['verdict']}" + (f" ({', '.join(x['evidence'])})" if x["evidence"] else "")
         for x in r["banks"]))

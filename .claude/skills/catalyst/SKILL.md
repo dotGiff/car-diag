@@ -38,6 +38,7 @@ Bank 1 is the side with cylinder 1. The profile's "Bank N = ..." line says which
    Then, parked: `./diag $V obd_log cruise_drive 1500` in the background, plus the Monitor tool on `./diag run drive_watch <csv>` (alerts only). 10+ min with 5+ min steady at 45–65 mph. Stop the logger after parking.
 3. `./diag run cat_check $D` (newest scan, newest cruise log; `--json` for the numbers). Relay:
    - **Mode 06 per bank:** one line per bank: latest value vs its limit, % of the limit, the newest scan's value with PASS/FAIL, and the trend (`worse` / `steady` ...) with the first and latest dates (from `trend --json`). A bank with no trend row gets a plain Mode 06 line.
+   - **Catalyst temp line (if shown):** cat_b1_C / cat_b2_C are a PCM model, never evidence for or against a bank. If cat_check says they're identical and unchecked, the capture is in `tests/fixtures/cat_temp/README.md`.
    - **O2 switching per bank:** upstream and downstream crossings at steady cruise and the ratio. `ok` (under 0.40) = storing oxygen; `weak` (0.40–0.75); `not_storing` (0.75+) = the downstream sensor copies the upstream one. `stuck_low` = sensor or an exhaust leak ahead of it, not the converter. Which bank switches more.
    - **Verdict per bank:** `failing` / `weak` / `ok` / `unknown`.
 
