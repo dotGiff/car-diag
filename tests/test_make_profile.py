@@ -708,6 +708,101 @@ class ReviewRound3(unittest.TestCase):
             mp.validate(p)
 
 
+class ReviewRound4(unittest.TestCase):
+    """#78 review round 4: the link resolves every module through the profile; replies must echo the ask."""
+    PCM = FORD.module("PCM")
+    OK = {"22 1E1C": ["7E8 05 62 1E 1C 05 1B"]}
+
+    @staticmethod
+    def two_modules():
+        p = dummy_profile()
+        return mp.validate(mp.MakeProfile(**dict(p.__dict__, modules=p.modules + (
+            mp.Module(name="TCM", request_id="702", response_id="70A", bus="BUS-A", confidence="reported",
+                      source="test"),), dids=p.dids + (dataclasses_replace(p.dids[0], module="TCM"),))))
+
+    def refused_before_writing(self, prof, module, request, first=None):
+        e = FakeElm(dict(self.OK, **{"22 ABCD": ["709 04 62 AB CD 01"]}))
+        with mp.ModuleLink(e, prof) as link:
+            if first is not None:
+                link.request(first, request)
+            before = list(e.sent)
+            with self.assertRaises(mp.Refused):
+                link.request(module, request)
+            self.assertEqual(e.sent, before)  # nothing written for the refused request
+        return e
+
+    def test_mismatched_response_id_refused(self):
+        self.refused_before_writing(FORD, dataclasses_replace(self.PCM, response_id="7FF"), "22 1E1C")
+
+    def test_mismatched_bus_refused(self):
+        prof = ReviewRound2.bus_profile(None)
+        self.refused_before_writing(prof, dataclasses_replace(prof.module("BODY"), bus="BUS-A"), "22 ABCD")
+        # Same request ID declared on both buses (two names): the guard sees (BUS-A, 726) as declared, but the
+        # caller's copy of the BUS-B entry must not be sent on BUS-A under the BUS-B entry's name.
+        twin = mp.validate(mp.MakeProfile(**dict(prof.__dict__, modules=prof.modules + (
+            mp.Module(name="BODY-A", request_id="726", response_id="72E", bus="BUS-A", confidence="reported",
+                      source="t"),), dids=prof.dids + (dataclasses_replace(prof.dids[0], module="BODY-A"),))))
+        evil = dataclasses_replace(twin.module("BODY"), bus="BUS-A")
+        self.assertIsNone(mp.guard(twin, evil.bus, evil.request_id, "22ABCD"))  # guard alone lets it by
+        self.refused_before_writing(twin, evil, "22 ABCD")
+
+    def test_mismatched_request_id_under_a_cached_name_refused(self):
+        prof = self.two_modules()
+        eng = prof.module("ENG")
+        evil = dataclasses_replace(eng, request_id="702", response_id="70A")  # TCM's IDs, ENG's name
+        self.assertIsNone(mp.guard(prof, evil.bus, evil.request_id, "22ABCD"))  # guard alone lets it by
+        self.refused_before_writing(prof, evil, "22 ABCD", first=eng)
+
+    def test_unknown_name_refused(self):
+        for m in ("XYZ", dataclasses_replace(self.PCM, name="XYZ"), None, 7):
+            with self.subTest(m=m):
+                self.refused_before_writing(FORD, m, "22 1E1C")
+
+    def test_lookalikes_refused(self):
+        class Sub(mp.Module):
+            pass
+        sub = Sub(**self.PCM.__dict__)
+        class Named:
+            name = "PCM"
+            request_id, response_id, bus = "7E0", "7FF", "HS-CAN"
+        for m in (sub, Named(), dataclasses_replace(self.PCM, presence_did="F190"), ("PCM",)):
+            with self.subTest(m=m):
+                self.refused_before_writing(FORD, m, "22 1E1C")
+
+    def test_profile_module_and_its_name_still_work(self):
+        for m in (self.PCM, "PCM", FORD.module("PCM")):
+            with self.subTest(m=m):
+                e = FakeElm(self.OK)
+                with mp.ModuleLink(e, FORD) as link:
+                    r = link.request(m, "22 1E1C")
+                self.assertEqual(r.status, "ok")
+                self.assertEqual(e.sent, Transport.SEQ + RESTORE)
+
+    def test_same_module_by_object_then_name_sets_header_once(self):
+        e = FakeElm(self.OK)
+        with mp.ModuleLink(e, FORD) as link:
+            link.request(self.PCM, "22 1E1C")
+            link.request("PCM", "22 1E1C")
+        self.assertEqual(e.sent, Transport.SEQ + ["22 1E1C"] + RESTORE)
+
+    def test_19_sub_function_echo_checked(self):
+        self.assertNotEqual(mp.classify(["7E8 03 59 04 FF"], self.PCM, "1902FF").status, "ok")
+        self.assertNotEqual(mp.classify(["7E8 03 59 02 FF"], self.PCM, "1901FF").status, "ok")
+        self.assertEqual(mp.classify(["7E8 03 59 02 FF"], self.PCM, "1902FF").status, "ok")
+        self.assertEqual(mp.classify(["7E8 03 59 02 FF"], self.PCM, "1902FF").data, [0x02, 0xFF])  # unchanged
+
+    def test_19_02_bad_echo_through_the_link(self):
+        e = FakeElm({"19 028F": ["7E8 03 59 04 FF"]})
+        with mp.ModuleLink(e, FORD) as link:
+            r = link.request(self.PCM, "19 02 8F")
+        self.assertEqual(r.status, "unreadable")
+
+    def test_3e_00_echo_checked(self):
+        self.assertEqual(mp.classify(["7E8 02 7E 00"], self.PCM, "3E00").status, "ok")
+        self.assertNotEqual(mp.classify(["7E8 02 7E 80"], self.PCM, "3E00").status, "ok")
+        self.assertNotEqual(mp.classify(["7E8 01 7E"], self.PCM, "3E00").status, "ok")
+
+
 def dataclasses_replace(obj, **kw):
     import dataclasses
     return dataclasses.replace(obj, **kw)

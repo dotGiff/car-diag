@@ -55,6 +55,14 @@ saved files, so it's safe while a logger runs. Five parts:
    rule by location: built into the manifold -> OEM usually dealer-only, aftermarket direct-fit often
    exists). Part lookups go through /parts.
 
+Catalyst temps (obd_log cat_b1_C / cat_b2_C, PIDs 3C/3D) are never a verdict input. Cars without catalyst
+temperature sensors report a PCM model, and on some it is one value for both banks (#83). Only a profile line carrying
+the typed marker [cat_temp:shared checked YYYY-MM-DD] (CAT_TEMP_TAG) says "one shared value" (shown as a note,
+cat_temp.shared = true); free text about catalyst temps is never parsed. With no marker, columns identical in
+every row of the log are flagged as unexplained, not evidence (shared = null). A marker that the analysed log
+clearly contradicts (median bank difference over CAT_TEMP_DIFF_C, 10 C) is reported as a conflict (shared =
+null, source "conflict") with a re-check via cat_temp_capture.
+
 Bank verdict: "failing" (Mode 06 FAIL now, or the O2 ratio says not storing), "weak" (Mode 06 at >= 80% of
 its limit, an O2 ratio in the weak band, or a catalyst code with no other evidence), "ok" (Mode 06 PASS
 below that and no worse O2 evidence), "unknown".
@@ -68,6 +76,8 @@ below that and no worse O2 evidence), "unknown".
    "o2": {"log", "cruise_s", "segments", "banks": [{"bank", "upstream": {"col", "kind", "crossings",
           "per_min"} | null, "downstream": {"col", "crossings", "per_min", "median_V", "low_share"} | null,
           "ratio", "verdict"}], "compare", "note"} | null,
+   "cat_temp": {"shared": true | null | false, "source": "profile" | "conflict" | "log", "profile_line", "checked", "note"}
+               | null,
    "banks": [{"bank", "position", "verdict", "evidence": [str]}],
    "gate": {"clear": bool, "fix_first": "/misfire" | "/lean-vacuum" | "/check-engine" | null, "order": [...],
             "misfire": {"status": "clear" | "caution" | "blocked", "verdict", "summary", "route", "reasons", ...},
@@ -188,6 +198,65 @@ def converter_location(d):
     """'manifold' / 'underbody' / None: where profile.md says the converter sits. parts.category() uses this
     to gate an exhaust manifold as a converter only when the converter is built into it."""
     return location_kind(converter_lines(profile_text(Path(d))))
+
+
+# Typed marker, read exactly (like repair-log's [maint:<item>] / [clear] tags; prose is never parsed for it):
+# a profile line carrying "[cat_temp:shared checked YYYY-MM-DD]" = bank 1 and bank 2 catalyst temps were
+# checked on the car (tests/fixtures/cat_temp/README.md) and are one shared PCM value. The date is required.
+CAT_TEMP_TAG = re.compile(r"\[cat_temp:shared checked (\d{4}-\d{2}-\d{2})\]")
+CAT_TEMP_COLS = ("cat_b1_C", "cat_b2_C")
+CAT_TEMP_DIFF_C = 10.0  # median |bank 1 - bank 2| over a log above this = the banks clearly differ in that log
+
+
+def cat_temp_note_line(text):
+    """(line, date) for the profile line carrying a valid [cat_temp:shared checked YYYY-MM-DD] marker, else
+    None. Anything else ("not shared", "shared? not checked") stays None: no claim either way."""
+    import datetime as dt
+    for line in text.splitlines():
+        m = CAT_TEMP_TAG.search(line)
+        if not m:
+            continue
+        try:
+            dt.date.fromisoformat(m.group(1))
+        except ValueError:
+            continue
+        return re.sub(r"[*`]", "", line).lstrip("-• ").strip(), m.group(1)  # keep the marker's "_" intact
+    return None
+
+
+def cat_temp_part(text, log):
+    """What the logged catalyst temps (cat_b1_C / cat_b2_C, PIDs 3C/3D) may be used for. Never a verdict input.
+    shared True: the profile marker says one shared PCM value (checked on the car) and this log doesn't clearly
+    disagree. None, source "conflict": the marker is there but this log's banks differ by a median over
+    CAT_TEMP_DIFF_C: re-check. None, source "log": identical in every row of this log but not checked on the
+    car (#83). False: they differ in this log. None overall: no marker and no cat temp columns."""
+    hit = cat_temp_note_line(text)
+    pairs = []
+    if log:
+        cols, rows = load_log(log)
+        if all(c in cols for c in CAT_TEMP_COLS):
+            pairs = [(r.get("cat_b1_C"), r.get("cat_b2_C")) for r in rows]
+            pairs = [(a, b) for a, b in pairs if a is not None and b is not None]
+    if hit:
+        line, date = hit
+        tag = f"[cat_temp:shared checked {date}]"
+        if pairs and statistics.median(abs(a - b) for a, b in pairs) > CAT_TEMP_DIFF_C:
+            med = statistics.median(abs(a - b) for a, b in pairs)
+            return {"shared": None, "source": "conflict", "profile_line": line, "checked": date,
+                    "note": f"{Path(log).name} contradicts the profile marker {tag}: bank 1 and bank 2 catalyst "
+                            f"temps differ by a median {med:.0f} °C (over {CAT_TEMP_DIFF_C:.0f}). Re-check on the "
+                            "car with ./diag <vehicle> cat_temp_capture; not evidence either way until then."}
+        return {"shared": True, "source": "profile", "profile_line": line, "checked": date,
+                "note": f"bank 1 and bank 2 catalyst temps are one shared PCM value on this car (checked {date}), "
+                        "so a bank difference, or none, is not evidence."}
+    if not pairs:
+        return None
+    if all(a == b for a, b in pairs):
+        return {"shared": None, "source": "log", "profile_line": None, "checked": None,
+                "note": f"bank 1 and bank 2 catalyst temps are identical in all {len(pairs)} rows of "
+                        f"{Path(log).name}. Why (one PCM value for both banks, or the logger) isn't checked on "
+                        "this car yet (tests/fixtures/cat_temp/README.md), so they're not evidence either way."}
+    return {"shared": False, "source": "log", "profile_line": None, "checked": None, "note": None}
 
 
 def dealer_note(lines, text, kind):
@@ -494,6 +563,7 @@ def analyse(d, log=None, test_b=None):
     if log and not log.exists() and (d / "logs" / log.name).exists():
         log = d / "logs" / log.name
     o2 = o2_switching(log) if log else None
+    cat_temp = cat_temp_part(text, log)
     banks = bank_verdicts(scan, trend, o2, positions)
     g, full = gate(d, test_b)
     conv = converter_part(d, text, banks, g, full)
@@ -531,7 +601,7 @@ def analyse(d, log=None, test_b=None):
             "codes_unreadable": (scan or {}).get("codes_unreadable") or [],
             "readiness": (scan or {}).get("readiness"), "mode06": (scan or {}).get("m06", []), "trend": trend,
             "mode06_not_read": "mode06" in not_read(rec), "readiness_not_read": "readiness" in not_read(rec),
-            "o2": o2, "banks": banks, "gate": g, "converter": conv, "summary": summary, "next": nxt, "after": after}
+            "o2": o2, "cat_temp": cat_temp, "banks": banks, "gate": g, "converter": conv, "summary": summary, "next": nxt, "after": after}
 
 
 # ----------------------------------------------------------------------------- text output
@@ -605,6 +675,8 @@ def render(r):
         if o2.get("compare"):
             out.append("  " + o2["compare"]["text"])
     out.append("")
+    if (r.get("cat_temp") or {}).get("note"):
+        out += ["Catalyst temp: " + r["cat_temp"]["note"], ""]
     out.append("Verdict: " + r["summary"] + " " + "; ".join(
         f"Bank {x['bank']} {x['verdict']}" + (f" ({', '.join(x['evidence'])})" if x["evidence"] else "")
         for x in r["banks"]))

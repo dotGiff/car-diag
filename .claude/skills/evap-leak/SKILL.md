@@ -9,7 +9,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. Read `$D/profile.md` first.
 Reference case (unresolved, still useful): `examples/2012-ford-fusion/`, details in `reference.md` beside this file.
 
 ## Rules for this whole skill
-- **Read-only.** Standard OBD can't run the evap test or command the purge/vent solenoids. Mode 08, actuator tests and Mode 22 (e.g. "close the vent valve") are **FORScan/OEM-tool steps**, only if the owner asks in this session.
+- **Read-only.** Standard OBD can't run the evap test or command the purge/vent solenoids. Mode 08 and actuator tests (e.g. "close the vent valve") are **FORScan/OEM-tool steps**, only if the owner asks in this session; no writes. Mode 22/UDS only through the make-profile `module` tools: read-only, declared in the profile (CLAUDE.md ground rule 1).
 - **No parts until the data and a physical check point to one part.** Check stock and fitment first. Evap fittings are often **dealer-only or discontinued**: say so plainly before anyone drives to a store.
 - `leak_hunt` and carb cleaner find **intake** vacuum leaks, not evap leaks. Don't use them to clear an evap suspect.
 - Messages: phone-readable, one next action, then one "after that" line. Pressures in Pa and inH₂O (249 Pa ≈ 1 inH₂O).
