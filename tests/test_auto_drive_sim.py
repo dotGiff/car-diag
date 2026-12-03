@@ -65,7 +65,10 @@ COLD_DAYS = 0.3  # share of days with a slow (1-6 h) surface-charge decay
 REGRESSION_SEEDS = (16, 8140, 8729, 9326, 9410, 9589, 9651, 9653, 9884,
                     # round 8: charger levels outliving the unplug (10078), "engine running" on a key on at surface
                     # level (5696, 10564), a smart-alternator drive under a surface-charged rest (4069)
-                    4069, 5696, 10078, 10564)
+                    4069, 5696, 10078, 10564,
+                    # round 9: a start held behind the hour's PCM checks (18828, 21866, 25236, 28619, 33886), a key on
+                    # under a charger labeled "engine running" (33067, 34960)
+                    18828, 21866, 25236, 28619, 33067, 33886, 34960)
 
 
 class Day:
@@ -290,8 +293,8 @@ class SimRig(T.Rig):
     def _watch_confirms(self):
         orig_missed = self.w._missed
 
-        def missed(key, why):
-            out = orig_missed(key, why)
+        def missed(key, why, v=None):
+            out = orig_missed(key, why, v)
             if self.w.last_entry is not None:
                 self.recorded.append((self.clock.t, key, why))
             return out

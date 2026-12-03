@@ -1549,6 +1549,142 @@ class ReviewRound8(unittest.TestCase):
         self.assertIn("4 dips under a charger's level since 08:00", dips[0])
 
 
+class ReviewRound9(unittest.TestCase):
+    """Round-9 review: a reboot carries the hour's checks but not a charger's levels, and asks the PCM once on its
+    first reading; a hold-back line is written again at once when the voltage moves to a new level."""
+
+    rig = ReviewRound7.rig
+
+    @staticmethod
+    def reboot(r, at):  # the Pi browns out on the crank and comes back at `at` with a new boot id
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"):
+            ad.STATE.write_text(json.dumps({**r.w.status(), "boot_id": "old"}))
+            r.clock.t = at
+            r.w = ad.Watcher(r.w.s, open_adapter=r.open_adapter, drive=r, now=r.clock.now, wall=r.clock.wall,
+                             sleep=r.clock.sleep, log=r.lines.append, saved=ad.saved_state("new"))
+
+    @staticmethod
+    def unplug_then_crank(run_v, crank=3060):  # a maintainer's float for an hour, unplugged, then a start
+        def f(t):
+            if t < 200:
+                return 12.7, False, 0
+            if t < 3000:
+                return 13.6, False, 0
+            if t < crank - 5:
+                return 13.0, False, 0
+            if t < crank:
+                return 12.6, True, 0
+            if t < crank + 2:
+                return 9.8, True, 200
+            return run_v, True, 760
+        return f
+
+    def test_a_crank_reboot_after_the_charger_is_unplugged_starts_at_once(self):  # reboot_crank.py
+        for run_v in (13.6, 13.7, 14.2):
+            with self.subTest(run_v=run_v):
+                r = self.rig(self.unplug_then_crank(run_v), busy=(0, 0))
+                r.run_until(3059)
+                self.assertEqual(r.w._levels(), [13.6])  # learned as a charger's level before the unplug
+                self.reboot(r, 3100)
+                r.run_until(3700)
+                self.assertEqual([e[2] for e in r.starts()], ["booted_running"], r.lines[-6:])
+                self.assertLessEqual(r.starts()[0][1], 3100 + 30)
+
+    def test_a_reboot_asks_the_pcm_once_under_start_v(self):  # a smart alternator's low phase after the reboot
+        r = self.rig(self.unplug_then_crank(12.9), busy=(0, 0))
+        r.run_until(3059)
+        self.reboot(r, 3100)
+        r.run_until(3700)
+        self.assertEqual([e[2] for e in r.starts()], ["booted_running"], r.lines[-6:])
+        self.assertLessEqual(r.starts()[0][1], 3100 + 30)
+
+    def test_a_reboot_with_the_hours_checks_used_writes_a_line(self):
+        r = self.rig(self.unplug_then_crank(12.9), busy=(0, 0))
+        r.run_until(3059)
+        r.w.confirms = [r.clock.t - 60 - i for i in range(r.w.s["confirm_cap_per_h"])]
+        self.reboot(r, 3100)
+        r.run_until(3130)
+        self.assertEqual(r.starts(), [])
+        self.assertTrue(any("first reading after a reboot" in m[1] for m in r.w.missed), r.w.missed[-3:])
+
+    def test_a_plain_first_start_still_sends_nothing_at_rest(self):  # only a reboot asks on the first reading
+        r = self.rig(lambda t: (12.6, False, 0), busy=(0, 0))
+        r.run_until(600)
+        self.assertEqual(r.obd_requests_with_key_off() and
+                         [c for _t, c in r.obd_requests_with_key_off() if c.startswith("01")], [])
+
+    def test_a_start_after_a_held_back_level_gets_its_own_line_at_once(self):  # ccap_throttle.py
+        def f(t):
+            if t < 300:
+                return 13.1, False, 0
+            if t < 400:
+                return 13.3, False, 0  # surface or float over start_v
+            if t < 412:
+                return 12.9, True, 0
+            if t < 414:
+                return 10.0, True, 200
+            return 14.2, True, 760
+        r = self.rig(f, busy=(0, 0))
+        r.run_until(250)
+        r.w.confirms = [r.clock.t - 3600 + 300 + 10 * i for i in range(6)]
+        r.run_until(460)
+        lines = [m[1] for m in r.w.missed]
+        self.assertTrue(any(m.startswith("13.3 V") for m in lines), lines)
+        self.assertTrue(any(m.startswith("14.2 V") for m in lines), lines)  # the run, not throttled behind 13.3 V
+        self.assertNotIn("noise", [m[2] for m in r.w.missed if len(m) > 2 and m[1].startswith("14.2 V")])
+
+    def test_a_rise_at_the_paced_check_is_not_held_behind_it(self):
+        def f(t):
+            if t < 200:
+                return 12.7, False, 0
+            if t < 2000:
+                return 13.6, False, 0  # a charger's level, learned
+            return 14.1, False, 0  # a new stage while the paced check waits for a free PCM check
+        r = self.rig(f, busy=(0, 0))
+        r.run_until(1990)
+        self.assertEqual(set(r.w._levels()), {13.6})
+        r.w.next_charger_check = r.clock.t - 1
+        r.w.confirms = [r.clock.t - 60 - i for i in range(r.w.s["confirm_cap_per_h"])]
+        r.run_until(2030)
+        lines = [m[1] for m in r.w.missed]
+        self.assertTrue(any(m.startswith("14.1 V") and "paced check" not in m for m in lines), lines)
+
+    def test_a_key_on_rise_from_a_chargers_level_is_car_on(self):  # sim seeds 33067, 34960
+        # from the level: a key on under the charger reads 0.2 V higher. Just off it: the level was learned over an
+        # hour ago (its silent check has aged out), a fall under start_v clears the block, then the key on
+        for name, t0, dip in (("from the level", 2000, None), ("just off it", 4400, 13.1)):
+            def f(t, t0=t0, dip=dip):
+                if t < 200:
+                    return 12.7, False, 0
+                if t < t0:
+                    return 13.6, False, 0  # a charger's level, learned
+                if dip is not None and t < t0 + 60:
+                    return dip, False, 0
+                if t < t0 + 90:
+                    return (13.8 if dip is None else 13.5), True, 0  # key on: up 0.2 V or more, no crank yet
+                return 14.2, True, 760
+            with self.subTest(name):
+                r = self.rig(f, busy=(0, 0))
+                r.run_until(t0 + 200)
+                self.assertEqual([e[2] for e in r.starts()], ["car_on"], r.lines[-6:])
+                self.assertLess(r.starts()[0][1], t0 + 90)
+
+    def test_the_paced_start_note_names_no_charger_it_did_not_see(self):  # the level may be surface charge
+        def f(t):
+            if t < 200:
+                return 12.7, False, 0
+            return (13.4, t >= 2000, 0)  # a level the PCM was silent at, then the key on with no visible change
+        r = self.rig(f, busy=(0, 0))
+        r.run_until(1990)
+        r.w.next_charger_check = r.clock.t + 20
+        r.run_until(2100)
+        self.assertEqual([e[2] for e in r.starts()], ["car_on"], r.lines[-6:])
+        note = next(l for l in r.lines if l.startswith("Starting the drive log"))
+        self.assertIn("paced PCM check", note)
+        self.assertNotIn("charger connected", note)
+        self.assertNotIn("hidden by the charger", note)
+
+
 class SettingsValidation(unittest.TestCase):
     def test_bad_values_are_refused(self):
         for k, v in [("poll_s", "abc"), ("poll_s", "nan"), ("poll_s", "inf"), ("stop_after_s", "inf"),

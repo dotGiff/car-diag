@@ -226,7 +226,9 @@ class Watcher:
         self.said = {}               # message group -> last one-off message key (see _once)
         self.missed = []             # [time, why]: possible starts held back (caps, charger, disarmed); status shows
         self.missed_at = {}          # reason key -> when it was last recorded (MISSED_EVERY_S)
+        self.missed_v = {}           # reason key -> the voltage its last line was about
         self.last_answer = self.off_since = self.row_id = self.last_row = None
+        self.rebooted = False  # restored from a watcher of an earlier boot (see saved_state)
         self._fresh()
         if saved:
             self._restore(saved)
@@ -287,13 +289,14 @@ class Watcher:
                 **{k: w(getattr(self, k)) for k in self.DEADLINES}}
 
     def _ages(self):
-        """Seconds since each of this hour's 0100s (and the charger levels, the last probe, each missed-line key) on
+        """Seconds since each of this hour's 0100s (and the last probe, each missed-line key) on
         the watcher's own monotonic clock: after a reboot (no RTC: the wall clock can jump) they are placed that
-        long before now, so the hourly caps keep counting them (downtime counts as zero: conservative)."""
+        long before now, so the hourly caps keep counting them (downtime counts as zero: conservative). Not the
+        charger levels: a reboot is often the crank browning the Pi out, after the charger was unplugged."""
         now = self.now()
         age = lambda t: round(now - t, 1)  # noqa: E731
         return {"probes": [age(t) for t in self.probes], "confirms": [age(t) for t in self.confirms],
-                "paced": [age(t) for t in self.paced], "silent": [[age(t), v] for t, v in self.silent],
+                "paced": [age(t) for t in self.paced],
                 "last_probe": None if self.last_probe == NEVER else age(self.last_probe),
                 "missed_at": {k: age(t) for k, t in self.missed_at.items() if now - t < 3600}}
 
@@ -310,9 +313,6 @@ class Watcher:
             xs = ages.get(k) if isinstance(ages.get(k), list) else []
             return [now - a for a in xs if ok(a)]
         self.probes, self.confirms, self.paced = times("probes"), times("confirms"), times("paced")
-        xs = ages.get("silent") if isinstance(ages.get("silent"), list) else []
-        self.silent = [(now - x[0], float(x[1])) for x in xs if isinstance(x, list) and len(x) == 2 and ok(x[0])
-                       and isinstance(x[1], (int, float)) and not isinstance(x[1], bool) and 9 <= x[1] <= 16]
         if ok(ages.get("last_probe")):
             self.last_probe = now - ages["last_probe"]
         m = ages.get("missed_at") if isinstance(ages.get("missed_at"), dict) else {}
@@ -324,6 +324,7 @@ class Watcher:
         unreadable means a fresh start, with one log line, never a crash."""
         if isinstance(st, dict) and st.get("reboot") is True:  # a new boot: the record of missed drives, and
             self.missed = self._read_missed(st)  # this hour's 0100s (a reboot loop mustn't reset the battery caps)
+            self.rebooted = True
             self._restore_ages(st.get("ages"))
             return
         try:
@@ -484,12 +485,15 @@ class Watcher:
             self.silent.append((now, v))
         return False
 
-    def _missed(self, key, why):
+    def _missed(self, key, why, v=None):
         """A possible start held back (a cap, a charger's level, disarmed with the PCM answering): never silent.
         Recorded with its time for `auto_drive status`, again every MISSED_EVERY_S while it's still held back."""
         now = self.now()
         self.last_entry = None
-        if now - self.missed_at.get(key, NEVER) < MISSED_EVERY_S:
+        lv = self.missed_v.get(key)  # a line about a voltage: a new level (LEVEL_V, or across start_v) is a new event
+        moved = v is not None and lv is not None and (abs(v - lv) >= LEVEL_V - 1e-9
+                                                      or (v >= self.s["start_v"]) != (lv >= self.s["start_v"]))
+        if now - self.missed_at.get(key, NEVER) < MISSED_EVERY_S and not moved:
             return None
         if key in SESSION_KEYS:  # a maintainer's cycle repeats all day: once while its levels are known
             if key in self.session:
@@ -497,8 +501,10 @@ class Watcher:
             self.session.add(key)
         # a repeat of the same hold-back (a dome light's probe cap, a flat battery's crank cap, every
         # MISSED_EVERY_S) is noise; its first line, and every surface-charge line, is tied to one event
-        repeat = key != "surface" and now - self.missed_at.get(key, NEVER) <= 2 * MISSED_EVERY_S + 60
+        repeat = key != "surface" and not moved and now - self.missed_at.get(key, NEVER) <= 2 * MISSED_EVERY_S + 60
         self.missed_at[key] = now
+        if v is not None:
+            self.missed_v[key] = v
         t = self.wall()
         entry = [t.strftime("%Y-%m-%d %H:%M:%S"), why] + (
             ["charger"] if key in ROUTINE_KEYS else ["noise"] if key.startswith(NOISE_KEYS) or repeat else [])
@@ -727,21 +733,33 @@ class Watcher:
             return None
         if now < self.retry_at:
             return None
+        if first and self.rebooted and not high and v >= CRANK_V:  # the first reading after a reboot (the crank can
+            # brown the Pi out, and a smart alternator's low phase or a charger's level shows nothing): ask once
+            if len(self.confirms) >= s["confirm_cap_per_h"]:
+                self._missed("boot-cap", f"{v:.1f} V at the first reading after a reboot, and "
+                                         f"{len(self.confirms)} PCM checks this hour are used: can't ask whether "
+                                         "the car is on", v)
+            elif self._confirm(g, v):
+                self.log(f"Pi booted with the car on ({v:.1f} V at the first reading): the crank isn't in this log.")
+                return "booted_running", f"Pi booted with the car on ({v:.1f} V at the first reading, PCM answered 0100)"
         # a charger's level held: its voltage can hide a key on and the alternator, so ask the PCM on a timer
         if not self._levels() or not s["charger_check_s"]:
             self.next_charger_check = NEVER
         elif self.next_charger_check == NEVER:
             self.next_charger_check = now + s["charger_check_s"]
+        elif now >= self.next_charger_check and len(self.confirms) >= s["confirm_cap_per_h"]:
+            p = self.prev_volts  # a step up isn't waited on here: it's a new level, recorded below (ccap) at once
+            if not (high and p is not None and v >= p + LEVEL_V - 1e-9):
+                return self._missed("chg-paced", f"{v:.1f} V with a charger's or surface-charge level held, and "
+                                                 f"{len(self.confirms)} PCM checks this hour are used: the paced "
+                                                 "check waits for a free one", v)
         elif now >= self.next_charger_check:
-            if len(self.confirms) >= s["confirm_cap_per_h"]:
-                return self._missed("chg-paced", f"{v:.1f} V with a charger connected, and {len(self.confirms)} PCM "
-                                                 "checks this hour are used: the paced check waits for a free one")
             self.next_charger_check = now + s["charger_check_s"]
             self.chg_dip = None
             self.paced = [t for t in self.paced if now - t < 3600] + [now]  # (only counted if silent)
             if self._confirm(g, v, mark=False):
-                return "car_on", (f"started with a charger connected (paced PCM check at {v:.1f} V answered 0100: "
-                                  "key on or running; the key on was hidden by the charger)")
+                return "car_on", (f"started on the paced PCM check at {v:.1f} V (0100 answered: key on or running; "
+                                  f"a charger's or surface-charge level over {s['start_v']:.1f} V hid the key on)")
             return None
         if high and not charger:
             p = self.prev_volts  # straight up from a charger's level: its next stage, not a start after a key on
@@ -756,7 +774,7 @@ class Watcher:
                                                           "next start")
             if len(self.confirms) >= s["confirm_cap_per_h"]:
                 return self._missed("ccap", f"{v:.1f} V, and {len(self.confirms)} PCM checks this hour are used: "
-                                            "can't ask whether the engine runs")
+                                            "can't ask whether the engine runs", v)
             if self._confirm(g, v):
                 if reentry is not None:  # back at a charger's level: the key-on drop and the engine look alike
                     return "car_on", (f"started with a charger connected ({v:.1f} V after {reentry:.0f} s under "
@@ -769,6 +787,10 @@ class Watcher:
                     # on (or a start the volts don't show): the PCM says only that the car is on
                     return "car_on", (f"started at {v:.1f} V with no rise from the last reading (PCM answered 0100: "
                                       "key on or running)")
+                if self._levels() or self.away is not None:  # a charger connected or just off its level: its
+                    # next stage or return and a key on look alike
+                    return "car_on", (f"started at {v:.1f} V, up from a charger's level (PCM answered 0100: key on "
+                                      "or running)")
                 return ("engine_running",
                         f"started after the engine was already running ({v:.1f} V charging; key on was missed)")
             if reentry is not None:  # the charger back after `off` s away: that's its cycle
