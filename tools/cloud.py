@@ -83,17 +83,45 @@ def files(vdir):
 
 
 def has_folder(vdir):
-    """True when the vehicle's top Drive folder exists (marked in .cloud.json)."""
-    return "" in load(vdir).get("folders", {})
+    """True when the vehicle's top Drive folder exists (marked in .cloud.json). A state file that records
+    uploads or folders but no top folder raises StateError: it can't be checked, and must never be skipped."""
+    st = load(vdir)
+    if "" in st.get("folders", {}):
+        return True
+    if st.get("files") or st.get("folders"):
+        raise StateError(f"{Path(vdir) / STATE} has uploads but no top Drive folder")
+    return False
 
 
-def drive_vehicles(root):
-    """Vehicle dirs under root (any depth, e.g. prospects/<dir>) that have a Drive folder, sorted."""
+def state_dirs(root):
+    """Dirs under root (any depth, e.g. prospects/<dir>) holding a .cloud.json, sorted. Follows symlinked
+    dirs (a car kept on a USB stick); each real dir is visited once, so a symlink loop can't hang it."""
     root = Path(root)
     if not root.is_dir():
         raise StateError(f"no vehicles folder: {root}")
-    found = [p.parent for p in root.rglob(STATE) if p.is_file()]
-    return sorted((v for v in found if has_folder(v)), key=lambda v: v.relative_to(root).as_posix())
+    seen, found = set(), []
+    for d, subdirs, names in os.walk(root, followlinks=True):
+        real = os.path.realpath(d)
+        if real in seen:
+            subdirs[:] = []
+            continue
+        seen.add(real)
+        subdirs[:] = sorted(x for x in subdirs if not x.startswith("."))
+        if STATE in names:
+            found.append(Path(d))
+    return sorted(found, key=lambda v: v.relative_to(root).as_posix())
+
+
+def drive_vehicles(root, no_folder=None):
+    """Vehicle dirs under root that have a Drive folder, sorted. Those whose state file exists but has no
+    Drive folder yet (e.g. "{}") go in `no_folder`; one with uploads but no top folder raises StateError."""
+    out = []
+    for v in state_dirs(root):
+        if has_folder(v):
+            out.append(v)
+        elif no_folder is not None:
+            no_folder.append(v)
+    return out
 
 
 def check(vdir, max_mb=MAX_MB):
@@ -247,8 +275,11 @@ def pending_cmd(a):
     only too-big files are left, 0 if nothing (--quiet: and print nothing when everything is up to date)."""
     if a.all:
         root = Path(a.vehicles or os.environ.get("CAR_DIAG_VEHICLES") or Path(__file__).resolve().parent.parent / "vehicles")
-        vdirs = drive_vehicles(root)
+        no_folder = []
+        vdirs = drive_vehicles(root, no_folder)
         label = lambda v: v.relative_to(root).as_posix()  # noqa: E731
+        for v in no_folder:  # named, never dropped: its files aren't checked because nothing was ever uploaded
+            print(f"{label(v)}: no Drive folder yet (its .cloud.json is empty), nothing uploaded")
     else:
         vdirs = [Path.cwd()]
         label = lambda v: v.name  # noqa: E731

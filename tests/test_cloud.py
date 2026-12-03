@@ -245,6 +245,24 @@ class CorruptState(unittest.TestCase):  # review #1: a state file that can't be 
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("nope", r.stdout + r.stderr)
 
+    def test_uploads_but_no_top_folder_exits_1(self):  # review round 2
+        st = json.loads(self.state.read_text(encoding="utf-8"))
+        del st["folders"][""]
+        self.state.write_text(json.dumps(st), encoding="utf-8")
+        with self.assertRaises(cloud.StateError):
+            cloud.drive_vehicles(self.root)
+        r = self.cli("pending", "--all", "--vehicles", str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("has uploads but no top Drive folder", r.stdout + r.stderr)
+        self.assertIn("2012-test-car/.cloud.json", r.stdout + r.stderr)
+
+    def test_empty_state_is_named_not_dropped(self):  # review round 2
+        other = make_vehicle(self.root / "2009-empty-state", folder=False)
+        (other / ".cloud.json").write_text("{}", encoding="utf-8")
+        r = self.cli("pending", "--all", "--quiet", "--vehicles", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("2009-empty-state: no Drive folder yet", r.stdout)
+
     def test_no_state_file_is_still_fine(self):
         self.state.unlink()
         self.assertFalse(cloud.has_folder(self.v))
@@ -414,6 +432,38 @@ class PowerOff(unittest.TestCase):  # issue #84: never really powers off: system
         self.assertEqual(self.systemctl_calls(), [])
         self.assertIn("logs/2026-12-02_test_drive_1700.csv (new)", r.stdout)
         self.assertIn("too big to upload (1)", r.stdout)
+
+    def test_symlinked_vehicle_dir_with_pending_files_refuses(self):  # review round 2
+        elsewhere = make_vehicle(Path(self.tmp.name) / "usb" / "2015-linked-car")
+        (elsewhere / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")
+        (self.root / "2015-linked-car").symlink_to(elsewhere, target_is_directory=True)
+        (self.root / "prospects").mkdir()
+        (self.root / "prospects" / "loop").symlink_to(self.root, target_is_directory=True)   # a cycle: no hang
+        r = self.power("off")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.systemctl_calls(), [])
+        self.assertIn("2015-linked-car: 2 files", r.stdout)   # never uploaded: profile.md + the log
+        self.assertIn("logs/2026-12-02_test_drive_1700.csv (new)", r.stdout)
+        self.assertEqual(r.stdout.count("2012-test-car"), 0)   # the loop didn't list the real car twice
+
+    def test_state_with_uploads_but_no_top_folder_refuses(self):  # review round 2
+        st = json.loads((self.v / ".cloud.json").read_text(encoding="utf-8"))
+        del st["folders"][""]
+        (self.v / ".cloud.json").write_text(json.dumps(st), encoding="utf-8")
+        r = self.power("off")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.systemctl_calls(), [])
+        self.assertIn("couldn't check", r.stdout)
+        self.assertIn("no top Drive folder", r.stdout)
+
+    def test_empty_state_names_the_car_then_powers_off(self):  # review round 2
+        shutil.rmtree(self.v)
+        (self.root / "2009-never-uploaded" / ".cloud.json").write_text("{}", encoding="utf-8")
+        r = self.power("off")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("2009-never-uploaded", r.stdout)
+        self.assertIn("no Drive folder yet", r.stdout)
+        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
 
     def test_reboot_is_unchanged(self):
         (self.v / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")
