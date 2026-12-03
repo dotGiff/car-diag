@@ -17,8 +17,10 @@ and ModuleLink (ATSH / ATCRA, restored on every exit):
 The adapter's own reply timeout (ATST, ~200 ms by default) bounds each silent probe; no CAN ID outside the
 table is ever addressed, because an unknown ID may be a normal network message that some module acts on.
 
-Saves <vehicle>/module_inventory.json (per module: answered or no answer, date checked, last date it answered,
-part number, confidence "checked on this car" once it has answered) and scans/modules_<stamp>.md + .json.
+Saves scans/modules_<stamp>.md + .json, then <vehicle>/module_inventory.json (per module: answered or no
+answer, date checked, last date it answered, silent dates, answered_obd = the date it answered J1979 0100,
+part number, confidence "checked on this car" once it has answered). module_states() turns that into present /
+no_answer / unknown; later reads skip only no_answer (silent on 2+ dates, never an answer), `--all` asks all.
 """
 import datetime as dt
 import json
@@ -26,6 +28,7 @@ import sys
 from pathlib import Path
 
 import make_profile as mp
+import scan_data as sd
 from platform_util import open_new
 
 INVENTORY_FILE = "module_inventory.json"
@@ -110,46 +113,100 @@ def discover(elm, profile, report=None):
 
 
 # ----------------------------------------------------------------------------------------------- inventory
+SKIP_AFTER_DATES = 2  # a module is "no_answer" (later reads may skip it) only after this many silent dates
+
+
 def load_inventory(vehicle_dir):
+    """<vehicle>/module_inventory.json, cleaned: {} unless the top level is a dict; a `modules` value that isn't
+    a dict, and any module entry that isn't a dict, are dropped. A broken file never stops a read."""
     p = Path(vehicle_dir) / INVENTORY_FILE
     try:
-        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
-    except ValueError:
+        inv = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    except (OSError, ValueError):
         return {}
+    if not isinstance(inv, dict):
+        return {}
+    mods = inv.get("modules")
+    inv["modules"] = {k: v for k, v in mods.items() if isinstance(v, dict)} if isinstance(mods, dict) else {}
+    return inv
 
 
-def save_inventory(vehicle_dir, profile, results, checked):
-    """Merge this run into <vehicle>/module_inventory.json. Only modules asked this run are touched; an earlier
-    answer is kept (last_answered, part number) when a module is silent today."""
+def _dates(entry):
+    d = entry.get("no_answer_dates")
+    return [x for x in d if isinstance(x, str)] if isinstance(d, list) else []
+
+
+def obd_responders(profile, lines):
+    """Modules on the default bus whose response ID gave a positive 41 00 in this ATH1 reply to 0100."""
+    ids = {h for h, ms in sd.ecu_messages(lines).items() if any(m[:2] == [0x41, 0x00] for m in ms)}
+    bus = profile.default_bus().name
+    return [m.name for m in profile.modules if m.bus == bus and m.response_id in ids]
+
+
+def save_inventory(vehicle_dir, profile, results, checked, obd=()):
+    """Merge this run into <vehicle>/module_inventory.json. Only modules asked this run get a status; a module
+    in `obd` (answered J1979 0100 this run) gets answered_obd = today. An earlier answer is kept (last_answered,
+    part number) when a module is silent today; a silent date is added to no_answer_dates."""
     inv = load_inventory(vehicle_dir)
     if inv.get("make") != profile.make:
-        inv = {"schema": 1}
+        inv = {"schema": 1, "modules": {}}
+    inv.setdefault("schema", 1)
     inv.update(make=profile.make, bus=profile.default_bus().name, checked=checked)
-    mods = inv.setdefault("modules", {})
+    mods = inv["modules"]
     for r in results:
         m = profile.module(r["module"])
         prev = mods.get(m.name, {})
         now = answered(r["status"])
         last = checked if now else prev.get("last_answered")
-        mods[m.name] = {
+        silent = _dates(prev) + ([checked] if not now and checked not in _dates(prev) else [])
+        mods[m.name] = dict(prev, **{
             "request_id": m.request_id, "response_id": m.response_id, "bus": m.bus,
-            "status": r["status"], "checked": checked, "last_answered": last,
+            "status": r["status"], "checked": checked, "last_answered": last, "no_answer_dates": silent,
             "answered_by": r["answered_by"] if now else prev.get("answered_by"),
             "part_number": r["part_number"] or prev.get("part_number"),
-            "confidence": CHECKED if last else m.confidence, "source": m.source, "detail": r["detail"]}
+            "source": m.source, "detail": r["detail"]})
+    for name in obd:
+        m = profile.module(name)
+        mods[name] = dict(mods.get(name, {}), request_id=m.request_id, response_id=m.response_id, bus=m.bus,
+                          answered_obd=checked)
+    for name, e in mods.items():
+        m = profile.module(name)
+        if m and (e.get("last_answered") or e.get("answered_obd")):
+            e["confidence"] = CHECKED
+        elif m:
+            e["confidence"] = m.confidence
     p = Path(vehicle_dir) / INVENTORY_FILE
     p.write_text(json.dumps(inv, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     return p
 
 
+def entry_state(entry):
+    """present: answered discovery, or answered J1979 0100, at least once. no_answer: an entry with no answer
+    ever, silent on at least SKIP_AFTER_DATES different dates. unknown: anything else (no entry, one silent
+    date, a partial run that never asked it)."""
+    if not isinstance(entry, dict) or not entry:
+        return "unknown"
+    if entry.get("last_answered") or entry.get("answered_obd"):
+        return "present"
+    return "no_answer" if len(set(_dates(entry))) >= SKIP_AFTER_DATES else "unknown"
+
+
+def module_states(vehicle_dir, profile):
+    """{module name: present | no_answer | unknown} for every module in the profile. Only no_answer may be
+    skipped by later reads (#80 too); unknown must still be asked."""
+    inv = load_inventory(vehicle_dir)
+    mods = inv.get("modules", {}) if inv.get("make") == profile.make else {}
+    return {m.name: entry_state(mods.get(m.name)) for m in profile.modules}
+
+
 def present_modules(vehicle_dir, profile):
-    """Modules that have answered on this car (profile order), or None if discovery never ran for this make.
-    Later reads use it to talk only to modules that exist here."""
+    """Modules whose state is present (profile order), or None if discovery never ran for this make. For
+    deciding what to skip, use module_states(): a module that isn't present may still be unknown."""
     inv = load_inventory(vehicle_dir)
     if not inv or inv.get("make") != profile.make:
         return None
-    mods = inv.get("modules", {})
-    return [m for m in profile.modules if mods.get(m.name, {}).get("last_answered")]
+    st = module_states(vehicle_dir, profile)
+    return [m for m in profile.modules if st[m.name] == "present"]
 
 
 # ----------------------------------------------------------------------------------------------- command
@@ -161,7 +218,8 @@ def _line(r):
 
 def run(elm, profile, vehicle_dir, today=None, stamp=None, chosen_by=""):
     """Discovery through an open adapter -> (markdown path, json path). Exits before any header is set when
-    the engine computer doesn't answer 0100 or the car isn't on the default bus's protocol."""
+    the engine computer doesn't answer 0100 or the car isn't on the default bus's protocol. 0100 is read with
+    headers on (ATH1) to learn which module answers J1979; headers go back off on every exit."""
     import module as modcmd
     vehicle_dir = Path(vehicle_dir)
     today = today or dt.date.today().isoformat()
@@ -169,25 +227,31 @@ def run(elm, profile, vehicle_dir, today=None, stamp=None, chosen_by=""):
     bus = profile.default_bus()
     if not candidates(profile):
         sys.exit(f"The {profile.make} profile has no candidate modules with a presence check on {bus.name}.")
-    r = elm.cmd("0100", wait=10)
-    if not modcmd._answered_0100(r):
-        sys.exit(f"The engine computer did not answer 0100: {r}. Ignition ON? Key fully turned to RUN?")
-    dpn = " ".join(elm.cmd("ATDPN")).strip().upper()
-    if dpn.lstrip("A") != bus.protocol:
-        sys.exit(f"Module discovery needs protocol {bus.protocol} on {bus.name} (ISO 15765-4 CAN 11-bit); this "
-                 f"car reports ATDPN {dpn or '?'}. Nothing was sent to a module.")
+    try:
+        elm.cmd("ATH1")
+        r = elm.cmd("0100", wait=10)
+        if not modcmd._answered_0100(r):
+            sys.exit(f"The engine computer did not answer 0100: {r}. Ignition ON? Key fully turned to RUN?")
+        dpn = " ".join(elm.cmd("ATDPN")).strip().upper()
+        if dpn.lstrip("A") != bus.protocol:
+            sys.exit(f"Module discovery needs protocol {bus.protocol} on {bus.name} (ISO 15765-4 CAN 11-bit); "
+                     f"this car reports ATDPN {dpn or '?'}. Nothing was sent to a module.")
+    except BaseException:
+        elm.cmd("ATH0")
+        raise
+    obd = obd_responders(profile, r)
 
     print(f"Modules on {bus.name} ({profile.make} candidate table, read-only):")
-    res = discover(elm, profile, report=lambda x: print(_line(x)))
+    res = discover(elm, profile, report=lambda x: print(_line(x)))  # its restore sends ATH0
+    res["answered_obd"] = obd
     if res["interrupted"]:
         print("\nStopped (Ctrl-C).")
     if res["error"]:
         print(f"\nStopped: {res['error']}")
-    inv_path = save_inventory(vehicle_dir, profile, res["results"], today) if res["results"] else None
-    md, js = write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn)
+    md, js = write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn)  # first: a bad inventory can't lose it
     print(f"\nSaved {md}\nSaved {js}")
-    if inv_path:
-        print(f"Saved {inv_path}")
+    if res["results"] or obd:
+        print(f"Saved {save_inventory(vehicle_dir, profile, res['results'], today, obd)}")
     if res["restored"]:
         print("Adapter restored (receive filter off, header 7DF, headers off).")
     else:
@@ -200,17 +264,20 @@ def run(elm, profile, vehicle_dir, today=None, stamp=None, chosen_by=""):
 def write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn):
     out = vehicle_dir / "scans"
     out.mkdir(parents=True, exist_ok=True)
-    inv = load_inventory(vehicle_dir).get("modules", {})
+    inv = load_inventory(vehicle_dir)
+    inv = inv.get("modules", {}) if inv.get("make") == profile.make else {}
+    obd = set(res.get("answered_obd", ()))
     bus = profile.default_bus().name
     rec = {"schema": 1, "kind": "module_discovery", "file": None,
            "taken_at": stamp.replace("_", "T")[:13] + ":" + stamp[-2:], "make": profile.make,
            "chosen_by": chosen_by, "protocol": dpn, "bus": bus, "interrupted": res["interrupted"],
            "error": res["error"], "adapter_restored": res["restored"], "restore_problems": res["restore_problems"],
-           "not_asked": res["not_asked"], "modules": {}}
+           "not_asked": res["not_asked"], "answered_obd": res.get("answered_obd", []), "modules": {}}
     rows = []
     for r in res["results"]:
         m = profile.module(r["module"])
-        conf = inv.get(m.name, {}).get("confidence") or (CHECKED if answered(r["status"]) else m.confidence)
+        conf = (CHECKED if answered(r["status"]) or m.name in obd or entry_state(inv.get(m.name)) == "present"
+                else m.confidence)
         rec["modules"][m.name] = {"request_id": m.request_id, "response_id": m.response_id, "bus": m.bus,
                                   "status": r["status"], "answered_by": r["answered_by"],
                                   "part_number": r["part_number"], "detail": r["detail"], "confidence": conf,

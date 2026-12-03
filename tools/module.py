@@ -11,6 +11,8 @@ commands (ATSH / ATCRA), the user never types a header, and every request passes
   ./diag <vehicle> module probe          # key ON (engine running for most values): ask every DID once;
                                          #   saves <vehicle>/module_support.json (status + date per DID)
   ./diag <vehicle> module read [DID ...] # read the DIDs the probe found supported (or the named ones)
+  probe / read skip a module only when discovery says no_answer (silent on 2+ dates, never answered, not the
+  module that answers 0100); --all asks every module anyway.
 
 probe and read write scans/enhanced_<stamp>.md plus a JSON twin (.json). Each value is labelled "checked on
 this car" once it answered here, otherwise with the profile's source (e.g. "from OBDb, seen on a 2010").
@@ -41,7 +43,7 @@ def _answered_0100(lines):
     return any("41 00" in " ".join(l.upper().split()) or "4100" in l.upper().replace(" ", "") for l in lines)
 
 
-def pick_dids(profile, vehicle_dir, kind, dids):
+def pick_dids(profile, vehicle_dir, kind, dids, all_=False):
     """The DID objects to ask, in profile order for probe / default read."""
     if dids:
         out = []
@@ -52,9 +54,11 @@ def pick_dids(profile, vehicle_dir, kind, dids):
             out.append(x)
         return out, ""
     import module_discover
-    present = module_discover.present_modules(vehicle_dir, profile)
-    skip = set() if present is None else {d.module for d in profile.dids} - {m.name for m in present}
-    skip_note = (f"Skipping {', '.join(sorted(skip))}: never answered `module discover` on this car." if skip else "")
+    st = module_discover.module_states(vehicle_dir, profile)
+    skip = set() if all_ else {d.module for d in profile.dids if st.get(d.module) == "no_answer"}
+    skip_note = (f"Skipping {', '.join(sorted(skip))}: no answer to `module discover` on "
+                 f"{module_discover.SKIP_AFTER_DATES}+ dates and never answered (`--all` asks anyway)."
+                 if skip else "")
     if kind == "probe":
         return [d for d in profile.dids if d.module not in skip], skip_note
     sup = mp.supported_dids(vehicle_dir, profile)
@@ -68,13 +72,13 @@ def pick_dids(profile, vehicle_dir, kind, dids):
     return sup, ""
 
 
-def run(elm, profile, vehicle_dir, kind, dids=None, today=None, stamp=None, chosen_by=""):
+def run(elm, profile, vehicle_dir, kind, dids=None, today=None, stamp=None, chosen_by="", all_=False):
     """Probe or read through an open adapter -> (markdown path, json path). Exits (SystemExit) before any
     header is set when the car isn't on the profile's default bus protocol or a DID isn't in the profile."""
     vehicle_dir = Path(vehicle_dir)
     today = today or dt.date.today().isoformat()
     stamp = stamp or dt.datetime.now().strftime(STAMP)
-    todo, note = pick_dids(profile, vehicle_dir, kind, dids)
+    todo, note = pick_dids(profile, vehicle_dir, kind, dids, all_=all_)
     bus = profile.default_bus()
 
     r = elm.cmd("0100", wait=10)
@@ -185,11 +189,13 @@ def info(profile, how, vehicle_dir):
         e = found.get(m.name)
         seen = ""
         if e:
-            seen = f"; {e['status']} on {e['checked']}" + (f", last answered {e['last_answered']}"
-                                                          if e.get("last_answered") else "")
+            seen = f"; {module_discover.entry_state(e)}"
+            seen += f", {e['status']} on {e['checked']}" if e.get("status") and e.get("checked") else ""
+            seen += f", last answered {e['last_answered']}" if e.get("last_answered") else ""
+            seen += f", answered 0100 on {e['answered_obd']}" if e.get("answered_obd") else ""
             seen += f", {e['part_number']}" if e.get("part_number") else ""
         print(f"Module {m.name}: request {m.request_id} / response {m.response_id} on {m.bus} "
-              f"[{e['confidence'] if e else m.confidence}{seen}]")
+              f"[{(e or {}).get('confidence') or m.confidence}{seen}]")
     sup = mp.load_support(vehicle_dir)
     mods = sup.get("modules", {}) if sup.get("make") == profile.make else {}
     print(f"Last probe: {sup.get('checked') if mods else 'never'}")
@@ -203,6 +209,8 @@ def info(profile, how, vehicle_dir):
 def main(argv, vehicle_dir=None):
     vehicle_dir = Path(vehicle_dir or Path.cwd())
     argv = take_port_arg(list(argv))
+    all_ = "--all" in argv
+    argv = [a for a in argv if a != "--all"]
     if not argv or argv[0] not in ("info", "probe", "read", "discover"):
         sys.exit(__doc__)
     profile, how = mp.for_vehicle(vehicle_dir)
@@ -217,7 +225,7 @@ def main(argv, vehicle_dir=None):
             import module_discover
             module_discover.run(e, profile, vehicle_dir, chosen_by=how)
         else:
-            run(e, profile, vehicle_dir, argv[0], dids=argv[1:], chosen_by=how)
+            run(e, profile, vehicle_dir, argv[0], dids=argv[1:], chosen_by=how, all_=all_)
     finally:
         e.close()
 

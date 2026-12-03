@@ -318,6 +318,7 @@ class Discovery(unittest.TestCase):
         with self.assertRaises(SystemExit), mock.patch("builtins.print"):
             md.run(car, FORD, self.d)
         self.assertFalse(car.headers())
+        self.assertFalse(car.h1)  # headers back off for the next tool
 
     def test_engine_computer_silent_sends_no_header(self):
         class Off(Car):
@@ -327,6 +328,7 @@ class Discovery(unittest.TestCase):
         with self.assertRaises(SystemExit), mock.patch("builtins.print"):
             md.run(car, FORD, self.d)
         self.assertFalse(car.headers())
+        self.assertFalse(car.h1)
 
 
 class MakeNeutral(unittest.TestCase):
@@ -358,18 +360,124 @@ class MakeNeutral(unittest.TestCase):
             op.assert_not_called()
 
 
+def with_dids(*extra):
+    return mp.MakeProfile(**dict(FORD.__dict__, dids=FORD.dids + tuple(
+        mp.Did(did=did, name="x", module=mod, nbytes=1, unit="", confidence="reported", source="t")
+        for mod, did in extra)))
+
+
+def disc(d, car, day, **kw):
+    with mock.patch("builtins.print"):
+        return md.run(car, FORD, d, today=day, stamp=f"{day}_1000", **kw)
+
+
 class LaterReads(unittest.TestCase):
-    def test_probe_skips_modules_that_never_answered(self):
-        prof = mp.MakeProfile(**dict(FORD.__dict__, dids=FORD.dids + (
-            mp.Did(did="4000", name="x", module="ABS", nbytes=1, unit="", confidence="reported", source="t"),)))
+    """Skipping is only an optimisation, so it is conservative (review round 1)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def mods(self, prof, **kw):
+        todo, note = modcmd.pick_dids(prof, self.d, "probe", [], **kw)
+        return {x.module for x in todo}, note
+
+    def test_one_silent_run_skips_nothing(self):
+        prof = with_dids(("ABS", "4000"))
+        disc(self.d, Car(fusion(**{"760": {}})), "2026-12-02")
+        self.assertIn("ABS", self.mods(prof)[0])
+        self.assertEqual(md.module_states(self.d, FORD)["ABS"], "unknown")
+
+    def test_two_silent_runs_on_one_date_skip_nothing(self):
+        prof = with_dids(("ABS", "4000"))
+        disc(self.d, Car(fusion(**{"760": {}})), "2026-12-02")
+        with mock.patch("builtins.print"):
+            md.run(Car(fusion(**{"760": {}})), FORD, self.d, today="2026-12-02", stamp="2026-12-02_1100")
+        self.assertIn("ABS", self.mods(prof)[0])
+
+    def test_silent_on_two_dates_is_skipped_unless_all(self):
+        prof = with_dids(("ABS", "4000"))
+        disc(self.d, Car(fusion(**{"760": {}})), "2026-12-02")
+        disc(self.d, Car(fusion(**{"760": {}})), "2026-12-05")
+        self.assertEqual(md.module_states(self.d, FORD)["ABS"], "no_answer")
+        mods, note = self.mods(prof)
+        self.assertNotIn("ABS", mods)
+        self.assertIn("ABS", note)
+        self.assertIn("ABS", self.mods(prof, all_=True)[0])
+        self.assertEqual(len(modcmd.pick_dids(prof, self.d, "probe", [])[0]), len(FORD.dids))
+
+    def test_an_earlier_answer_is_never_skipped(self):
+        prof = with_dids(("ABS", "4000"))
+        disc(self.d, Car(fusion()), "2026-12-01")
+        disc(self.d, Car(fusion(**{"760": {}})), "2026-12-02")
+        disc(self.d, Car(fusion(**{"760": {}})), "2026-12-05")
+        self.assertEqual(md.module_states(self.d, FORD)["ABS"], "present")
+        self.assertIn("ABS", self.mods(prof)[0])
+
+    def test_silent_pcm_still_asked_because_it_answered_0100(self):
+        silent = {"7E0": {}}
+        disc(self.d, Car(fusion(**silent)), "2026-12-02")
+        disc(self.d, Car(fusion(**silent)), "2026-12-05")
+        inv = json.loads((self.d / md.INVENTORY_FILE).read_text())["modules"]["PCM"]
+        self.assertEqual(inv["status"], "no answer")
+        self.assertEqual(inv["answered_obd"], "2026-12-05")
+        self.assertEqual(inv["confidence"], "checked on this car")
+        self.assertEqual(md.module_states(self.d, FORD)["PCM"], "present")
+        self.assertIn("PCM", self.mods(FORD)[0])
+        self.assertEqual(len(modcmd.pick_dids(FORD, self.d, "probe", [])[0]), len(FORD.dids))
+
+    def test_0100_read_with_headers_then_headers_back_off(self):
+        car = Car(fusion())
+        disc(self.d, car, "2026-12-02")
+        i = car.sent.index("0100")
+        self.assertEqual(car.sent[i - 1], "ATH1")
+        self.assertFalse(car.h1)
+
+    def test_partial_run_leaves_unasked_modules_unknown(self):
+        prof = with_dids(("HCM", "4000"))
+        for day in ("2026-12-02", "2026-12-05"):
+            disc(self.d, Car(fusion(**{"720": {"22 F188": KeyboardInterrupt}})), day)
+        st = md.module_states(self.d, FORD)
+        self.assertEqual(st["HCM"], "unknown")
+        self.assertEqual(st["ABS"], "present")
+        self.assertIn("HCM", self.mods(prof)[0])
+
+    def test_never_discovered_states_are_unknown(self):
+        self.assertEqual(set(md.module_states(self.d, FORD).values()), {"unknown"})
+
+
+class CorruptInventory(unittest.TestCase):
+    BAD = ("[1,2]", '{"modules":[1]}', '{"modules":{"PCM":"x"}}', "null", "not json", '{"make":"Ford","modules":'
+           '{"ABS":{"no_answer_dates":"x"}}}')
+
+    def test_corrupt_files_never_crash(self):
+        for text in self.BAD:
+            with self.subTest(text), tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                (d / md.INVENTORY_FILE).write_text(text)
+                inv = md.load_inventory(d)
+                self.assertIsInstance(inv, dict)
+                self.assertIsInstance(inv.get("modules", {}), dict)
+                self.assertTrue(all(isinstance(v, dict) for v in inv.get("modules", {}).values()))
+                self.assertIn(md.module_states(d, FORD)["PCM"], ("unknown",))
+                todo, _ = modcmd.pick_dids(FORD, d, "probe", [])
+                self.assertEqual(len(todo), len(FORD.dids))
+                with mock.patch("builtins.print"):
+                    modcmd.info(FORD, "test", d)
+                    mdp, js = md.run(Car(fusion()), FORD, d, today="2026-12-02", stamp="2026-12-02_1000")
+                self.assertTrue(mdp.is_file() and js.is_file())
+                self.assertEqual(md.module_states(d, FORD)["ABS"], "present")
+
+    def test_report_written_even_if_inventory_save_fails(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            with mock.patch("builtins.print"):
-                md.run(Car(fusion(**{"760": {}})), FORD, d, today="2026-12-02", stamp="2026-12-02_1000")
-            todo, note = modcmd.pick_dids(prof, d, "probe", [])
-            self.assertNotIn("ABS", {x.module for x in todo})
-            self.assertIn("ABS", note)
-            self.assertEqual(len(todo), len(FORD.dids))
+            with mock.patch.object(md, "save_inventory", side_effect=OSError("disk full")), \
+                    mock.patch("builtins.print"), self.assertRaises(OSError):
+                md.run(Car(fusion()), FORD, d, today="2026-12-02", stamp="2026-12-02_1000")
+            self.assertTrue(list((d / "scans").glob("modules_*.json")))
 
 
 class Docs(unittest.TestCase):
