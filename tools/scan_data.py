@@ -55,6 +55,21 @@ Schema (SCHEMA = 1). Bump it on any change a reader must know about; add fields 
   raw_dtc       {"03": [line], "07": [...], "0A": [...]}  ATH1 reply lines as received
   dtc_undecoded ["03" | "07" | "0A"]  modes whose reply carried data that no ECU's codes could be read from
                 (optional; absent = none). Their code lists are unknown, not empty: never read them as "no codes"
+  module_codes  (optional; only on `obd_tool scan --modules`, absent otherwise; tools/module_codes.py). Other modules'
+                codes by UDS 19 02 <mask>, kept apart from `codes`/`ecus` (engine Mode 03/07/0A):
+                  read bool: false = not read at all, with reason str (no make profile, profile names no code
+                    read, stopped); then every module's codes are unknown. When true:
+                  make, chosen_by, bus, request ("19 02 8F"), protocol (ATDPN), interrupted bool, error str|null,
+                  adapter_restored bool (false = unplug and replug; the scan then skips python-OBD and says so),
+                  restore_problems [str], unread [module name]: every module whose codes are unknown (any result
+                  but codes / no_codes), status_bits_source, dtc_source,
+                  modules {module name: {request_id, response_id, bus, note, result, result_text, nrc "xx"|null,
+                    availability_mask "xx"|null, codes [{code (profile form, e.g. "B1A89:13"), dtc "B1A89",
+                    failure_type "13", status "0A", stored, pending, failing_now, failed_this_cycle, lamp bool,
+                    description}], stored / pending / failing_now [code] | null, raw [line]}}
+                  result: "codes" | "no_codes" (only a complete 59 02 from the module's own ID) | "unsupported"
+                    (7F 19 11/12/31) | "refused" (other 7F) | "no_answer" | "unreadable" | "adapter_error" |
+                    "not_asked". stored / pending / failing_now are null when the codes are unknown, never [].
 """
 import ast
 import json

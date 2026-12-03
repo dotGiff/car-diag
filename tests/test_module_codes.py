@@ -107,11 +107,18 @@ class FordProfile(unittest.TestCase):
         from test_make_profile import dummy_profile
         for kw in ({"dtc_mask": "8"}, {"dtc_mask": "8FF"}, {"dtc_mask": "zz"}, {"dtc_mask": "8f"},
                    {"dtc_mask": "8F", "services": ("22",)}, {"dtc_form": "{code}"}, {"dtc_form": "{code}{x}"},
-                   {"dtc_form": "{code}\r{ft}"}):
+                   {"dtc_form": "{code}\r{ft}"}, {"dtc_mask": "00"}, {"dtc_mask": "04"}, {"dtc_mask": "08"},
+                   {"dtc_mask": "0C"}, {"dtc_mask": "01"}, {"dtc_form": "{code.__class__}{code}{ft}"},
+                   {"dtc_form": "{code}{ft}{code.__class__.__mro__}"}, {"dtc_form": "{code}|{ft}{code!r}"},
+                   {"dtc_form": "{code}|{ft}"}, {"dtc_form": "{code}`{ft}"}, {"dtc_form": "{code}{{x}}{ft}"},
+                   {"dtc_form": "{code}{ft:>4}"}, {"dtc_form": "{code}{ft!s}"}, {"dtc_form": "{code}{code}{ft}"},
+                   {"dtc_form": "{code}{0}{ft}"}, {"dtc_form": "{code}{ft"}):
             svc = kw.pop("services", ("22", "1902"))
             with self.subTest(kw=kw), self.assertRaises(mp.ProfileError):
                 mp.validate(dummy_profile(services=svc, **kw))
         mp.validate(dummy_profile(services=("22", "1902"), dtc_mask="FF"))
+        mp.validate(dummy_profile(services=("22", "1902"), dtc_mask="0D", dtc_form="{code}-{ft}"))
+        mp.validate(dummy_profile(services=("22", "1902"), dtc_mask="8F", dtc_form="{code} {ft}"))
 
     def test_no_mask_no_read(self):
         from test_make_profile import dummy_profile
@@ -322,7 +329,7 @@ def norm(text):
 class ScanWithModules(unittest.TestCase):
     """obd_tool scan --modules: the module section sits after the engine codes; engine output is unchanged."""
 
-    def run_scan(self, modules, profile_md="- Make: Ford\n", answers=None):
+    def run_scan(self, modules, profile_md="- Make: Ford\n", answers=None, stuck=False, obd_cls=None):
         import obd_tool
         import test_scan_data as ts
 
@@ -333,6 +340,9 @@ class ScanWithModules(unittest.TestCase):
                 pass
 
             def cmd(self, c, wait=5.0):
+                if stuck and c == "ATSH 7DF":
+                    self.sent.append(c)
+                    return ["?"]
                 if c in ts.ELM and c != "0100":
                     self.sent.append(c)
                     return list(ts.ELM[c])
@@ -343,7 +353,7 @@ class ScanWithModules(unittest.TestCase):
             (Path(t) / "profile.md").write_text(profile_md)
             with mock.patch.object(obd_tool, "open_adapter", lambda *a, **k: car), \
                     mock.patch.object(obd_tool, "OUT", Path(t) / "scans"), \
-                    mock.patch("obd.OBD", ts.FakeOBD), contextlib.redirect_stdout(io.StringIO()):
+                    mock.patch("obd.OBD", obd_cls or ts.FakeOBD), contextlib.redirect_stdout(io.StringIO()):
                 obd_tool.scan(modules=modules)
             md = next((Path(t) / "scans").glob("scan_*.md"))
             return md.read_text(encoding="utf-8"), json.loads(md.with_suffix(".json").read_text()), car
@@ -361,6 +371,39 @@ class ScanWithModules(unittest.TestCase):
                          json.loads(norm(json.dumps(prec))))
         self.assertNotIn("module_codes", prec)
         self.assertEqual(car.sh, "7DF")
+
+    def test_engine_codes_saved_when_modules_or_python_obd_fail(self):
+        import test_scan_data as ts
+
+        class NoConnect(ts.FakeOBD):
+            def is_connected(self):
+                return False
+
+            def status(self):
+                return "Not Connected"
+
+        class Crash(ts.FakeOBD):
+            def __init__(self, *a, **k):
+                raise RuntimeError("port busy")
+
+        cases = {"stuck restore": dict(modules=True, stuck=True, obd_cls=NoConnect),
+                 "no connect": dict(modules=True, obd_cls=NoConnect),
+                 "no connect, plain scan": dict(modules=False, obd_cls=NoConnect),
+                 "python-obd crash": dict(modules=True, obd_cls=Crash)}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                md, rec, car = self.run_scan(**kw)
+                self.assertIn("Stored (confirmed)   PCM: P0430, P0457; TCM: P0700, P0731, P0741", md)
+                self.assertEqual(rec["codes"]["stored"], ["P0430", "P0457", "P0700", "P0731", "P0741"])
+                section = md.split("## Readiness monitors & live snapshot", 1)[1].split("## Raw DTC", 1)[0]
+                self.assertIn("couldn't read", section)
+                self.assertNotIn("none", section.lower())
+                self.assertEqual(rec["readiness"], {})
+                self.assertIn("## Raw DTC replies", md)
+                if kw.get("stuck"):
+                    self.assertIn("Adapter restored: NO", md)
+                    self.assertFalse(rec["module_codes"]["adapter_restored"])
+                    self.assertIn("unplug and replug", section)
 
     def test_no_profile(self):
         md, rec, car = self.run_scan(True, profile_md="- Make: Toyota\n")
