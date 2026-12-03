@@ -58,6 +58,7 @@ WARM_RPM, WARM_COOLANT_C = 400, 80.0
 GATE_EVERY_S, GATE_MAX_S, GATE_MORE_S = 30, 15 * 60, 10 * 60
 RUNNING_V = 13.0               # obd_tool clear's rule: 13.0 V or more = engine running
 TFT_SANE_C = (0.0, 130.0)      # transmission fluid at warm idle
+DRIVE_COVER = 0.8             # the drive log must span 80 % of the drive's start-to-stop minutes
 RATE_TOL = 0.05                # #86: drive rows per second within 5 % of the earlier drive
 BASELINE_MIN_S = 600           # the earlier drive must be 10+ minutes
 LOG_S = 300                    # #82: each warm idle log
@@ -592,7 +593,7 @@ class Session:
             return {"log": self.rel(log)}
         mods = rec.get("modules") or {}
         default = rec.get("bus") or "HS-CAN"
-        broke = ("Ctrl-C" if rec.get("interrupted") else "") or (f"error: {rec['error']}" if rec.get("error") else "")
+        broke = stopped_by(rec)
         ans = {n: m for n, m in mods.items() if str(m.get("status", "")).startswith("answered")}
         hs = [n for n, m in ans.items() if m.get("bus") == default]
         lines = [f"{m.get('bus')} {n} {m.get('request_id')}/{m.get('response_id')} {m.get('status')} "
@@ -623,7 +624,10 @@ class Session:
             ms = extra[0]
             st = str(bs.get(ms, "not asked"))
             switched = ms in (rec.get("switched") or [])
-            if switched and (st == "read" or st.startswith("partly read")):
+            if broke:
+                self.grade("81.switch", FAIL, f"couldn't read: discovery stopped ({broke}); {ms}: {st}", sw_ev,
+                           files_)
+            elif switched and (st == "read" or st.startswith("partly read")):
                 self.grade("81.switch", PASS, f"switched to {ms} (STP 53; STPR confirmed 53: bus {st})", sw_ev,
                            files_)
             else:
@@ -639,7 +643,10 @@ class Session:
                            "more)", ms_lines, files_)
             invm = inv.get("modules") or {}
             unsaved = [n for n in ms_ans if (invm.get(n) or {}).get("confidence") != "checked on this car"]
-            if not ms_ans:
+            if broke:
+                self.grade("81.saved", FAIL, f"couldn't read: discovery stopped ({broke})",
+                           [f"{n}: {(invm.get(n) or {}).get('confidence')}" for n in ms_ans], [inv_path])
+            elif not ms_ans:
                 self.grade("81.saved", SKIP, f"no {ms} module answered, nothing to save")
             elif unsaved:
                 self.grade("81.saved", FAIL, "not saved \"checked on this car\": " + ", ".join(unsaved),
@@ -670,7 +677,7 @@ class Session:
         missing = [n for n in inv if n not in mods]
         rows = [f"{m.get('bus')} {n}: {m.get('result_text')}" for n, m in mods.items()]
         read = [n for n, m in mods.items() if m.get("result") in READ_RESULTS]
-        broke = ("Ctrl-C" if mc.get("interrupted") else "") or (f"error: {mc['error']}" if mc.get("error") else "")
+        broke = stopped_by(mc)
         if broke:
             self.grade("80.listed", FAIL, f"couldn't read: the module read stopped ({broke})", rows, files)
         elif not read:
@@ -801,14 +808,17 @@ class Session:
         else:
             dids = {d: v for m in (rec.get("modules") or {}).values() for d, v in (m.get("dids") or {}).items()}
             ok = [d for d, v in dids.items() if v.get("status") == "ok"]
-            self.grade("78.probe", PASS if restored and rc == 0 and ok else FAIL,
-                       f"{len(ok)} of {len(dids)} DIDs answered; adapter "
+            broke = stopped_by(rec)
+            self.grade("78.probe", PASS if restored and rc == 0 and ok and not broke else FAIL,
+                       (f"couldn't read: probe stopped ({broke}); " if broke else "")
+                       + f"{len(ok)} of {len(dids)} DIDs answered; adapter "
                        + ("restored" if restored else "NOT confirmed restored"),
                        [f"{d}: {v.get('status_text')}" for d, v in dids.items()], files)
             bad = [f"{d} {dids[d]['status_text'] if d in dids else 'not asked'}" for d in ENHANCED_DIDS
                    if (dids.get(d) or {}).get("status") != "ok"]
-            self.grade("82.supported", FAIL if bad else PASS,
-                       ("not supported: " + "; ".join(bad)) if bad else "all seven answered",
+            self.grade("82.supported", FAIL if bad or broke else PASS,
+                       (f"couldn't read: probe stopped ({broke})" + (f"; not answered: {'; '.join(bad)}" if bad else "")
+                        if broke else ("not supported: " + "; ".join(bad)) if bad else "all seven answered"),
                        [f"{d}: {(dids.get(d) or {}).get('status_text', 'not asked')}" for d in ENHANCED_DIDS], files)
         self.need_adapter(rc, out, "module probe")
         return {"json": self.rel(js) if js else None}
@@ -828,7 +838,10 @@ class Session:
                   for d, v in dids.items()]
             missing = [d for d in ENHANCED_DIDS if (dids.get(d) or {}).get("value") is None]
             tft = (dids.get("1E1C") or {}).get("value")
-            if missing:
+            broke = stopped_by(rec)
+            if broke:
+                self.grade("78.read", FAIL, f"couldn't read: module read stopped ({broke})", ev, files)
+            elif missing:
                 self.grade("78.read", FAIL, "no value for " + ", ".join(missing), ev, files)
             elif not TFT_SANE_C[0] <= tft <= TFT_SANE_C[1]:
                 self.grade("78.read", LOOK, f"transmission temp {tft:g} C is outside {TFT_SANE_C[0]:.0f}-"
@@ -967,7 +980,7 @@ class Session:
         st = load_json(self.vdir / "logs" / ".drive.json") or {}
         self.ctx["drive_start_log"] = self.rel(log)
         if rc != 0 or "Logger running" not in out:
-            if self.own_drive():
+            if self.own_json():
                 self.stop_drive()
             self.ctx["drive_running"] = self.ctx["drive_ungraded"] = False
             self.grade("86.drive", FAIL, f"drive start failed (exit {rc})", _tail(out), [log])
@@ -1020,26 +1033,40 @@ class Session:
         return rc, out, log
 
     def c_stop_and_grade(self):
-        if self.ctx.get("drive_running") and self.own_drive():
-            rc, out, log = self.stop_drive()
+        if self.own_json():   # this pass's drive, not marked stopped: always `drive stop`, alive or not (a power
+            rc, out, log = self.stop_drive()   # cut or a dead logger still needs its captures finished)
+            stopped = rc == 0
         else:   # stopped earlier (Ctrl-C) or by hand: grade from what's saved
             self.ctx["drive_running"] = False
             ds = self.ctx.get("drive_stop") or {}
             rc, log = ds.get("rc"), (self.vdir / ds["log"]) if ds.get("log") else None
             out = log.read_text(encoding="utf-8", errors="replace") if log and log.exists() else ""
+            js = load_json(self.vdir / "logs" / ".drive.json") or {}
+            t0 = self.ctx.get("drive_t0")
+            stopped = rc == 0 or bool(js.get("stopped") and t0 and str(js.get("started") or "") >= t0)
         st = load_json(self.vdir / "logs" / ".drive.json") or {}
         csvp = st.get("log") or self.ctx.get("drive_log")
         csvp = (self.vdir / csvp) if csvp and not Path(csvp).is_absolute() else Path(csvp) if csvp else None
         files = [p for p in (self.vdir / self.ctx["drive_start_log"] if self.ctx.get("drive_start_log") else None,
                              log, csvp) if p]
         rate = csv_rate(csvp) if csvp else None
-        if rc not in (0, None) or not rate or not rate["rows"]:
-            self.grade("86.drive", FAIL, f"drive stop exit {rc}; log {'unreadable' if not rate else 'empty'}",
-                       _tail(out), files)
+        a, b = _when(st.get("started")), _when(st.get("stopped"))
+        wall = (b - a).total_seconds() if a and b and b > a else None
+        ev = [l for l in out.splitlines() if l.strip().startswith(("Drive ", "Log ", "Captures", "Alerts"))] \
+            or _tail(out)
+        ev += [f".drive.json: started {st.get('started')}, stopped {st.get('stopped')}"]
+        if not rate or not rate["rows"]:
+            self.grade("86.drive", FAIL, f"couldn't read: drive log {'unreadable' if not rate else 'empty'} "
+                       f"(drive stop exit {rc})", ev, files)
+        elif not stopped:
+            self.grade("86.drive", LOOK, f"drive stop didn't confirm the stop (exit {rc}): run `./diag "
+                       f"{self.vdir.name} drive stop` and check its captures", ev, files)
+        elif wall and rate["seconds"] < DRIVE_COVER * wall:
+            self.grade("86.drive", LOOK, f"the log covers {rate['seconds'] / 60:.1f} of the drive's {wall / 60:.1f} "
+                       "min: the logger stopped early (power cut, unplugged adapter?)", ev, files)
         else:
-            self.grade("86.drive", PASS, f"{rate['rows']} rows over {rate['seconds'] / 60:.1f} min",
-                       [l for l in out.splitlines() if l.strip().startswith(("Drive ", "Log ", "Captures",
-                                                                             "Alerts"))], files)
+            self.grade("86.drive", PASS, f"stopped; {rate['rows']} rows over {rate['seconds'] / 60:.1f} min"
+                       + (f" of {wall / 60:.1f}" if wall else ""), ev, files)
         import capture
         caps = []
         for p in (capture.captures_for(csvp) if csvp else []):
@@ -1166,12 +1193,12 @@ class Session:
         return {}
 
     # ------------------------------------------------------------------ run
-    def drive_busy(self):
+    def drive_busy(self, ctx=None):
         """A drive that isn't this pass's is logging: one process owns the port."""
         st = load_json(self.vdir / "logs" / ".drive.json")
         if not st or st.get("stopped") or not st.get("log_pid"):
             return False
-        t0 = self.ctx.get("drive_t0")
+        t0 = (self.ctx if ctx is None else ctx).get("drive_t0")
         if t0 and str(st.get("started") or "") >= t0:
             return False
         return bool(self.drive_live(st))
@@ -1179,25 +1206,31 @@ class Session:
     def run(self, phase=None, resume=False, parked=False):
         old = self.load()
         self.parked = parked
-        if (resume or parked) and old:
+        if parked and not drive_pending(old):
+            old = self.adopt_archived_drive(old) or old
+        pending = drive_pending(old)
+        cont = bool(old) and (resume or parked or pending)
+        phases = ["drive", "pi"] if parked else [phase] if phase else list(PHASES)
+        # before anything is archived: someone else's drive owns the port
+        if self.drive_busy((old or {}).get("context") or {} if cont else {}) and any(p != "pi" for p in phases):
+            raise Stop(f"A drive is logging (logs/.drive.json): one process owns the port. `./diag "
+                       f"{self.vdir.name} drive stop` first.")
+        if cont:
             self.state = old
             self.only = set(old["only"]) if old.get("only") and self.only is None else self.only
-            print(f"Resuming the pass started {old['started']}.")
+            print(f"Resuming the pass started {old['started']}."
+                  + ("" if resume or parked else " Its drive isn't graded yet, so this run continues it (after "
+                     f"parking: ./diag {self.vdir.name} car_checks parked)."))
         elif parked:
             raise Stop("no car checks pass here: nothing to stop. `./diag <vehicle> drive stop` stops any drive.")
         else:
             if old and any(v.get("status") != "done" for v in old.get("phases", {}).values()):
-                keep = self.state_path.with_name(f".car_checks_{old['started'].replace(' ', '_').replace(':', '')}.json")
-                os.replace(self.state_path, keep)
+                keep = self.archive(old)
                 print(f"The last pass ({old['started']}) wasn't finished; kept as {self.rel(keep)}. Starting a new "
                       "one (use --resume to continue a pass).")
             self.state = self.new_state()
             self.save()
         self.prev = {k: v.get("status") for k, v in self.state["phases"].items()}
-        phases = ["drive", "pi"] if parked else [phase] if phase else list(PHASES)
-        if self.drive_busy() and any(p != "pi" for p in phases):
-            raise Stop(f"A drive is logging (logs/.drive.json): one process owns the port. `./diag "
-                       f"{self.vdir.name} drive stop` first.")
         fns = {"keyon": self.phase_keyon, "warm": self.phase_warm, "drive": self.phase_drive, "pi": self.phase_pi}
         need = {"keyon": (79, 80, 81), "warm": (78, 82, 83), "drive": (86,), "pi": (84, 85)}
         current = None
@@ -1208,8 +1241,9 @@ class Session:
                 if not self.wants(*need[ph]):
                     continue
                 if ph in ("keyon", "warm") and self.ctx.get("drive_running") and self.own_drive():
-                    raise Stop("this pass's drive is still logging (it owns the port): after parking run "
-                               f"`./diag {self.vdir.name} car_checks parked`")
+                    print(f"{PHASE_TITLE[ph]}: not now, this pass's drive is logging (it owns the port). After "
+                          f"parking: ./diag {self.vdir.name} car_checks parked, then --resume.")
+                    continue
                 current = ph
                 self.state["phases"][ph] = {"status": "running"}
                 self.save()
@@ -1225,11 +1259,8 @@ class Session:
             print("\nStopping (Ctrl-C)...", flush=True)
             if self.ctx.get("drive_running"):
                 try:
-                    if self.own_drive():
+                    if self.own_json():   # drive stop signals only processes it confirms, finishes captures
                         self.stop_drive()
-                    elif self.own_json():   # can't see its processes: --resume / parked checks again
-                        print(f"The drive may still be logging: run `./diag {self.vdir.name} car_checks parked` "
-                              f"(or `./diag {self.vdir.name} drive stop`).")
                     else:
                         self.ctx["drive_running"] = False
                 except KeyboardInterrupt:
@@ -1244,6 +1275,34 @@ class Session:
         print(f"\nReport: {self.rel(md)}")
         self.print_summary()
         return 0
+
+    def adopt_archived_drive(self, current):
+        """`parked` with no ungraded drive in the current pass: the archived pass whose drive is .drive.json's
+        (its drive_t0 at or before that drive's start) becomes the current pass again. Returns it or None."""
+        dj = load_json(self.vdir / "logs" / ".drive.json") or {}
+        started = str(dj.get("started") or "")
+        best = None
+        for p in self.state_path.parent.glob(".car_checks_*.json"):
+            s = load_json(p)
+            t0 = ((s or {}).get("context") or {}).get("drive_t0")
+            if s and s.get("schema") == SCHEMA and drive_pending(s) and t0 and started >= t0:
+                if best is None or t0 > best[1]:
+                    best = (p, t0, s)
+        if not best:
+            return None
+        if current:
+            self.archive(current)
+        os.replace(best[0], self.state_path)
+        print(f"Found this drive's pass ({best[2]['started']}) in {best[0].name}: continuing it.")
+        return best[2]
+
+    def archive(self, old):
+        stamp = old["started"].replace(" ", "_").replace(":", "")
+        keep, n = self.state_path.with_name(f".car_checks_{stamp}.json"), 2
+        while keep.exists():
+            keep, n = self.state_path.with_name(f".car_checks_{stamp}_{n}.json"), n + 1
+        os.replace(self.state_path, keep)
+        return keep
 
     def halt(self, phase, why):
         for name, st in self.state["steps"].items():
@@ -1318,6 +1377,25 @@ class Session:
         t.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(t, js)
         return md
+
+
+def stopped_by(rec):
+    """'' when a tool's JSON says it ran to the end, else why it stopped (its error, or Ctrl-C): no pass then."""
+    rec = rec or {}
+    return ("Ctrl-C" if rec.get("interrupted") else "") or (f"error: {rec['error']}" if rec.get("error") else "")
+
+
+def _when(text):
+    try:
+        return dt.datetime.strptime(str(text), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def drive_pending(state):
+    """A pass whose drive was started (or may have been) and isn't graded yet."""
+    c = (state or {}).get("context") or {}
+    return bool(c.get("drive_running") or c.get("drive_ungraded"))
 
 
 def scan_ok(rec, out):

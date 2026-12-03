@@ -60,6 +60,9 @@ class Car:
         self.discover_garbage = False
         self.mod_result = None      # force every module's result (e.g. "no_answer")
         self.mc_error = None
+        self.stop_rc = 0
+        self.wall_s = None          # the drive's start-to-stop seconds when the log is shorter (logger died)
+        self.json_error = {}        # tool -> error text written into its JSON ("probe", "read", "discover")
 
     # -------------------------------------------------------------- runner
     def __call__(self, args, python=False):
@@ -152,7 +155,7 @@ class Car:
                               "MS-CAN not available on this adapter or firmware (STP 53 answered ?)"},
                "switched": ["MS-CAN"] if self.ms_switched else [], "adapter_restored": self.discover_restored,
                "restore_problems": [] if self.discover_restored else ["STPR said 53"], "answered_obd": ["PCM"],
-               "modules": mods}
+               "modules": mods, "error": self.json_error.get("discover"), "interrupted": False}
         d = self.vdir / "scans"
         d.mkdir(exist_ok=True)
         js = d / f"modules_{DAY}_1001.json"
@@ -178,7 +181,8 @@ class Car:
             else:
                 dids[d] = {"name": d, "status": "not_supported", "status_text": "not supported (7F 22 31)",
                            "value": None}
-        rec = {"kind": kind, "adapter_restored": True, "modules": {"PCM": {"dids": dids}}}
+        rec = {"kind": kind, "adapter_restored": True, "modules": {"PCM": {"dids": dids}},
+               "error": self.json_error.get(kind.split("_")[1])}
         d = self.vdir / "scans"
         d.mkdir(exist_ok=True)
         js = d / f"enhanced_{DAY}_{kind}.json"
@@ -244,7 +248,10 @@ class Car:
     def dstop(self, args):
         self.write_csv(self.drive_csv, int(self.drive_rate * self.drive_s), self.drive_rate)
         st = json.loads((self.vdir / "logs" / ".drive.json").read_text())
-        st["stopped"] = f"{DAY} 11:15"
+        if self.stop_rc:
+            return self.stop_rc, "Traceback (most recent call last):\nOSError: disk full\n"
+        t0 = dt.datetime.strptime(st["started"], "%Y-%m-%d %H:%M:%S")
+        st["stopped"] = (t0 + dt.timedelta(seconds=self.wall_s or self.drive_s)).strftime("%Y-%m-%d %H:%M:%S")
         (self.vdir / "logs" / ".drive.json").write_text(json.dumps(st), encoding="utf-8")
         for i, (trig, codes) in enumerate(self.captures):
             p = self.vdir / "logs" / f"{self.drive_csv.stem}_capture_11050{i}_{trig}.json"
@@ -772,7 +779,7 @@ class CtrlCInDriveStart(Base):
         self.assertEqual(self.car.calls[n:], [])
         self.assertEqual(st["phases"]["drive"]["status"], "done")
 
-    def test_resume_stops_own_drive_still_running(self):
+    def test_stops_own_drive_even_when_not_seen_running(self):
         orig = self.car.dstart
 
         def dstart(args):
@@ -781,12 +788,13 @@ class CtrlCInDriveStart(Base):
         self.car.dstart = dstart
         self.answers = [""]
         s = cc.Session(self.vdir, runner=self.car, ask=self.ask, say=self.said.append, today=DAY,
-                       interactive=True, drive_live=lambda st: False)   # the handler saw nothing running
+                       interactive=True, drive_live=lambda st: False)   # its processes can't be seen
         self.assertEqual(s.run(phase="drive"), 130)
-        self.assertNotIn("drive stop", self.car.calls)
-        rc, st = self.run_("drive", resume=True)          # but it was: resume stops and grades it
+        self.assertEqual(self.car.calls[-1], "drive stop")   # still this pass's unstopped drive: stopped anyway
+        n = len(self.car.calls)
+        rc, st = self.run_("drive", resume=True)
         self.assertEqual(rc, 0)
-        self.assertEqual(self.car.calls[-1], "drive stop")
+        self.assertEqual(self.car.calls[n:], [])
         self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
 
     def test_someone_elses_drive_is_not_stopped(self):
@@ -853,6 +861,96 @@ class NotReadNeverPasses(Base):
         self.car.probe_ok = set()
         rc, st = self.run_("warm")
         self.assertEqual(self.grades(st)["78.probe"], cc.FAIL)
+
+
+class DriveNotOrphaned(Base):
+    """Round 2 #1: a plain `run` while this pass's drive logs must not archive (orphan) that pass."""
+
+    def start_drive(self):
+        rc, st = self.run_("drive", interactive=False)
+        self.assertEqual(st["phases"]["drive"]["status"], "driving")
+        return st
+
+    def test_plain_run_during_drive_continues_the_pass(self):
+        first = self.start_drive()
+        rc, st = self.run_("pi", interactive=False)          # Claude does phase D while the owner drives
+        self.assertEqual(rc, 0)
+        self.assertEqual(st["started"], first["started"])
+        self.assertFalse(list((self.vdir / "logs").glob(".car_checks_*.json")))
+        self.assertEqual(st["phases"]["pi"]["status"], "done")
+        rc, st = self.run_(interactive=False)                # a full plain run: still driving, nothing archived
+        self.assertEqual(rc, 0)
+        self.assertEqual(st["phases"]["drive"]["status"], "driving")
+        self.assertNotIn("drive stop", self.car.calls)
+        self.assertFalse(list((self.vdir / "logs").glob(".car_checks_*.json")))
+        rc, st = self.run_(parked=True, interactive=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+
+    def test_parked_finds_an_archived_pass(self):
+        first = self.start_drive()
+        state = self.vdir / "logs" / cc.STATE_NAME
+        state.rename(state.with_name(".car_checks_old.json"))      # archived by an older version, say
+        (self.vdir / "logs" / cc.STATE_NAME).write_text(json.dumps(dict(
+            first, started="2026-12-03 12:00", context={}, phases={"keyon": {"status": "stopped"}})))
+        rc, st = self.run_(parked=True, interactive=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(st["started"], first["started"])
+        self.assertEqual(self.car.calls.count("drive stop"), 1)
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+        self.assertEqual(len(list((self.vdir / "logs").glob(".car_checks_*.json"))), 1)   # the other pass, kept
+
+
+class DriveStopConfirmed(Base):
+    """Round 2 #2: 86.drive passes only after a real stop and a log covering the drive."""
+
+    def test_dead_logger_still_gets_drive_stop(self):
+        self.run_("drive", interactive=False)
+        s = self.session(interactive=False)
+        s.drive_live = lambda st: False          # power cut: none of the drive's processes are left
+        self.assertEqual(s.run(parked=True), 0)
+        self.assertEqual(self.car.calls[-3], "drive stop")
+        self.assertEqual(self.grades(s.state)["86.drive"], cc.PASS)
+
+    def test_failed_stop_needs_a_look(self):
+        self.run_("drive", interactive=False)
+        self.car.stop_rc = 1
+        rc, st = self.run_(parked=True, interactive=False)
+        self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
+        self.assertIn("didn't confirm the stop", st["items"]["86.drive"]["reason"])
+
+    def test_log_shorter_than_the_drive_needs_a_look(self):
+        self.run_("drive", interactive=False)
+        self.car.wall_s = 1800                   # 30 min drive, 15 min of log
+        rc, st = self.run_(parked=True, interactive=False)
+        self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
+        self.assertIn("stopped early", st["items"]["86.drive"]["reason"])
+
+
+class StoppedToolJson(Base):
+    """Round 2 #3: no pass when a tool's JSON says it stopped on an error or Ctrl-C."""
+
+    def test_probe_error(self):
+        self.car.rpm = [750]
+        self.car.json_error = {"probe": "CAN ERROR"}
+        rc, st = self.run_("warm", only={78, 82})
+        g = self.grades(st)
+        self.assertEqual(g["78.probe"], cc.FAIL)
+        self.assertIn("couldn't read: probe stopped (error: CAN ERROR)", st["items"]["78.probe"]["reason"])
+        self.assertEqual(g["82.supported"], cc.FAIL)
+
+    def test_read_error(self):
+        self.car.rpm = [750]
+        self.car.json_error = {"read": "CAN ERROR"}
+        rc, st = self.run_("warm", only={78})
+        self.assertEqual(self.grades(st)["78.read"], cc.FAIL)
+
+    def test_discover_error(self):
+        self.car.json_error = {"discover": "BUFFER FULL"}
+        rc, st = self.run_("keyon")
+        g = self.grades(st)
+        for iid in ("79.discover", "81.switch", "81.answer", "81.saved"):
+            self.assertEqual(g[iid], cc.FAIL, iid)
 
 
 class KeepAwake(unittest.TestCase):
