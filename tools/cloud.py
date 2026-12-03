@@ -5,7 +5,10 @@
   ./diag <vehicle> cloud plan          what to upload: one JSON line per action, ready for the connector
   ./diag <vehicle> cloud mark <rel> <drive_id> --sha256 <hex>   record a file upload: the plan line's sha256
   ./diag <vehicle> cloud mark <rel> <drive_id> [--url URL]      record a folder (rel "", "logs", ...)
-  ./diag <vehicle> cloud status        folder link, car file, how many files are up to date / pending
+  ./diag <vehicle> cloud status        folder link, car file, how many files are up to date / pending (and which)
+  ./diag <vehicle> cloud pending       files not in Drive yet (new or changed); exit 3 if any, 0 if none
+  ./diag run cloud pending --all       the same for every vehicle under vehicles/ that has a Drive folder
+                                       (env CAR_DIAG_VEHICLES or --vehicles DIR overrides; pi/power.sh off uses it)
 
 Claude does the uploads (create_file / update_file). The bytes never pass through the conversation:
   base64Content = the line's "ref" (sha256:<hex>:<absolute path>); the app fills in the file.
@@ -23,11 +26,14 @@ The vehicle's top folder (rel "") is "car-diag · <vehicle>" in My Drive; files 
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
 STATE = ".cloud.json"
+MAX_MB = 100
+PENDING_EXIT = 3   # `cloud pending`: files are waiting (1 stays "the check itself failed")
 SKIP_NAMES = {STATE, ".drive.json", ".gitkeep", ".DS_Store"}
 MIME = {".csv": "text/csv", ".md": "text/markdown", ".json": "application/json", ".txt": "text/plain",
         ".html": "text/html", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
@@ -60,22 +66,63 @@ def files(vdir):
             yield p
 
 
-def plan(vdir, max_mb):
-    st = load(vdir)
-    folders, done = st.get("folders", {}), st.get("files", {})
-    out, need_dirs, skipped = [], [], []
-    if "" not in folders:
-        need_dirs.append({"action": "mkdir", "rel": "", "title": f"car-diag · {vdir.name}", "parent_rel": None,
-                          "note": "top folder in My Drive"})
+def has_folder(vdir):
+    """True when the vehicle's top Drive folder exists (marked in .cloud.json)."""
+    return "" in load(vdir).get("folders", {})
+
+
+def drive_vehicles(root):
+    """Vehicle dirs under root (any depth, e.g. prospects/<dir>) that have a Drive folder, sorted."""
+    root = Path(root)
+    found = [p.parent for p in root.rglob(STATE) if p.is_file()] if root.is_dir() else []
+    return sorted((v for v in found if (v / "profile.md").exists() and has_folder(v)),
+                  key=lambda v: v.relative_to(root).as_posix())
+
+
+def pending(vdir, max_mb=MAX_MB, skipped=None):
+    """Files Drive doesn't have as they are now: [{"rel", "reason": "new"|"changed", "sha256", "path"}].
+    The same set `cloud plan` would upload. Files over max_mb are never uploaded; they go in `skipped`."""
+    done = load(vdir).get("files", {})
+    out = []
     for p in files(vdir):
         rel = p.relative_to(vdir).as_posix()
         if p.stat().st_size > max_mb * 1e6:
-            skipped.append(rel)
+            if skipped is not None:
+                skipped.append(rel)
             continue
         digest = sha256(p)
         prev = done.get(rel)
         if prev and prev.get("sha256") == digest:
             continue
+        out.append({"rel": rel, "reason": "changed" if prev else "new", "sha256": digest, "path": p})
+    return out
+
+
+def _n(k):
+    return f"{k} file{'' if k == 1 else 's'}"
+
+
+def pending_line(vdir):
+    """One line for the end of `drive stop` and similar: how many files still have to go to Drive."""
+    if not has_folder(vdir):
+        return "Drive upload: no Drive folder for this car yet (`cloud plan` makes one; see the car file in CLAUDE.md)"
+    n = len(pending(vdir))
+    if not n:
+        return "Drive upload: everything is up to date"
+    return f"Drive upload: {_n(n)} new or changed, not in Google Drive yet (`cloud plan`, then upload and mark)"
+
+
+def plan(vdir, max_mb):
+    st = load(vdir)
+    folders = st.get("folders", {})
+    out, need_dirs, skipped = [], [], []
+    if "" not in folders:
+        need_dirs.append({"action": "mkdir", "rel": "", "title": f"car-diag · {vdir.name}", "parent_rel": None,
+                          "note": "top folder in My Drive"})
+    done = st.get("files", {})
+    for item in pending(vdir, max_mb, skipped):
+        p, rel, digest = item["path"], item["rel"], item["sha256"]
+        prev = done.get(rel)
         parent = p.parent.relative_to(vdir).as_posix()
         parent = "" if parent == "." else parent
         parts = parent.split("/") if parent else []
@@ -131,23 +178,51 @@ def mark(vdir, rel, drive_id, url, sha=None):
     print(f"marked {rel or '(top folder)'} -> {drive_id}")
 
 
+def list_pending(items, limit=20, indent="  "):
+    for x in items[:limit]:
+        print(f"{indent}{x['rel']} ({x['reason']})")
+    if len(items) > limit:
+        print(f"{indent}... and {len(items) - limit} more")
+
+
 def status(vdir):
     st = load(vdir)
-    pending = 0
-    for p in files(vdir):
-        rel = p.relative_to(vdir).as_posix()
-        if st.get("files", {}).get(rel, {}).get("sha256") != sha256(p):
-            pending += 1
+    skipped = []
+    todo = pending(vdir, skipped=skipped)
     print(f"Drive folder: {st.get('folder_url') or 'not created yet'}")
     print(f"Car file:     {st.get('car_file_url') or 'not created yet'}")
-    print(f"Files:        {len(st.get('files', {}))} uploaded, {pending} new or changed")
+    print(f"Files:        {len(st.get('files', {}))} uploaded, {len(todo)} new or changed"
+          + (f", {len(skipped)} over {MAX_MB} MB (not uploaded)" if skipped else ""))
+    list_pending(todo)
+
+
+def pending_cmd(a):
+    """`cloud pending`: print what's waiting; exit PENDING_EXIT if anything is, 0 if nothing."""
+    if a.all:
+        root = Path(a.vehicles or os.environ.get("CAR_DIAG_VEHICLES") or Path(__file__).resolve().parent.parent / "vehicles")
+        vdirs = drive_vehicles(root)
+        label = lambda v: v.relative_to(root).as_posix()  # noqa: E731
+    else:
+        vdirs = [Path.cwd()]
+        label = lambda v: v.name  # noqa: E731
+    total = 0
+    for v in vdirs:
+        todo = pending(v)
+        if todo:
+            total += len(todo)
+            print(f"{label(v)}: {_n(len(todo))} not in Google Drive yet")
+            list_pending(todo, indent="    ")
+    if not total:
+        print("Drive upload: everything is up to date" if vdirs else "Drive upload: no vehicle has a Drive folder")
+        return 0
+    return PENDING_EXIT
 
 
 def main():
     ap = argparse.ArgumentParser(prog="diag <vehicle> cloud", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     pp = sub.add_parser("plan")
-    pp.add_argument("--max-mb", type=float, default=100)
+    pp.add_argument("--max-mb", type=float, default=MAX_MB)
     pm = sub.add_parser("mark")
     pm.add_argument("rel")
     pm.add_argument("drive_id")
@@ -157,14 +232,21 @@ def main():
     pc.add_argument("drive_id")
     pc.add_argument("url")
     sub.add_parser("status")
+    pq = sub.add_parser("pending", help="files not in Drive yet; exit 3 if any")
+    pq.add_argument("--all", action="store_true", help="every vehicle under vehicles/ with a Drive folder")
+    pq.add_argument("--vehicles", help="with --all: the vehicles dir (default: env CAR_DIAG_VEHICLES, else ./vehicles of the repo)")
     a = ap.parse_args()
     vdir = Path.cwd()
+    if a.cmd == "pending" and a.all:
+        sys.exit(pending_cmd(a))
     if not (vdir / "profile.md").exists():
         sys.exit("run as ./diag <vehicle> cloud ... (no profile.md here)")
     if a.cmd == "plan":
         plan(vdir, a.max_mb)
     elif a.cmd == "mark":
         mark(vdir, a.rel, a.drive_id, a.url, a.sha256)
+    elif a.cmd == "pending":
+        sys.exit(pending_cmd(a))
     elif a.cmd == "car-file":
         st = load(vdir)
         st.update(car_file_id=a.drive_id, car_file_url=a.url)

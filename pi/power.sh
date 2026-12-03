@@ -2,6 +2,9 @@
 # Shut down or reboot the Pi without a password, so Claude (or you) can do it from the phone.
 #
 #   pi/power.sh off       say "Shutting down", then power off. Unplug when the green light stops blinking.
+#                         First checks every car with a Drive folder: if files haven't been uploaded yet
+#                         (`cloud pending --all`), it lists them and does NOT power off.
+#   pi/power.sh off --anyway   power off even with files waiting to upload (they stay on the Pi)
 #   pi/power.sh reboot    say "Rebooting", then reboot (Claude comes back on its own if autostart is installed)
 #   pi/power.sh setup     once, needs your password: allow your user to power off/reboot without one
 #   pi/power.sh remove    undo setup
@@ -18,8 +21,35 @@ say() {  # spoken if voice is on and a speaker is attached; always printed
   echo "$1"
 }
 
+uploads_pending() {  # 0 = nothing waiting; else prints what is (or why the check failed)
+  local out rc=0
+  out="$(cd "$REPO" && ./diag run cloud pending --all 2>&1)" || rc=$?
+  [ "$rc" -eq 0 ] && return 0
+  if [ "$rc" -eq 3 ]; then
+    echo "Not shutting down: these files haven't reached Google Drive yet."
+    echo "$out" | sed 's/^/  /'
+    echo "Upload them first (tell Claude \"update the car file\"), or power off anyway: pi/power.sh off --anyway"
+  else
+    echo "Not shutting down: couldn't check for files waiting to upload (exit $rc):"
+    echo "$out" | sed 's/^/  /'
+    echo "Power off anyway: pi/power.sh off --anyway"
+  fi
+  return 1
+}
+
 case "${1:-}" in
   off)
+    if [ "${2:-}" = "--anyway" ]; then
+      if ! out="$(cd "$REPO" && ./diag run cloud pending --all 2>&1)"; then
+        echo "Powering off anyway. Left on the Pi, not in Google Drive:"
+        echo "$out" | sed 's/^/  /'
+      fi
+    elif [ -n "${2:-}" ]; then
+      echo "unknown option: $2 (only --anyway)"; exit 2
+    elif ! uploads_pending; then
+      say "Files not uploaded yet. Not shutting down." >/dev/null
+      exit 1
+    fi
     say "Shutting down. Unplug when the green light stops blinking."
     exec systemctl poweroff --no-ask-password ;;
   reboot)
@@ -40,5 +70,5 @@ EOF
   remove)
     sudo rm -f "$RULE"
     echo "Removed. Shutdown needs sudo again." ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
 esac
