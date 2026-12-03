@@ -306,12 +306,13 @@ def main():
                 if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
                     for c in chunks(sec, per):
                         vals.update(query(e, c))
-                ev = None
+                evs = []
                 if codes and 0x01 in vals:  # a fresh PID 01 reading (not forward-filled)
-                    ev = guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
-                                                     lambda kinds: capture.read_kinds(e, kinds, can)))
-                if codes and n % 4 == 0 and not ev:  # Mode 07 alone every ~30 s, on slow rows only
-                    ev = guarded(lambda: codes.poll(time.time() - t0, lambda kinds: capture.read_kinds(e, kinds, can)))
+                    evs = guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
+                                                      lambda kinds: capture.read_kinds(e, kinds, can))) or []
+                if codes and n % 4 == 0:  # Mode 07 alone every ~30 s, on slow rows only
+                    evs += guarded(lambda: codes.poll(time.time() - t0,
+                                                      lambda kinds: capture.read_kinds(e, kinds, can))) or []
                 if codes and codes.notice:
                     print(f"\n{codes.notice}", flush=True)
                     codes.notice = None
@@ -321,9 +322,10 @@ def main():
                 row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
                 w.writerow(row)
                 f.flush()
-                if ev and ev.get("reasons"):
-                    print(f"\nCAPTURE {row['wall']} {'; '.join(ev['reasons'])}", flush=True)
-                if ev:
+                for ev in evs:
+                    if ev.get("action") in ("new", "followup") and ev.get("reasons"):
+                        later = "" if ev["action"] == "new" else " (later step of an earlier capture)"
+                        print(f"\nCAPTURE {row['wall']} {'; '.join(ev['reasons'])}{later}", flush=True)
                     guarded(lambda: rec.code_event(ev, row))
                 guarded(lambda: rec.row(row))
                 n += 1
@@ -340,6 +342,9 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            if codes:  # an event still held for its codes gets its file with the honest note
+                for ev in guarded(lambda: codes.finish(time.time() - t0)) or []:
+                    guarded(lambda: rec.code_event(ev, {"t_s": rec.last_t, "wall": ""}))
             guarded(lambda: rec.close())  # captures still collecting: cut short with what was logged
     el = time.time() - t0
     print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / el:.1f} Hz)")

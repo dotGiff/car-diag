@@ -12,10 +12,10 @@ Used by obd_log (drive logs only: test names containing "drive"), drive_watch (s
                            counts stored codes only. Pending and stored are each judged against their own
                            start-of-drive list; codes present at the start never trigger. An unreadable or cut-short
                            reply (scan_data.dtc_undecoded), and NO DATA on CAN, is never "codes went away" and never
-                           a new code: it's re-read every 5 s (6 times), then on every 30 s poll. On other buses a
-                           NO DATA-only reply counts as "none" only for a baseline seen twice, never over a known
-                           list. A code that goes pending -> stored (light on) is one event: the later step goes in
-                           the first capture's "followups".
+                           a new code. On other buses a NO DATA-only reply counts as "none" only for a baseline seen
+                           twice, never over a known list. One new code = one capture; its later steps (pending ->
+                           stored, light on, back after a clear) are "followups" on its own file. Events read with
+                           codes unreadable are settled by a ledger (CodeWatch): re-read every 5 s while unresolved.
   column rules     (off)   {"all": [{column, op, value}, ...], "for_s": N} on the logged columns.
 
 Capture file: logs/<drive log stem>_capture_<HHMMSS>_<trigger>.json next to the drive log (so `cloud plan`
@@ -39,9 +39,10 @@ TRIGGERS_FILE = Path(__file__).with_name("triggers.json")
 TAG = "_capture_"
 OPS = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
 CODE_CONDITIONS = {"new_or_mil_on"}
-RETRY_EVERY_S, RETRIES = 5.0, 6
-AMEND_S = 60.0  # a capture saved with unreadable codes takes codes/reasons read this long after it (its after-window)
+RETRY_EVERY_S, RETRIES = 5.0, 6  # re-read unreadable codes every 5 s (6 times at the start or a change)
 PENDING_EVERY_S = 30.0  # Mode 07 poll while a drive log runs (one request; slow rows only)
+REREAD_S = 300.0  # an unresolved item keeps the 5 s re-reads this long (then the 30 s poll); a held event gets its file
+CLAIM_S = 600.0   # an unresolved capture takes new stored codes (up to its count rise) while younger than this
 
 
 # ---------------------------------------------------------------------------------------------- triggers
@@ -122,87 +123,123 @@ def read_codes(e, can=True):
 
 
 class CodeWatch:
-    """The new_engine_code rule. Feed it every fresh PID 01 reading (pid01) and call poll() on slow rows. It
-    decides when to read codes (read(kinds) -> read_kinds-style dict) and returns an event dict or None.
+    """The new_engine_code rule. Feed it every fresh PID 01 reading (pid01) and call poll() on slow rows; both
+    return a list of events (often empty). It decides when to read codes (read(kinds) -> read_kinds-style dict).
 
     Each kind (pending, stored) is judged against its own start-of-drive baseline; a kind whose baseline isn't
-    readable yet never makes a code "new" (its first clean read becomes the baseline), and is re-read on the
-    5 s retries and then on every slow poll. A stored-count rise is evidence on its own. A code read before
-    never becomes "new" again and an unreadable/NO DATA reply never makes one "gone".
-    One physical code event gives one capture. Event keys: action, reasons, new_codes, before, after, where
-    action is
-      "new"       a new capture
-      "update"    belongs to the capture saved with unreadable codes, while its window (AMEND_S) is open:
-                  codes read since, a light/count change, or new codes inside that window
-      "followup"  a later step (light on / count rise) of codes captured earlier this drive: added to that
-                  capture, decided only on readable stored codes
-      "hold"      light/count changed with codes unreadable after something was captured: wait for a re-read
-                  before deciding new vs followup (the resolved event has from_hold; never read -> its own
-                  "new" capture marked unresolved)."""
+    readable yet never makes a code "new" (its first clean read becomes the baseline). Codes there at the start
+    never trigger, even when they come back or light the lamp. An unreadable/NO DATA reply never makes a code
+    "gone" or "new".
+
+    A ledger of items, one per capture (or per event still waiting for its codes):
+      - every code captured as new is mapped to its item (owner); a mapped code is never new again, and its
+        later steps (pending -> stored, the light it turns on, coming back after a clear) are followups on
+        that code's own item;
+      - each light-on / stored-count rise is its own item. Read with codes unreadable, it's "unresolved" with
+        need = codes it still has to explain (the count rise). The next complete stored read settles every
+        unresolved item, oldest first: new stored codes go to the oldest item that still needs them (up to its
+        need, if it's under CLAIM_S old), the rest are explained by codes already known (followups), or the
+        item keeps an honest note;
+      - an unresolved event that a known code could explain (one captured earlier still pending, or a start
+        code) is held without a file: settled by the read, or given a file with a "can't tell" note after
+        REREAD_S;
+      - a count drop below an item's level closes its claim; while anything is unresolved and under REREAD_S
+        old, codes are re-read every RETRY_EVERY_S, else on the 30 s poll.
+    Events: {"action": "new"|"update"|"followup"|"hold"|"drop", "item": id, ...}. "new" is a new capture file
+    (the only one that alerts); "update" fills an item's file; "followup" adds a later step to the file of item
+    `item` ("anchor": the held event's id, whose moment it is); "hold"/"drop" start/end a held moment."""
 
     def __init__(self):
         self.state = None                          # (mil, count) last processed
         self.known = {k: None for k in KINDS}      # last accepted list per kind
         self.base = {k: None for k in KINDS}       # start-of-drive set per kind, None until readable
         self.nodata = {k: False for k in KINDS}    # last read of the kind was a (non-CAN) NO DATA
-        self.seen, self.captured = set(), set()    # every code read this drive; codes that were "new"
+        self.seen = set()                          # every code read this drive (start codes and captured ones)
+        self.known_n = None                        # stored codes counted per ECU in the last accepted read
+        self.owner = {}                            # code -> id of the item that captured it as new
+        self.items = {}                            # id -> item (see _item)
+        self._ids = 0
         self.retry_at, self.retries_left = None, 0
-        self.wait = None   # {"until", "unexplained"}: the capture just saved had unreadable codes: it takes what's
-                           # read until "until" (its window), and after that only stored codes explaining its
-                           # count rise ("unexplained" codes still to account for)
-        self.hold = None   # {"reasons", "before", "until"}: light/count change waiting for readable codes
-        self.next_poll = None
+        self.next_poll = self.next_reread = None
         self.notice, self._noticed = None, False
 
     def snapshot(self, mil, count, codes):
         return {"mil": mil, "count": count, "stored": codes.get("stored"), "pending": codes.get("pending")}
 
+    # ------------------------------------------------------------------ reading
     def pid01(self, mil, count, t, read):
-        """One fresh PID 01 reading at t_s = t. Codes are read on the first reading, a change, or a due retry."""
+        """One fresh PID 01 reading at t_s = t. Codes are read on the first reading, a change, a due baseline
+        retry, or every RETRY_EVERY_S while an item is unresolved (under REREAD_S old)."""
+        evs = self._tick(t)
         first = self.state is None
         changed = not first and (mil, count) != self.state
-        retry = self.retry_at is not None and t >= self.retry_at
-        if not (first or changed or retry):
-            return self._expire(t)
+        due = (self.retry_at is not None and t >= self.retry_at) or \
+            (self._fast(t) and (self.next_reread is None or t >= self.next_reread))
+        if not (first or changed or due):
+            return evs
         prev = self.state
         before = None if first else self.snapshot(*prev, self.known)
+        prev_stored = self.known["stored"]
         self.state = (mil, count)
         self.next_poll = t + PENDING_EVERY_S  # 07 is read now
         acc, new = self._absorb(self._read(read, KINDS, count))
         self._schedule(acc, t, fresh=first or changed)
-        if first:
-            return None
-        mil_on = changed and mil and not prev[0]
-        count_up = changed and isinstance(count, int) and isinstance(prev[1], int) and count > prev[1]
-        return self._event(t, acc, new, mil_on, count_up and f"stored code count rose {prev[1]} → {count}",
-                           before, self.snapshot(mil, count, acc), count - prev[1] if count_up else 0)
+        if not first:
+            ints = isinstance(count, int) and isinstance(prev[1], int)
+            mil_on = changed and mil and not prev[0]
+            rise = count - prev[1] if changed and ints and count > prev[1] else 0
+            drop = changed and ints and count < prev[1]
+            evs += self._step(t, acc, new, prev_stored, mil_on, rise, prev[1], drop, before,
+                              self.snapshot(mil, count, acc))
+        self.next_reread = t + RETRY_EVERY_S if self._fast(t) else None
+        return evs
 
     def poll(self, t, read):
-        """Slow-row poll, at most every PENDING_EVERY_S: Mode 07, plus Mode 03 while stored is unreadable or
-        an event waits for its codes."""
+        """Slow-row poll, at most every PENDING_EVERY_S: Mode 07, plus Mode 03 while stored is unreadable or an
+        item is unresolved."""
+        evs = self._tick(t)
         if self.state is None or (self.next_poll is not None and t < self.next_poll):
-            return self._expire(t) if self.state is not None else None
+            return evs
         self.next_poll = t + PENDING_EVERY_S
         kinds = ["pending"]
-        if self.base["stored"] is None or self.wait or self.hold or self.retry_at is not None:
+        if self.base["stored"] is None or self._open() or self.retry_at is not None or self._behind():
             kinds.append("stored")
         before = self.snapshot(*self.state, self.known)
+        prev_stored = self.known["stored"]
         acc, new = self._absorb(self._read(read, kinds, self.state[1]))
         if all(acc.get(k) is not None for k in kinds):
             self.retry_at = None
-        return self._event(t, acc, new, False, None, before, self.snapshot(*self.state, {**self.known, **acc}))
+        return evs + self._step(t, acc, new, prev_stored, False, 0, self.state[1], False, before,
+                                self.snapshot(*self.state, {**self.known, **acc}))
 
+    def finish(self, t=None):
+        """Drive over: a held event never settled gets its file with the honest note."""
+        evs = []
+        for it in self._open():
+            if not it["file"]:
+                it["note"] = self._cant_tell(it, t)
+                evs += self._file(it, {}, [], it["after"])
+            it["open"] = False
+        return evs
 
     def _read(self, read, kinds, count):
         codes = read(kinds)
         codes = {k: codes.get(k) for k in kinds} | {"stored_n": codes.get("stored_n")}
         st = codes.get("stored")
-        if isinstance(st, list) and isinstance(count, int):
+        if isinstance(st, list):
             n = codes["stored_n"] if codes["stored_n"] is not None else len(st)
-            if n < count:  # PID 01 counts more stored codes than arrived: partial
+            if isinstance(count, int) and n < count:  # PID 01 counts more stored codes than arrived: partial
                 codes["stored"] = None
+            else:
+                self.known_n = n
         codes.pop("stored_n")
         return codes
+
+    def _behind(self):
+        """PID 01 counts more stored codes than the last complete stored read showed (it was cut short or
+        unreadable since): keep reading Mode 03 on the poll."""
+        n = self.state[1] if self.state else None
+        return isinstance(n, int) and (self.known_n is None or self.known_n < n)
 
     def _accept(self, k, v):
         """The list to take from this read, or None (unreadable / not trusted)."""
@@ -231,89 +268,10 @@ class CodeWatch:
                 new += [c for c in a if c not in self.seen and c not in self.base[k] and c not in new]
             self.known[k] = a
             self.seen |= set(a)
-        return acc, new
-
-    def _expire(self, t):
-        """Time-outs on a call that reads nothing: the wait window closing, or a hold that was never read."""
-        if self.wait and t > self.wait["until"] and not self.wait["unexplained"]:
-            self.wait = None
-        if self.hold and t >= self.hold["until"]:
-            return self._unresolved()
-        return None
-
-    def _unresolved(self):
-        h, self.hold = self.hold, None
-        self.wait = {"until": h["t"] + AMEND_S, "unexplained": h.get("rise", 0)}
-        return {"action": "new", "from_hold": True, "reasons": h["reasons"], "new_codes": [],
-                "before": h["before"], "after": h["after"],
-                "note": "codes unreadable at the time: can't tell whether this is a code captured earlier this drive"}
-
-    def _event(self, t, acc, new, mil_on, count_reason, before, after, rise=0):
-        unreadable = any(v is None for v in acc.values())
-        stored = set(acc.get("stored") or [])
-        reasons = ["check engine light came on"] if mil_on else []
-        for c in new:
-            kinds = [k for k in KINDS if c in (acc.get(k) or [])]
-            reasons.append(f"new {' and '.join(kinds)} code {c}")
-        if count_reason and not any(c in stored for c in new):
-            reasons.append(count_reason)
-        else:
-            rise = 0  # the new stored code explains the rise
-        w = self.wait
-        if w and t > w["until"] and not w["unexplained"]:
-            self.wait = w = None
-        # past its window, a waiting capture takes only stored codes that explain its count rise
-        explains = bool(w) and w["unexplained"] > 0 and bool(new) and set(new) <= stored \
-            and len(new) <= w["unexplained"]
-        ev = None
-        if w and (t <= w["until"] or explains):   # the capture saved with unreadable codes: it's this one
-            if reasons or not unreadable:
-                ev = {"action": "update", "reasons": reasons, "new_codes": new, "before": before, "after": after}
-            w["unexplained"] = max(0, w["unexplained"] - len([c for c in new if c in stored]))
-            if not unreadable:
-                self.wait = None
-        elif self.hold:
-            h = self.hold
-            h["reasons"] += [r for r in reasons if r not in h["reasons"]]
-            h["rise"] = h.get("rise", 0) + rise
-            if new or not unreadable:  # readable now (or a new code shows anyway): decide
-                self.hold = None
-                if any(c in stored for c in new):  # the new stored code explains the count rise
-                    h["reasons"] = [r for r in h["reasons"] if not r.startswith("stored code count rose")]
-                ev = {"action": self._kind(acc, new), "from_hold": True, "reasons": h["reasons"],
-                      "new_codes": new, "before": h["before"], "after": after}
-                if ev["action"] == "new" and unreadable:
-                    self.wait = {"until": h["t"] + AMEND_S, "unexplained": h["rise"] if not new else 0}
-            else:
-                h["after"] = after
-                if t >= h["until"]:
-                    ev = self._unresolved()
-        else:
-            if w and not unreadable:   # past the window, clean read, nothing to explain any more
-                self.wait = None
-            if reasons:
-                if unreadable and not new and self.captured:  # new vs later step? re-read first
-                    self.hold = {"reasons": reasons, "before": before, "after": after, "t": t, "rise": rise,
-                                 "until": t + RETRIES * RETRY_EVERY_S}
-                    return {"action": "hold"}
-                ev = {"action": self._kind(acc, new), "reasons": reasons, "new_codes": new, "before": before,
-                      "after": after}
-                if ev["action"] == "new" and unreadable:
-                    self.wait = {"until": t + AMEND_S, "unexplained": rise}
-        if ev:
-            self.captured |= set(new)
-        return ev
-
-    def _kind(self, acc, new):
-        """'followup' when there's no new code and the readable stored codes beyond the start list were all
-        captured earlier this drive (pending -> stored); else 'new'."""
-        st, base = acc.get("stored"), self.base["stored"]
-        if new or not self.captured or st is None or base is None:
-            return "new"
-        grown = set(st) - base
-        return "followup" if grown and grown <= self.captured else "new"
+        return acc, sorted(new)
 
     def _schedule(self, acc, t, fresh):
+        """Baseline retries: an unreadable read at the start or at a change is re-read every 5 s (6 times)."""
         if all(v is not None for v in acc.values()):
             self.retry_at, self.retries_left = None, 0
             return
@@ -329,6 +287,185 @@ class CodeWatch:
                 kinds = " and ".join(k for k in KINDS if self.base[k] is None)
                 self.notice = (f"captures limited: start codes unreadable ({kinds}); "
                                f"re-reading every {PENDING_EVERY_S:.0f} s")
+
+    # ------------------------------------------------------------------ ledger
+    def _item(self, t, reasons, need, level, before, after):
+        self._ids += 1
+        it = {"id": self._ids, "t": t, "reasons": list(reasons), "codes": [], "need": need, "level": level,
+              "file": False, "open": False, "held": False, "before": before, "after": after, "note": None, "cands": []}
+        self.items[it["id"]] = it
+        return it
+
+    def _open(self):
+        return sorted((i for i in self.items.values() if i["open"]), key=lambda i: (i["t"], i["id"]))
+
+    def _fast(self, t):
+        return any(t - i["t"] < REREAD_S for i in self._open())
+
+    def _tick(self, t):
+        """Time-outs: a held event gets its file after REREAD_S; a claim closes after CLAIM_S."""
+        evs = []
+        for it in self._open():
+            if not it["file"] and t - it["t"] >= REREAD_S:
+                it["note"] = self._cant_tell(it, t)
+                evs += self._file(it, {}, [], it["after"])
+            if t - it["t"] >= CLAIM_S:
+                it["open"] = False   # keeps its note; later new codes get their own capture
+        return evs
+
+    def _candidates(self):
+        """Codes that could explain a light/count change without being new: captured earlier this drive or there
+        at the start, and not known to be stored already."""
+        st = set(self.known["stored"] or [])
+        pool = set(self.owner) | (self.base["pending"] or set()) | (self.base["stored"] or set())
+        return sorted(c for c in pool if c not in st)
+
+    def _cant_tell(self, it, t):
+        what = ", ".join(f"{c} ({'captured earlier this drive' if c in self.owner else 'there at the start'})"
+                         for c in it["cands"])
+        long = f" for {t - it['t']:.0f} s" if t is not None else ""
+        return (f"codes unreadable{long}: can't tell whether this is a new code or {what}" if what
+                else NOTE_UNREAD)
+
+    @staticmethod
+    def _code_reasons(codes, acc):
+        out = []
+        for c in codes:
+            kinds = [k for k in KINDS if c in (acc.get(k) or [])]
+            out.append(f"new {' and '.join(kinds) or 'stored'} code {c}")
+        return out
+
+    def _file(self, it, acc, codes, after, drop_count=False):
+        """A new capture file for item it, with these new codes."""
+        it["file"] = True
+        for c in codes:
+            self.owner[c] = it["id"]
+            it["codes"].append(c)
+        reasons = [r for r in it["reasons"] if not (drop_count and r.startswith("stored code count rose"))]
+        ev = {"action": "new", "item": it["id"], "reasons": reasons + self._code_reasons(codes, acc),
+              "new_codes": list(codes), "before": it["before"], "after": after}
+        if it["note"]:
+            ev["note"] = it["note"]
+        return [ev]
+
+    def _close(self, it, why):
+        it["open"] = False
+        it["note"] = f"{it['note'] or NOTE_UNREAD}. {why}"
+        if it["file"]:
+            return [{"action": "update", "item": it["id"], "reasons": [], "new_codes": [], "note": it["note"]}]
+        return self._file(it, {}, [], it["after"])
+
+    def _step(self, t, acc, new, prev_stored, mil_on, rise, prev_count, drop, before, after):
+        evs = []
+        count = self.state[1]
+        if drop:  # codes were cleared: an item counting on a higher level can't claim any more
+            for it in self._open():
+                if isinstance(it["level"], int) and count < it["level"]:
+                    evs += self._close(it, "The stored code count dropped back before the codes were read.")
+        reasons = (["check engine light came on"] if mil_on else []) + \
+                  ([f"stored code count rose {prev_count} → {count}"] if rise else [])
+        if "stored" not in acc and not reasons and self.known["stored"] is not None and not self._behind():
+            if new:   # pending-only poll; the stored list read last is still current
+                return evs + self._file(self._item(t, [], 0, count, before, after), acc, new, after)
+            return evs
+        if acc.get("stored") is None:
+            return evs + self._unread(t, acc, new, reasons, rise, count, before, after)
+        return evs + self._settle(t, acc, new, prev_stored, reasons, rise, count, before, after)
+
+    def _unread(self, t, acc, new, reasons, rise, count, before, after):
+        """Stored codes unreadable (or not read): new pending codes get their capture now; a light/count change
+        is an unresolved item (held when a known code could explain it)."""
+        if not new and not reasons:
+            return []
+        it = self._item(t, reasons, rise, count, before, after)
+        it["open"] = True   # settled by the next complete stored read
+        if new:
+            it["note"] = NOTE_UNREAD_STORED if reasons else NOTE_STORED_LATER
+            return self._file(it, acc, new, after)
+        it["cands"] = self._candidates()
+        if it["cands"]:
+            it["held"] = True
+            return [{"action": "hold", "item": it["id"]}]
+        it["note"] = NOTE_UNREAD
+        return self._file(it, acc, [], after)
+
+    def _settle(self, t, acc, new, prev_stored, reasons, rise, count, before, after):
+        """A complete stored read: settle every unresolved item (oldest first), then this read's own change."""
+        st = set(acc["stored"])
+        pool = [c for c in new if c in st]
+        grown = None if prev_stored is None else sorted(st - set(prev_stored) - set(new))
+        evs, updates, follows, drops = [], {}, {}, []
+        for it in self._open():
+            it["open"] = False
+            take, pool = pool[:it["need"]], pool[it["need"]:]
+            if not take and not it["need"] and it["codes"]:   # its codes are known: fill in the stored list
+                it["note"] = None
+                evs.append({"action": "update", "item": it["id"], "after": after, "note": None})
+            elif take and it["file"]:
+                for c in take:
+                    self.owner[c] = it["id"]
+                    it["codes"].append(c)
+                it["note"] = None
+                updates[it["id"]] = ev = {"action": "update", "item": it["id"], "new_codes": take,
+                                          "reasons": self._code_reasons(take, acc), "after": after, "note": None}
+                evs.append(ev)
+            elif take:   # a held event: its new code makes it a capture, at the held moment
+                evs += self._file(it, acc, take, after)
+            else:
+                evs += self._explain(it, grown, st, after, updates, follows, drops)
+        own_new = pool + [c for c in new if c not in st]
+        if own_new or reasons:
+            it = self._item(t, reasons, rise, count, before, after)
+            if own_new:
+                evs += self._file(it, acc, own_new, after, drop_count=bool(rise) and any(c in st for c in own_new))
+            else:
+                evs += self._explain(it, grown, st, after, updates, follows, drops)
+        return evs + list(follows.values()) + drops
+
+    def _explain(self, it, grown, st, after, updates, follows, drops):
+        """Item it got no new code from a complete stored read: explain it by codes already known."""
+        if grown is None:
+            src, note = [], NOTE_NO_BASE
+        else:
+            src = grown or sorted(st)
+            note = None
+        mine = [c for c in src if self.owner.get(c) not in (None, it["id"])]
+        itself = [c for c in src if self.owner.get(c) == it["id"]]
+        start = [c for c in src if c not in self.owner]
+        if grown is not None and not (mine or itself or start):
+            note = NOTE_NOTHING
+        for c in mine:   # a later step of a code captured earlier: on that code's own file
+            o = self.owner[c]
+            if o in updates:
+                updates[o]["reasons"] += [r for r in it["reasons"] if r not in updates[o]["reasons"]]
+                continue
+            f = follows.setdefault(o, {"action": "followup", "item": o, "reasons": [], "codes": [],
+                                       "after": after})
+            f["codes"].append(c)
+            f["reasons"] += [r for r in it["reasons"] if r not in f["reasons"]]
+            if not it["file"]:
+                f["anchor"] = it["id"]
+        if it["file"]:
+            if note is None and not itself:
+                note = "Codes read later show no new code: " + "; ".join(
+                    [f"{c} was captured earlier this drive" for c in mine] +
+                    [f"{c} was there at the start" for c in start]) + "."
+            it["note"] = note
+            return [{"action": "update", "item": it["id"], "reasons": [], "new_codes": [], "after": after,
+                     "note": note}]
+        if note:     # nothing known explains it: it's evidence on its own
+            it["note"] = note
+            return self._file(it, {}, [], after)
+        if it["held"]:   # explained by known codes (followups above) or start codes only (never a trigger)
+            drops.append({"action": "drop", "item": it["id"]})
+        return []
+
+
+NOTE_UNREAD = "codes unreadable at the time: can't tell which code this is"
+NOTE_UNREAD_STORED = "stored codes unreadable at the time: the count rise isn't matched to a code yet"
+NOTE_STORED_LATER = "stored codes unreadable at the time"
+NOTE_NO_BASE = "stored codes before this were unreadable: can't tell which stored code is new"
+NOTE_NOTHING = "codes read later show no stored code that explains this"
 
 
 # ---------------------------------------------------------------------------------------------- files
@@ -444,43 +581,53 @@ class Recorder:
         self.triggers = [t for t in (load_triggers() if triggers is None else triggers) if t["enabled"]]
         self.open = []    # {"path", "name", "to"}: captures still collecting their after-window
         self.held = {}    # column rule name -> since t_s, or "fired"
-        self.held_row = None  # row of a code event on hold (codes unreadable), until it's decided
+        self.files = {}   # (code rule name, CodeWatch item id) -> capture file
+        self.anchors = {}  # CodeWatch item id -> row of a held event (its moment), until it's decided
         self.last_t = None
 
     def code_rules(self):
         return [t for t in self.triggers if "codes" in t["condition"]]
 
     def code_event(self, ev, row):
-        action = ev.get("action", "new")
+        """One CodeWatch event. Files are found by the event's item (the code's own capture), never by age."""
+        action, item = ev.get("action", "new"), ev.get("item")
         if action == "hold":   # remember the moment: the capture (or followup) is anchored here once decided
-            self.held_row = self.held_row or {"t_s": row.get("t_s"), "wall": row.get("wall")}
+            self.anchors.setdefault(item, {"t_s": row.get("t_s"), "wall": row.get("wall")})
             return
-        if ev.get("from_hold") and self.held_row:
-            row = self.held_row
-        self.held_row = None
+        if action == "drop":
+            self.anchors.pop(item, None)
+            return
+        at = self.anchors.pop(item, None) if action == "new" else self.anchors.get(ev.get("anchor"))
         for trig in self.code_rules():
-            mine = [p for p in captures_for(self.log) if _trigger_of(p) == trig["name"]]
-            if mine and action == "update":
-                self._amend(mine[-1], ev)
-            elif mine and action == "followup":
-                self._followup(mine[-1], ev, row)
-            elif ev["reasons"]:
-                self.start(trig, row, reasons=ev["reasons"], extra={
+            path = self.files.get((trig["name"], item))
+            if action == "new" and ev.get("reasons"):
+                self.files[(trig["name"], item)] = self.start(trig, at or row, reasons=ev["reasons"], extra={
                     "new_codes": ev["new_codes"], "codes_before": ev["before"], "codes_after": ev["after"],
                     **({"codes_note": ev["note"]} if ev.get("note") else {})})
+            elif path and action == "update":
+                self._amend(path, ev)
+            elif path and action == "followup":
+                self._followup(path, ev, at or row)
 
     def _amend(self, path, ev):
         rec = json.loads(path.read_text(encoding="utf-8"))
-        rec["reasons"] += [r for r in ev["reasons"] if r not in rec["reasons"]]
-        rec["new_codes"] += [c for c in ev["new_codes"] if c not in rec["new_codes"]]
-        rec["codes_after"] = ev["after"]
+        rec["reasons"] += [r for r in ev.get("reasons") or [] if r not in rec["reasons"]]
+        rec["new_codes"] += [c for c in ev.get("new_codes") or [] if c not in rec["new_codes"]]
+        if "after" in ev:
+            rec["codes_after"] = ev["after"]
+        if "note" in ev:   # None: settled, the "can't tell" note goes
+            if ev["note"]:
+                rec["codes_note"] = ev["note"]
+            else:
+                rec.pop("codes_note", None)
         rec["reason"] = "; ".join(rec["reasons"])
         _write(path, rec)
 
     def _followup(self, path, ev, row):
         rec = json.loads(path.read_text(encoding="utf-8"))
         rec.setdefault("followups", []).append({"time": str(row.get("wall") or ""), "t_s": _num(row.get("t_s")),
-                                                "reason": "; ".join(ev["reasons"]), "codes_after": ev["after"]})
+                                                "reason": "; ".join(ev["reasons"]), "codes": ev.get("codes") or [],
+                                                "codes_after": ev["after"]})
         _write(path, rec)
 
     def row(self, row):
@@ -537,13 +684,6 @@ class Recorder:
             except (OSError, ValueError, KeyError):
                 pass
         self.open = []
-
-
-def _trigger_of(p):
-    try:
-        return json.loads(Path(p).read_text(encoding="utf-8")).get("trigger")
-    except (OSError, ValueError):
-        return None
 
 
 def _num(x):
