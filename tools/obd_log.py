@@ -269,10 +269,32 @@ def main():
     t0, n = time.time(), 0
     sec_cols, last_sec = set(columns(sec)), {}
     drive = bool(args) and "drive" in args[0]
-    codes = capture.CodeWatch() if drive and 0x01 in sec else None
-    rec = capture.Recorder(path) if drive else None
-    if drive and 0x01 not in sec:
-        print("ECU doesn't report PID 01: no new-code captures this drive.")
+    codes = rec = None
+    if drive:
+        try:
+            rec = capture.Recorder(path)
+            codes = capture.CodeWatch() if 0x01 in sec else None
+            if not codes:
+                print("ECU doesn't report PID 01: no new-code captures this drive.")
+        except Exception as ex:  # noqa: BLE001  a capture problem must never stop the log
+            print(f"captures off: {ex}", flush=True)
+            rec = None
+    can = per == 6
+
+    def guarded(fn):
+        """Run a capture step; on any error (bad trigger list, disk full, ...) print one warning and switch
+        captures off for this drive. Adapter errors still propagate, like any other read."""
+        nonlocal codes, rec
+        if not rec:
+            return None
+        try:
+            return fn()
+        except SerialException:
+            raise
+        except Exception as ex:  # noqa: BLE001
+            print(f"\ncaptures off: {type(ex).__name__}: {ex}", flush=True)
+            codes = rec = None
+            return None
     with f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
@@ -286,21 +308,24 @@ def main():
                         vals.update(query(e, c))
                 ev = None
                 if codes and 0x01 in vals:  # a fresh PID 01 reading (not forward-filled)
-                    ev = codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
-                                     lambda: capture.read_codes(e))
+                    ev = guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
+                                                     lambda kinds: capture.read_kinds(e, kinds, can)))
                 if codes and n % 4 == 0 and not ev:  # Mode 07 alone every ~30 s, on slow rows only
-                    ev = codes.poll_pending(time.time() - t0, lambda: capture.read_pending(e))
+                    ev = guarded(lambda: codes.poll(time.time() - t0, lambda kinds: capture.read_kinds(e, kinds, can)))
+                if codes and codes.notice:
+                    print(f"\n{codes.notice}", flush=True)
+                    codes.notice = None
                 row = flatten(vals)
                 last_sec.update({k: v for k, v in row.items() if k in sec_cols})
                 row = {**last_sec, **row}  # forward-fill secondary PIDs between reads
                 row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
                 w.writerow(row)
                 f.flush()
-                if rec:
-                    if ev:
-                        rec.code_event(ev, row)
-                        print(f"\nCAPTURE {row['wall']} {'; '.join(ev['reasons'])}", flush=True)
-                    rec.row(row)
+                if ev and ev["reasons"]:
+                    print(f"\nCAPTURE {row['wall']} {'; '.join(ev['reasons'])}", flush=True)
+                if ev:
+                    guarded(lambda: rec.code_event(ev, row))
+                guarded(lambda: rec.row(row))
                 n += 1
                 if n == 1:
                     print(f"\nFirst row saved {row['wall']}.", flush=True)
@@ -315,8 +340,7 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
-            if rec:
-                rec.close()  # captures still collecting: cut short with what was logged
+            guarded(lambda: rec.close())  # captures still collecting: cut short with what was logged
     el = time.time() - t0
     print(f"\nSaved {path}: {n} rows in {el:.0f}s ({n / el:.1f} Hz)")
     e.close()

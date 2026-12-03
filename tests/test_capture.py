@@ -129,10 +129,11 @@ def run_drive(vdir, scenario, secs=300, name="test_drive_1200"):
     try:
         with mock.patch.object(sys, "argv", argv), mock.patch("obd_log.open_adapter", return_value=car), \
                 mock.patch("obd_log.time", clock), mock.patch("capture.time", clock, create=True), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(buf := io.StringIO()):
             obd_log.main()
     finally:
         os.chdir(cwd)
+    car.out = buf.getvalue()
     return out, car
 
 
@@ -198,7 +199,10 @@ class FixtureDrive(unittest.TestCase):
                 s.update(count=1)
             return s
         log, _ = run_drive(self.v, sc)
-        self.assertEqual(caps(log), [])
+        cs = caps(log)  # the count rise itself is evidence (one capture), but P0420 is never "new"
+        self.assertEqual(len(cs), 1)
+        self.assertEqual(cs[0]["new_codes"], [])
+        self.assertIn("count rose 1 → 2", cs[0]["reason"])
 
     def test_unreadable_reply_is_not_a_new_code_but_a_readable_retry_is(self):
         def sc(t):
@@ -236,7 +240,8 @@ class FixtureDrive(unittest.TestCase):
         log, _ = run_drive(self.v, sc)
         cs = caps(log)
         self.assertEqual(len(cs), 1)
-        self.assertEqual(cs[0]["new_codes"], [])  # can't tell P0456 from a new code
+        self.assertEqual(cs[0]["new_codes"], ["P0301"])  # stored is judged on its own (readable) baseline
+        self.assertNotIn("P0456", cs[0]["new_codes"])     # pending never readable: P0456 is never "new"
         self.assertIn("check engine light", cs[0]["reason"])
         self.assertIsNone(cs[0]["codes_before"]["pending"])
 
@@ -477,6 +482,226 @@ class AroundTheLogger(unittest.TestCase):
         hits = diag.matches(self.v, "logs/*test_drive*")
         self.assertIn(log, hits)
         self.assertNotIn(p, hits)
+
+
+# ------------------------------------------------------------------------------------------ review round 1
+class Ecus:
+    """A fake adapter answering Modes 03/07 with fixed reply lines (for read_codes)."""
+
+    def __init__(self, replies):
+        self.replies = replies
+
+    def cmd(self, c, wait=5.0):
+        return list(self.replies[c])
+
+
+def reads(pending, stored, stored_n=None):
+    d = {"pending": pending, "stored": stored}
+    if stored_n is not None:
+        d["stored_n"] = stored_n
+    return lambda *_: dict(d)
+
+
+class NoDataIsNotAList(unittest.TestCase):  # finding 1
+    def test_no_data_on_can_is_unreadable_and_on_other_buses_is_marked(self):
+        self.assertIsNone(capture._codes(["NO DATA"]))
+        self.assertIs(capture._codes(["NO DATA"], can=False), capture.NODATA)
+        self.assertEqual(capture._codes(["7E8 02 47 00"]), [])
+        self.assertIsNone(capture._codes(["CAN ERROR"]))
+
+    def test_transient_no_data_at_start_never_makes_a_start_code_new(self):
+        w = capture.CodeWatch()
+        self.assertIsNone(w.pid01(False, 0, 0, reads(capture._codes(["NO DATA"]), [])))
+        self.assertIsNone(w.poll(31, reads(["P0301"], [])))  # first clean read is the pending baseline
+
+    def test_non_can_baseline_needs_two_matching_no_data_reads(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, reads(capture.NODATA, []))
+        self.assertIsNone(w.poll(31, reads(["P0301"], [])))   # one NO DATA isn't a baseline: P0301 is old
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, reads(capture.NODATA, []))
+        w.poll(31, reads(capture.NODATA, []))                 # twice: the baseline is "none"
+        ev = w.poll(62, reads(["P0301"], []))
+        self.assertEqual(ev["new_codes"], ["P0301"])
+
+    def test_no_data_never_replaces_a_known_list(self):
+        w = capture.CodeWatch()
+        w.pid01(False, 0, 0, reads(["P0456"], []))
+        self.assertIsNone(w.poll(31, reads(capture.NODATA, [])))
+        self.assertEqual(w.known["pending"], ["P0456"])        # not "gone"
+        self.assertIsNone(w.poll(62, reads(["P0456"], [])))   # and not new when it's read again
+
+
+class PerKindReadiness(unittest.TestCase):  # finding 2
+    def test_pending_checks_run_while_stored_stays_unreadable(self):
+        w = capture.CodeWatch()
+        w.pid01(True, 1, 0, reads([], None))
+        for t in range(2, 40, 2):
+            w.pid01(True, 1, t, reads([], None))
+        ev = w.poll(70, reads(["P0171"], None))
+        self.assertEqual(ev["new_codes"], ["P0171"])
+
+    def test_unreadable_kind_is_retried_on_the_slow_poll(self):
+        w = capture.CodeWatch()
+        w.pid01(True, 1, 0, reads([], None))
+        for t in range(2, 40, 2):
+            w.pid01(True, 1, t, reads([], None))
+        asked = []
+        w.poll(70, lambda kinds: asked.append(tuple(kinds)) or {"pending": [], "stored": ["P0420"]})
+        self.assertIn("stored", asked[0])
+        self.assertEqual(w.base["stored"], {"P0420"})
+
+    def test_count_rise_without_a_stored_baseline_is_a_trigger(self):
+        w = capture.CodeWatch()
+        w.pid01(True, 1, 0, reads([], None))
+        for t in range(2, 40, 2):
+            w.pid01(True, 1, t, reads([], None))
+        ev = w.pid01(True, 2, 80, reads([], ["P0300", "P0420"]))
+        self.assertTrue(any("count rose 1 → 2" in r for r in ev["reasons"]), ev)
+
+    def test_same_code_from_two_ecus_matches_the_count(self):
+        e = Ecus({"03": ["7E8 04 43 01 01 33", "7E9 04 43 01 01 33"], "07": ["7E8 02 47 00", "7E9 02 47 00"]})
+        r = capture.read_codes(e)
+        self.assertEqual((r["stored"], r["stored_n"]), (["P0133"], 2))
+        w = capture.CodeWatch()
+        w.pid01(True, 2, 0, lambda *_: capture.read_codes(e))
+        self.assertEqual(w.base["stored"], {"P0133"})
+        self.assertEqual(w.poll(70, reads(["P0171"], ["P0133"], 2))["new_codes"], ["P0171"])
+
+    def test_unreadable_start_is_said_once(self):
+        log, car = run_drive(tempfile.mkdtemp(), lambda t: {"garble": {"03"}}, secs=120)
+        self.assertEqual(car.out.count("captures limited: start codes unreadable"), 1)
+
+
+class CountRiseIsEvidence(unittest.TestCase):  # finding 3
+    def test_count_rise_with_light_on_and_codes_unreadable_saves_then_amends(self):
+        def sc(t):
+            s = {"mil": True, "count": 1, "stored": ["P0420"]}
+            if t >= 120:
+                s.update(count=2, stored=["P0171", "P0420"])
+            if 120 <= t < 200:
+                s["garble"] = {"03", "07"}
+            return s
+        with tempfile.TemporaryDirectory() as d:
+            log, _ = run_drive(d, sc, secs=400)
+            cs = caps(log)
+        self.assertEqual(len(cs), 1, [c["reason"] for c in cs])
+        c = cs[0]
+        self.assertLess(c["t_s"], 125)
+        self.assertIn("count rose 1 → 2", c["reason"])
+        self.assertEqual(c["codes_after"]["stored"], ["P0171", "P0420"])  # amended by the clean re-read
+        self.assertEqual(c["new_codes"], ["P0171"])
+
+
+class PendingToStoredMerge(unittest.TestCase):  # finding 4
+    def test_old_stored_code_in_baseline_still_merges(self):
+        def sc(t):
+            s = {"count": 1, "stored": ["P0456"]}
+            if t >= 100:
+                s["pending"] = ["P0301"]
+            if t >= 200:
+                s.update(mil=True, count=2, stored=["P0301", "P0456"])
+            return s
+        with tempfile.TemporaryDirectory() as d:
+            log, _ = run_drive(d, sc, secs=400)
+            cs = caps(log)
+        self.assertEqual(len(cs), 1, [c["reason"] for c in cs])
+        self.assertEqual(len(cs[0]["followups"]), 1)
+
+    def test_unreadable_read_at_the_light_still_merges(self):
+        def sc(t):
+            s = {"pending": ["P0301"]} if t >= 100 else {}
+            if t >= 200:
+                s.update(mil=True, count=1, stored=["P0301"])
+            if 200 <= t < 203:
+                s["garble"] = {"03"}
+            return s
+        with tempfile.TemporaryDirectory() as d:
+            log, _ = run_drive(d, sc, secs=400)
+            cs = caps(log)
+        self.assertEqual(len(cs), 1, [c["reason"] for c in cs])
+        ups = cs[0]["followups"]
+        self.assertEqual(len(ups), 1)
+        self.assertEqual(ups[0]["codes_after"]["stored"], ["P0301"])  # filled in by the retry
+
+
+class ShortBeforeWindow(unittest.TestCase):  # finding 5
+    def test_trigger_early_in_the_log_says_the_before_window_is_short(self):
+        with tempfile.TemporaryDirectory() as d:
+            log, _ = run_drive(d, misfire_at(20), secs=200)
+            c = caps(log)[0]
+        self.assertLess(c["before_logged_s"], 25)
+        self.assertGreater(c["before_logged_s"], 15)
+        self.assertIn("before-window", c["note"])
+        self.assertEqual(c["status"], "complete")
+
+    def test_full_before_window_has_no_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            log, _ = run_drive(d, misfire_at(120))
+            c = caps(log)[0]
+        self.assertGreater(c["before_logged_s"], 59)
+        self.assertEqual(c["note"], "")
+
+
+class MidnightOrder(unittest.TestCase):  # finding 6
+    def test_captures_are_in_start_order_across_midnight(self):
+        import csv as _csv
+        import datetime as _dt
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "2026-12-02_test_drive_2359.csv"
+            trig = capture.validate([{"name": "new_engine_code", "enabled": True, "before_s": 60, "after_s": 60,
+                                      "condition": {"codes": "new_or_mil_on"}, "say": "x"}])
+            r = capture.Recorder(log, trig)
+            base = _dt.datetime(2026, 12, 2, 23, 59, 30)
+            ev = {"reasons": ["new pending code P0171"], "new_codes": ["P0171"], "before": {}, "after": {}}
+            fol = {"reasons": ["check engine light came on"], "new_codes": [], "before": {}, "after": {},
+                   "followup": True}
+            with open(log, "w", newline="") as f:
+                w = _csv.DictWriter(f, ["t_s", "wall", "rpm"])
+                w.writeheader()
+                for i in range(400):
+                    t = i * 0.5
+                    row = {"t_s": t, "wall": (base + _dt.timedelta(seconds=t)).strftime("%H:%M:%S"), "rpm": 800}
+                    w.writerow(row)
+                    f.flush()
+                    if i in (4, 100):
+                        r.code_event(ev, row)
+                    if i == 150:
+                        r.code_event(fol, row)
+                    r.row(row)
+            r.close()
+            recs = [json.loads(p.read_text(encoding="utf-8")) for p in capture.captures_for(log)]
+        self.assertEqual([c["t_s"] for c in recs], [2.0, 50.0])
+        self.assertEqual(len(recs[1].get("followups") or []), 1)   # the newest capture, after midnight
+        self.assertFalse(recs[0].get("followups"))
+
+
+class CaptureNeverStopsTheLog(unittest.TestCase):  # finding 7
+    def test_broken_trigger_list_logs_on_without_captures(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d) / "triggers.json"
+            bad.write_text('{"triggers": [{"name": "Bad Name"}]}', encoding="utf-8")
+            with mock.patch("capture.TRIGGERS_FILE", bad):
+                log, car = run_drive(d, misfire_at(120), secs=200)
+            rows = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(caps(log), [])
+        self.assertGreater(float(rows[-1].split(",")[0]), 195)
+        self.assertEqual(car.out.count("captures off"), 1)
+
+    def test_write_error_mid_drive_logs_on(self):
+        real, calls = capture._write, []
+
+        def flaky(path, rec):
+            calls.append(path)
+            if len(calls) >= 2:
+                raise OSError(28, "No space left on device")
+            return real(path, rec)
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch("capture._write", flaky):
+                log, car = run_drive(d, misfire_at(120), secs=300)
+            rows = log.read_text(encoding="utf-8").splitlines()
+        self.assertGreater(float(rows[-1].split(",")[0]), 295)
+        self.assertEqual(car.out.count("captures off"), 1)
 
 
 if __name__ == "__main__":
