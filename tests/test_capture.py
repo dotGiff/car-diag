@@ -1400,6 +1400,66 @@ class Pid01CostsNoChunk(unittest.TestCase):  # round 4, finding 3
         self.assertLess(cs[0]["t_s"], 120 + capture.PENDING_EVERY_S + 3)
 
 
+class StartPendingCodeMatures(unittest.TestCase):  # PR #92 review: pending at the start, stored mid-drive
+    @staticmethod
+    def m(t, key="7E8:P0301", unread=()):
+        on = t >= 100
+        st = [key] if on else []
+        if any(a <= t < b for a, b in unread):
+            st = None
+        return on, int(on), {"pending": [key], "stored": st}
+
+    def test_codewatch_repro_gives_one_new_event(self):
+        w = capture.CodeWatch()
+        evs = []
+        for t in range(0, 200, 2):
+            mil, n, c = self.m(t)
+            evs += w.pid01(mil, n, t, R(c)) + w.poll(t, R(c))
+        self.assertEqual([e["action"] for e in evs], ["new"])
+        self.assertIn("check engine light came on", evs[0]["reasons"])
+        self.assertIn("pending code P0301 (ECU 7E8) confirmed: now stored", evs[0]["reasons"])
+
+    def test_in_a_drive_one_capture_then_known(self):
+        def m2(t):   # matures at 100, the light flaps after: one capture, never again
+            on = t >= 100
+            return on and (int(t) // 50) % 2 == 0, int(on), {"pending": ["P0301"], "stored": ["P0301"] if on else []}
+        cs = drive_caps(m2)
+        self.assertEqual([c["new_codes"] for c in cs], [["P0301"]])
+        self.assertEqual(cs[0]["t_s"], 100.0)
+
+    def test_per_ecu_key(self):
+        cs = drive_caps(lambda t: self.m(t, "7E9:P0700"))
+        self.assertEqual([cap_keys(c) for c in cs], [["7E9:P0700"]])
+
+    def test_stored_unreadable_when_it_matures_is_captured_at_the_light(self):
+        cs = drive_caps(lambda t: self.m(t, unread=[(100, 140)]))
+        self.assertEqual([c["new_codes"] for c in cs], [["P0301"]])
+        self.assertEqual(cs[0]["t_s"], 100.0)   # the held light, not the read
+
+    def test_through_the_decoder_and_no_data(self):
+        for noncan in (False, True):
+            with self.subTest(noncan=noncan):
+                def m3(t):
+                    mil, n, c = self.m(t)
+                    if noncan and not c["stored"]:
+                        c["stored"] = capture.NODATA
+                    return mil, n, c
+                cs = drive_caps(m3, reader=decoded(noncan))
+                self.assertEqual([cap_keys(c) for c in cs], [["7E8:P0301"]])
+
+    def test_stored_at_the_start_still_never_triggers(self):
+        self.assertEqual(drive_caps(lambda t: (t >= 100, 1, {"pending": ["P0301"], "stored": ["P0301"]})), [])
+
+    def test_code_captured_as_pending_mid_drive_goes_stored_as_a_followup(self):
+        def f(t):
+            p = ["P0301"] if t >= 50 else []
+            on = t >= 100
+            return on, int(on), {"pending": p, "stored": ["P0301"] if on else []}
+        cs = drive_caps(f)
+        self.assertEqual(len(cs), 1)
+        self.assertEqual([u["t_s"] for u in ups(cs[0])], [100.0])
+
+
 # ------------------------------------------------------------------------------------------ review round 5
 def guess(ev):
     return "best guess" in (ev.get("note") or "")
@@ -1707,6 +1767,11 @@ def random_drive(seed, secs=900):
     ecus = {"7E8"} | ({"7E9"} if any(k.startswith("7E9:") for k in eps) or r2.random() < 0.5 else set())
     if "7E9" in ecus and r2.random() < 0.25:
         counted.add("7E9:")
+    matured = {}   # a code pending at the start that goes stored mid-drive (two-trip logic: the light comes on)
+    for c in sorted(start):
+        e = eps[c][0]
+        if len(eps[c]) == 1 and e[1] is None and e[2] is None and r2.random() < 0.5:
+            e[1] = matured[c] = r2.uniform(30, secs - 250)
     silent = []
     if "7E9" in ecus and r2.random() < 0.35:
         a = 0.0 if r2.random() < 0.5 else r2.uniform(10, secs - 130)
@@ -1729,7 +1794,7 @@ def random_drive(seed, secs=900):
 
     first = {c: min(e[0] for e in es) for c, es in eps.items()}   # pending or stored, whichever first
     truth = {"start": set(start), "fresh": set(fresh), "first": first, "view": view, "noncan": noncan,
-             "spans": spans, "silent": silent, "ecus": ecus, "counted": counted}
+             "spans": spans, "silent": silent, "ecus": ecus, "counted": counted, "matured": matured}
     return codes_at, truth
 
 
@@ -1811,7 +1876,8 @@ def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
             if key in truth["start"] and not gone_at_base and \
                     not ("NO DATA" in note and any(map(no_data_start, ("pending", "stored")))) and \
                     not ("didn't answer at the start" in note and key.startswith("7E9:")) and \
-                    not ("returning after a clear" in note and returning):
+                    not ("returning after a clear" in note and returning) and \
+                    not (key in truth["matured"] and (c["t_s"] >= truth["matured"][key] - 0.5 or "best guess" in note)):
                 bad.append(f"start code {key} called new")
             elif key not in truth["start"] and key not in truth["fresh"]:
                 bad.append(f"{key} was never on the car")
@@ -1891,10 +1957,13 @@ def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
             for k in ("pending", "stored"):
                 if readable(t, k):
                     before |= set(reads[t][2][k])
-    for key in truth["fresh"]:   # readable for a poll interval after its kind's baseline: must be caught
-        if in_start_read(key):
-            continue
-        for k in ("pending", "stored"):
+    def in_stored_start(key):
+        bt = w.base_t["stored"]
+        return bt is not None and readable(bt, "stored") and key in reads[bt][2]["stored"]
+    must = [(key, ("pending", "stored")) for key in truth["fresh"] if not in_start_read(key)] + \
+        [(key, ("stored",)) for key in truth["matured"] if not in_stored_start(key)]   # its stored step is new
+    for key, kinds in must:   # readable for a poll interval after its kind's baseline: must be caught, once
+        for k in kinds:
             bt = w.base_t[k]
             if bt is None or w.base[k] is None:
                 continue
@@ -1939,7 +2008,7 @@ class RandomDrives(unittest.TestCase):
     def test_the_simulator_covers_the_hard_cases(self):
         n = {k: 0 for k in ("unreadable", "unreadable_at_0", "nodata", "nodata03", "partial", "clear", "count_rise",
                             "start_codes", "two_new", "other_ecu", "same_dtc_two_ecus", "count_not_len", "noncan",
-                            "ecu_silent", "ecu_silent_at_0", "code_free_ecu", "tcm_in_pid01")}
+                            "ecu_silent", "ecu_silent_at_0", "code_free_ecu", "tcm_in_pid01", "start_pending_matures")}
         for seed in ORACLE_SEEDS:
             codes_at, truth = random_drive(seed)
             seen = [codes_at(t) for t in range(0, 900, 2)]
@@ -1960,6 +2029,7 @@ class RandomDrives(unittest.TestCase):
             n["ecu_silent"] += bool(truth["silent"])
             n["ecu_silent_at_0"] += any(a == 0 for a, _ in truth["silent"])
             n["tcm_in_pid01"] += "7E9:" in truth["counted"]
+            n["start_pending_matures"] += bool(truth["matured"])
             n["code_free_ecu"] += "7E9" in truth["ecus"] and not any(k.startswith("7E9:") for k in keys)
         self.assertTrue(all(v >= 10 for v in n.values()), n)
 

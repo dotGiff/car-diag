@@ -8,7 +8,7 @@
       "before_s": 60,
       "after_s": 60,
       "say": "New engine code. Saved.",
-      "about": "A pending or stored code that wasn't there at the start of the drive, or the check engine light turning on. Codes present at the start never trigger."
+      "about": "A pending or stored code that wasn't there at the start of the drive, or the check engine light turning on. A code stored at the start never triggers; a code pending at the start that goes stored does."
     },
     {
       "name": "charging_dip",
