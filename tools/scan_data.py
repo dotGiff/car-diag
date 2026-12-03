@@ -66,7 +66,8 @@ Schema (SCHEMA = 1). Bump it on any change a reader must know about; add fields 
                     read, stopped); then every module's codes are unknown. When true:
                   make, chosen_by, bus (the default bus), buses [bus name] (default first, then extra buses such as
                     MS-CAN, #81), bus_status {bus: "read" | why not, e.g. "MS-CAN not available on this adapter or
-                    firmware (STP 53 answered ?)"}, switched [extra bus entered], request ("19 02 8F"), protocol
+                    firmware (STP 53 answered ?)", or "no module answered (...)" when every module asked there was
+                    silent}, silent_buses [bus name] (those buses; same rule as module discover), switched [extra bus entered], request ("19 02 8F"), protocol
                     (ATDPN), interrupted bool, error str|null,
                   adapter_restored bool (false = unplug and replug; the scan then skips python-OBD and says so),
                   restore_problems [str], unread [module name]: every module whose codes are unknown (any result

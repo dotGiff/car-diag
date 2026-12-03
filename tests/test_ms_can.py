@@ -335,6 +335,56 @@ class Review1(unittest.TestCase):
         self.assertEqual((st["ACM"], st["SJB"]), ("present", "no_answer"))
 
 
+class Review2(unittest.TestCase):
+    """Review round 2: a code read where every MS-CAN module was silent says so at bus level (same rule as
+    module_discover.silent_buses), never a plain "read"."""
+
+    def test_silent_ms_can_bus_in_codes(self):
+        car = Car({"760": {REQ: frames("768", DET)}})  # ABS answers on HS-CAN; nothing on MS-CAN
+        res = read(car, "ABS", "SJB", "ACM")
+        self.assertEqual(res["bus_status"]["HS-CAN"], "read")
+        self.assertEqual(res["bus_status"]["MS-CAN"], mc.SILENT_BUS)
+        self.assertTrue(mc.SILENT_BUS.startswith("no module answered"))
+        rec = mc.record(res)
+        self.assertEqual(rec["silent_buses"], ["MS-CAN"])
+        self.assertEqual(rec["bus_status"]["MS-CAN"], mc.SILENT_BUS)
+        self.assertEqual((rec["modules"]["SJB"]["stored"], rec["modules"]["ACM"]["stored"]), (None, None))
+        text = "\n".join(mc.markdown(res))
+        self.assertIn("**No module answered on MS-CAN this run:**", text)
+        self.assertNotIn("No module answered on HS-CAN", text)
+
+    def test_one_ms_can_answer_keeps_the_bus_read(self):
+        car = Car({}, ms={"727": {REQ: ["72F 03 59 02 CA"]}})  # ACM answers, SJB silent
+        res = read(car, "SJB", "ACM")
+        self.assertEqual(res["bus_status"]["MS-CAN"], "read")
+        self.assertEqual(res["silent_buses"], [])
+        self.assertNotIn("No module answered", "\n".join(mc.markdown(res)))
+
+    def test_refusal_counts_as_an_answer(self):
+        car = Car({}, ms={"726": {REQ: ["72E 03 7F 19 22"]}})
+        res = read(car, "SJB")
+        self.assertEqual(res["modules"]["SJB"]["result"], "refused")
+        self.assertEqual(res["bus_status"]["MS-CAN"], "read")
+
+    def test_stopped_run_keeps_its_own_status(self):
+        class Cut(Car):
+            def cmd(self, c, *a, **k):
+                if c == "ATSH 727":
+                    raise KeyboardInterrupt
+                return super().cmd(c, *a, **k)
+        res = read(Cut({}), "SJB", "ACM")
+        self.assertTrue(res["interrupted"])
+        self.assertEqual(res["silent_buses"], [])
+        self.assertNotEqual(res["bus_status"]["MS-CAN"], "read")
+
+    @unittest.skipUnless(tmc.HAVE_OBD, "needs the repo venv (python-OBD, pyserial)")
+    def test_silent_ms_can_in_the_scan(self):
+        text, rec, car = tmc.ScanWithModules.run_scan(None, True, answers={"760": {REQ: frames("768", DET)}})
+        self.assertEqual(rec["module_codes"]["bus_status"]["MS-CAN"], mc.SILENT_BUS)
+        self.assertEqual(rec["module_codes"]["silent_buses"], ["MS-CAN"])
+        self.assertIn("**No module answered on MS-CAN this run:**", text)
+
+
 # ----------------------------------------------------------------------------------------------- discovery
 class Discovery(unittest.TestCase):
     def setUp(self):

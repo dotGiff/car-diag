@@ -151,13 +151,24 @@ def targets(profile):
     return profile.modules_in_bus_order()
 
 
+SILENT_BUS = "no module answered (the bus may not be wired or reachable here)"
+
+
+def heard_from(r):
+    """True when the module transmitted from its own response ID this run (codes, no codes, a refusal or an
+    unreadable reply from that ID). no_answer and adapter errors are not hearing from it."""
+    if r["result"] in ("codes", "no_codes", "unsupported", "refused"):
+        return True
+    return r["result"] == "unreadable" and bool(sd.ecu_messages(r.get("raw") or []).get(r["response_id"]))
+
+
 def read_all(elm, profile, vehicle_dir, all_=False, report=None, chosen_by=""):
     """Read codes from every target module through one ModuleLink -> result dict (see record()). The link is
     built (profile validated) before any byte is sent; ATDPN, the reads and the restore sit in one try/finally.
     Skips only modules module_states() calls no_answer, unless all_."""
     res = {"read": False, "make": profile.make, "chosen_by": chosen_by, "reason": None, "modules": {},
            "interrupted": False, "error": None, "restored": None, "restore_problems": [], "protocol": None,
-           "buses": [], "bus_status": {}, "skipped_buses": {}, "switched": []}
+           "buses": [], "bus_status": {}, "skipped_buses": {}, "switched": [], "silent_buses": []}
     if not profile.dtc_mask or "1902" not in map(mp.norm, profile.services):
         res["reason"] = f"the {profile.make} profile doesn't name a module code read (19 02 status mask)"
         return res
@@ -212,6 +223,14 @@ def read_all(elm, profile, vehicle_dir, all_=False, report=None, chosen_by=""):
     asked = [{"module": n} for n, r in res["modules"].items() if r["result"] != "not_asked"]
     res["bus_status"] = mdisc.bus_status(profile, todo if ask is None else ask, asked, res["skipped_buses"],
                                          "Ctrl-C" if res["interrupted"] else ("error" if res["error"] else None))
+    # module_discover.silent_buses()'s rule: a bus read to the end where no module answered can't be told from
+    # a bus that isn't wired or reachable here, so say so instead of a plain "read". The default bus counts as
+    # heard: its protocol (ATDPN) was detected from the engine's answer, as discovery counts 0100.
+    heard = {r["bus"] for r in res["modules"].values() if heard_from(r)} | {bus.name}
+    asked_buses = {r["bus"] for r in res["modules"].values() if r["result"] != "not_asked"}
+    for b in [b for b in res["buses"] if b in asked_buses - heard and res["bus_status"].get(b) == "read"]:
+        res["bus_status"][b] = SILENT_BUS
+        res["silent_buses"].append(b)
     if res["interrupted"] or res["error"]:
         why = "stopped (Ctrl-C)" if res["interrupted"] else "stopped on an error"
         for r in res["modules"].values():
@@ -233,7 +252,7 @@ def record(res):
     mods = {n: {k: v for k, v in r.items() if k != "module"} for n, r in res["modules"].items()}
     return {"read": True, "make": res["make"], "chosen_by": res.get("chosen_by"), "bus": res["bus"],
             "buses": res.get("buses", [res["bus"]]), "bus_status": res.get("bus_status", {}),
-            "switched": res.get("switched", []), "request": res["request"], "protocol": res["protocol"],
+            "silent_buses": res.get("silent_buses", []), "switched": res.get("switched", []), "request": res["request"], "protocol": res["protocol"],
             "interrupted": res["interrupted"],
             "error": res["error"], "adapter_restored": res["restored"], "restore_problems": res["restore_problems"],
             "unread": _unread(res), "status_bits_source": STATUS_BITS_SOURCE, "dtc_source": res.get("dtc_source"),
@@ -277,6 +296,9 @@ def markdown(res):
                      "have, or asleep; it is not proof the system is OK.")
     for why in res.get("skipped_buses", {}).values():
         lines.append(f"**{why}:** its modules were not read; their codes are unknown.")
+    for b in res.get("silent_buses", []):
+        lines.append(f"**No module answered on {b} this run:** the bus may not be wired or reachable here, so its "
+                     "modules' codes are unknown (not “no codes”).")
     if res["interrupted"]:
         lines.append("**Stopped early (Ctrl-C):** modules marked “not read” were not read.")
     if res["error"]:
@@ -307,6 +329,8 @@ def for_scan(elm, vehicle_dir, vin=None, all_=False):
         return res
     for why in res.get("skipped_buses", {}).values():
         print(f"  {why}: those modules were not read.")
+    for b in res.get("silent_buses", []):
+        print(f"  No module answered on {b}: the bus may not be wired or reachable here; its codes are unknown.")
     if not res["restored"]:
         print(f"WARNING: couldn't confirm the adapter was restored ({'; '.join(res['restore_problems'])}). "
               "Unplug and replug the adapter before the next tool.")
