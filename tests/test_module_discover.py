@@ -152,7 +152,7 @@ class Discovery(unittest.TestCase):
         self.assertEqual(by["ABS"]["part_number"], ABS_PN)
         self.assertEqual((by["IPC-HS"]["status"], by["IPC-HS"]["answered_by"], by["IPC-HS"]["part_number"]),
                          ("answered", "3E 00", None))
-        for name in ("RCM", "OCSM", "PSCM", "TCM", "APIM-HS", "HCM"):
+        for name in ("OCSM", "PSCM", "TCM", "APIM-HS", "HCM"):
             self.assertEqual(by[name]["status"], "no answer", name)
             self.assertIsNone(by[name]["part_number"])
         self.assertTrue(res["restored"])
@@ -164,13 +164,34 @@ class Discovery(unittest.TestCase):
         self.assertRegex(out, r"PCM\s+7E0/7E8\s+answered\s+" + PCM_PN)
         self.assertRegex(out, r"HCM\s+734/73C\s+no answer")
 
-    def test_negative_reply_alone_is_no_answer_not_present(self):
-        # Safe direction (caller's rule, stricter than the issue text): only a positive reply from the module's
-        # own response ID counts. 7F to both probes = "no answer", with the NRC kept as detail.
+    def test_negative_reply_from_own_id_is_answered_refused_without_part_number(self):
+        # Only that module transmits from its response ID, so a 7F proves it is there (coordinator, #79).
+        # It proves no part number. Both probes are tried first; the F188 NRC is the one shown.
         by = {r["module"]: r for r in md.discover(Car(fusion()), FORD)["results"]}
-        self.assertEqual(by["RCM"]["status"], "no answer")
+        self.assertEqual(by["RCM"]["status"], "answered (refused: NRC 31)")
+        self.assertIsNone(by["RCM"]["part_number"])
         self.assertIn("7F 31", by["RCM"]["detail"])
         self.assertIn("7F 12", by["RCM"]["detail"])
+
+    def test_refused_module_counts_as_present_in_inventory(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(Car(fusion()), Path(d))
+            inv = json.loads((Path(d) / md.INVENTORY_FILE).read_text())["modules"]["RCM"]
+            self.assertEqual((inv["status"], inv["confidence"], inv["part_number"]),
+                             ("answered (refused: NRC 31)", "checked on this car", None))
+            self.assertIn("RCM", [m.name for m in md.present_modules(Path(d), FORD)])
+
+    def test_cut_short_or_malformed_7f_is_no_answer(self):
+        for lines in (["73F 03 7F 22"], ["73F 02 7F 22"], ["73F 01 7F"]):
+            with self.subTest(lines):
+                car = Car({"737": {"22 F188": lines, "3E 00": lines}})
+                by = {r["module"]: r for r in md.discover(car, FORD)["results"]}
+                self.assertEqual(by["RCM"]["status"], "no answer")
+
+    def test_7f_from_another_id_is_no_answer(self):
+        car = Car({"737": {"22 F188": ["768 03 7F 22 31"], "3E 00": ["768 03 7F 3E 12"]}})
+        by = {r["module"]: r for r in md.discover(car, FORD)["results"]}
+        self.assertEqual(by["RCM"]["status"], "no answer")
 
     def test_silence_is_no_answer_never_absent(self):
         res = md.discover(Car({}), FORD)
@@ -221,10 +242,10 @@ class Discovery(unittest.TestCase):
         self.assertEqual(m["ABS"]["confidence"], "checked on this car")
         self.assertEqual(m["ABS"]["last_answered"], "2026-12-02")
         self.assertEqual(m["ABS"]["part_number"], ABS_PN)
-        self.assertEqual(m["RCM"]["confidence"], "reported")  # never answered: keeps the profile's label
-        self.assertEqual(m["RCM"]["status"], "no answer")
-        self.assertIsNone(m["RCM"]["last_answered"])
-        self.assertEqual([x.name for x in md.present_modules(self.d, FORD)], ["PCM", "ABS", "IPC-HS"])
+        self.assertEqual(m["OCSM"]["confidence"], "reported")  # never answered: keeps the profile's label
+        self.assertEqual(m["OCSM"]["status"], "no answer")
+        self.assertIsNone(m["OCSM"]["last_answered"])
+        self.assertEqual([x.name for x in md.present_modules(self.d, FORD)], ["PCM", "ABS", "IPC-HS", "RCM"])
 
     def test_inventory_keeps_an_earlier_answer(self):
         run(Car(fusion()), self.d)

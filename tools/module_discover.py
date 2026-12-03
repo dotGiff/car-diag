@@ -9,8 +9,10 @@ and ModuleLink (ATSH / ATCRA, restored on every exit):
      = answered; its data is decoded as ASCII (the part or software number).
   2. Otherwise, once: 3E 00 (tester present), only if the profile enables it. A 7E 00 from its own response
      ID = answered.
-  Anything else (silence / NO DATA, 7F negative replies, a reply from another ID, busy 7F xx 78 that never
-  resolves) = "no answer". Never "absent": an option the car doesn't have, a module asleep and a wrong address
+  3. Neither positive, but a well-formed 7F <sid> <NRC> came from its own response ID: "answered (refused: NRC
+     xx)", present (only that module transmits from that ID) but no part number.
+  Anything else (silence / NO DATA, a reply from another ID, a 7F cut short or malformed, busy 7F xx 78 that
+  never resolves) = "no answer". Never "absent": an option the car doesn't have, a module asleep and a wrong address
   all look the same from here. A busy reply (7F xx 78) waits for the real one (ModuleLink).
 The adapter's own reply timeout (ATST, ~200 ms by default) bounds each silent probe; no CAN ID outside the
 table is ever addressed, because an unknown ID may be a normal network message that some module acts on.
@@ -54,12 +56,19 @@ def _nrc_text(rep):
     return mp.STATUS_TEXT[rep.status]
 
 
+def answered(status):
+    """True for "answered" and "answered (refused: NRC xx)": the module transmitted from its own response ID."""
+    return str(status or "").startswith("answered")
+
+
 def probe(link, module):
-    """One module -> result dict. Only a positive reply from its own response ID counts as answered."""
+    """One module -> result dict. A positive reply from its own response ID = answered (with part number); only
+    a well-formed 7F from its own ID = "answered (refused: NRC xx)"; anything else = no answer."""
     did = module.presence_did
     res = {"module": module.name, "request_id": module.request_id, "response_id": module.response_id,
            "bus": module.bus, "status": "no answer", "answered_by": None, "part_number": None}
     rep = link.request(module, f"22{did}")
+    refusal = rep.nrc  # classify() sets nrc only for a whole 7F <sid> <nrc> from this module's response ID
     detail = [f"22 {did}: {_nrc_text(rep) if rep.status != 'ok' else 'answered'}"]
     if rep.status == "ok":
         res.update(status="answered", answered_by=f"22 {did}", part_number=part_number(rep.data))
@@ -69,6 +78,10 @@ def probe(link, module):
         detail.append(f"3E 00: {'answered' if ok else (_nrc_text(rep) if rep.status != 'ok' else 'unexpected reply')}")
         if ok:
             res.update(status="answered", answered_by="3E 00")
+        elif refusal is None:
+            refusal = rep.nrc
+    if not answered(res["status"]) and refusal is not None:
+        res.update(status=f"answered (refused: NRC {refusal:02X})", answered_by="negative reply (7F)")
     res["detail"] = "; ".join(detail)
     return res
 
@@ -116,13 +129,13 @@ def save_inventory(vehicle_dir, profile, results, checked):
     for r in results:
         m = profile.module(r["module"])
         prev = mods.get(m.name, {})
-        answered = r["status"] == "answered"
-        last = checked if answered else prev.get("last_answered")
+        now = answered(r["status"])
+        last = checked if now else prev.get("last_answered")
         mods[m.name] = {
             "request_id": m.request_id, "response_id": m.response_id, "bus": m.bus,
             "status": r["status"], "checked": checked, "last_answered": last,
-            "answered_by": r["answered_by"] if answered else prev.get("answered_by"),
-            "part_number": (r["part_number"] or prev.get("part_number")) if answered else prev.get("part_number"),
+            "answered_by": r["answered_by"] if now else prev.get("answered_by"),
+            "part_number": r["part_number"] or prev.get("part_number"),
             "confidence": CHECKED if last else m.confidence, "source": m.source, "detail": r["detail"]}
     p = Path(vehicle_dir) / INVENTORY_FILE
     p.write_text(json.dumps(inv, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -197,7 +210,7 @@ def write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn):
     rows = []
     for r in res["results"]:
         m = profile.module(r["module"])
-        conf = inv.get(m.name, {}).get("confidence") or (CHECKED if r["status"] == "answered" else m.confidence)
+        conf = inv.get(m.name, {}).get("confidence") or (CHECKED if answered(r["status"]) else m.confidence)
         rec["modules"][m.name] = {"request_id": m.request_id, "response_id": m.response_id, "bus": m.bus,
                                   "status": r["status"], "answered_by": r["answered_by"],
                                   "part_number": r["part_number"], "detail": r["detail"], "confidence": conf,
@@ -222,8 +235,9 @@ def write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn):
     lines.append("Adapter restored: " + ("yes" if res["restored"] else
                                          f"NO ({'; '.join(res['restore_problems']) or 'unknown'}). "
                                          "**Unplug and replug the adapter before the next tool.**"))
-    lines += ["", "“answered” = a positive reply from the module's own response ID. “no answer” = silence, a "
-              "negative reply (7F) or a reply from another ID: normal for options the car doesn't have, but not "
+    lines += ["", "“answered” = a positive reply from the module's own response ID; “answered (refused: NRC xx)” = "
+              "only a negative reply (7F) from its own ID: the module is there, but gave no part number. "
+              "“no answer” = silence, a reply from another ID or a cut-short reply: normal for options the car doesn't have, but not "
               "proof a module is absent. Confidence becomes “checked on this car” once a module has answered "
               f"here (kept in {INVENTORY_FILE}); the others keep the profile's label."]
     with f:
