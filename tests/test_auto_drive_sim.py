@@ -8,7 +8,8 @@ Each seed builds one deterministic "day" for a parked car with a Pi watching it:
     lights for 10-120 s (key on, RPM 0, 12.0-12.5 V);
   - steady chargers, cycling maintainers (7-20 climbs an hour), bulk chargers ramping up 0.2-0.3 V every
     3-6 min, and a charger left on through a key on;
-  - dome-light dips, hand `drive stop`s mid-drive, logger stalls, adapter I/O errors and service restarts.
+  - dome-light dips, hand `drive stop`s mid-drive, logger stalls, adapter I/O errors and service restarts;
+  - a flat battery (10.4-10.9 V, under CRANK_V, bobbing 0.5 V over it) for 20-90 min: each fall looks like a crank.
 Smart-alternator days run with probe_every_s = 300 (what `auto_drive status` advises for such a car).
 
 The watcher runs against it through the same fakes as test_auto_drive.py, and the oracle checks:
@@ -19,6 +20,8 @@ The watcher runs against it through the same fakes as test_auto_drive.py, and th
     "restarted" only after a real logger stall in that run, never "Pi booted after engine start" (same boot);
   - a run with no stall or hand stop is one drive: no split at a start-stop light or a voltage step;
   - every drive is stopped by key off + no_answer_s + STOP_SLACK_S;
+  - a logger that stalls mid-run (engine still running) is restarted: a drive stopped for no new rows during the
+    stall gets a "stopped updating" drive within STALL_SLACK_S;
   - silent PCM checks (0100s asking whether the car is on, unanswered) stay within confirm_cap_per_h in any
     hour, key-off 0100s within probe_cap_per_h + confirm_cap_per_h (+ probe_every_s's own rate when it's
     set), and answered 0100s while parked (checking whether the engine is off) about one per offcheck_every_s;
@@ -42,6 +45,7 @@ import test_auto_drive as T  # noqa: E402
 
 START_BOUND_S = 30   # crank -> drive running (key-on start, else the first >= start_v poll, plus error retries)
 STOP_SLACK_S = 30
+STALL_SLACK_S = 60  # stall noticed (no_answer_s) -> PCM check -> restarted drive, plus error retries
 SEEDS = int(os.environ.get("AUTO_DRIVE_SIM_SEEDS", "300"))
 HOURS = float(os.environ.get("AUTO_DRIVE_SIM_HOURS", "6"))
 SMART_PROBE_EVERY_S = 300
@@ -59,13 +63,19 @@ class Day:
         self.smart = rng.random() < 0.3          # smart alternator: running volts often under 13.2
         self.start_stop = rng.random() < 0.3
         self.settings = {"probe_every_s": SMART_PROBE_EVERY_S} if self.smart else {}
-        self.errands, self.chargers, self.domes, self.restarts = [], [], [], []
+        self.errands, self.chargers, self.domes, self.restarts, self.flats = [], [], [], [], []
         self.err_p = rng.choice([0.0, 0.0, 0.01, 0.03])
         end = hours * 3600
         t = rng.uniform(120, 1500)
         while t < end:
-            kind = rng.choices(["errand", "nostart", "charger", "maintainer", "ramp"], [6, 1, 1, 1, 0.5])[0]
-            if kind in ("charger", "maintainer", "ramp"):
+            kind = rng.choices(["errand", "nostart", "charger", "maintainer", "ramp", "flat"],
+                               [6, 1, 1, 1, 0.5, 0.3])[0]
+            if kind == "flat":  # a flat battery (left a light on): under CRANK_V on every poll
+                b = t + rng.uniform(1200, 5400)
+                lo = rng.uniform(10.4, 10.9)  # bobbing over CRANK_V as loads switch (a reading a minute)
+                self.flats.append((t, b, [lo + rng.choice([0, 0, 0.5]) for _ in range(int((b - t) // 60) + 1)]))
+                t = b + rng.uniform(600, 2400)
+            elif kind in ("charger", "maintainer", "ramp"):
                 c = {"a": t, "b": t + rng.uniform(600, 3 * 3600), "v": rng.uniform(13.5, 13.8)}
                 if kind == "maintainer":  # 7-20 climbs an hour
                     c["period"] = rng.uniform(180, 500)
@@ -162,6 +172,9 @@ class Day:
         c = self.charger_v(t)
         if c is not None:
             return c
+        for a, b, vs in self.flats:
+            if a <= t < b:
+                return vs[int((t - a) // 60)]
         for m in self.chargers:  # maintainer off phase: surface charge decaying (60 s) toward rest
             if m["a"] <= t < m["b"] and "period" in m:
                 off = (t - m["a"]) % m["period"] - m["duty"] * m["period"]
@@ -331,6 +344,16 @@ def run_day(seed, hours=HOURS):
             bad.append(f"run with crank at {e['crank']:.0f} got no drive by {t0 - e['crank']:+.0f}+{b} s "
                        f"(dip {e['dip']:.2f} V, rest {day.resting(e['key_on']):.2f} V, "
                        f"{'smart' if day.smart else 'conventional'} alternator)")
+        if "stall" in e and "hand_stop" not in e:
+            # a stalled logger with the engine still running: the rest of the run is logged (not taken as key off)
+            a, z = e["stall"]
+            # each stop during the stall (up to max_restarts in a row): restarted within STALL_SLACK_S
+            for x in [x for x in r.stops() if a <= x[1] <= z][:s["max_restarts"]]:
+                due = x[1] + STALL_SLACK_S
+                if e["run_end"] > due and not any(
+                        x[1] <= y[1] <= due and "stopped updating" in y[4] for y in r.starts()):
+                    bad.append(f"logger stall at {a:.0f}-{z:.0f} in run {e['crank']:.0f}-{e['run_end']:.0f}: "
+                               f"stopped at {x[1]:.0f}, no restarted drive by {due:.0f}")
         if "stall" in e or "hand_stop" in e:
             continue
         mine = [ts for ts in starts if e["key_on"] <= ts < e["key_off"]]

@@ -45,7 +45,7 @@ logs/.auto_drive.json, so a service restart in the same boot carries on where it
 `probe_every_s` > 0 also asks 0100 that often while parked (opt-in: that does reach the car with the key off).
 Smart alternators (running at 12.4-13.0 V much of the time) can hide a whole drive from the voltage rules when
 the key-on drop is small and no poll lands on the crank: `auto_drive status` says so when the last drive's
-running volts were low, and `probe_every_s` 300 catches those drives (about 12 key-off 0100s an hour).
+running volts were low, and `probe_every_s` 300 catches those drives (up to about 22 key-off 0100s an hour).
 Read-only: the only OBD request is 0100 (Mode 01), through an allow-list wrapper that refuses anything else.
 """
 import json
@@ -95,11 +95,15 @@ COUNTS = {"wake_polls": 1, "probe_tries": 1, "probe_cap_per_h": 1, "max_restarts
           "confirm_cap_per_h": 1}   # int, minimum
 LEVEL_V = 0.2  # a silent PCM at >= start_v marks that level (a charger): ask again only once it rises this far over it
 CRANK_V = 11.0  # a reading under this is the starter motor (or a flat battery): worth one PCM check
-START_RESERVE = 2  # of confirm_cap_per_h, PCM checks a charger's rising levels may not use (kept for a start)
-FORGET_LEVELS_S = 600  # under start_v this long: the charger was unplugged, forget its silent levels
+START_RESERVE = 2  # of confirm_cap_per_h, PCM checks a charger's rising levels or a flat battery may not use
+CHARGER_STEP_V = 0.4  # a charger's next stage rises at most this much at once; an engine start jumps further
+FORGET_LEVELS_S = 600  # away from a charger's level this long (from the first fall off it): unplugged, forget it
 ADAPTER_MSGS = ("busy", "open", "none", "novolts", "ok", "io")
 KEY_OFF_DROP_V = 0.5  # while disarmed: a fall this far from the highest reading = worth asking the PCM (key off?)
-LOW_ALTERNATOR_V = 13.4  # a logged drive's median running volts under this: start_v can't catch a missed key on     # a rise this far above a silent ">= start_v" level is new evidence (engine over a charger)
+LOW_ALTERNATOR_V = 13.4  # a logged drive's median running volts under this: start_v can't catch a missed key on
+UNPLUG_V = 0.1  # a charger's off phase falling this far under its usual low point: unplugged (or a key on)
+MISSED_EVERY_S = 300  # a held-back possible start is recorded again after this long if it's still held back
+MISSED_KEEP = 20  # most recent "possible drive not logged" events kept for `auto_drive status`
 BAD_CONFIG = 78  # EX_CONFIG: the service unit's RestartPreventExitStatus (systemd won't restart-loop on it)
 STATE = Path("logs") / ".auto_drive.json"   # cwd is the vehicle dir (diag runs us there)
 LOG = Path("logs") / "auto_drive.log"
@@ -204,6 +208,8 @@ class Watcher:
         self.state = "parked"
         self.last_volts = self.prev_volts = None
         self.said = {}               # message group -> last one-off message key (see _once)
+        self.missed = []             # [time, why]: possible starts held back (caps, charger, disarmed); status shows
+        self.missed_at = {}          # reason key -> when it was last recorded (MISSED_EVERY_S)
         self.last_answer = self.off_since = self.row_id = self.last_row = None
         self._fresh()
         if saved:
@@ -221,7 +227,9 @@ class Watcher:
         self.quiet_until = self.next_probe = self.retry_at = self.next_offcheck = NEVER
         self.blocked_v = None        # >= start_v but silent at this level: no voltage start until under start_v
         self.silent = []             # (time, volts) of silent PCM checks at >= start_v in the last hour
-        self.offs = []               # seconds under start_v before a charger came back to its level (its cycle)
+        self.offs = []               # seconds away from a charger's level before it came back (its cycle)
+        self.low_point = None        # lowest reading in a charger's usual off phases
+        self.away = None             # [since, lowest reading] while away from a known charger level
         self.confirms = []           # times of 0100s confirming >= start_v (hourly cap)
         self.saved_answer = self.saved_off = None  # a running drive's timers, from before a service restart
         self.last_probe = NEVER
@@ -244,7 +252,9 @@ class Watcher:
                 "check_stall": self.check_stall, "below": self.below,
                 "probes": [w(t) for t in self.probes], "confirms": [w(t) for t in self.confirms],
                 "blocked_v": self.blocked_v, "peak": self.peak,
-                "silent": [[w(t), v] for t, v in self.silent],
+                "silent": [[w(t), v] for t, v in self.silent], "missed": self.missed,
+                "offs": self.offs, "low_point": self.low_point,
+                "away": [w(self.away[0]), self.away[1]] if self.away else None,
                 "last_answer": w(self.last_answer) if self.state == "driving" and self.last_answer is not None else None,
                 "off_since": w(self.off_since) if self.state == "driving" and self.off_since is not None else None,
                 **{k: w(getattr(self, k)) for k in self.DEADLINES}}
@@ -289,6 +299,15 @@ class Watcher:
             self.silent = [(now + (x[0] - wall), float(x[1])) for x in xs
                            if isinstance(x, list) and len(x) == 2 and finite(x[0]) and finite(x[1])
                            and 9 <= x[1] <= 16 and now - 3600 < now + (x[0] - wall) <= now]
+            xs = st.get("offs") if isinstance(st.get("offs"), list) else []
+            self.offs = [float(x) for x in xs if finite(x) and 0 < x <= 3600][-6:]
+            lp = st.get("low_point")
+            self.low_point = float(lp) if finite(lp) and 9 <= lp <= 16 else None
+            a = st.get("away")
+            self.away = ([now + (a[0] - wall), float(a[1])] if isinstance(a, list) and len(a) == 2 and finite(a[0])
+                         and finite(a[1]) and 9 <= a[1] <= 16 and now - 3600 < now + (a[0] - wall) <= now else None)
+            xs = st.get("missed") if isinstance(st.get("missed"), list) else []
+            self.missed = [[str(x[0]), str(x[1])] for x in xs if isinstance(x, list) and len(x) == 2][-MISSED_KEEP:]
             p = st.get("peak")
             self.peak = float(p) if finite(p) and 9 <= p <= 16 and not self.armed else None
             for k, attr in (("last_answer", "saved_answer"), ("off_since", "saved_off")):
@@ -379,6 +398,25 @@ class Watcher:
             self.silent.append((now, v))
         return False
 
+    def _missed(self, key, why):
+        """A possible start held back (a cap, a charger's level, disarmed with the PCM answering): never silent.
+        Recorded with its time for `auto_drive status`, again every MISSED_EVERY_S while it's still held back."""
+        now = self.now()
+        if now - self.missed_at.get(key, NEVER) < MISSED_EVERY_S:
+            return None
+        self.missed_at[key] = now
+        t = self.wall()
+        self.missed = (self.missed + [[t.strftime("%Y-%m-%d %H:%M:%S"), why]])[-MISSED_KEEP:]
+        self.log(f"Possible drive at {t.strftime('%H:%M')} not logged: {why}")
+        return None
+
+    def _levels(self):
+        return ([self.blocked_v] if self.blocked_v is not None else []) + [lv for _t, lv in self.silent]
+
+    def _at_level(self, v):
+        """At a known charger level (within LEVEL_V either way), not just under it."""
+        return any(abs(v - lv) < LEVEL_V - 1e-9 for lv in self._levels())
+
     def _known_level(self, v):
         """A level where the PCM was silent (this episode, or within the hour): a charger, not the engine."""
         levels = ([self.blocked_v] if self.blocked_v is not None else []) + [lv for _t, lv in self.silent]
@@ -408,17 +446,37 @@ class Watcher:
         self.silent = [(t, lv) for t, lv in self.silent if now - t < 3600]
         high = v >= s["start_v"]
         charger = high and self._known_level(v)  # >= start_v at a level where the PCM was silent: a charger
-        reentry = None  # back at a charger's level after time under start_v: its usual cycle, or longer?
-        off = self.below * s["poll_s"] if high else 0
-        if charger and off:
+        # back at a charger's level after time away from it: its usual cycle (same length, no deeper fall), or
+        # unplugged and now a key on with the engine at that level? The unknown case asks the PCM once.
+        reentry = off = low = None
+        at = high and self._at_level(v)
+        # (a dip that stayed >= start_v is a load on the charger, a dome light: the same level, not a re-entry)
+        if at and self.away is not None and self.away[1] < s["start_v"]:
+            off, low = now - self.away[0], self.away[1]
             usual = statistics.median(self.offs) if self.offs else None  # a maintainer's cycle is regular
-            if usual is not None and 0.6 * usual - s["poll_s"] <= off <= 1.5 * usual + 2 * s["poll_s"]:
-                self.offs = (self.offs + [off])[-6:]  # a maintainer's off phase, as before
+            if (usual is not None and 0.6 * usual - s["poll_s"] <= off <= 1.5 * usual + 2 * s["poll_s"]
+                    and (self.low_point is None or low >= self.low_point - UNPLUG_V)):
+                self.offs = (self.offs + [off])[-6:]
                 # still cycling: keep its level known past the hour (else its next climb costs a check, and a key
                 # on during that climb would look like a running engine)
                 self.silent = [(now if v < lv + LEVEL_V else t, lv) for t, lv in self.silent]
-            else:  # not its usual cycle (unplugged, then a key on and the engine at that level?): ask the PCM once
+                self._missed("charger", f"{v:.1f} V, back at the charger's level after {off:.0f} s: taken as its "
+                                        "usual cycle, the PCM not asked")
+            elif len(self.confirms) >= max(1, s["confirm_cap_per_h"] - START_RESERVE):
+                self._missed(f"chg-back{v:.1f}", f"{v:.1f} V, back at a charger's level after {off:.0f} s away, "
+                                                 f"and {len(self.confirms)} PCM checks this hour are used: taken as "
+                                                 f"the charger, keeping {START_RESERVE} for the next start")
+            else:
                 charger, reentry = False, off
+        if at:
+            self.away = None
+        elif self._levels():
+            if self.away is None:
+                self.away = [now, v]  # the forget timer starts at the fall from the charger's level (unplug)
+            self.away[1] = min(self.away[1], v)
+            if now - self.away[0] >= FORGET_LEVELS_S:  # away this long: unplugged; forget its levels and cycle
+                self.silent, self.blocked_v, self.offs, self.low_point, self.away = [], None, [], None, None
+                charger = high and self._known_level(v)
         if self.capped and len(self.probes) < s["probe_cap_per_h"]:
             self.capped = False
             self.log("An hour since the probe cap was reached: voltage-drop probes allowed again.")
@@ -431,23 +489,22 @@ class Watcher:
                 self.log(f"{v:.1f} V: voltage-drop probes allowed again.")
         else:
             self.below += 1
-            if self.silent and self.below * s["poll_s"] >= FORGET_LEVELS_S:
-                self.silent = []  # a maintainer's off phase is minutes; this long under means it's unplugged
             if self.blocked_v is not None and self.below >= s["charger_clear_polls"]:
                 self.blocked_v = None
                 self.log(f"{v:.1f} V, under {s['start_v']:.1f} V again: voltage starts allowed again.")
         if self.check_stall:  # the poll after a no-data stop: key off, or a stalled log with the engine on?
             # voltage can't tell (smart alternators, start-stop): the PCM decides
             if len(self.confirms) >= s["confirm_cap_per_h"]:
-                return self._once("ccap-stall", f"No data from the drive log, and {len(self.confirms)} PCM checks "
-                                                "this hour already: asking whether the engine runs when one frees up.")
+                return self._missed("stall-cap", f"the drive log stopped and {len(self.confirms)} PCM checks "
+                                                 "this hour are used: asking whether the engine still runs when one "
+                                                 "frees up")
+            on = self._confirm(g, v)  # an adapter error here keeps check_stall: asked again on the next poll
             self.check_stall = False
-            if self._confirm(g, v):
+            if on:
                 if self.restarts >= s["max_restarts"]:
                     self._disarm()
-                    self.log(f"The log stopped {self.restarts + 1} times in a row: no more restarts until "
-                             "the key is off.")
-                    return None
+                    return self._missed("restart-cap", f"the drive log stopped {self.restarts + 1} times in a row "
+                                                       "with the engine running: no more restarts until the key is off")
                 self.restarts += 1
                 self.stalled = True
                 return "engine_running", "restarted: the drive log stopped updating while the engine ran"
@@ -480,12 +537,12 @@ class Watcher:
             if not (fell or due):
                 return None
             if len(self.confirms) >= s["confirm_cap_per_h"]:
-                return self._once("ccap-off", f"{len(self.confirms)} PCM checks this hour: waiting before asking "
-                                              "whether the key is off.")
+                return self._missed("off-cap", f"{v:.1f} V after a stop, and {len(self.confirms)} PCM checks this "
+                                               "hour are used: can't ask whether the key is off yet")
             if self._confirm(g, v):
                 self.peak, self.next_offcheck = v, now + s["offcheck_every_s"]
-                return self._once("offcheck", f"{v:.1f} V but the PCM still answers: the car is on, not starting "
-                                              "a drive until the key is off.")
+                return self._missed("disarmed", f"{v:.1f} V and the PCM still answers after a stop: the car is on, "
+                                                "and it's not being logged until the key goes off")
             self.armed, self.peak, self.next_offcheck = True, None, NEVER
             self.recent.clear()  # key off: this reading is the new resting level, not a drop from the running one
             self.recent.append(v)
@@ -497,15 +554,18 @@ class Watcher:
             return None
         if high and not charger:
             p = self.prev_volts  # straight up from a charger's level: its next stage, not a start after a key on
-            ramp = p is not None and p >= s["start_v"] and self._known_level(p) and not dipped
-            if ramp and self.silent and len(self.silent) >= max(1, s["confirm_cap_per_h"] - START_RESERVE):
+            ramp = (p is not None and p >= s["start_v"] and self._known_level(p) and not dipped
+                    and v - p <= CHARGER_STEP_V)  # a bigger jump is an alternator taking over: worth the reserve
+            if ramp and self.silent and len(self.confirms) >= max(1, s["confirm_cap_per_h"] - START_RESERVE):
                 self.blocked_v = max(self.blocked_v or 0.0, v)  # its level from now on (a drop under it = key on?)
-                return self._once("chg-budget", f"{v:.1f} V, a new level, but {len(self.silent)} checks this hour "
-                                                "found a silent charger: treating it as the charger, keeping "
-                                                f"{START_RESERVE} PCM checks for the next start.")
+                self.away = None
+                return self._missed(f"chg-budget{v:.1f}", f"{v:.1f} V, a new level straight up from a charger's, "
+                                                          f"and {len(self.confirms)} PCM checks this hour are used: "
+                                                          f"taken as the charger, keeping {START_RESERVE} for the "
+                                                          "next start")
             if len(self.confirms) >= s["confirm_cap_per_h"]:
-                return self._once("ccap", f"{len(self.confirms)} silent >= {s['start_v']:.1f} V checks this hour: "
-                                          "waiting for the voltage to fall under it first.")
+                return self._missed("ccap", f"{v:.1f} V, and {len(self.confirms)} PCM checks this hour are used: "
+                                            "can't ask whether the engine runs")
             if self._confirm(g, v):
                 if reentry is not None:  # back at a charger's level: the key-on drop and the engine look alike
                     return "car_on", (f"started with a charger connected ({v:.1f} V after {reentry:.0f} s under "
@@ -516,20 +576,30 @@ class Watcher:
                     return "booted_running", f"Pi booted after engine start ({v:.1f} V at the first reading)"
                 return ("engine_running",
                         f"started after the engine was already running ({v:.1f} V charging; key on was missed)")
-            if reentry:  # the charger back after `off` s under start_v: that's its cycle
+            if reentry is not None:  # the charger back after `off` s away: that's its cycle
                 self.offs = (self.offs + [off])[-6:]
+                self.low_point = low if self.low_point is None else min(self.low_point, low)
+            self.away = None
             self.log(f"{v:.1f} V but the PCM didn't answer 0100: a battery charger, not the engine. No start on "
                      f"voltage at that level until it's under {s['start_v']:.1f} V or rises {LEVEL_V} V.")
             return None
-        if v < CRANK_V and len(self.confirms) < s["confirm_cap_per_h"]:  # a poll landed on the crank
+        if v < CRANK_V:  # a poll landed on the crank (or a flat battery)
+            if self.prev_volts is not None and self.prev_volts < CRANK_V:
+                return None  # still under it: a flat battery (a crank is 1-4 s), asked when it fell under
+            if len(self.confirms) >= s["confirm_cap_per_h"] - START_RESERVE:  # a flat battery bobbing around
+                # CRANK_V may not use the checks kept for a start at >= start_v
+                return self._missed("crank-cap", f"{v:.1f} V (a crank?), and {len(self.confirms)} PCM checks this "
+                                                 f"hour are used ({START_RESERVE} kept for >= {s['start_v']:.1f} V): "
+                                                 "not asked")
             if self._confirm(g, v):
                 return "key_on", f"started at the crank ({v:.1f} V, PCM answered 0100)"
             self._once("flat", f"{v:.1f} V with the PCM silent: a flat battery, not a crank.")
             return None
         wake = self.dips >= s["wake_polls"] and now >= self.quiet_until and now >= self.next_probe
-        if wake and self.capped:
-            self._once("capped", f"Voltage dropped again, but {s['probe_cap_per_h']} probes in the last hour "
-                                 f"found no key on: waiting for {s['start_v']:.1f} V (engine running) instead.")
+        if wake and (self.capped or len(self.probes) >= s["probe_cap_per_h"]):
+            self.capped = True
+            self._missed("probe-cap", f"the voltage dropped {base - v:.2f} V (key on?), but {s['probe_cap_per_h']} "
+                                      f"probes this hour found none: waiting for {s['start_v']:.1f} V instead")
             wake = False
         periodic = s["probe_every_s"] > 0 and now - self.last_probe >= s["probe_every_s"]
         if not (wake or periodic):
@@ -600,7 +670,8 @@ class Watcher:
         self._after_stop(engine_off, key_off=engine_off is False and logger_alive)
 
     def _disarm(self):
-        self.armed, self.peak, self.next_offcheck = False, None, NEVER
+        # the first off-check is on a timer too: surface charge can sit at 13.2 V with no fall to trigger one
+        self.armed, self.peak, self.next_offcheck = False, None, self.now() + self.s["offcheck_every_s"]
 
     def _after_stop(self, engine_off, key_off=False):
         """engine_off: RPM 0 for stop_after_s, or a hand stop: no new drive until the PCM is silent (key off).
@@ -817,7 +888,7 @@ def alternator_advice(logs=Path("logs")):
     if med >= LOW_ALTERNATOR_V:
         return None
     return (f"Advice: this car's alternator runs low ({med:.1f} V median while running, {logs_csv[-1].name}); "
-            "set probe_every_s 300 so a missed key-on is still caught (about 12 key-off requests an hour): "
+            "set probe_every_s 300 so a missed key-on is still caught (up to about 22 key-off requests an hour): "
             "`auto_drive settings probe_every_s=300`.")
 
 
@@ -827,6 +898,10 @@ def cmd_status():
         v = st.get("last_volts")
         print(f"watcher: {st['state']}{'' if st.get('armed', True) else ' (waiting for engine off)'}, "
               f"last {v if v is not None else '?'} V, updated {st['updated']}")
+        missed = [m for m in st.get("missed") or [] if isinstance(m, list) and len(m) == 2][-5:]
+        if missed:  # never silent: every held-back possible start, newest last
+            print("missed (possible drives not logged):"
+                  + "".join(f"\n  {t[11:16] or t}  not logged: {why}" for t, why in missed))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         print("watcher: no state yet (not run in this vehicle dir)")
     try:

@@ -436,6 +436,33 @@ class ReviewFindings(unittest.TestCase):
         r.run_until(3300)  # engine off: armed again
         self.assertTrue(r.w.armed)
 
+    def test_an_adapter_error_on_the_stall_check_still_restarts_as_a_stall(self):
+        class HangErr(Rig):
+            failed = False
+
+            def latest_row(self):
+                if 200 < self.clock.t < 600 and self.running:
+                    return {"t_s": "frozen", "rpm": "760", "module_V": "14.2"}
+                return super().latest_row()
+
+            def open_adapter(self):
+                a = super().open_adapter()
+                rig, cmd = self, a.cmd
+
+                def flaky(c, wait=5.0):
+                    if c == "0100" and not rig.failed and rig.clock.t > 200:
+                        rig.failed = True
+                        raise OSError(5, "Input/output error")
+                    return cmd(c, wait)
+                a.cmd = flaky
+                return a
+
+        r = HangErr([seg(60, OFF), seg(75, ON), seg(1000, RUN), seg(10**6, OFF)])
+        r.run_until(400)
+        self.assertTrue(r.failed)
+        self.assertGreaterEqual(len(r.starts()), 2, r.lines[-6:])
+        self.assertIn("stopped updating", r.starts()[1][4])  # not "engine running": the stall check was kept
+
     def test_one_stall_then_the_log_recovers(self):
         class Once(Rig):
             def latest_row(self):
@@ -940,6 +967,177 @@ class ReviewRound3(unittest.TestCase):
         self.assertEqual(len(r.starts()), 1)
         self.assertEqual(len(probes_with_key_off(r)), 1, probes_with_key_off(r))
         self.assertTrue(r.w.armed)
+
+
+class ReviewRound4(unittest.TestCase):
+    """Round-4 review: a missed drive is never silent; hand stop + surface charge; the charger budget counts
+    checks; an unplugged maintainer's old level isn't taken for the charger coming back."""
+
+    def missed(self, r):
+        return [m for m in r.w.status()["missed"]]
+
+    def test_hand_stop_then_surface_charge_at_13_2_v_still_checks_and_catches_the_next_drive(self):  # seed 7801
+        offs = (13.22, False, 0)  # key off, surface charge reading 13.2 V for a long time: no fall, no 0.5 V drop
+        r = Rig([seg(10, OFF), seg(14, ON), seg(16, CRANK), seg(300, (13.6, True, 760)), seg(2000, offs),
+                 seg(2010, (12.8, True, 0)), seg(2013, CRANK), seg(3000, RUN), seg(10**6, OFF)])
+        r.run_until(250)
+        r.running = False  # the owner's `drive stop` with the engine running
+        r.run_until(2900)
+        self.assertEqual(len(r.starts()), 2, r.lines[-6:])
+        self.assertTrue(2000 <= r.starts()[1][1] <= 2020, r.starts())
+        self.assertTrue(r.w.s["offcheck_every_s"] + 250 <= probes_with_key_off(r)[0] <= 300 + 610,
+                        probes_with_key_off(r))  # the first off-check comes on the timer, not on a voltage fall
+
+    def test_hand_stop_then_a_fall_checks_at_once_not_on_the_timer(self):
+        # hand stop at 250, key off at 300 (a 1.6 V fall), and a new drive at 330: well before the 300 s timer
+        r = Rig([seg(10, OFF), seg(14, ON), seg(16, CRANK), seg(300, RUN), seg(330, OFF), seg(336, ON),
+                 seg(338, CRANK), seg(10**6, RUN)])
+        r.run_until(250)
+        r.running = False
+        r.run_until(500)
+        self.assertEqual(len(r.starts()), 2, r.lines[-6:])
+        self.assertLessEqual(r.starts()[1][1], 350)
+
+    def test_disarmed_with_the_pcm_answering_records_a_possible_drive(self):
+        r = HandStop(ReviewRound3.PRE + [seg(1400, RUN), seg(10**7, OFF)], at=200)
+        r.run_until(1500)
+        why = [m[1] for m in self.missed(r)]
+        self.assertTrue(why and all("still answers" in w for w in why), why)
+        self.assertTrue(any("not being logged" in l or "not logged" in l for l in r.lines), r.lines)
+
+    def test_charger_budget_counts_real_checks_not_remembered_levels(self):  # seed 1114
+        # a maintainer cycling for 2 h (its level learned, then no checks for over an hour), then key on and the
+        # crank both between polls during an on phase: 14.3 V straight from 13.7 V is a start, not a stage
+        segs, t = [], 0
+        while t < 7200:
+            segs += [seg(t + 200, (13.7, False, 0)), seg(t + 400, (12.9, False, 0))]
+            t += 400
+        segs += [seg(7351, (13.7, False, 0)), seg(7353, (13.6, True, 0)), seg(7354, CRANK),
+                 seg(10**7, (14.3, True, 760))]
+        r = Rig(segs)
+        r.run_until(7300)
+        r.w.silent += [(r.clock.t - 60 * i, 13.7) for i in range(1, 7)]  # levels remembered, checks long gone
+        r.run_until(7500)
+        self.assertEqual(len(r.starts()), 1, r.lines[-5:])
+        self.assertLessEqual(r.starts()[0][1], 7365)
+
+    def _charger_then(self, after):
+        # a steady charger at 13.6 V and 4 PCM checks used this hour (the budget's limit), then `after`
+        r = Rig([seg(600, (13.6, False, 0))] + after)
+        r.run_until(590)
+        r.w.confirms += [r.clock.t - 60 * i for i in range(1, 4)]  # + the check at 13.6 V = 4
+        r.run_until(900)
+        return r
+
+    def test_an_engine_jumping_from_a_charger_level_uses_the_reserved_check(self):  # seed 7549
+        r = self._charger_then([seg(601, (13.6, True, 0)), seg(10**7, (14.3, True, 760))])
+        self.assertEqual(len(r.starts()), 1, r.lines[-4:])
+        self.assertLessEqual(r.starts()[0][1], 615)
+
+    def test_a_charger_stage_within_the_budget_is_not_checked_but_is_recorded(self):
+        r = self._charger_then([seg(10**7, (13.9, False, 0))])
+        self.assertEqual(r.starts(), [])
+        self.assertEqual(len(probes_with_key_off(r)), 4 - 3)  # only the first check at 13.6 V was sent
+        self.assertTrue(r.w.missed and any("not logged" in l for l in r.lines), r.lines[-3:])
+
+    def test_a_fall_deeper_than_the_maintainers_low_point_then_its_level_is_checked(self):
+        # maintainer 13.7 V / 13.0 V, 4 min each; its last off phase starts at 2160 s, then it's unplugged and the
+        # battery falls to 12.6 V (deeper than its off phases); a drive within one usual off time, alternator at 13.7 V
+        segs, t = [], 0
+        while t < 2400:
+            segs += [seg(t + 240, (13.7, False, 0)), seg(t + 480, (13.0, False, 0))]
+            t += 480
+        segs += [seg(2491, (12.6, False, 0)), seg(2493, (12.4, True, 0)), seg(2494, CRANK),
+                 seg(10**7, (13.7, True, 760))]  # back at 13.7 V 335 s after the last climb: a usual off time
+        r = Rig(segs)
+        r.run_until(2700)
+        self.assertTrue(r.starts() and r.starts()[0][1] <= 2510, r.lines[-6:])
+
+    def test_a_dome_light_dip_on_a_charger_is_the_same_level(self):  # seed 595
+        segs = [seg(300, (13.7, False, 0))]
+        for t in range(300, 3000, 600):  # a 0.4 V dome-light dip (still over 13.2 V) every 10 min
+            segs += [seg(t + 20, (13.3, False, 0)), seg(t + 600, (13.7, False, 0))]
+        r = Rig(segs + [seg(10**7, (13.7, False, 0))])
+        r.run_until(3000)
+        self.assertEqual(len(r.w.confirms), 1, r.lines[-4:])  # the first check only: no re-entry after each dip
+
+    def test_a_restart_keeps_the_maintainers_cycle(self):
+        segs, t = [], 0
+        while t < 3600:
+            segs += [seg(t + 200, (13.7, False, 0)), seg(t + 400, (12.9, False, 0))]
+            t += 400
+        r = Rig(segs)
+        r.run_until(1810)  # its cycle learned; now in an off phase
+        saved = json.loads(json.dumps(r.w.status()))
+        w = ad.Watcher(r.w.s, open_adapter=r.open_adapter, drive=r, now=r.clock.now, wall=r.clock.wall,
+                       sleep=r.clock.sleep, log=r.lines.append, saved=saved)
+        self.assertEqual((w.offs, w.low_point), (r.w.offs, r.w.low_point))
+        self.assertAlmostEqual(w.away[0], r.w.away[0], places=1)
+        n, r.w = len(probes_with_key_off(r)), w
+        r.run_until(3600)
+        self.assertEqual(len(probes_with_key_off(r)), n, r.lines[-4:])  # its next climbs cost no check
+
+    def test_a_drop_with_the_probe_cap_used_is_recorded_not_reported_as_silent(self):
+        segs, t = [], 0
+        while t < 1200:  # 4 dome-light dips: the probe cap
+            segs += [seg(t + 240, (12.6, False, 0)), seg(t + 300, (12.3, False, 0))]
+            t += 300
+        segs += [seg(1300, (12.6, False, 0)), seg(1320, (13.4, False, 0)),  # surface charge lifts the cap flag
+                 seg(1600, (12.6, False, 0)), seg(1700, (12.3, False, 0)), seg(10**7, (12.6, False, 0))]
+        r = Rig(segs)
+        r.run_until(1595)
+        n = len(r.lines)
+        r.run_until(1720)
+        self.assertFalse(any("didn't answer" in l for l in r.lines[n:]), r.lines[n:])
+        self.assertTrue(any("probes this hour" in why for _t, why in r.w.missed), r.lines[n:])
+
+    def test_a_charger_back_at_its_level_within_the_budget_is_not_checked_but_is_recorded(self):  # seed 1535
+        r = self._charger_then([seg(700, (12.9, False, 0)), seg(10**7, (13.6, False, 0))])
+        self.assertEqual(len(probes_with_key_off(r)), 1, r.lines[-4:])  # learning its cycle may not use the reserve
+        self.assertTrue(any("back at a charger's level" in why for _t, why in r.w.missed), r.lines[-3:])
+
+    def test_maintainer_unplugged_then_a_drive_at_its_old_level_is_checked(self):  # seed 5074
+        # maintainer 13.7 V cycling 4 min / 4 min; unplugged at 2400 s; surface charge 13.3 V for 11 min (over
+        # 13.2 V, so "under start_v" never lasts 10 min), then key on and a run at 13.7 V
+        segs, t = [], 0
+        while t < 2400:
+            segs += [seg(t + 240, (13.7, False, 0)), seg(t + 480, (13.0, False, 0))]
+            t += 480
+        segs[-1] = seg(2400, (13.7, False, 0))
+        segs += [seg(3060, (13.3, False, 0)), seg(3071, (13.22, True, 0)), seg(3074, CRANK),
+                 seg(10**7, (13.7, True, 760))]
+        r = Rig(segs)
+        r.run_until(3300)
+        self.assertEqual(len(r.starts()), 1, r.lines[-6:])
+        self.assertLessEqual(r.starts()[0][1], 3110)
+
+    def test_a_held_back_possible_start_is_shown_by_status(self):
+        bob = [seg(60 * (i + 1), (10.6 if i % 2 else 11.3, False, 0)) for i in range(180)]
+        r = Rig(bob + [seg(10**7, (10.6, False, 0))])  # a flat battery bobbing over CRANK_V: checks run out
+        r.run_until(3 * 3600)
+        st = r.w.status()
+        self.assertTrue(st["missed"], r.lines[-3:])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"), \
+                mock.patch.object(ad, "LOG", Path(d) / "a.log"), \
+                mock.patch.object(ad, "alternator_advice", lambda: None):
+            ad.STATE.write_text(json.dumps(st))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ad.cmd_status()
+        self.assertIn("missed", out.getvalue())
+        self.assertIn("not logged", out.getvalue())
+
+    def test_a_steady_flat_battery_costs_one_pcm_check(self):
+        r = Rig([seg(10**7, (10.6, False, 0))])
+        r.run_until(3 * 3600)
+        self.assertEqual(len(probes_with_key_off(r)), 1, r.lines[-3:])
+
+    def test_a_flat_battery_bobbing_over_crank_v_leaves_checks_for_the_next_start(self):
+        bob = [seg(60 * (i + 1), (10.6 if i % 2 else 11.3, False, 0)) for i in range(40)]
+        r = Rig(bob + [seg(2500, (12.4, False, 0)), seg(2503, ON), seg(2506, CRANK), seg(10**7, (14.2, True, 760))])
+        r.run_until(2600)
+        self.assertTrue(r.starts() and 2500 <= r.starts()[0][1] <= 2530, r.lines[-6:])
+        self.assertLessEqual(max_per_hour(r.w.confirms), 6)
 
 
 class SettingsValidation(unittest.TestCase):
