@@ -73,7 +73,11 @@ DEFAULT_HEADER = "7DF"  # SAE J1979 functional request ID, CAN 11-bit: what ever
 REQUEST_ID_RANGE = (0x700, 0x7F7)
 RESPONSE_ID_RANGE = (0x700, 0x7FF)
 OBD_RESPONSE_IDS = range(0x7E8, 0x7F0)
+# ISO 15765-4 (CAN 11-bit): the engine ECU answers on the first J1979 response ID and is asked on that minus 8.
+# `obd_log --enhanced` may address only this module on the default bus (validate() refuses other log DIDs).
+ENGINE_REQUEST_ID = format(OBD_RESPONSE_IDS[0] - 8, "X")
 PENDING_WAIT = 5.0      # seconds to keep listening after 7F xx 78 (UDS P2* extended timing)
+LOG_COLUMN = re.compile(r"[a-z][a-z0-9]*(?:_[A-Za-z0-9]+)*")  # obd_log CSV style: rpm, coolant_C, o2_b1s2_V
 SUPPORT_FILE = "module_support.json"  # per vehicle: which identifiers answered, with the date checked
 
 STATUS_TEXT = {"ok": "answered", "not_supported": "not supported on this car (7F 31)",
@@ -185,6 +189,7 @@ class MakeProfile:
     dtc_mask: str = ""
     dtc_form: str = "{code}:{ft}"
     dtc_source: str = ""
+    log_dids: tuple = ()    # DIDs `obd_log --enhanced` adds as log columns (each needs a column), in column order
 
     def bus(self, name):
         return next((b for b in self.buses if b.name == name), None)
@@ -340,7 +345,26 @@ def validate(p):
             bad(f"DID {d.did}: unknown module {d.module}")
         if not 1 <= d.nbytes <= 8 or not d.div:
             bad(f"DID {d.did}: bad size or divisor")
+    cols = set()
+    for x in p.log_dids:
+        d = p.did(x)
+        if d is None:
+            bad(f"log DID {x}: not in the DID table")
+        if not LOG_COLUMN.fullmatch(d.column or ""):
+            bad(f"log DID {x}: needs a log column name (lowercase, unit suffix, e.g. coolant_C), not {d.column!r}")
+        if d.column in cols:
+            bad(f"log DID {x}: column {d.column} used twice")
+        cols.add(d.column)
+        if not is_engine_module(p, d.module):
+            bad(f"log DID {x}: module {d.module} isn't the engine module ({ENGINE_REQUEST_ID} on the default bus); "
+                "the logger addresses nothing else")
     return p
+
+
+def is_engine_module(p, name):
+    """The module the logger may address: the engine ECU (ENGINE_REQUEST_ID) on the profile's default bus."""
+    m = p.module(name)
+    return bool(m) and m.bus == p.default_bus().name and m.request_id == ENGINE_REQUEST_ID
 
 
 # ----------------------------------------------------------------------------------------------- registry
@@ -629,17 +653,22 @@ class ModuleLink:
                     time.sleep(0.05)
         return rep
 
-    def restore(self):
+    def restore(self, headers_on=False, before_step=None):
         """Put the adapter back the way the other tools expect. Every step is sent even if an earlier one
         failed or a second Ctrl-C arrives; each failing step is named in restore_problems ("ATSH 7DF: expected
-        OK, got ?"). A Ctrl-C during restore is re-raised after the last step."""
+        OK, got ?"). A Ctrl-C during restore is re-raised after the last step.
+        headers_on=True: back to a logger's running state instead (obd_log --enhanced between batches): receive
+        filter off, header 7DF and ATH1 (sent, not assumed: an adapter that reset mid-batch comes back with headers off).
+        before_step(): called before each step (obd_log's heartbeat while it retries a silent adapter)."""
         self.restore_problems = []
-        steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK"), ("ATH0", "OK")]
+        steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK"), ("ATH1" if headers_on else "ATH0", "OK")]
         if not self._bus.default:
             steps += self._leave_steps()
         stop = None
         for cmd, want in steps:
             try:
+                if before_step:
+                    before_step()
                 why = self._step(cmd, want)
             except KeyboardInterrupt as ex:
                 why, stop = f"{cmd}: interrupted during restore", stop or ex
@@ -647,7 +676,8 @@ class ModuleLink:
                 why = f"{cmd}: {ex or type(ex).__name__}"
             if why:
                 self.restore_problems.append(why)
-        self._bus, self._target, self._h1 = self.default, None, False
+        self._bus, self._target = self.default, None
+        self._h1 = headers_on and not self.restore_problems
         self.restored = not self.restore_problems
         if stop:
             raise stop

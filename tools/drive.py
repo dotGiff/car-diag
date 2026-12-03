@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One command to start and stop a logged drive: OBD logger + spoken alerts + (optional) voice notes.
 
-  ./diag <vehicle> drive start [--mic [DEVICE]] [--hours 4] [--no-watch] [--evap]
+  ./diag <vehicle> drive start [--mic [DEVICE]] [--hours 4] [--no-watch] [--evap] [--enhanced]
                                [--trigger REASON --trigger-at "YYYY-MM-DD HH:MM:SS" --trigger-note TEXT]
   ./diag <vehicle> drive status
   ./diag <vehicle> drive stop [--no-notes] [--apply] [--model base.en|small.en]
@@ -15,6 +15,9 @@ start  Checks the adapter is plugged in, then starts (in the background, so they
            ("Coolant 110 degrees. Pull over safely.") plus "Logging" once data is flowing
          • with --mic: records the cabin mic → logs/<date>_test_drive_<HHMM>_memo.mka
            (Matroska audio: still readable if power is cut mid-drive). Narrate as you drive.
+       --enhanced: the logger also reads the make profile's enhanced values (Ford PCM: per-cylinder misfire,
+       transmission and head temp, ...) as extra columns on its slow rows (`obd_log --enhanced`; only those
+       `module probe` found supported on this car). Off by default.
        Returns right away; nobody needs to touch the computer until you park.
        Why and when it started goes in logs/<date>_test_drive_<HHMM>_start.json and `drive status`:
        --trigger key_on / engine_running / booted_running / car_on come from auto_drive (the Pi's key-on watcher);
@@ -359,7 +362,8 @@ def start(a):
     py = sys.executable
     # --out: the logger writes exactly the file the watcher, status and stop read (it never renames it)
     st["log_pid"] = spawn([py, str(ROOT / "diag.py"), os.getcwd(), "obd_log", name, str(int(a.hours * 3600)),
-                           "--out", str(csv_path.resolve())], st["out"])
+                           "--out", str(csv_path.resolve())]
+                          + (["--enhanced"] if getattr(a, "enhanced", False) else []), st["out"])
     if not a.no_watch:
         st["watch"] = str(stem) + "_watch.txt"
         argv = [py, str(ROOT / "tools" / "drive_watch.py"), str(csv_path), "--speak", "--every", "300"]
@@ -488,6 +492,10 @@ def stop(a):
     caps = capture.finish_open(st["log"])  # a logger that was killed leaves one "collecting": cut it short
     if caps:
         print(f"  Captures: {len(caps)}" + "".join(f"\n    {capture.describe(r)} → {p}" for p, r in caps))
+    off = capture.read_codes_off(st["log"])
+    if off:
+        print(f"  Captures stopped: {off.get('line')}. Codes that set after that weren't captured: run "
+              "`obd_tool scan` to see them.")
 
     rc = 0
     memo = st.get("memo")
@@ -528,6 +536,8 @@ def main():
     s.add_argument("--trigger", help="why it started (auto_drive: key_on, engine_running, booted_running, car_on)")
     s.add_argument("--trigger-at", help="when the trigger happened, YYYY-MM-DD HH:MM:SS")
     s.add_argument("--trigger-note", help="the reason in words, for the report")
+    s.add_argument("--enhanced", action="store_true",
+                   help="also log the make profile's enhanced values (obd_log --enhanced)")
     sub.add_parser("status")
     p = sub.add_parser("stop")
     p.add_argument("--no-notes", action="store_true")

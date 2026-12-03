@@ -18,8 +18,12 @@ Each stdout line is one notification, so output is sparse and flushed per line:
   ALERT ... capture   a capture trigger fired (new engine code / check engine light): the logger saved
                 <log stem>_capture_*.json next to the log (tools/capture.py); --speak says its line once,
                 "New engine code. Saved."
+  ALERT ... code watch off   the logger's code watch stopped for the rest of the drive
+                (<log stem>_codewatch_off.json): codes after that time aren't captured; --speak says
+                "Code watch off. Codes after HH:MM aren't captured."
   RESUMED ...   rows started arriving again after a stall alert
-  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals, then exit 0
+  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals, then exit 0. Not while the logger
+                is alive and retrying an adapter that isn't answering (its heartbeat file, capture.logger_paused)
 
 Starts at the current end of the file (only rows written after start are analysed); waits for the
 file to appear if it doesn't exist yet. Slow PIDs (speed, volts, ...) are forward-filled, so it works
@@ -158,6 +162,10 @@ class Watch:
         """A capture file the logger just wrote (capture.CaptureWatch): one alert, its trigger's spoken line."""
         self.alert(f"{rec.get('time', '?')} capture: {rec.get('reason') or rec.get('trigger')}; saved {rec.get('file', '')}",
                    rec.get("say") or "Saved.")
+
+    def codes_off(self, rec):
+        """The logger's code watch stopped for the rest of the drive (capture.write_codes_off): one alert."""
+        self.alert(rec.get("line", "code watch off"), rec.get("say") or "Code watch off.")
 
     def add(self, raw):
         for k, v in raw.items():
@@ -303,6 +311,7 @@ def main():
     now = time.time()
     last_row = last_sum = now
     stalled, flowing = False, False
+    off_said = bool(capture.read_codes_off(a.csv))   # only a code watch that stops after the watch starts
     while True:
         time.sleep(th["poll"])
         now = time.time()
@@ -320,20 +329,27 @@ def main():
                 w.add(r)
         for rec in caps.new():
             w.capture(rec)
+        if not off_said and (off := capture.read_codes_off(a.csv)):   # the logger's code watch stopped
+            off_said = True
+            w.codes_off(off)
         quiet = now - last_row
         if not w.n_all:  # nothing yet: the logger may still be waiting for the adapter / key on
             if quiet >= th["first"]:
                 emit(w.ended(quiet))
                 return 0
             continue
-        if quiet >= th["end"]:
+        paused = capture.logger_paused(a.csv)   # the logger is alive, retrying an adapter that isn't answering
+        if quiet >= th["end"] and not paused:
             w.summary(now - last_sum)
             emit(w.ended(quiet))
             return 0
         if quiet >= th["stall"] and not stalled:
             stalled = True
-            w.alert(f"{time.strftime('%H:%M:%S')} no new log rows for {quiet:.0f}s (logger stopped, engine off, or adapter unplugged); "
-                    f"will end after {th['end']:.0f}s", "Data stopped. Check the adapter.")
+            why = ("the adapter isn't answering and the logger keeps retrying: unplug and replug it if this lasts"
+                   if paused else "logger stopped, engine off, or adapter unplugged; "
+                   f"will end after {th['end']:.0f}s")
+            w.alert(f"{time.strftime('%H:%M:%S')} no new log rows for {quiet:.0f}s ({why})",
+                    "Data stopped. Check the adapter.")
         if now - last_sum >= a.every:
             w.summary(now - last_sum)
             last_sum = now

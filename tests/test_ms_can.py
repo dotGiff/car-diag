@@ -509,8 +509,12 @@ class NotDuringDriveLogging(unittest.TestCase):
     def test_loggers_never_touch_the_module_link_or_switch_bus(self):
         for f in ("obd_log.py", "drive.py", "drive_watch.py", "leak_hunt.py", "cold_check.py"):
             src = (TOOLS / f).read_text(encoding="utf-8")
+            # obd_log --enhanced (#82) reads the make profile's log DIDs through a ModuleLink, on the default
+            # (HS-CAN) bus only: test_enhanced_log pins that it never addresses another bus or sends STP.
+            allowed = {"make_profile", "ModuleLink"} if f == "obd_log.py" else set()
             for word in ("STP", "make_profile", "module_codes", "module_discover", "ModuleLink"):
-                self.assertNotIn(word, src, f"{f} mentions {word}")
+                if word not in allowed:
+                    self.assertNotIn(word, src, f"{f} mentions {word}")
 
 
 # ----------------------------------------------------------------------------------------------- scan report
