@@ -9,6 +9,8 @@ verified only against these fakes.
 import csv
 import datetime as dt
 import json
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -324,9 +326,10 @@ class Base(unittest.TestCase):
                           clock=lambda: self.t[0], today=DAY, only=only, interactive=interactive,
                           drive_live=lambda st: not st.get("stopped"))
 
-    def run_(self, phase=None, resume=False, only=None, interactive=True, parked=False):
+    def run_(self, phase=None, resume=False, only=None, interactive=True, parked=False, redo=None):
         s = self.session(only, interactive)
-        rc = s.run(phase=phase, resume=resume, parked=parked)
+        rc = s.run(phase=phase, resume=resume, parked=parked, redo=redo) if redo else \
+            s.run(phase=phase, resume=resume, parked=parked)
         return rc, s.state
 
     def grades(self, state):
@@ -1192,6 +1195,111 @@ class Round7(Base):
         md = (self.vdir / st["report"]).read_text()
         for n in ("#79", "#84", "#86"):
             self.assertIn(n, md)
+
+
+class Redo(Base):
+    """--redo re-opens a finished phase (or one item's steps) of the pass, re-grading just those items."""
+
+    def full_pass(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = ["", ""]
+        rc, st = self.run_()
+        self.assertEqual(rc, 0)
+        return st
+
+    def test_redo_warm_for_82(self):
+        self.car.stopped_early = "no reply from the PCM 3 times in a row"
+        st = self.full_pass()
+        self.assertEqual(st["items"]["82.rate"]["grade"], cc.LOOK)
+        self.assertIn(f"./diag {self.vdir.name} car_checks run --resume --redo warm --only 82",
+                      st["items"]["82.rate"]["reason"])
+        self.assertIn("--redo warm --only 82", st["items"]["82.columns"]["reason"])
+        before = {k: dict(v) for k, v in st["items"].items()}
+        rep = (self.vdir / st["report"]).with_suffix(".json")
+        issues = sorted(json.loads(rep.read_text())["issues"])
+        self.car.stopped_early = None
+        self.car.rpm = [750]
+        n = len(self.car.calls)
+        rc, st = self.run_(redo="warm", only={82})
+        self.assertEqual(rc, 0)
+        new = self.car.calls[n:]
+        self.assertTrue(any("warm_idle_82on" in c for c in new))
+        self.assertFalse(any(c.startswith(("module read", "cat_temp", "drive", "cloud")) for c in new), new)
+        changed = {k for k in st["items"] if st["items"][k] != before.get(k)}
+        self.assertTrue(changed and all(k.startswith("82.") for k in changed), changed)
+        self.assertEqual(st["items"]["82.rate"]["grade"], cc.PASS)
+        self.assertEqual(st["items"]["82.columns"]["grade"], cc.PASS)
+        self.assertEqual(set(st["items"]), set(before))
+        self.assertEqual(sorted(json.loads(rep.read_text())["issues"]), issues)
+
+    def test_redo_by_item_id(self):
+        self.full_pass()
+        self.car.rpm = [750]
+        n = len(self.car.calls)
+        rc, st = self.run_(redo="82.columns")
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(c.startswith("module read") for c in self.car.calls[n:]))
+        self.assertTrue(any("warm_idle_82on" in c for c in self.car.calls[n:]))
+
+    def test_redo_short_drive(self):
+        self.car.drive_s = 120
+        st = self.full_pass()
+        r = st["items"]["86.drive"]
+        self.assertEqual(r["grade"], cc.LOOK)
+        self.assertIn(f"./diag {self.vdir.name} car_checks run --resume --redo drive --only 86", r["reason"])
+        keep = {k: v for k, v in st["items"].items() if not k.startswith("86.")}
+        self.car.drive_s = 1000
+        self.answers = ["", ""]
+        n = self.car.calls.count("drive start")
+        rc, st = self.run_(redo="drive")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.car.calls.count("drive start"), n + 1)
+        self.assertEqual(st["items"]["86.drive"]["grade"], cc.PASS)
+        self.assertEqual({k: v for k, v in st["items"].items() if not k.startswith("86.")}, keep)
+
+    def test_redo_drive_no_prompt_then_parked(self):
+        self.car.drive_s = 120
+        self.full_pass()
+        self.car.drive_s = 1000
+        rc, st = self.run_(redo="drive", interactive=False)
+        self.assertEqual(rc, 0)
+        self.assertTrue(st["context"]["drive_running"])
+        # a second redo while this drive is ungraded must not start another drive
+        n = self.car.calls.count("drive start")
+        with self.assertRaises(cc.Stop) as e:
+            self.run_(redo="drive", interactive=False)
+        self.assertIn("car_checks parked", str(e.exception))
+        self.assertEqual(self.car.calls.count("drive start"), n)
+        rc, st = self.run_(parked=True, interactive=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(st["items"]["86.drive"]["grade"], cc.PASS)
+
+    def test_redo_without_a_pass(self):
+        with self.assertRaises(cc.Stop) as e:
+            self.run_(redo="warm", only={82})
+        self.assertIn("no saved car checks pass to redo", str(e.exception))
+        self.assertEqual(self.car.calls, [])
+
+    def test_redo_main_without_a_pass(self):
+        (self.vdir / "profile.md").write_text("VIN: XXXXXXXXXXX123456\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cc.main(["run", "--resume", "--redo", "warm", "--only", "82"], vehicle_dir=self.vdir,
+                         runner=self.car, ask=self.ask, say=self.said.append, today=DAY)
+        self.assertEqual(rc, 2)
+        self.assertIn("no saved car checks pass to redo", buf.getvalue())
+
+    def test_redo_unknown_target(self):
+        self.full_pass()
+        with self.assertRaises(cc.Stop) as e:
+            self.run_(redo="nonsense")
+        self.assertIn("--redo takes a phase", str(e.exception))
+
+    def test_redo_issue_not_in_phase(self):
+        self.full_pass()
+        with self.assertRaises(cc.Stop) as e:
+            self.run_(redo="warm", only={86})
+        self.assertIn("no checks for issue(s) [86]", str(e.exception))
 
 
 class StoppedToolJson(Base):

@@ -3,6 +3,9 @@
 
   ./diag <vehicle> car_checks list                        the checks, grouped by phase (what to bring, how long)
   ./diag <vehicle> car_checks run [--phase keyon|warm|drive|pi] [--only 80,81] [--resume] [--no-prompt]
+  ./diag <vehicle> car_checks run --resume --redo <phase|item> [--only N]
+                                                          re-open a finished phase (or one item's steps) of
+                                                          the pass, re-run and re-grade just those items
   ./diag <vehicle> car_checks parked [--no-prompt]        after the drive: drive stop, grade it, then phase D
   ./diag <vehicle> car_checks status                      what's done and what's left (from the state file)
   ./diag <vehicle> car_checks report                      rewrite the report from the saved results
@@ -19,11 +22,14 @@ Phases, in the order that changes the car's state least:
                                  module probe (#78, #82), module read (#78), obd_log off/on --enhanced (#82),
                                  cat_temp_capture + its unittest (#83), plain scan after
   drive  C. a 15-minute drive    drive start, Enter after parking, drive stop (#86): captures and row rate
-  pi     D. no adapter           cloud status / plan for the Dec 2 files (#84); the PR #96 Pi steps (#85)
+  pi     D. no adapter           cloud status / plan for the Dec 2 files (#84); the auto_drive steps on the Pi (#85)
 
 No terminal (Claude running it from chat, the Pi) or --no-prompt: nothing waits for input. Gates wait and then
 halt with what to do; the drive is two commands: `run` starts it and exits, `parked` stops and grades it.
---resume re-runs skipped, stopped or unfinished phases of the same pass into the same report.
+--resume re-runs skipped, stopped or unfinished phases of the same pass into the same report. A finished
+phase is re-done with --redo (e.g. `--redo warm --only 82` after "rerun"): only its steps for those issues run
+again and only their items are re-graded; the rest of the pass and the report stay. A drive redo follows the
+same rules as a first drive (an ungraded drive is graded first with `parked`; never two drives).
 
 Grades per acceptance item: pass, fail, needs a look (with the data shown), skipped (with the reason). A tool
 error or output it can't read is a fail ("couldn't read"), never a pass.
@@ -84,6 +90,12 @@ ISSUES = {
 }
 
 PHASES = ("keyon", "warm", "drive", "pi")
+# step name -> (phase, issues it serves): what `--redo` clears so the step runs again
+STEP_ISSUES = {"A.scan_first": ("keyon", (79, 80, 81)), "A.discover": ("keyon", (79, 81)),
+               "A.scan_modules": ("keyon", (80, 81)), "A.scan_after": ("keyon", (79, 80, 81)),
+               "B.probe": ("warm", (78, 82)), "B.read": ("warm", (78,)), "B.log_off": ("warm", (82,)),
+               "B.log_on": ("warm", (82,)), "B.cat": ("warm", (83,)), "B.scan_after": ("warm", (78, 82)),
+               "D.cloud": ("pi", (84,)), "D.auto_drive": ("pi", (85,))}
 PHASE_TITLE = {"keyon": "A. Key on, engine off", "warm": "B. Engine running, warm idle",
                "drive": "C. Drive (15 minutes)", "pi": "D. Pi and uploads (no adapter)"}
 PHASE_TIME = {"keyon": "about 8 min", "warm": "about 20 min (plus warm-up)", "drive": "about 15-20 min",
@@ -126,7 +138,7 @@ ITEMS = (
     ("84.dec2", 84, "pi", "Dec 2 scan and drive CSV: pending in cloud plan? entries in .cloud.json? "
                           "(cause goes in PR #88)"),
     ("84.upload", 84, "pi", "Dec 2 scan and drive log uploaded to the Drive folder"),
-    ("85.pi", 85, "pi", "PR #96 auto-start steps on the Pi"),
+    ("85.pi", 85, "pi", "auto_drive auto-start steps on the Pi (docs/raspberry-pi.md)"),
 )
 ITEM = {i[0]: i for i in ITEMS}
 
@@ -135,7 +147,7 @@ BRING = ("OBD adapter + USB, laptop charged with the lid open (or the Pi), phone
          "a 15-minute route you can drive without touching the laptop",
          "optional: FORScan's code report for the same day (to compare module codes)")
 
-PI_85 = """On the Pi (PR #96, not installed by this tool):
+PI_85 = """On the Pi (auto_drive, see docs/raspberry-pi.md; not installed by this tool):
   1. pi/autodrive.sh install <vehicle>, then pi/autodrive.sh status and ./diag <vehicle> auto_drive status
      (expect "Watching for key on" and the resting volts).
   2. Normal drive: key on, start, drive 10+ min, park, key off. Check `drive status` shows the start reason,
@@ -545,6 +557,14 @@ class Session:
             self.step("A.scan_after", self.a_scan_after)
         return "done", ""
 
+    def redo_cmd(self, phase, issue=None):
+        return (f"`./diag {self.vdir.name} car_checks run --resume --redo {phase}"
+                + (f" --only {issue}" if issue else "") + "`")
+
+    def stop_then_redo(self):
+        return (f"stop it by hand (`./diag {self.vdir.name} drive stop`), then drive again: "
+                + self.redo_cmd("drive", 86))
+
     def wants(self, *issues):
         return self.only is None or bool(self.only & set(issues))
 
@@ -890,7 +910,7 @@ class Session:
         early = on.get("stopped_early")
         if off["hz"] and on["hz"] and early:
             self.grade("82.rate", LOOK, f"Ford reads stopped early ({early}): the on rate ({on['hz']:g} Hz) isn't an "
-                       "--enhanced rate; rerun", [off["hz_line"], on["hz_line"]] + on["summary"], files)
+                       "--enhanced rate; rerun: " + self.redo_cmd("warm", 82), [off["hz_line"], on["hz_line"]] + on["summary"], files)
         elif off["hz"] and on["hz"]:
             self.grade("82.rate", PASS, f"recorded: {off['hz']:g} Hz off, {on['hz']:g} Hz on (ratio "
                        f"{on['hz'] / off['hz']:.2f}); write both in PR #95", [off["hz_line"], on["hz_line"]], files)
@@ -912,7 +932,7 @@ class Session:
             elif early or thin:
                 self.grade("82.columns", LOOK, (f"Ford reads stopped early ({early}); " if early else "")
                            + (f"filled in under half the rows: {', '.join(thin)}" if thin else "columns have values")
-                           + "; rerun warm_idle_82on", ev, files)
+                           + "; rerun warm_idle_82on: " + self.redo_cmd("warm", 82), ev, files)
             else:
                 self.grade("82.columns", PASS, "all seven columns have values in at least half the rows", ev, files)
         has_sum = on["has_summary"]
@@ -1123,7 +1143,8 @@ class Session:
                      f"{(mt - b).total_seconds():.0f} s after the stop at {b:%H:%M:%S}")
             ev.append(still)
         length = wall or (rate or {}).get("seconds") or 0
-        short = (f"drive was {length / 60:.1f} min, the check needs {DRIVE_MIN_S // 60}+; drive again"
+        short = (f"drive was {length / 60:.1f} min, the check needs {DRIVE_MIN_S // 60}+; drive again: "
+                 + self.redo_cmd("drive", 86)
                  if rate and rate["rows"] and length < DRIVE_MIN_S else "")
         if not rate or not rate["rows"]:
             self.grade("86.drive", FAIL, f"couldn't read: drive log {'unreadable' if not rate else 'empty'} "
@@ -1136,11 +1157,12 @@ class Session:
                        "alone or couldn't stop)" + (f"; {still}" if still else "") + (f"; {short}" if short else ""),
                        ev, files)
         elif left:
-            self.grade("86.drive", LOOK, left_why + (f"; {crashed}" if crashed else ""), ev, files)
+            self.grade("86.drive", LOOK, left_why + ("" if left_cuts else ": " + self.stop_then_redo())
+                       + (f"; {crashed}" if crashed else ""), ev, files)
         elif crashed:
             self.grade("86.drive", LOOK, crashed, ev, files)
         elif still:
-            self.grade("86.drive", LOOK, still + ": stop it by hand, then re-check", ev, files)
+            self.grade("86.drive", LOOK, still + ": " + self.stop_then_redo(), ev, files)
         elif short:
             self.grade("86.drive", LOOK, short, ev, files)
         elif wall and rate["seconds"] < DRIVE_COVER * wall:
@@ -1341,10 +1363,12 @@ class Session:
 
     def d_auto(self):
         if not (ROOT / "tools" / "auto_drive.py").exists():
-            self.grade("85.pi", SKIP, "tools/auto_drive.py isn't here (PR #96 not merged): nothing to check yet")
+            self.grade("85.pi", SKIP, "tools/auto_drive.py isn't here (this checkout is older than main): "
+                       "update it, then check again")
             return {}
         print(PI_85.replace("<vehicle>", self.vdir.name))
-        self.grade("85.pi", LOOK, "run the PR #96 steps on the Pi (printed above; this tool installs no service)",
+        self.grade("85.pi", LOOK, "run the auto_drive steps on the Pi (printed above, from docs/raspberry-pi.md; "
+                   "this tool installs no service)",
                    PI_85.replace("<vehicle>", self.vdir.name).splitlines())
         return {}
 
@@ -1359,9 +1383,12 @@ class Session:
             return False
         return bool(self.drive_live(st))
 
-    def run(self, phase=None, resume=False, parked=False):
+    def run(self, phase=None, resume=False, parked=False, redo=None):
         old = self.load()
         self.parked = parked
+        if redo:
+            phase, old = self.open_redo(redo, old), old
+            resume = True
         if parked and not drive_pending(old):
             old = self.adopt_archived_drive(old) or old
         pending = drive_pending(old)
@@ -1433,6 +1460,53 @@ class Session:
         print(f"\nReport: {self.rel(md)}")
         self.print_summary()
         return 0
+
+    def open_redo(self, redo, old):
+        """`--redo <phase|item>`: re-open that phase of the saved pass for the run's issues (--only, else the
+        item's issue, else every issue of the phase in the pass). Its steps for those issues and their items are
+        cleared, so they run and are graded again; everything else stays. Returns the phase to run."""
+        if redo in ITEM:
+            ph, issues = ITEM[redo][2], {ITEM[redo][1]} if ITEM[redo][1] else None
+        elif redo in PHASES:
+            ph, issues = redo, None
+        else:
+            raise Stop(f"--redo takes a phase ({', '.join(PHASES)}) or an item id (e.g. 82.columns), not {redo!r}")
+        if not old:
+            raise Stop(f"no saved car checks pass to redo: start one with ./diag {self.vdir.name} car_checks run")
+        phase_issues = {i[1] for i in ITEMS if i[2] == ph and i[1]}
+        if self.only:
+            issues = self.only
+        pass_only = set(old["only"]) if old.get("only") else None
+        if issues is None:
+            issues = phase_issues & pass_only if pass_only else phase_issues
+        if not issues & phase_issues:
+            raise Stop(f"--redo {redo}: phase {ph} has no checks for issue(s) {sorted(issues)} "
+                       f"(it checks {sorted(phase_issues)})")
+        issues &= phase_issues
+        if pass_only and not issues <= pass_only:
+            raise Stop(f"--redo: issue(s) {sorted(issues - pass_only)} aren't in this pass (it covers "
+                       f"{sorted(pass_only)}); start a new pass for them")
+        ctx = old.setdefault("context", {})
+        if ph == "drive":
+            if drive_pending(old):
+                raise Stop(f"this pass's drive isn't graded yet: grade it first with ./diag {self.vdir.name} "
+                           "car_checks parked (never two drives at once)")
+            for k in ("drive_running", "drive_ungraded"):
+                ctx[k] = False
+            for k in ("drive_t0", "drive_log", "drive_stop", "drive_start_log", "stored_at_start"):
+                ctx.pop(k, None)
+        for name in [n for n in old.get("steps", {}) if STEP_ISSUES.get(n, (None, ()))[0] == ph
+                     and set(STEP_ISSUES[n][1]) & issues]:
+            del old["steps"][name]
+        for iid in [i[0] for i in ITEMS if i[2] == ph and i[1] in issues]:
+            old.get("items", {}).pop(iid, None)
+        old.setdefault("phases", {}).pop(ph, None)
+        self.only = issues   # this run's steps; the report keeps the pass's whole scope (state["only"])
+        self.state = old
+        self.save()
+        print(f"Redo: phase {PHASE_TITLE[ph]} for issue(s) {', '.join('#' + str(i) for i in sorted(issues))}; "
+              "the rest of the pass stays as it was.")
+        return ph
 
     def adopt_archived_drive(self, current):
         """`parked` with no ungraded drive in the current pass: the archived pass whose drive is .drive.json's
@@ -1571,7 +1645,7 @@ def logger_not_clean(left):
         return "the logger exited on its own before the stop", True
     if left == "forced":
         return "the logger had to be forced to stop; its last code checks may not have finished", True
-    return f"drive stop left the logger running ({left}): stop it by hand, then re-check", False
+    return f"drive stop left the logger running ({left})", False
 
 
 def drive_pending(state):
@@ -1648,6 +1722,8 @@ def main(argv=None, vehicle_dir=None, **kw):
     r.add_argument("--phase", choices=PHASES)
     r.add_argument("--only", help="issue numbers, e.g. 80,81")
     r.add_argument("--resume", action="store_true")
+    r.add_argument("--redo", metavar="PHASE|ITEM", help="re-open a finished phase (or one item's steps) of the "
+                   "saved pass and re-grade just those items, e.g. --redo warm --only 82 (implies --resume)")
     r.add_argument("--no-prompt", action="store_true", help="never ask (also when there's no terminal)")
     pk = sub.add_parser("parked", help="after the drive: stop the drive log, grade it, then the rest of the pass")
     pk.add_argument("--no-prompt", action="store_true")
@@ -1678,7 +1754,9 @@ def main(argv=None, vehicle_dir=None, **kw):
     try:
         if a.cmd == "parked":
             return s.run(parked=True)
-        return s.run(phase=a.phase, resume=a.resume)
+        if a.redo and a.phase:
+            sys.exit("--redo names the phase itself: drop --phase")
+        return s.run(phase=a.phase, resume=a.resume, redo=a.redo)
     except Stop as ex:   # before any phase started (e.g. a drive already logging)
         print(f"STOPPED: {ex}")
         return 2
