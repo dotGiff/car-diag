@@ -2,6 +2,7 @@
 """One command to start and stop a logged drive: OBD logger + spoken alerts + (optional) voice notes.
 
   ./diag <vehicle> drive start [--mic [DEVICE]] [--hours 4] [--no-watch] [--evap]
+                               [--trigger REASON --trigger-at "YYYY-MM-DD HH:MM:SS" --trigger-note TEXT]
   ./diag <vehicle> drive status
   ./diag <vehicle> drive stop [--no-notes] [--apply] [--model base.en|small.en]
   ./diag <vehicle> drive mics                      # list microphones for --mic
@@ -15,6 +16,9 @@ start  Checks the adapter is plugged in, then starts (in the background, so they
          • with --mic: records the cabin mic → logs/<date>_test_drive_<HHMM>_memo.mka
            (Matroska audio: still readable if power is cut mid-drive). Narrate as you drive.
        Returns right away; nobody needs to touch the computer until you park.
+       Why and when it started goes in logs/<date>_test_drive_<HHMM>_start.json and `drive status`:
+       --trigger key_on / engine_running / booted_running come from auto_drive (the Pi's key-on watcher);
+       without --trigger the drive is marked "manual".
 stop   Stops all three cleanly (the logger saves its file), says "Drive stopped", prints a short summary,
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
        --apply also saves your remarks into scorecard.json; they set no check until Claude reads them with
@@ -242,7 +246,7 @@ def free_stem(now):
     n = 1
     while True:
         stem = Path(str(base) + (f"_{n}" if n > 1 else ""))
-        if not any(Path(str(stem) + ext).exists() for ext in (".csv", "_obd.out", "_watch.txt", "_memo.mka", "_mic.out")):
+        if not any(Path(str(stem) + ext).exists() for ext in (".csv", "_obd.out", "_watch.txt", "_memo.mka", "_mic.out", "_start.json")):
             return stem
         n += 1
 
@@ -342,6 +346,12 @@ def start(a):
     csv_path = Path(str(stem) + ".csv")
     st = {"started": now.strftime("%Y-%m-%d %H:%M:%S"), "start_hms": now.strftime("%H:%M:%S"),
           "log": str(csv_path), "out": str(stem) + "_obd.out", "vehicle_dir": os.getcwd(), "boot_id": boot_id()}
+    reason = getattr(a, "trigger", None) or "manual"
+    st["trigger"] = {"reason": reason, "at": getattr(a, "trigger_at", None) or st["started"],
+                     "note": getattr(a, "trigger_note", None) or ("started by hand" if reason == "manual" else reason)}
+    # the drive's own record of why/when it started (state.json is overwritten by the next drive)
+    Path(str(stem) + "_start.json").write_text(json.dumps({**st["trigger"], "started": st["started"],
+                                                           "log": st["log"]}, indent=2), encoding="utf-8")
     py = sys.executable
     # --out: the logger writes exactly the file the watcher, status and stop read (it never renames it)
     st["log_pid"] = spawn([py, str(ROOT / "diag.py"), os.getcwd(), "obd_log", name, str(int(a.hours * 3600)),
@@ -415,6 +425,11 @@ def csv_stats(path):
     return {"rows": len(lines) - 1, "from": g(first, "wall"), "to": g(last, "wall"), "last": dict(zip(hdr, last))}
 
 
+def trigger_line(st):
+    t = st.get("trigger")
+    return f"Why it started: {t['note']} ({t['reason']}, {t['at']})" if t else None
+
+
 def status(_a):
     st = load()
     if not st:
@@ -424,6 +439,9 @@ def status(_a):
     if st.get("stopped") and not any(run.values()):
         print(f"Last drive {st['started']}: stopped ({st['stopped']}). Nothing running.")
         return
+    trig = trigger_line(st)
+    if trig:
+        print(trig)
     print(f"Drive started {st['started']}: logger {'running' if run['log'] else 'stopped'}"
           + (f", alerts {'on' if run['watch'] else 'off'}" if st.get("watch_pid") else "")
           + (f", mic {'recording' if run['mic'] else 'stopped'}" if st.get("mic_pid") else ""))
@@ -458,6 +476,8 @@ def stop(a):
     s = csv_stats(st["log"]) or {"rows": 0}
     print(f"Drive {st['started']} stopped: " + ", ".join(f"{k} {v}" for k, v in res.items()))
     print(f"  Log {st['log']}: {s['rows']} rows" + (f", {s['from']}–{s['to']}" if s.get("rows") else ""))
+    if trigger_line(st):
+        print("  " + trigger_line(st))
     if st.get("watch"):
         alerts = alerts_in(st["watch"])
         print(f"  Alerts during the drive: {len(alerts)}" + "".join(f"\n    {l}" for l in alerts[-10:]))
@@ -484,6 +504,9 @@ def main():
     s.add_argument("--hours", type=float, default=4)
     s.add_argument("--no-watch", action="store_true", help="no spoken alerts (e.g. Claude is watching instead)")
     s.add_argument("--evap", action="store_true", help="also warn when fuel leaves 25–75%%")
+    s.add_argument("--trigger", help="why it started (auto_drive: key_on, engine_running, booted_running)")
+    s.add_argument("--trigger-at", help="when the trigger happened, YYYY-MM-DD HH:MM:SS")
+    s.add_argument("--trigger-note", help="the reason in words, for the report")
     sub.add_parser("status")
     p = sub.add_parser("stop")
     p.add_argument("--no-notes", action="store_true")

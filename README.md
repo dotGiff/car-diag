@@ -97,7 +97,7 @@ setup.sh, setup.ps1  venv + dependencies (macOS/Linux, Windows)
 tools/               Python tools
 templates/           HTML purchase report template
 docs/                purchase-check spec, Raspberry Pi guide
-pi/                  Raspberry Pi autostart and power scripts
+pi/                  Raspberry Pi autostart, key-on drive log (autodrive.sh) and power scripts
 tests/               unit tests (python -m unittest discover -s tests)
 .claude/skills/      Claude Code skills
 examples/            a real (sanitized) Fusion: profile, scans, logs, reports, scorecard

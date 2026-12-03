@@ -153,6 +153,36 @@ The log and the recording share the Pi's clock, so the voice notes line up with 
 
 Claude can still watch live: the spoken-alert watcher also writes `logs/<date>_test_drive_<HHMM>_watch.txt`.
 
+### Start the log automatically (optional)
+Instead of typing `drive start` / `drive stop`, let the Pi do it: a background service watches the adapter and starts the normal `drive start` when you switch the car on, early enough that the crank is in the log, then runs `drive stop` after you switch it off.
+```sh
+pi/autodrive.sh install <vehicle>        # e.g. 2012-ford-fusion; starts now and at every boot
+sudo loginctl enable-linger $USER        # once, if you haven't already for autostart.sh
+pi/autodrive.sh status                   # service, what the watcher is doing, its last log lines
+pi/autodrive.sh uninstall                # remove it
+```
+How it works:
+- **Parked:** every 5 s it opens the port, reads the battery voltage at the OBD port (`ATRV`, answered by the OBDLink EX itself, which is powered from the OBD port's always-live 12 V), and closes the port again. It sends the car nothing while the key is off, and never opens the port while another program (a scan, a logger, `drive`) has it.
+- **Start, whichever comes first:**
+  - **Key on:** switching the key on wakes the car's modules and fuel pump, and the voltage drops a little. On a drop of 0.15 V or more it asks the engine computer `0100` once or twice; if it answers, the drive starts right away, before you crank. Wait for **"Logging"** from the speaker before cranking and the crank is in the log.
+  - **Engine running:** voltage at or above 13.2 V (alternator charging). This is the backup for a missed key on (a strong battery may barely drop); the log then starts after the engine was already running.
+- **Stop:** RPM 0 and under 12.8 V for 60 s (engine off, or key on and never started), or no answer from the car for 60 s (key off). Then the normal `drive stop` (which also transcribes a mic recording). It starts again only after the engine has been seen off, so `drive stop` by hand with the engine running doesn't restart it.
+- **Why it started** goes in the drive's `logs/<date>_test_drive_<HHMM>_start.json` and `drive status`: "started at key on", "started after the engine was already running", or "Pi booted after engine start". A drive you start by hand is marked "manual", and the watcher leaves it alone.
+- Watcher log: `vehicles/<vehicle>/logs/auto_drive.log` (also `journalctl --user -u car-diag-autodrive`).
+
+**Settings** (saved in `.car-diag.json`): `./diag <vehicle> auto_drive settings` lists them; change one with `key=value`:
+```sh
+./diag <vehicle> auto_drive settings drive_args="--mic plughw:2,0"   # record voice notes on every auto drive
+./diag <vehicle> auto_drive settings wake_drop_v=0.1                 # your car's key-on drop is smaller
+systemctl --user restart car-diag-autodrive                          # the watcher reads settings at start
+```
+`start_v` 13.2, `stop_v` 12.8, `stop_after_s` 60, `no_answer_s` 60, `poll_s` 5, `wake_drop_v` 0.15. If key on is never caught on your car (status keeps saying "started after the engine was already running"), `probe_every_s=30` also asks the car `0100` every 30 s while parked. That does talk to the car with the key off, so it's off by default.
+
+**Power limits (read this before counting on the crank):**
+- The Pi must be **running before the key turns**. On a 12 V socket that's switched with the ignition, the Pi only boots at key on and takes tens of seconds, so the crank is missed. The watcher then logs **"Pi booted after engine start"** and the drive is marked that way.
+- To capture the crank, power the Pi from something that's on before the key: a USB battery pack, a UPS HAT, or an always-live socket. An always-live socket runs the Pi down the car battery (about 3 W, roughly 0.25 A at 12 V: a healthy battery covers days, not weeks). Unplug it or shut it down when the car will sit.
+- Cranking dips the voltage; a Pi fed from the car can brown out and reboot during the crank. A battery pack or UPS HAT avoids that.
+
 ## 8. Power: don't corrupt the card
 - **Without a UPS HAT:** run `sudo shutdown -h now` and wait for the green light to stop blinking (~15 s) **before** turning the key off. Cranking the engine also dips power. Start the car first, then plug in the Pi.
 - **With a UPS HAT:** follow the HAT's guide to install its shutdown service, so it powers down cleanly on its own when car power drops.
@@ -174,4 +204,4 @@ Claude can still watch live: the spoken-alert watcher also writes `logs/<date>_t
 ## Later (ideas, not built)
 - A physical **start/stop button** with a status LED on the Pi's pins that runs `drive start`/`drive stop`.
 - A small **web dashboard** served by the Pi (live gauges, scorecard, report) that opens in any phone browser.
-- Auto-start the logger when the engine starts, and auto-shutdown on low voltage. The tools already read battery voltage.
+- Auto-shutdown on low voltage. The tools already read battery voltage (`auto_drive` watches it while parked).
