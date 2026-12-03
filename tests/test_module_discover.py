@@ -449,9 +449,122 @@ class LaterReads(unittest.TestCase):
         self.assertEqual(set(md.module_states(self.d, FORD).values()), {"unknown"})
 
 
+class ReviewRound2(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def printed(self, p):
+        return "\n".join(" ".join(map(str, c.args)) for c in p.call_args_list)
+
+    # --- 1. headers never left on between ATH1 and the link
+    def test_ctrl_c_in_obd_responders_restores_headers_and_reports(self):
+        car = Car(fusion())
+        with mock.patch.object(md, "obd_responders", side_effect=KeyboardInterrupt), \
+                mock.patch("builtins.print") as p:
+            mdp, js = md.run(car, FORD, self.d, today="2026-12-02", stamp="2026-12-02_1000")
+        self.assertFalse(car.h1)
+        self.assertEqual(car.sent[-1], "ATH0")
+        self.assertFalse(car.headers())
+        rec = json.loads(js.read_text())
+        self.assertTrue(rec["interrupted"])
+        self.assertTrue(rec["adapter_restored"])
+        self.assertEqual(rec["modules"], {})
+        self.assertEqual(len(rec["not_asked"]), len(CANDIDATES))
+        self.assertIn("Adapter restored: yes", self.printed(p))
+        self.assertFalse((self.d / md.INVENTORY_FILE).exists())
+
+    def test_link_built_and_validated_before_anything_is_sent(self):
+        car = Car(fusion())
+        with mock.patch.object(md.mp, "ModuleLink", side_effect=KeyboardInterrupt), \
+                mock.patch("builtins.print"), self.assertRaises(KeyboardInterrupt):
+            md.run(car, FORD, self.d)
+        self.assertEqual(car.sent, [])
+        self.assertFalse(car.h1)
+        bad = mp.MakeProfile(**dict(FORD.__dict__, services=("22", "2E")))
+        with mock.patch("builtins.print"), self.assertRaises(mp.ProfileError):
+            md.run(car, bad, self.d)
+        self.assertEqual(car.sent, [])
+
+    def test_adapter_error_before_the_link_restores_and_reports(self):
+        class E(Car):
+            def cmd(self, c, wait=5.0):
+                if c == "ATDPN":
+                    raise OSError("gone")
+                return super().cmd(c, wait)
+        car = E(fusion())
+        with mock.patch("builtins.print") as p:
+            mdp, js = md.run(car, FORD, self.d, today="2026-12-02", stamp="2026-12-02_1000")
+        self.assertFalse(car.h1)
+        rec = json.loads(js.read_text())
+        self.assertIn("gone", rec["error"])
+        self.assertTrue(rec["adapter_restored"])
+        self.assertIn("Adapter restored: yes", self.printed(p))
+
+    def test_early_exit_checks_the_ath0_reply(self):
+        class Stuck(Car):
+            def cmd(self, c, wait=5.0):
+                return ["?"] if c == "ATH0" else super().cmd(c, wait)
+        for prot, ok in (("A7", False), ("6", True)):
+            car = Stuck(fusion(), protocol=prot) if not ok else Car(fusion(), protocol="A7")
+            with self.subTest(ok=ok), mock.patch("builtins.print") as p, self.assertRaises(SystemExit):
+                md.run(car, FORD, self.d)
+            out = self.printed(p)
+            if ok:
+                self.assertIn("Adapter restored: yes", out)
+            else:
+                self.assertIn("Adapter restored: NO", out)
+                self.assertIn("unplug and replug", out.lower())
+
+    # --- 2. adapter errors are not silence
+    def test_adapter_errors_never_count_as_silent_dates(self):
+        prof = with_dids(("ABS", "4000"))
+        for lines in (["CAN ERROR"], [], ["BUS ERROR"], ["BUFFER FULL"], ["?"]):
+            with self.subTest(lines), tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                car_ans = {k: {"22 F188": lines, "3E 00": lines} for k in CANDIDATES - {"7E0"}}
+                for day in ("2026-12-02", "2026-12-05"):
+                    with mock.patch("builtins.print"):
+                        md.run(Car(fusion(**car_ans)), FORD, d, today=day, stamp=f"{day}_1000")
+                st = md.module_states(d, FORD)
+                self.assertEqual(st["ABS"], "unknown")
+                self.assertEqual(st["HCM"], "unknown")
+                self.assertIn("ABS", {x.module for x in modcmd.pick_dids(prof, d, "probe", [])[0]})
+                rec = json.loads(sorted((d / "scans").glob("modules_*.json"))[-1].read_text())
+                self.assertTrue(rec["modules"]["HCM"]["status"].startswith("no answer (adapter error"))
+
+    def test_pcm_adapter_error_voids_every_silent_date_that_run(self):
+        for day in ("2026-12-02", "2026-12-05"):
+            car = Car(fusion(**{"7E0": {"22 F188": ["CAN ERROR"], "3E 00": ["CAN ERROR"]}}))
+            with mock.patch("builtins.print"):
+                md.run(car, FORD, self.d, today=day, stamp=f"{day}_1000")
+        self.assertEqual(md.module_states(self.d, FORD)["HCM"], "unknown")  # HCM itself got NO DATA
+
+    def test_two_no_data_runs_across_midnight_do_not_skip(self):
+        for day, st in (("2026-12-02", "2026-12-02_2359"), ("2026-12-03", "2026-12-03_0001")):
+            with mock.patch("builtins.print"):
+                md.run(Car(fusion()), FORD, self.d, today=day, stamp=st)
+        self.assertEqual(md.module_states(self.d, FORD)["HCM"], "unknown")
+
+    def test_no_data_runs_20_hours_apart_skip(self):
+        for day, st in (("2026-12-02", "2026-12-02_0800"), ("2026-12-03", "2026-12-03_0400")):
+            with mock.patch("builtins.print"):
+                md.run(Car(fusion()), FORD, self.d, today=day, stamp=st)
+        self.assertEqual(md.module_states(self.d, FORD)["HCM"], "no_answer")
+
+    def test_searching_then_no_data_is_silence(self):
+        car = Car({"734": {"22 F188": ["SEARCHING...", "NO DATA"], "3E 00": ["NO DATA"]}})
+        by = {r["module"]: r for r in md.discover(car, FORD)["results"]}
+        self.assertEqual(by["HCM"]["status"], "no answer")
+        self.assertTrue(by["HCM"]["silent"])
+
+
 class CorruptInventory(unittest.TestCase):
     BAD = ("[1,2]", '{"modules":[1]}', '{"modules":{"PCM":"x"}}', "null", "not json", '{"make":"Ford","modules":'
-           '{"ABS":{"no_answer_dates":"x"}}}')
+           '{"ABS":{"no_answer_at":"x"}}}', '{"make":"Ford","modules":{"ABS":{"no_answer_at":["x", 3]}}}')
 
     def test_corrupt_files_never_crash(self):
         for text in self.BAD:

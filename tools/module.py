@@ -11,7 +11,7 @@ commands (ATSH / ATCRA), the user never types a header, and every request passes
   ./diag <vehicle> module probe          # key ON (engine running for most values): ask every DID once;
                                          #   saves <vehicle>/module_support.json (status + date per DID)
   ./diag <vehicle> module read [DID ...] # read the DIDs the probe found supported (or the named ones)
-  probe / read skip a module only when discovery says no_answer (silent on 2+ dates, never answered, not the
+  probe / read skip a module only when discovery says no_answer (NO DATA on 2+ runs 20 h apart, never answered, not the
   module that answers 0100); --all asks every module anyway.
 
 probe and read write scans/enhanced_<stamp>.md plus a JSON twin (.json). Each value is labelled "checked on

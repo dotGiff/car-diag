@@ -18,9 +18,10 @@ The adapter's own reply timeout (ATST, ~200 ms by default) bounds each silent pr
 table is ever addressed, because an unknown ID may be a normal network message that some module acts on.
 
 Saves scans/modules_<stamp>.md + .json, then <vehicle>/module_inventory.json (per module: answered or no
-answer, date checked, last date it answered, silent dates, answered_obd = the date it answered J1979 0100,
+answer, date checked, last date it answered, times of silent runs, answered_obd = the date it answered J1979 0100,
 part number, confidence "checked on this car" once it has answered). module_states() turns that into present /
-no_answer / unknown; later reads skip only no_answer (silent on 2+ dates, never an answer), `--all` asks all.
+no_answer / unknown; later reads skip only no_answer (plain NO DATA on 2+ runs at least 20 h apart, never an
+answer; an adapter error such as CAN ERROR never counts), `--all` asks all.
 """
 import datetime as dt
 import json
@@ -64,19 +65,36 @@ def answered(status):
     return str(status or "").startswith("answered")
 
 
+def quiet(lines):
+    """True when a reply is plain silence: NO DATA (SEARCHING... before it is fine). An empty reply, CAN ERROR,
+    BUS ERROR, BUFFER FULL, ? and the like are adapter trouble, not silence."""
+    return bool(lines) and all(sd._quiet_line(l) for l in lines) and \
+        any(l.strip().upper().startswith("NO DATA") for l in lines)
+
+
+def adapter_error(lines):
+    """The first line that is neither data nor quiet status ('empty reply' when nothing came), else None."""
+    if not lines:
+        return "empty reply"
+    return next((l.strip() for l in lines if not sd._data_line(l) and not sd._quiet_line(l)), None)
+
+
 def probe(link, module):
     """One module -> result dict. A positive reply from its own response ID = answered (with part number); only
-    a well-formed 7F from its own ID = "answered (refused: NRC xx)"; anything else = no answer."""
+    a well-formed 7F from its own ID = "answered (refused: NRC xx)"; anything else = no answer. silent = every
+    probe got plain NO DATA (only that may count toward skipping later); an adapter error is said so."""
     did = module.presence_did
     res = {"module": module.name, "request_id": module.request_id, "response_id": module.response_id,
            "bus": module.bus, "status": "no answer", "answered_by": None, "part_number": None}
     rep = link.request(module, f"22{did}")
+    replies = [rep.lines]
     refusal = rep.nrc  # classify() sets nrc only for a whole 7F <sid> <nrc> from this module's response ID
     detail = [f"22 {did}: {_nrc_text(rep) if rep.status != 'ok' else 'answered'}"]
     if rep.status == "ok":
         res.update(status="answered", answered_by=f"22 {did}", part_number=part_number(rep.data))
     elif "3E00" in map(mp.norm, link.profile.services):
         rep = link.request(module, "3E00")
+        replies.append(rep.lines)
         ok = rep.status == "ok" and rep.data == [0x00]
         detail.append(f"3E 00: {'answered' if ok else (_nrc_text(rep) if rep.status != 'ok' else 'unexpected reply')}")
         if ok:
@@ -85,16 +103,21 @@ def probe(link, module):
             refusal = rep.nrc
     if not answered(res["status"]) and refusal is not None:
         res.update(status=f"answered (refused: NRC {refusal:02X})", answered_by="negative reply (7F)")
+    res["silent"] = not answered(res["status"]) and all(quiet(x) for x in replies)
+    err = None if answered(res["status"]) else next((e for e in map(adapter_error, replies) if e), None)
+    if err:
+        res["status"] = f"no answer (adapter error: {err})"
+    res["adapter_error"] = err
     res["detail"] = "; ".join(detail)
     return res
 
 
-def discover(elm, profile, report=None):
+def discover(elm, profile, report=None, link=None):
     """Probe every candidate through one ModuleLink. -> {results, not_asked, interrupted, error, restored,
     restore_problems}. Ctrl-C and adapter errors stop the loop; the link restores the adapter either way."""
     todo = candidates(profile)
     results, interrupted, error = [], False, None
-    link = mp.ModuleLink(elm, profile)
+    link = link or mp.ModuleLink(elm, profile)
     try:
         with link:
             for m in todo:
@@ -113,7 +136,9 @@ def discover(elm, profile, report=None):
 
 
 # ----------------------------------------------------------------------------------------------- inventory
-SKIP_AFTER_DATES = 2  # a module is "no_answer" (later reads may skip it) only after this many silent dates
+SKIP_AFTER_DATES = 2  # a module is "no_answer" (later reads may skip it) only after this many silent runs...
+SKIP_SPAN_HOURS = 20  # ...the first and last at least this far apart (two runs across midnight don't count)
+WHEN = "%Y-%m-%dT%H:%M"
 
 
 def load_inventory(vehicle_dir):
@@ -131,9 +156,16 @@ def load_inventory(vehicle_dir):
     return inv
 
 
-def _dates(entry):
-    d = entry.get("no_answer_dates")
-    return [x for x in d if isinstance(x, str)] if isinstance(d, list) else []
+def _times(entry):
+    """Silent-run times (no_answer_at) that parse; anything else in the file is ignored."""
+    d = entry.get("no_answer_at")
+    out = []
+    for x in d if isinstance(d, list) else []:
+        try:
+            out.append(dt.datetime.strptime(x, WHEN))
+        except (TypeError, ValueError):
+            continue
+    return sorted(set(out))
 
 
 def obd_responders(profile, lines):
@@ -143,10 +175,14 @@ def obd_responders(profile, lines):
     return [m.name for m in profile.modules if m.bus == bus and m.response_id in ids]
 
 
-def save_inventory(vehicle_dir, profile, results, checked, obd=()):
+def save_inventory(vehicle_dir, profile, results, checked, obd=(), when=None):
     """Merge this run into <vehicle>/module_inventory.json. Only modules asked this run get a status; a module
     in `obd` (answered J1979 0100 this run) gets answered_obd = today. An earlier answer is kept (last_answered,
-    part number) when a module is silent today; a silent date is added to no_answer_dates."""
+    part number) when a module is silent today. A module that got plain NO DATA to every probe gets `when`
+    (YYYY-MM-DDTHH:MM) added to no_answer_at, unless the module that answered 0100 had an adapter error this
+    run (then nobody's silence counts)."""
+    when = when or f"{checked}T00:00"
+    voided = any(r.get("adapter_error") for r in results if r["module"] in set(obd))
     inv = load_inventory(vehicle_dir)
     if inv.get("make") != profile.make:
         inv = {"schema": 1, "modules": {}}
@@ -158,10 +194,12 @@ def save_inventory(vehicle_dir, profile, results, checked, obd=()):
         prev = mods.get(m.name, {})
         now = answered(r["status"])
         last = checked if now else prev.get("last_answered")
-        silent = _dates(prev) + ([checked] if not now and checked not in _dates(prev) else [])
+        silent = [t.strftime(WHEN) for t in _times(prev)]
+        if r.get("silent") and not voided and when not in silent:
+            silent.append(when)
         mods[m.name] = dict(prev, **{
             "request_id": m.request_id, "response_id": m.response_id, "bus": m.bus,
-            "status": r["status"], "checked": checked, "last_answered": last, "no_answer_dates": silent,
+            "status": r["status"], "checked": checked, "last_answered": last, "no_answer_at": silent,
             "answered_by": r["answered_by"] if now else prev.get("answered_by"),
             "part_number": r["part_number"] or prev.get("part_number"),
             "source": m.source, "detail": r["detail"]})
@@ -182,13 +220,15 @@ def save_inventory(vehicle_dir, profile, results, checked, obd=()):
 
 def entry_state(entry):
     """present: answered discovery, or answered J1979 0100, at least once. no_answer: an entry with no answer
-    ever, silent on at least SKIP_AFTER_DATES different dates. unknown: anything else (no entry, one silent
-    date, a partial run that never asked it)."""
+    ever and plain NO DATA on at least SKIP_AFTER_DATES runs, first and last SKIP_SPAN_HOURS or more apart.
+    unknown: anything else (no entry, one silent run, adapter errors, a partial run that never asked it)."""
     if not isinstance(entry, dict) or not entry:
         return "unknown"
     if entry.get("last_answered") or entry.get("answered_obd"):
         return "present"
-    return "no_answer" if len(set(_dates(entry))) >= SKIP_AFTER_DATES else "unknown"
+    t = _times(entry)
+    span = (t[-1] - t[0]).total_seconds() / 3600 if t else 0
+    return "no_answer" if len(t) >= SKIP_AFTER_DATES and span >= SKIP_SPAN_HOURS else "unknown"
 
 
 def module_states(vehicle_dir, profile):
@@ -216,33 +256,74 @@ def _line(r):
     return f"  {r['module']:8s} {addr:8s} {r['status']:10s} {extra}".rstrip()
 
 
+def _headers_off(elm):
+    """ATH0, checked. -> list of problems ([] = restored)."""
+    try:
+        r = elm.cmd("ATH0")
+    except KeyboardInterrupt:
+        return ["ATH0: interrupted"]
+    except Exception as ex:  # noqa: BLE001  (report it)
+        return [f"ATH0: {ex or type(ex).__name__}"]
+    return [] if any(l.strip().upper() == "OK" for l in r) else [f"ATH0: expected OK, got {' | '.join(r) or 'no reply'}"]
+
+
+def _say_restored(ok, problems):
+    if ok:
+        print("Adapter restored: yes (receive filter off, header 7DF, headers off).")
+    else:
+        print(f"Adapter restored: NO ({'; '.join(problems) or 'unknown'}). Unplug and replug the adapter before "
+              "`obd_tool scan` or `obd_log`.")
+
+
 def run(elm, profile, vehicle_dir, today=None, stamp=None, chosen_by=""):
-    """Discovery through an open adapter -> (markdown path, json path). Exits before any header is set when
-    the engine computer doesn't answer 0100 or the car isn't on the default bus's protocol. 0100 is read with
-    headers on (ATH1) to learn which module answers J1979; headers go back off on every exit."""
+    """Discovery through an open adapter -> (markdown path, json path). The ModuleLink is built (and the profile
+    validated) before anything is sent. 0100 is read with headers on (ATH1) to learn which module answers
+    J1979. Exits before any header is set when the engine computer doesn't answer 0100 or the car isn't on the
+    default bus's protocol. From ATH1 to the end of discovery one try/finally restores the adapter; every exit
+    says whether that was confirmed."""
     import module as modcmd
     vehicle_dir = Path(vehicle_dir)
     today = today or dt.date.today().isoformat()
     stamp = stamp or dt.datetime.now().strftime(STAMP)
+    when = stamp.replace("_", "T")[:13] + ":" + stamp[-2:]
     bus = profile.default_bus()
     if not candidates(profile):
         sys.exit(f"The {profile.make} profile has no candidate modules with a presence check on {bus.name}.")
+    link = mp.ModuleLink(elm, profile)  # validates: a bad profile stops here, before any byte is sent
+    stop, res, obd, dpn = None, None, [], "?"
+    interrupted, error = False, None
     try:
-        elm.cmd("ATH1")
-        r = elm.cmd("0100", wait=10)
-        if not modcmd._answered_0100(r):
-            sys.exit(f"The engine computer did not answer 0100: {r}. Ignition ON? Key fully turned to RUN?")
-        dpn = " ".join(elm.cmd("ATDPN")).strip().upper()
-        if dpn.lstrip("A") != bus.protocol:
-            sys.exit(f"Module discovery needs protocol {bus.protocol} on {bus.name} (ISO 15765-4 CAN 11-bit); "
-                     f"this car reports ATDPN {dpn or '?'}. Nothing was sent to a module.")
-    except BaseException:
-        elm.cmd("ATH0")
-        raise
-    obd = obd_responders(profile, r)
-
-    print(f"Modules on {bus.name} ({profile.make} candidate table, read-only):")
-    res = discover(elm, profile, report=lambda x: print(_line(x)))  # its restore sends ATH0
+        try:
+            elm.cmd("ATH1")
+            r = elm.cmd("0100", wait=10)
+            if not modcmd._answered_0100(r):
+                stop = f"The engine computer did not answer 0100: {r}. Ignition ON? Key fully turned to RUN?"
+            else:
+                dpn = " ".join(elm.cmd("ATDPN")).strip().upper()
+                if dpn.lstrip("A") != bus.protocol:
+                    stop = (f"Module discovery needs protocol {bus.protocol} on {bus.name} (ISO 15765-4 CAN "
+                            f"11-bit); this car reports ATDPN {dpn or '?'}. Nothing was sent to a module.")
+            if not stop:
+                obd = obd_responders(profile, r)
+                print(f"Modules on {bus.name} ({profile.make} candidate table, read-only):")
+                res = discover(elm, profile, report=lambda x: print(_line(x)), link=link)
+        except KeyboardInterrupt:
+            interrupted = True
+        except (mp.Refused, mp.LinkError, OSError) as ex:
+            error = str(ex)
+    finally:
+        if link.restored is None:  # the link never ran: only ATH1 was changed
+            problems = _headers_off(elm)
+            restored = not problems
+        else:
+            problems, restored = list(link.restore_problems), bool(link.restored)
+    if stop:
+        print(stop)
+        _say_restored(restored, problems)
+        sys.exit(1)
+    if res is None:
+        res = {"results": [], "not_asked": [m.name for m in candidates(profile)], "interrupted": interrupted,
+               "error": error, "restored": restored, "restore_problems": problems}
     res["answered_obd"] = obd
     if res["interrupted"]:
         print("\nStopped (Ctrl-C).")
@@ -250,14 +331,9 @@ def run(elm, profile, vehicle_dir, today=None, stamp=None, chosen_by=""):
         print(f"\nStopped: {res['error']}")
     md, js = write_report(vehicle_dir, profile, stamp, res, chosen_by, dpn)  # first: a bad inventory can't lose it
     print(f"\nSaved {md}\nSaved {js}")
-    if res["results"] or obd:
-        print(f"Saved {save_inventory(vehicle_dir, profile, res['results'], today, obd)}")
-    if res["restored"]:
-        print("Adapter restored (receive filter off, header 7DF, headers off).")
-    else:
-        print("WARNING: couldn't confirm the adapter was restored "
-              f"({'; '.join(res['restore_problems']) or 'unknown'}). Unplug and replug the adapter before "
-              "`obd_tool scan` or `obd_log`.")
+    if res["results"]:
+        print(f"Saved {save_inventory(vehicle_dir, profile, res['results'], today, obd, when)}")
+    _say_restored(res["restored"], res["restore_problems"])
     return md, js
 
 
