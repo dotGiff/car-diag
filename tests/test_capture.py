@@ -1563,6 +1563,55 @@ class StartCodeLightsTheLamp(unittest.TestCase):  # PR #92 re-review: a start co
         self.assertNotIn("light off", cs[0].get("codes_note") or "")
 
 
+class UnreadableFlapsFollowTheLightCapture(unittest.TestCase):  # PR #92 follow-up: stored codes unreadable
+    s = staticmethod(StartCodeLightsTheLamp.s)   # P0301 stored at the start, light off; on at 100, flaps every 50 s
+
+    def run_watch(self, secs=900, codes=None, **kw):
+        w, evs = capture.CodeWatch(), []
+        for t in range(0, secs, 2):
+            mil, n, c = codes(t) if codes else self.s(t, **kw)
+            evs += [dict(e, t=t) for e in w.pid01(mil, n, t, R(c)) + w.poll(t, R(c))]
+        return evs + [dict(e, t=secs) for e in w.finish(secs)]
+
+    def test_a_one_event_is_recorded_once(self):
+        # unreadable across the first light-on (100 s) and the next flap (200 s): one file, the flap a followup
+        evs = self.run_watch(flaps=True, unread=[(100, 230)])
+        self.assertEqual([e["t"] for e in evs if e["action"] == "new"], [100])
+        first = next(e["item"] for e in evs if e["action"] == "new")
+        self.assertEqual([(e["t"], e["item"]) for e in evs if e["action"] == "followup"][0], (200, first))
+        self.assertTrue(all(e["item"] == first for e in evs))
+        cs = drive_caps(lambda t: self.s(t, flaps=True, unread=[(100, 230)]))
+        self.assertEqual([c["t_s"] for c in cs], [100.0])
+        self.assertEqual([u["t_s"] for u in ups(cs[0])], [200.0, 300.0, 400.0, 500.0, 600.0])
+        self.assertIn("with the light off", cs[0]["codes_note"])   # settled once codes read
+        self.assertNotIn("best guess", cs[0]["codes_note"])        # one event per read: nothing to split
+
+    def test_b_unreadable_for_the_rest_of_the_drive_is_one_alert(self):
+        evs = self.run_watch(flaps=True, unread=[(100, 10 ** 6)])
+        self.assertEqual([e["t"] for e in evs if e["action"] == "new"], [100])
+        self.assertEqual([e["t"] for e in evs if e["action"] == "followup"], [200, 300, 400, 500, 600, 700, 800])
+        cs = drive_caps(lambda t: self.s(t, flaps=True, unread=[(100, 10 ** 6)]))
+        self.assertEqual(len(cs), 1)
+        self.assertEqual([u["t_s"] for u in ups(cs[0])], [200.0, 300.0, 400.0, 500.0, 600.0])
+
+    def test_b_unreadable_after_the_light_capture_settled(self):   # the flaps were held, then each got a file
+        evs = self.run_watch(flaps=True, unread=[(300, 10 ** 6)])
+        self.assertEqual([e["t"] for e in evs if e["action"] == "new"], [100])
+        self.assertNotIn("hold", [e["action"] for e in evs])
+        self.assertEqual(len(drive_caps(lambda t: self.s(t, flaps=True, unread=[(300, 10 ** 6)]))), 1)
+
+    def test_a_new_code_once_readable_still_gets_its_own_capture(self):
+        def c(t):
+            mil, n, r = self.s(t, flaps=True, unread=[(100, 230)])
+            if t >= 400:
+                r["stored"], n = r["stored"] + ["7E8:P0420"], 2
+            return mil, n, r
+        evs = self.run_watch(codes=c)
+        self.assertEqual([(e["t"], e["new_codes"]) for e in evs if e["action"] == "new"], [(100, []), (400, ["P0420"])])
+        cs = drive_caps(c)
+        self.assertEqual([cap_keys(x) for x in cs], [[], ["7E8:P0420"]])
+
+
 # ------------------------------------------------------------------------------------------ review round 5
 def guess(ev):
     return "best guess" in (ev.get("note") or "")
@@ -2030,6 +2079,17 @@ def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
     at = [c["t_s"] for c in cs]
     if len(set(at)) < len(at):   # one file per event: two captures never share a moment
         bad.append(f"two captures at one moment: {sorted(at)}")
+    for c in cs:   # a light flap is recorded once: never a light-only capture of its own and a followup on another
+        for f in ups(c):
+            if any(o is not c and o["t_s"] == f["t_s"] and o["reasons"] == ["check engine light came on"]
+                   and not o["new_codes"] and "best guess" not in (f.get("note") or "") for o in cs):
+                bad.append(f"event at {f['t_s']} is both a capture and a followup on the capture at {c['t_s']}")
+    lit_on = sorted(c["t_s"] for c in cs if "check engine light came on" in c["reasons"])
+    for c in cs:   # stored unreadable: a light flap after a light-on capture is a followup, not a new alert
+        if lit_on and c["t_s"] > lit_on[0] and not c["new_codes"] and c["reasons"] == ["check engine light came on"] \
+                and not readable(c["t_s"], "stored"):
+            bad.append(f"light flap at {c['t_s']} with stored unreadable is a new capture after the light-on "
+                       f"capture at {lit_on[0]}")
     if read_at is not None:   # entries settled by one stored read: 2+ of them is a split, a guess on each
         def complete(t):   # a stored list the watcher takes: readable, or non-CAN NO DATA over a known "none"
             if readable(t, "stored"):

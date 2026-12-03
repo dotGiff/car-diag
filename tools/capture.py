@@ -175,6 +175,9 @@ class CodeWatch:
         code's own item;
       - the light coming on with only start codes to explain it (the light off or unknown at the start) is
         captured once per drive with a note naming them; its later flaps are followups on that capture;
+      - with stored codes unreadable, the light coming on again (no count rise, no code captured earlier still
+        waiting to go stored) after a light-on capture this drive is a silent followup on the latest such capture,
+        never a second "can't tell" file and alert (_flap);
       - each light-on / stored-count rise is its own item. Read with stored codes unreadable it is unresolved,
         need = its count rise. An unresolved event that a known code could explain (captured earlier and not
         stored yet, or a start code) is held without a file, with those codes as its candidates;
@@ -505,6 +508,10 @@ class CodeWatch:
         unresolved item (held when a known code could explain it)."""
         if not new and not reasons:
             return []
+        if not new and not rise:
+            flap = self._flap(after)
+            if flap:
+                return flap
         it = self._item(t, reasons, rise, count, before, after)
         it["open"] = True   # settled by the next complete stored read
         if new:
@@ -518,6 +525,21 @@ class CodeWatch:
             return [{"action": "hold", "item": it["id"]}]
         it["note"] = NOTE_UNREAD
         return self._file(it, acc, [], after)
+
+    def _flap(self, after):
+        """The light came on again (no new code, no count rise) with stored codes unreadable, after a light-on
+        capture this drive: a silent followup on the latest such capture, never a second file or alert. Not when a
+        code captured earlier and not yet stored (or a start-pending code) could explain it: that event is held as
+        before, so the code's own file (or its own capture) gets it."""
+        cands = self._candidates()
+        if cands and not set(cands) <= set(self.lit_codes):
+            return []
+        lit = [i for i in self.items.values() if i["file"] and "check engine light came on" in i["reasons"]]
+        if not lit:
+            return []
+        o = max(lit, key=lambda i: (i["t"], i["id"]))
+        return [{"action": "followup", "item": o["id"], "reasons": ["check engine light came on"], "codes": [],
+                 "codes_ecu": [], "after": after}]
 
     def _settle(self, t, acc, new, prev_stored, reasons, rise, count, before, after):
         """A complete stored read: settle every unresolved item (oldest first), then this read's own change."""
