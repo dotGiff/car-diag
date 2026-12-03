@@ -11,8 +11,9 @@ Used by obd_log (drive logs only: test names containing "drive"), drive_watch (s
                            first reading and each change it reads Modes 07 and 03, and again every PENDING_EVERY_S
                            (30 s) on a slow row (pending codes, non-lamp codes and other ECUs' codes show only
                            there). A code is ECU header + DTC ("7E8:U0100"). Pending and stored are each judged
-                           against their own start-of-drive list: a code stored at the start never triggers, a
-                           code pending at the start that goes stored does (once: "confirmed: now stored"). An
+                           against their own start-of-drive list: a code stored at the start is never new (the
+                           light coming on for it with the light off at the start is captured once), a
+                           code pending at the start that goes stored is (once: "confirmed: now stored"). An
                            unreadable or cut-short reply (scan_data.dtc_undecoded, or fewer codes than PID 01
                            counts), and NO DATA on CAN, is never "codes went away" and never a new code. On other
                            buses NO DATA counts as "none" only after PENDING_EVERY_S of it, never over a known list.
@@ -155,7 +156,7 @@ class CodeWatch:
     Codes are keys: ECU header + DTC (key_of), so the same DTC set by a second ECU is a new code.
 
     Baselines: each kind (pending, stored) is judged against its own start-of-drive list, set by its first clean
-    read; codes there at the start never trigger for that kind (a start-pending code going stored is a new stored
+    read; codes there at the start are never new for that kind (a start-pending code going stored is a new stored
     code, see _matures). A kind unreadable at the start is the documented limit: codes
     that appear before its first clean read count as start codes (captures say so in codes_note). An
     unreadable/NO DATA reply never makes a code "gone" or "new". On non-CAN buses NO DATA may mean "none" or a
@@ -172,6 +173,8 @@ class CodeWatch:
       - every code captured as new maps to its item (owner); a mapped code is never new again, and its later
         steps (pending -> stored, the light it turns on, coming back after a clear) are followups on that
         code's own item;
+      - the light coming on with only start codes to explain it (the light off or unknown at the start) is
+        captured once per drive with a note naming them; its later flaps are followups on that capture;
       - each light-on / stored-count rise is its own item. Read with stored codes unreadable it is unresolved,
         need = its count rise. An unresolved event that a known code could explain (captured earlier and not
         stored yet, or a start code) is held without a file, with those codes as its candidates;
@@ -203,6 +206,9 @@ class CodeWatch:
         self.cleared = {k: False for k in KINDS}   # the count dropped before this kind's start list was read
         self.returning = set()                     # codes first read against such a list
         self.count0 = None                         # PID 01 count at the start
+        self.mil0 = None                           # the light at the start (None: unknown)
+        self.start_light = None                    # item that captured a start code lighting the lamp
+        self.lit_codes = []                        # the start codes it named
         self.first_t = {}                          # code -> when it was first read
         self.stale = set()                         # stored codes that may have been cleared (count drop, unread)
         self.seen = set()                          # every code read this drive (start codes and captured ones)
@@ -243,7 +249,7 @@ class CodeWatch:
         if not (first or changed or due):
             return evs
         if first:
-            self.t0, self.count0 = t, count
+            self.t0, self.count0, self.mil0 = t, count, mil
         elif isinstance(count, int) and isinstance(prev_count := self.state[1], int) and count < prev_count \
                 and isinstance(self.count0, int) and self.count0 > 0:
             for k in KINDS:   # cleared before this kind's start list was read: a start code may come back
@@ -344,7 +350,8 @@ class CodeWatch:
                         self.heard[k] |= late
                         # its first reply may hold old codes or new ones: captured (with this read's other
                         # new codes, one capture) with a note, then known like any captured code
-                        self.late_ecu |= {c for c in a if ecu(c) in late and c not in seen0}
+                        self.late_ecu |= {c for c in a if ecu(c) in late and (c not in seen0 or
+                                                                             self._matures(k, c))}
                 elif hs:
                     self.heard[k] |= hs
                 fresh = [c for c in a if c not in self.base[k] and c not in new and
@@ -504,6 +511,8 @@ class CodeWatch:
             it["note"] = NOTE_UNREAD_STORED if reasons else NOTE_STORED_LATER
             return self._file(it, acc, new, after)
         it["cands"] = self._candidates()
+        if not it["cands"] and not rise and self.start_light is not None:
+            it["cands"] = list(self.lit_codes)   # the light again for start codes already captured lighting it
         if it["cands"]:
             it["held"] = True
             return [{"action": "hold", "item": it["id"]}]
@@ -572,13 +581,20 @@ class CodeWatch:
             src, note = [], NOTE_NO_BASE
         else:
             note = None
-        mine = [c for c in src if self.owner.get(c) not in (None, it["id"])]
+        own = {c: self.owner[c] for c in src if self.owner.get(c) not in (None, it["id"])}
         itself = [c for c in src if self.owner.get(c) == it["id"]]
         start = [c for c in src if c not in self.owner]
+        # The light came on with only start codes to explain it: captured once per drive unless the light was
+        # already on at the start; later flaps are followups on that capture.
+        lit = "check engine light came on" in it["reasons"] and start and not (own or itself) \
+            and self.mil0 is not True
+        if lit and self.start_light not in (None, it["id"]):
+            own, start, lit = {c: self.start_light for c in start}, [], False
+        mine = list(own)
         if note is None and not (mine or itself or start):
             note = NOTE_NOTHING
         for c in mine:   # a later step of a code captured earlier: on that code's own file
-            o = self.owner[c]
+            o = own[c]
             if o in updates:
                 updates[o]["reasons"] += [r for r in it["reasons"] if r not in updates[o]["reasons"]]
                 continue
@@ -592,11 +608,16 @@ class CodeWatch:
             if gnote:   # the code's own file says so too
                 f["note"] = gnote
                 self.items[o]["note"] = _join(self.items[o]["note"], gnote)
+        if lit:
+            self.start_light, self.lit_codes = it["id"], list(start)
+            note = (f"no new code: {', '.join(_name(c) for c in start)} {'was' if len(start) == 1 else 'were'} "
+                    f"stored at the start" + (" with the light off" if self.mil0 is False else
+                                              "; the light's state at the start is unknown"))
         if it["file"]:
             if note is None and not itself:
                 note = "Codes read later show no new code: " + "; ".join(
-                    [f"{_name(c)} was captured {'later' if self.items[self.owner[c]]['t'] > it['t'] else 'earlier'}"
-                     f" this drive" for c in mine] +
+                    [f"{_name(c)} {'was captured' if c in self.owner else 'lit the lamp'} "
+                     f"{'later' if self.items[own[c]]['t'] > it['t'] else 'earlier'} this drive" for c in mine] +
                     [f"{_name(c)} was there at the start" for c in start]) + "."
             it["note"] = _join(it["note"], note, gnote, self._limits(it["codes"], it["t"]) if it["codes"] else "")
             return [{"action": "update", "item": it["id"], "reasons": [], "new_codes": [], "after": after,

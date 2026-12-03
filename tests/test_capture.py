@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import types
@@ -1108,8 +1109,13 @@ class PendingToStoredWhileUnreadable(unittest.TestCase):  # round 3, finding 5 (
 
 
 class StartCodesNeverTrigger(unittest.TestCase):  # round 3 (p3 H, I, J, K, L)
-    def test_h_light_flapping_with_a_start_code(self):
-        self.assertEqual(drive_caps(lambda t: ((int(t) // 50) % 2 == 1, 1, {"pending": [], "stored": ["P0455"]})), [])
+    def test_h_light_flapping_with_a_start_code(self):   # light off at the start: one capture, flaps follow it
+        cs = drive_caps(lambda t: ((int(t) // 50) % 2 == 1, 1, {"pending": [], "stored": ["P0455"]}))
+        self.assertEqual([(c["t_s"], c["new_codes"]) for c in cs], [(50.0, [])])
+        self.assertEqual([u["t_s"] for u in ups(cs[0])], [150.0, 250.0, 350.0, 450.0, 550.0, 650.0])
+
+    def test_h_light_flapping_with_a_start_code_lit_at_the_start(self):
+        self.assertEqual(drive_caps(lambda t: ((int(t) // 50) % 2 == 0, 1, {"pending": [], "stored": ["P0455"]})), [])
 
     def test_i_start_code_cleared_then_back(self):
         def i(t):
@@ -1447,8 +1453,11 @@ class StartPendingCodeMatures(unittest.TestCase):  # PR #92 review: pending at t
                 cs = drive_caps(m3, reader=decoded(noncan))
                 self.assertEqual([cap_keys(c) for c in cs], [["7E8:P0301"]])
 
-    def test_stored_at_the_start_still_never_triggers(self):
-        self.assertEqual(drive_caps(lambda t: (t >= 100, 1, {"pending": ["P0301"], "stored": ["P0301"]})), [])
+    def test_stored_at_the_start_is_never_a_new_code(self):
+        self.assertEqual(drive_caps(lambda t: (t < 2 or t >= 100, 1, {"pending": ["P0301"], "stored": ["P0301"]})),
+                         [])   # light on at the start: silent
+        cs = drive_caps(lambda t: (t >= 100, 1, {"pending": ["P0301"], "stored": ["P0301"]}))
+        self.assertEqual([(c["t_s"], c["new_codes"]) for c in cs], [(100.0, [])])   # the light, not the code
 
     def test_code_captured_as_pending_mid_drive_goes_stored_as_a_followup(self):
         def f(t):
@@ -1458,6 +1467,100 @@ class StartPendingCodeMatures(unittest.TestCase):  # PR #92 review: pending at t
         cs = drive_caps(f)
         self.assertEqual(len(cs), 1)
         self.assertEqual([u["t_s"] for u in ups(cs[0])], [100.0])
+
+
+class StartCodeLightsTheLamp(unittest.TestCase):  # PR #92 re-review: a start code lights the lamp mid-drive
+    @staticmethod
+    def s(t, mil0=False, unread=(), flaps=False):
+        on = (int(t) // 50) % 2 == 0 if flaps and t >= 100 else t >= 100
+        mil = mil0 if t < 2 else on
+        st = ["7E8:P0301"]
+        if any(a <= t < b for a, b in unread):
+            st = None
+        return mil, 1, {"pending": [], "stored": st}
+
+    def run_watch(self, **kw):
+        w, evs = capture.CodeWatch(), []
+        for t in range(0, 300, 2):
+            mil, n, c = self.s(t, **kw)
+            evs += w.pid01(mil, n, t, R(c)) + w.poll(t, R(c))
+        return evs + w.finish(300)
+
+    def test_codewatch_repro_gives_one_capture(self):
+        evs = self.run_watch()
+        self.assertEqual([e["action"] for e in evs], ["new"])
+        self.assertEqual(evs[0]["reasons"], ["check engine light came on"])
+        self.assertEqual(evs[0]["new_codes"], [])
+        self.assertIn("no new code: P0301 (ECU 7E8) was stored at the start with the light off", evs[0]["note"])
+
+    def test_stored_unreadable_at_the_light_is_captured_then_explained(self):
+        evs = self.run_watch(unread=[(100, 140)])
+        self.assertEqual([e["action"] for e in evs], ["new", "update"])
+        self.assertEqual(evs[1]["item"], evs[0]["item"])
+        self.assertIn("no new code: P0301 (ECU 7E8) was stored at the start with the light off", evs[1]["note"])
+        cs = drive_caps(lambda t: self.s(t, unread=[(100, 140)], flaps=True))
+        self.assertEqual([c["t_s"] for c in cs], [100.0])   # at the light, not the read
+        self.assertIn("with the light off", cs[0]["codes_note"])
+        self.assertEqual([u["t_s"] for u in ups(cs[0])], [200.0, 300.0, 400.0, 500.0, 600.0])
+
+    def test_held_with_a_start_pending_candidate_then_captured(self):
+        # a start-pending code could explain the light, so it's held; the read shows only the stored start code
+        def h(t):
+            mil, n, c = self.s(t, unread=[(100, 140)])
+            c["pending"] = ["7E8:P0171"] if c["stored"] is not None else None
+            return mil, n, c
+        w, evs = capture.CodeWatch(), []
+        for t in range(0, 300, 2):
+            mil, n, c = h(t)
+            evs += w.pid01(mil, n, t, R(c)) + w.poll(t, R(c))
+        self.assertEqual([e["action"] for e in evs], ["hold", "new"])
+        self.assertEqual(evs[1]["item"], evs[0]["item"])
+        self.assertIn("no new code: P0301 (ECU 7E8) was stored at the start with the light off", evs[1]["note"])
+        cs = drive_caps(h)
+        self.assertEqual([c["t_s"] for c in cs], [100.0])
+
+    def test_flaps_are_followups_on_the_one_capture(self):
+        evs = self.run_watch(flaps=True)
+        self.assertEqual([e["action"] for e in evs], ["new", "followup"])
+        self.assertTrue(all(e["item"] == evs[0]["item"] for e in evs))
+        cs = drive_caps(lambda t: self.s(t, flaps=True))
+        self.assertEqual(len(cs), 1)
+        self.assertEqual([u["t_s"] for u in ups(cs[0])], [200.0, 300.0, 400.0, 500.0, 600.0])
+        self.assertEqual(ups(cs[0])[0]["codes"], ["P0301"])
+
+    def test_flap_with_codes_unreadable_is_a_followup(self):
+        cs = drive_caps(lambda t: self.s(t, flaps=True, unread=[(200, 230)]))
+        self.assertEqual(len(cs), 1)
+        self.assertEqual([u["t_s"] for u in ups(cs[0])], [200.0, 300.0, 400.0, 500.0, 600.0])
+
+    def test_light_already_on_at_the_start_stays_silent(self):
+        self.assertEqual(self.run_watch(mil0=True), [])
+        self.assertEqual(self.run_watch(mil0=True, flaps=True), [])
+        self.assertEqual(drive_caps(lambda t: self.s(t, mil0=True, flaps=True)), [])
+
+    def test_unknown_start_light_is_captured_with_a_note(self):
+        evs = self.run_watch(mil0=None)
+        self.assertEqual([e["action"] for e in evs], ["new"])
+        self.assertIn("P0301 (ECU 7E8) was stored at the start", evs[0]["note"])
+        self.assertIn("the light's state at the start is unknown", evs[0]["note"])
+
+    def test_a_code_captured_this_drive_takes_the_light_as_a_followup(self):
+        def c(t):   # P0442 stored at 50 (no light), then the light: P0442's file gets it, not a second capture
+            st = ["7E8:P0301"] + (["7E8:P0442"] if t >= 50 else [])
+            return t >= 100, 1, {"pending": [], "stored": st}
+        cs = drive_caps(c)
+        self.assertEqual([cap_keys(x) for x in cs], [["7E8:P0442"]])
+        self.assertEqual([u["t_s"] for u in ups(cs[0])], [100.0])
+
+    def test_a_new_code_with_the_light_is_still_the_reason(self):
+        def n(t):
+            mil, c, r = self.s(t)
+            if t >= 100:
+                r["stored"], c = r["stored"] + ["7E8:P0420"], 2
+            return mil, c, r
+        cs = drive_caps(n)
+        self.assertEqual([cap_keys(c) for c in cs], [["7E8:P0420"]])
+        self.assertNotIn("light off", cs[0].get("codes_note") or "")
 
 
 # ------------------------------------------------------------------------------------------ review round 5
@@ -1621,6 +1724,14 @@ class EcuMissingAtTheStart(unittest.TestCase):  # round 5, finding 3 (hand.py S4
         self.assertEqual([cap_keys(c) for c in cs], [["7E9:U0100"]])
         self.assertNotIn("didn't answer", cs[0].get("codes_note", ""))
 
+    def test_late_ecu_first_stored_reply_with_a_start_pending_code_is_noted(self):   # seed 10049
+        def s(t):   # 7E9 answers 07 from the start (U0100 pending) but its first 03 reply comes at 60
+            st = {"7E8": []} | ({} if t < 60 else {"7E9": ["U0100"]})
+            return False, 0, {"pending": {"7E8": [], "7E9": ["U0100"]}, "stored": st}
+        cs = self.drive(s)
+        self.assertEqual([cap_keys(c) for c in cs], [["7E9:U0100"]])
+        self.assertIn("didn't answer at the start", cs[0]["codes_note"])
+
     def test_silent_ecu_mid_drive_never_makes_its_codes_gone(self):
         w = capture.CodeWatch()
         both = lambda kinds: {"pending": ["7E9:U0100"], "stored": [], "stored_n": 0, "pending_ecus": ["7E8", "7E9"],
@@ -1733,12 +1844,13 @@ def random_drive(seed, secs=900):
         return on(es, t, 0)
 
     counted = {"7E8:"}   # ECUs whose codes PID 01 counts (some cars count the TCM's too: set below)
+    lit = {"t": float("-inf")}   # the light stays off until then (a start code that lights it mid-drive: set below)
 
     def view(t):
         pend = sorted(c for c, es in eps.items() if pending(c, es, t))
         stor = sorted(c for c, es in eps.items() if on(es, t, 1))
         count = sum(1 for c in stor if c[:4] in counted and c[4:] not in NOMIL)
-        return count > 0, count, pend, stor
+        return count > 0 and t >= lit["t"], count, pend, stor
 
     def faults(t):
         mil, count, p, st = view(t)
@@ -1778,6 +1890,12 @@ def random_drive(seed, secs=900):
         silent.append((a, a + r2.choice([4, 60, 200, 400] if a == 0 else [2, 4, 10, 30, 60, 200])))
     if clears and any(es[0][1] == -1.0 for es in eps.values()) and r2.random() < 0.5:   # a clear of start codes
         spans.append((0.0, min(clears[0] + r2.uniform(5, 150), secs - 120), "both"))   # before they were read
+    # A start code stored with the light off that lights it mid-drive, before any other code is stored or a clear
+    # (a code captured this drive and stored by then would explain the light: a followup on its file).
+    lights = [c for c in start if eps[c][0][1] == -1.0 and c[:4] in counted and c[4:] not in NOMIL]
+    later = [e[1] for es in eps.values() for e in es if e[1] is not None and e[1] >= 0] + clears + [secs - 250]
+    if lights and min(later) > 40 and r2.random() < 0.5:
+        lit["t"] = r2.uniform(20, min(later) - 10)
 
     def codes_at(t):
         mil, count, out = faults(t)
@@ -1794,7 +1912,8 @@ def random_drive(seed, secs=900):
 
     first = {c: min(e[0] for e in es) for c, es in eps.items()}   # pending or stored, whichever first
     truth = {"start": set(start), "fresh": set(fresh), "first": first, "view": view, "noncan": noncan,
-             "spans": spans, "silent": silent, "ecus": ecus, "counted": counted, "matured": matured}
+             "spans": spans, "silent": silent, "ecus": ecus, "counted": counted, "matured": matured,
+             "lit": lit["t"] if lit["t"] > 0 else None}
     return codes_at, truth
 
 
@@ -1864,8 +1983,8 @@ def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
 
     def heard_at(k, key):   # when this key's ECU first answered with this kind's list (its start list)
         h = key.split(":")[0]
-        return next((t for t in grid if t >= w.base_t[k] and readable(t, k) and h in reads[t][2].get("ecus", {h})),
-                    w.base_t[k])
+        return next((t for t in (sorted(read_at) if read_at is not None else grid)   # the watcher's reads
+                     if t >= w.base_t[k] and readable(t, k) and h in reads[t][2].get("ecus", {h})), w.base_t[k])
     for c in cs:
         note = c.get("codes_note") or ""
         for key in cap_keys(c):
@@ -1896,13 +2015,14 @@ def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
             elif "no stored code that explains" in note:
                 bad.append(f"capture at {t}: a count rise in the sim always has its code: {note}")
             elif readable(t, "stored") and readable(t - 2.0, "stored") and not \
-                    (w.base_t["stored"] is not None and w.base_t["stored"] >= t and "before this were unreadable" in note):
+                    (w.base_t["stored"] is not None and w.base_t["stored"] >= t and "before this were unreadable" in note) \
+                    and not (LIT_NOTE.search(note) and not reads[grid[0]][0] and reads[t][0]):
                 bad.append(f"no-code capture at {t} but stored codes were readable there: {note}")
         if c["status"] == "complete" and (c.get("codes_after") or {}).get("stored") is None and not note:
             bad.append(f"capture at {c['t_s']} complete with unreadable codes and no note")
         for f in ups(c):
             for k in f.get("codes_ecu") or f.get("codes", []):
-                if k not in cap_keys(c):
+                if k not in cap_keys(c) and not (k in truth["start"] and LIT_NOTE.search(c.get("codes_note") or "")):
                     bad.append(f"followup for {k} on the capture of {cap_keys(c)}")
     for key, n in count.items():
         if n > 1:
@@ -1960,6 +2080,22 @@ def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
     def in_stored_start(key):
         bt = w.base_t["stored"]
         return bt is not None and readable(bt, "stored") and key in reads[bt][2]["stored"]
+    lit = [c for c in cs if LIT_NOTE.search(c.get("codes_note") or "")]
+    if len(lit) > 1:   # the light coming on for start codes: one capture per drive, flaps are followups
+        bad.append(f"{len(lit)} captures for start codes lighting the lamp: {[c['t_s'] for c in lit]}")
+    if lit and reads[grid[0]][0]:
+        bad.append(f"capture at {lit[0]['t_s']} for a start code lighting the lamp, but it was on at the start")
+    if truth["lit"] is not None:   # a light-off start code lights the lamp: exactly one capture at that moment
+        t_on = next(t for t in grid if t >= truth["lit"])
+        at_on = [c for c in cs if c["t_s"] == t_on]
+        # a captured code (a late ECU's start code, or one a shared read paired with it) may take the light as a
+        # followup on its file
+        fol = [f for c in cs for f in ups(c)
+               if f["t_s"] == t_on and "check engine light came on" in (f.get("reason") or f.get("reasons") or "")]
+        if not at_on and len(fol) == 1:
+            pass
+        elif len(at_on) != 1 or "check engine light came on" not in at_on[0]["reason"]:
+            bad.append(f"start code lit the lamp at {t_on}: captures there {[c['reason'] for c in at_on]}")
     must = [(key, ("pending", "stored")) for key in truth["fresh"] if not in_start_read(key)] + \
         [(key, ("stored",)) for key in truth["matured"] if not in_stored_start(key)]   # its stored step is new
     for key, kinds in must:   # readable for a poll interval after its kind's baseline: must be caught, once
@@ -1975,6 +2111,7 @@ def oracle(cs, truth, w, codes_at, secs=900, read_at=None):
 
 
 ORACLE_SEEDS = range(300)
+LIT_NOTE = re.compile(r"(was|were) stored at the start (with the light off|; the light's state)")
 
 
 def oracle_run(seed, secs=900):
@@ -2008,7 +2145,8 @@ class RandomDrives(unittest.TestCase):
     def test_the_simulator_covers_the_hard_cases(self):
         n = {k: 0 for k in ("unreadable", "unreadable_at_0", "nodata", "nodata03", "partial", "clear", "count_rise",
                             "start_codes", "two_new", "other_ecu", "same_dtc_two_ecus", "count_not_len", "noncan",
-                            "ecu_silent", "ecu_silent_at_0", "code_free_ecu", "tcm_in_pid01", "start_pending_matures")}
+                            "ecu_silent", "ecu_silent_at_0", "code_free_ecu", "tcm_in_pid01", "start_pending_matures",
+                            "start_code_lights")}
         for seed in ORACLE_SEEDS:
             codes_at, truth = random_drive(seed)
             seen = [codes_at(t) for t in range(0, 900, 2)]
@@ -2030,6 +2168,7 @@ class RandomDrives(unittest.TestCase):
             n["ecu_silent_at_0"] += any(a == 0 for a, _ in truth["silent"])
             n["tcm_in_pid01"] += "7E9:" in truth["counted"]
             n["start_pending_matures"] += bool(truth["matured"])
+            n["start_code_lights"] += truth["lit"] is not None
             n["code_free_ecu"] += "7E9" in truth["ecus"] and not any(k.startswith("7E9:") for k in keys)
         self.assertTrue(all(v >= 10 for v in n.values()), n)
 
