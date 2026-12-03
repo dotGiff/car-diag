@@ -23,11 +23,11 @@ forward-filled: rows in between carry the last value read, so every row has spee
 Test names containing "drive" (e.g. test_drive) also read speed and throttle every row, so hard
 accelerations and stops (and spoken drive notes, tools/drive_notes.py) line up to ~0.5 s.
 (Logs written before 2026-12-02 leave those cells blank between reads.)
-PID 0x01 (slow group) logs the check engine light and stored code count (dtc_mil, dtc_count). On drive logs it
-also feeds the capture triggers (tools/capture.py, tools/triggers.json): Modes 07 and 03 are read once at the
-start and again when the light or the count changes, Mode 07 alone every 30 s (pending codes; PID 01 counts
-stored codes only), and a new code saves
-logs/<log stem>_capture_<HHMMSS>_<trigger>.json with the rows 60 s before and after.
+Drive logs also read PID 0x01 (check engine light and stored code count: dtc_mil, dtc_count) for the capture
+triggers (tools/capture.py, tools/triggers.json), without adding a request to the row: it rides in a request that has
+room, else it is sent on its own only when the code watch needs it (start, every 30 s, retries).
+Modes 07 and 03 are read at the start, when the light or the count changes, and every 30 s; a new code saves
+logs/<log stem>_capture_<HHMMSS>_<trigger>.json with the rows 60 s before and after. Other logs are unchanged.
 """
 import csv
 import datetime as dt
@@ -170,7 +170,7 @@ PIDS = {
     0x54: ("evap_wide_Pa", 2, lambda d: u16(*d) - 65536 if d[0] & 0x80 else u16(*d)),
 }
 PRIORITY = [0x0C, 0x10, 0x06, 0x07, 0x08, 0x09, 0x34, 0x38, 0x14, 0x18, 0x15, 0x19, 0x05, 0x0B]
-SECONDARY = [0x01, 0x03, 0x1F, 0x04, 0x0D, 0x0E, 0x0F, 0x11, 0x2E, 0x2F, 0x32, 0x33, 0x3C, 0x3D, 0x42, 0x44, 0x53, 0x54]
+SECONDARY = [0x03, 0x1F, 0x04, 0x0D, 0x0E, 0x0F, 0x11, 0x2E, 0x2F, 0x32, 0x33, 0x3C, 0x3D, 0x42, 0x44, 0x53, 0x54]
 
 
 def supported(e):
@@ -270,15 +270,25 @@ def main():
     sec_cols, last_sec = set(columns(sec)), {}
     drive = bool(args) and "drive" in args[0]
     codes = rec = None
+    alone = False   # PID 01 sent on its own request (only when the code watch needs it)
     if drive:
         try:
             rec = capture.Recorder(path)
-            codes = capture.CodeWatch() if 0x01 in sec else None
+            codes = capture.CodeWatch() if 0x01 in sup else None
             if not codes:
                 print("ECU doesn't report PID 01: no new-code captures this drive.")
         except Exception as ex:  # noqa: BLE001  a capture problem must never stop the log
             print(f"captures off: {ex}", flush=True)
             rec = None
+    if codes:  # PID 01 for the code watch, never as an extra request on every slow row
+        if len(sec) % per:
+            sec = sec + [0x01]           # a slow-group request has room: free
+        elif len(pri) % per:
+            pri = pri + [0x01]           # else an every-row request with room: also free
+        else:
+            alone = True                 # no room anywhere: its own request, only when the watch needs it
+        cols += columns([0x01])
+        sec_cols |= set(columns([0x01]))
     can = per == 6
 
     def guarded(fn):
@@ -306,11 +316,13 @@ def main():
                 if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
                     for c in chunks(sec, per):
                         vals.update(query(e, c))
+                    if alone and codes and codes.due(time.time() - t0):
+                        vals.update(query(e, [0x01]))
                 evs = []
                 if codes and 0x01 in vals:  # a fresh PID 01 reading (not forward-filled)
                     evs = guarded(lambda: codes.pid01(bool(vals[0x01]["mil"]), vals[0x01]["count"], time.time() - t0,
                                                       lambda kinds: capture.read_kinds(e, kinds, can))) or []
-                if codes and n % 4 == 0:  # Mode 07 alone every ~30 s, on slow rows only
+                if codes and n % 4 == 0:  # Modes 07 + 03 every ~30 s, on slow rows only
                     evs += guarded(lambda: codes.poll(time.time() - t0,
                                                       lambda kinds: capture.read_kinds(e, kinds, can))) or []
                 if codes and codes.notice:
