@@ -397,7 +397,7 @@ class ReviewFindings(unittest.TestCase):
         r = Rig([seg(10**6, (13.6, False, 0))])
         r.run_until(600)
         self.assertEqual(r.events, [])
-        self.assertEqual(len(probes_with_key_off(r)), 1)  # then backs off for charger_backoff_s
+        self.assertEqual(len(probes_with_key_off(r)), 1)  # then no voltage start at that level
 
     # 2. the logger stalls while the engine keeps running
     def test_stalled_log_with_engine_running_restarts_a_limited_number_of_times(self):
@@ -548,6 +548,116 @@ class ReviewFindings(unittest.TestCase):
         r.run_until(4200)
         self.assertEqual([e[2] for e in r.starts()], ["engine_running"])
         self.assertFalse(r.w.capped)
+
+
+class HandStop(Rig):
+    """The owner runs `drive stop` at `at` seconds while the engine still runs."""
+
+    def __init__(self, segments, at, **kw):
+        super().__init__(segments, **kw)
+        self.hand_at, self.hand_done = at, False
+
+    def is_running(self):
+        if self.running and self.clock.t >= self.hand_at and not self.hand_done:
+            self.hand_done, self.running = True, False
+        return self.running
+
+
+class ReviewRound2(unittest.TestCase):
+    """Round-2 review: key off vs stalled log, re-arming without losing the key-on dip, bad saved state."""
+
+    def test_several_drives_with_resting_voltage_above_stop_v(self):
+        # AGM battery resting 13.0 V; key on drops 0.15 V (stays >= 12.8 V); each key off is a no-answer stop
+        rest, on = (13.0, False, 0), (12.85, True, 0)
+        segs, t = [], 0
+        for _ in range(6):
+            segs += [seg(t + 600, rest), seg(t + 611, on), seg(t + 613, CRANK), seg(t + 1200, RUN)]
+            t += 1200
+        segs.append(seg(10**7, rest))
+        r = Rig(segs)
+        r.run_until(t + 900)
+        starts = r.starts()
+        self.assertEqual(len(starts), 6)
+        for i, e in enumerate(starts):
+            self.assertLessEqual(e[1], i * 1200 + 613, e)  # at key on, before the crank
+            self.assertEqual(e[2], "key_on")
+        self.assertTrue(r.w.armed)
+        self.assertEqual((r.w.restarts, r.w.stalled), (0, False))
+        self.assertFalse([x for x in r.lines if "times in a row" in x])
+
+    def test_a_missed_key_on_is_not_labelled_restarted(self):
+        rest = (12.9, False, 0)
+        segs = [seg(60, rest), seg(75, (12.5, True, 0)), seg(77, CRANK), seg(600, RUN),
+                seg(1200, rest), seg(1210, (12.9, True, 0)), seg(1212, (12.9, True, 200)), seg(1800, RUN),
+                seg(10**7, rest)]
+        r = Rig(segs)
+        r.run_until(2000)
+        self.assertEqual([e[2] for e in r.starts()], ["key_on", "engine_running"])
+        self.assertNotIn("stopped updating", r.starts()[1][4])
+        self.assertIn("key on was missed", r.starts()[1][4])
+
+    def test_hand_stop_then_key_on_with_rest_above_stop_v_starts_at_key_on(self):
+        segs = [seg(60, (12.9, False, 0)), seg(75, (12.5, True, 0)), seg(77, CRANK), seg(600, RUN),
+                seg(1900, (12.9, False, 0)), seg(1915, (12.6, True, 0)), seg(1917, CRANK),
+                seg(2500, RUN), seg(10**7, (12.9, False, 0))]
+        r = HandStop(segs, at=300)
+        r.run_until(2600)
+        self.assertEqual(len(r.starts()), 2)
+        self.assertTrue(1900 <= r.starts()[1][1] <= 1915, r.starts())
+        self.assertEqual(r.starts()[1][2], "key_on")
+
+    def test_hand_stop_then_surface_charge_at_start_v_still_catches_the_next_run(self):
+        # sim seed 408: after a hand stop the battery reads 13.2 V (surface charge) until the next key on,
+        # and that key on is too short to land on a poll: the next reading is the alternator.
+        segs = [seg(60, (12.9, False, 0)), seg(75, (12.5, True, 0)), seg(77, CRANK), seg(600, RUN),
+                seg(1501, (13.2, False, 0)), seg(1502, (13.0, True, 0)), seg(1504, CRANK), seg(2500, RUN),
+                seg(10**7, (12.9, False, 0))]
+        r = HandStop(segs, at=300)
+        r.run_until(2600)
+        self.assertEqual(len(r.starts()), 2, r.lines)
+        self.assertTrue(1501 <= r.starts()[1][1] <= 1534, r.starts())
+        self.assertEqual(probes_with_key_off(r), [])  # the surface charge at 13.2 V never cost a 0100
+
+    def test_charger_unplugged_then_key_on_starts_by_the_crank(self):
+        for charge_min, rest_v, key_on_v in ((30, 13.1, 12.7), (180, 13.1, 12.7), (30, 13.1, 12.9),
+                                             (180, 12.6, 12.3)):
+            c = charge_min * 60
+            segs = [seg(60, (12.6, False, 0)), seg(c, (13.6, False, 0)), seg(c + 300, (rest_v, False, 0)),
+                    seg(c + 315, (key_on_v, True, 0)), seg(c + 317, CRANK), seg(c + 2100, RUN),
+                    seg(10**7, (12.6, False, 0))]
+            r = Rig(segs)
+            r.run_until(c + 2400)
+            with self.subTest(charge_min=charge_min, rest_v=rest_v, key_on_v=key_on_v):
+                self.assertEqual(len(r.starts()), 1, r.lines)
+                self.assertTrue(c + 300 <= r.starts()[0][1] <= c + 317 + 10, r.starts())
+                self.assertLessEqual(sum(1 for _t, cmd, key in r.sent if cmd == "0100" and not key), 1)
+
+    def test_a_state_file_with_wrong_types_never_crashes(self):
+        cases = {"list": [1, 2], "null restarts": {"restarts": None}, "str probe": {"probes": ["abc"]},
+                 "str retry": {"retry_at": "soon"}, "nan": {"retry_at": float("nan")},
+                 "huge": {"retry_at": 1e308, "quiet_until": 1e308, "next_probe": 1e308, "charger_until": 1e308},
+                 "inf below": {"below": float("inf")}, "dict blocked": {"blocked_v": {"v": 1}},
+                 "armed str": {"armed": "false"}, "str times": {"probes": "abc", "confirms": 5}}
+        for name, body in cases.items():
+            with self.subTest(name):
+                saved = json.loads(json.dumps(body))  # NaN/inf survive json the way Python writes them
+                r = Rig([seg(600, OFF), seg(611, ON), seg(613, CRANK), seg(10**6, RUN)])
+                r.w = ad.Watcher(r.w.s, open_adapter=r.open_adapter, drive=r, now=r.clock.now, wall=r.clock.wall,
+                                 sleep=r.clock.sleep, log=r.lines.append, saved=saved)
+                self.assertIsInstance(r.w.armed, bool)
+                if name == "armed str":
+                    self.assertFalse(r.w.armed)  # "false" is not True; only a real bool is believed
+                for k in ad.Watcher.DEADLINES:  # clamped: never further off than its setting
+                    self.assertLessEqual(getattr(r.w, k), r.clock.t + r.w.s[ad.Watcher.DEADLINES[k]])
+                r.run_until(700)
+                self.assertEqual(len(r.starts()), 1, (name, r.lines))  # and it still catches the drive
+
+    def test_a_corrupt_state_file_is_ignored(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"):
+            for body in ('{"state": "parked", "armed": fal', "[1,2]", "null", '"x"'):
+                ad.STATE.write_text(body)
+                st = ad.saved_state("B")
+                self.assertTrue(st is None or isinstance(st, dict), body)
 
 
 class SettingsValidation(unittest.TestCase):
