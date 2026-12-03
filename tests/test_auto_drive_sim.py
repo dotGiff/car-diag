@@ -15,8 +15,9 @@ Smart-alternator days run with probe_every_s = 300 (what `auto_drive status` adv
 The watcher runs against it through the same fakes as test_auto_drive.py, and the oracle checks:
   - every engine run gets a drive by the crank + START_BOUND_S (smart-alternator days: + probe_every_s; a
     charger pushing at key on: + charger_check_s + CHARGER_SLACK_S, the paced PCM check);
-  - a run with no drive, or a later one, is never silent: a "Possible drive ... not logged" line between key on
-    and the late start, or by key off + MISS_TRACE_S. The one named exception (the documented limit): a drive
+  - a run with no drive, or a later one, is never silent: a "Possible drive ... not logged" line about this run
+    (from its key on - 30 s, not one repeating since before it, not taken back as a charger) before the late
+    start, or by key off + MISS_TRACE_S. The one named exception (the documented limit): a drive
     under a charger shorter than that bound can be missed with no line; it's counted, not failed;
   - no drive starts with the key off, and never again in a run the owner stopped by hand;
   - labels match the truth: key_on before the crank finished, engine_running with the engine turning,
@@ -24,8 +25,8 @@ The watcher runs against it through the same fakes as test_auto_drive.py, and th
   - a run with no stall or hand stop is one drive: no split at a start-stop light or a voltage step;
   - every drive is stopped by key off + no_answer_s + STOP_SLACK_S;
   - a logger that stalls mid-run (engine still running) is restarted: a drive stopped for no new rows during the
-    stall gets a "stopped updating" drive within STALL_SLACK_S, unless the hour's PCM checks are used and it
-    logged a "Possible drive" line saying so;
+    stall gets a "stopped updating" drive within STALL_SLACK_S of the stop, or, when the hour's PCM checks are
+    all used, a "Possible drive" line saying so and the drive within STALL_SLACK_S of the first free check;
   - silent PCM checks (0100s asking whether the car is on, unanswered) stay within confirm_cap_per_h in any
     hour, key-off 0100s within probe_cap_per_h + confirm_cap_per_h (+ 3600 / probe_every_s when it's
     set; the paced charger checks are inside the confirm cap), and answered 0100s while parked (checking whether the engine is off) about one per offcheck_every_s;
@@ -37,6 +38,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -55,6 +57,9 @@ STALL_SLACK_S = 60  # stall noticed (no_answer_s) -> PCM check -> restarted driv
 SEEDS = int(os.environ.get("AUTO_DRIVE_SIM_SEEDS", "300"))
 HOURS = float(os.environ.get("AUTO_DRIVE_SIM_HOURS", "6"))
 SMART_PROBE_EVERY_S = 300
+# seeds that once failed (review rounds 4-6): a stall with the PCM checks used (9589, 9651), drives hidden by a
+# charger (16, 8140, 8729, 9410, 9653, 9884), a smart-alternator drive seen only as surface charge (9326)
+REGRESSION_SEEDS = (16, 8140, 8729, 9326, 9410, 9589, 9651, 9653, 9884)
 
 
 class Day:
@@ -235,8 +240,21 @@ class SimRig(T.Rig):
         self.timed = []           # (t, message) of every watcher log line, across service restarts
         self.w.log = self._log
 
-    def w_stall_waits(self):
-        return [t for t, m in self.timed if m.startswith("Possible drive at") and "the drive log stopped and" in m]
+    def excuses(self):
+        """(t, reason) of each "Possible drive" line that still stands: not taken back as a charger later."""
+        out = []
+        for t, m in self.timed:
+            if m.startswith("Possible drive at"):
+                out.append([t, m.split("not logged: ", 1)[1], m[len("Possible drive at "):][:5]])
+            elif m.startswith("The possible drive at") and "was a charger" in m:
+                hhmm = m[len("The possible drive at "):][:5]
+                out = [x for x in out if not (x[2] == hhmm and "surface charge" in x[1])]
+        return [(t, why) for t, why, _ in out]
+
+    def free_check_at(self, t):
+        """The first second from t with a PCM check free (fewer silent checks than the cap in the trailing hour)."""
+        cap = self.w.s["confirm_cap_per_h"]
+        return next(x for x in range(int(t), int(t) + 7300) if sum(1 for c in self.confirms if x - 3600 < c <= x) < cap)
 
     def _log(self, m):
         self.timed.append((self.clock.t, m))
@@ -340,7 +358,16 @@ def run_day(seed, hours=HOURS, limits=None):
     # no drive (or a late one) is never silent: a "Possible drive" line by key off + MISS_TRACE_S (or before it)
     starts = [x[1] for x in r.starts()]
     stops = [x[1] for x in r.stops()]
-    traces = [ts for ts, m in r.timed if m.startswith("Possible drive at")]
+    lines = r.excuses()
+
+    def about(e, until):
+        """Lines about this run: from its key on (-30 s), and not one repeating since before it (a charger's cycle,
+        a dome-light probe cap: the digits aside, the same reason in the MISSED_EVERY_S + 60 s before)."""
+        def norm(why):
+            return re.sub(r"[0-9.:]+", "#", why)
+        before = {norm(w) for t, w in lines if e["key_on"] - 30 - ad.MISSED_EVERY_S - 60 <= t < e["key_on"] - 30}
+        return [t for t, w in lines if e["key_on"] - 30 <= t <= until and norm(w) not in before]
+
     bound = START_BOUND_S + s["probe_every_s"]
     for e in day.errands:
         if "crank" not in e:
@@ -350,7 +377,7 @@ def run_day(seed, hours=HOURS, limits=None):
         # paced PCM check (every charger_check_s) finds it, so the bound grows by that much
         on = [c for c in day.chargers if c["a"] <= e["key_on"] < c["b"]]
         b = bound + (s["charger_check_s"] + CHARGER_SLACK_S if on else 0)
-        traced = any(e["key_on"] <= m <= (mine[0] if mine else e["key_off"] + MISS_TRACE_S) for m in traces)
+        traced = bool(about(e, mine[0] if mine else e["key_off"] + MISS_TRACE_S))
         if mine and mine[0] <= e["crank"] + b:
             pass
         elif mine:
@@ -375,9 +402,12 @@ def run_day(seed, hours=HOURS, limits=None):
             a, z = e["stall"]
             # each stop during the stall (up to max_restarts in a row): restarted within STALL_SLACK_S
             for x in [x for x in r.stops() if a <= x[1] <= z][:s["max_restarts"]]:
-                due = x[1] + STALL_SLACK_S
-                if any(x[1] <= m <= due for m in r.w_stall_waits()):  # the cap was full: it said so, and asks
-                    due = e["run_end"]                                 # when a check frees up
+                # the hour's PCM checks all used: it must say so, then ask as soon as one frees up
+                free = r.free_check_at(x[1])
+                due = free + STALL_SLACK_S
+                if free > x[1] and not any(x[1] <= t <= x[1] + STALL_SLACK_S and "the drive log stopped" in w
+                                           for t, w in lines):
+                    bad.append(f"logger stall at {a:.0f}: stopped at {x[1]:.0f} with the PCM checks used, no line")
                 if e["run_end"] > due and not any(
                         x[1] <= y[1] <= due and "stopped updating" in y[4] for y in r.starts()):
                     bad.append(f"logger stall at {a:.0f}-{z:.0f} in run {e['crank']:.0f}-{e['run_end']:.0f}: "
@@ -407,11 +437,11 @@ def run_day(seed, hours=HOURS, limits=None):
 class RandomDays(unittest.TestCase):
     def test_seeded_days_pass_the_oracle(self):
         failed = {}
-        for seed in range(SEEDS):
+        for seed in list(range(SEEDS)) + [x for x in REGRESSION_SEEDS if x >= SEEDS]:
             bad = run_day(seed)
             if bad:
                 failed[seed] = bad
-        self.assertEqual(failed, {}, f"{len(failed)}/{SEEDS} seeds failed, e.g. "
+        self.assertEqual(failed, {}, f"{len(failed)} seeds failed, e.g. "
                          + "; ".join(f"seed {k}: {v[:2]}" for k, v in list(failed.items())[:5]))
 
 

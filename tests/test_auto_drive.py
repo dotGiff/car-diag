@@ -1092,12 +1092,12 @@ class ReviewRound4(unittest.TestCase):
         n = len(r.lines)
         r.run_until(1720)
         self.assertFalse(any("didn't answer" in l for l in r.lines[n:]), r.lines[n:])
-        self.assertTrue(any("probes this hour" in why for _t, why in r.w.missed), r.lines[n:])
+        self.assertTrue(any("probes this hour" in why for _t, why, *_ in r.w.missed), r.lines[n:])
 
     def test_a_charger_back_at_its_level_within_the_budget_is_not_checked_but_is_recorded(self):  # seed 1535
         r = self._charger_then([seg(700, (12.9, False, 0)), seg(10**7, (13.6, False, 0))])
         self.assertEqual(len(probes_with_key_off(r)), 1, r.lines[-4:])  # learning its cycle may not use the reserve
-        self.assertTrue(any("back at a charger's level" in why for _t, why in r.w.missed), r.lines[-3:])
+        self.assertTrue(any("back at a charger's level" in why for _t, why, *_ in r.w.missed), r.lines[-3:])
 
     def test_maintainer_unplugged_then_a_drive_at_its_old_level_is_checked(self):  # seed 5074
         # maintainer 13.7 V cycling 4 min / 4 min; unplugged at 2400 s; surface charge 13.3 V for 11 min (over
@@ -1178,13 +1178,13 @@ class ReviewRound5(unittest.TestCase):
         n = len(probes_with_key_off(r))
         r.run_until(1400)
         self.assertEqual(len(probes_with_key_off(r)), n)
-        self.assertTrue(any("paced check waits" in why for _t, why in r.w.missed), r.lines[-3:])
+        self.assertTrue(any("paced check waits" in why for _t, why, *_ in r.w.missed), r.lines[-3:])
 
     def test_a_single_poll_dip_under_a_charger_is_recorded(self):
         # key on under a charger: one poll at 13.3 V (the key-on load), then the engine at the charger's voltage
         r = Rig([seg(600, self.CHG), seg(605, (13.3, True, 0)), seg(10**7, self.HIDDEN)], settings=NOPACE)
         r.run_until(900)
-        why = [w for _t, w in r.w.missed]
+        why = [w for _t, w, *_ in r.w.missed]
         self.assertTrue(any("dip under a charger" in w for w in why), r.lines[-4:])
 
     def test_a_short_drive_seen_only_as_surface_charge_is_recorded(self):  # seed 9326 (smart alternator)
@@ -1193,7 +1193,7 @@ class ReviewRound5(unittest.TestCase):
                  seg(1212, (12.9, True, 760)), seg(1800, (13.25, False, 0)), seg(10**7, OFF)])
         r.run_until(2000)
         self.assertEqual(r.starts(), [])
-        self.assertTrue(any("surface charge after a short drive" in w for _t, w in r.w.missed), r.lines[-4:])
+        self.assertTrue(any("surface charge after a short drive" in w for _t, w, *_ in r.w.missed), r.lines[-4:])
 
     def test_missed_keeps_the_last_20(self):  # mutation X5
         r = Rig([seg(10**7, OFF)])
@@ -1256,6 +1256,82 @@ class ReviewRound5(unittest.TestCase):
             r = self._restart_loop({}, [seg(10**7, self.CHG)], every)
             with self.subTest(every=every):
                 self.assertLessEqual(max_per_hour(probes_with_key_off(r)), ad.DEFAULTS["confirm_cap_per_h"])
+
+
+class ReviewRound6(unittest.TestCase):
+    """Round-6 review: no "surface charge" line after a logged drive; a charger's plug-in line is taken back; a
+    stalled log waits for a free PCM check and says so; a charger's routine lines never push out a real miss."""
+
+    def missed(self, r):
+        return [m[1] for m in r.w.missed]
+
+    def test_no_surface_line_after_a_logged_drive(self):  # surface_repro.py
+        r = Rig([seg(60, OFF), seg(75, ON), seg(77, CRANK), seg(700, RUN), seg(10**6, (13.3, False, 0))])
+        r.run_until(1200)
+        self.assertEqual(len(r.starts()), 1)
+        self.assertEqual(r.w.missed, [])
+
+    def test_a_charger_plugged_in_takes_its_surface_line_back(self):
+        for name, segs in (("steady", [seg(600, OFF), seg(10**7, (13.6, False, 0))]),
+                           ("maintainer", [seg(600, OFF)] + [seg(600 + 400 * i + d, v) for i in range(12)
+                                                             for d, v in ((200, (13.7, False, 0)), (400, OFF))]),
+                           ("ramp", [seg(600, OFF), seg(900, (13.3, False, 0)), seg(10**7, (13.6, False, 0))])):
+            r = Rig(segs + [seg(10**7, OFF)])
+            r.run_until(600 + ad.SURFACE_HOLD_S + 30)
+            with self.subTest(name):
+                self.assertTrue(any("surface charge" in l for l in r.lines), r.lines[-4:])  # said at the time
+                self.assertFalse(any("surface charge" in w for w in self.missed(r)), r.lines[-4:])  # then taken back
+                self.assertTrue(any("was a charger" in l for l in r.lines), r.lines[-4:])
+
+    def test_decaying_surface_charge_keeps_its_line(self):
+        decay = [seg(1000 + 60 * i, (13.35 - 0.03 * i, False, 0)) for i in range(1, 16)]
+        r = Rig([seg(1000, OFF)] + decay + [seg(10**7, (12.7, False, 0))])
+        r.run_until(1000 + ad.SURFACE_HOLD_S + 60)
+        self.assertTrue(any("surface charge" in w for w in self.missed(r)), r.lines[-4:])
+
+    def _stall_with_cap_full(self):
+        class Hang(Rig):
+            def latest_row(self):
+                if 1000 < self.clock.t < 4000 and self.running:
+                    return {"t_s": "frozen", "rpm": "760", "module_V": "14.2"}
+                return super().latest_row()
+        r = Hang([seg(60, OFF), seg(75, ON), seg(4500, RUN), seg(10**6, OFF)])
+        r.run_until(900)
+        r.w.confirms = [r.clock.t - 3000 + 300 * i for i in range(6)]  # the cap is used; frees at 900 + 600
+        return r
+
+    def test_a_stalled_log_with_the_cap_full_says_so_and_restarts_when_a_check_frees(self):
+        r = self._stall_with_cap_full()
+        r.run_until(3000)
+        frees = 900 + 600
+        self.assertTrue(any("the drive log stopped" in w for w in self.missed(r)), r.lines[-4:])
+        restarted = [e[1] for e in r.starts() if "stopped updating" in e[4]]
+        self.assertTrue(restarted and frees <= restarted[0] <= frees + 60, (restarted, r.lines[-6:]))
+
+    def test_charger_routine_lines_are_recorded_once_a_session(self):
+        segs = [seg(300, OFF)] + [seg(300 + 400 * i + d, v) for i in range(18)
+                                  for d, v in ((200, (13.7, False, 0)), (400, (12.9, False, 0)))]
+        r = Rig(segs + [seg(10**7, OFF)])
+        r.run_until(300 + 400 * 18)
+        cycle = [w for w in self.missed(r) if "usual cycle" in w]
+        self.assertLessEqual(len(cycle), 1, self.missed(r))
+
+    def test_a_charger_never_pushes_a_real_miss_out(self):  # evict.py
+        r = Rig([seg(10**7, OFF)])
+        r.w._missed("disarmed", "a real possible drive")
+        for i in range(40):  # a day of charger noise (each key once, as if from new sessions)
+            r.clock.t += 400
+            r.w._missed(f"chg-back{i}", f"charger line {i}")
+        self.assertIn("a real possible drive", self.missed(r))
+        self.assertEqual(len(r.w.missed), ad.MISSED_KEEP)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"), \
+                mock.patch.object(ad, "LOG", Path(d) / "a.log"), mock.patch.object(ad, "alternator_advice", lambda: None):
+            ad.STATE.write_text(json.dumps(r.w.status()))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ad.cmd_status()
+        self.assertIn("a real possible drive", out.getvalue())
+        self.assertIn("19 with a charger connected", out.getvalue())
 
 
 class SettingsValidation(unittest.TestCase):
