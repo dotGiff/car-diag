@@ -58,6 +58,8 @@ WARM_RPM, WARM_COOLANT_C = 400, 80.0
 GATE_EVERY_S, GATE_MAX_S, GATE_MORE_S = 30, 15 * 60, 10 * 60
 RUNNING_V = 13.0               # obd_tool clear's rule: 13.0 V or more = engine running
 TFT_SANE_C = (0.0, 130.0)      # transmission fluid at warm idle
+DRIVE_MIN_S = 15 * 60         # #86 asks for a 15+ minute drive
+STOP_SLACK_S = 10             # drive CSV written this long after .drive.json's stop time: logger still running
 DRIVE_COVER = 0.8             # the drive log must span 80 % of the drive's start-to-stop minutes
 RATE_TOL = 0.05
 COL_MIN_FILL = 0.5            # #82: each Ford column filled in at least half the 82on rows                # #86: drive rows per second within 5 % of the earlier drive
@@ -1052,6 +1054,7 @@ class Session:
         return rc, out, log
 
     def c_stop_and_grade(self):
+        by_hand = False
         if self.own_json():   # this pass's drive, not marked stopped: always `drive stop`, alive or not (a power
             rc, out, log = self.stop_drive()   # cut or a dead logger still needs its captures finished)
             stopped = rc == 0
@@ -1064,6 +1067,7 @@ class Session:
             t0 = self.ctx.get("drive_t0")
             ours = bool(js.get("stopped") and t0 and str(js.get("started") or "") >= t0)
             stopped = ours if not out else rc == 0   # stopped by hand: .drive.json; by us: that stop's output
+            by_hand = stopped and not out             # nobody here saw what that stop did to the logger
         left = stop_left_running(out) if stopped and out else ""
         st = load_json(self.vdir / "logs" / ".drive.json") or {}
         csvp = st.get("log") or self.ctx.get("drive_log")
@@ -1076,15 +1080,35 @@ class Session:
         ev = [l for l in out.splitlines() if l.strip().startswith(("Drive ", "Log ", "Captures", "Alerts"))] \
             or _tail(out)
         ev += [f".drive.json: started {st.get('started')}, stopped {st.get('stopped')}"]
+        still = ""
+        try:
+            mt = dt.datetime.fromtimestamp(csvp.stat().st_mtime) if csvp else None
+        except OSError:
+            mt = None
+        if mt and b and (mt - b).total_seconds() > STOP_SLACK_S:
+            still = (f"logger still running? the drive log was written at {mt:%H:%M:%S}, "
+                     f"{(mt - b).total_seconds():.0f} s after the stop at {b:%H:%M:%S}")
+            ev.append(still)
+        length = wall or (rate or {}).get("seconds") or 0
+        short = (f"drive was {length / 60:.1f} min, the check needs {DRIVE_MIN_S // 60}+; drive again"
+                 if rate and rate["rows"] and length < DRIVE_MIN_S else "")
         if not rate or not rate["rows"]:
             self.grade("86.drive", FAIL, f"couldn't read: drive log {'unreadable' if not rate else 'empty'} "
                        f"(drive stop exit {rc})", ev, files)
         elif not stopped:
             self.grade("86.drive", LOOK, f"drive stop didn't confirm the stop (exit {rc}): run `./diag "
                        f"{self.vdir.name} drive stop` and check its captures", ev, files)
+        elif by_hand:
+            self.grade("86.drive", LOOK, "stopped by hand: check that `drive stop` said `log stopped` (not left "
+                       "alone or couldn't stop)" + (f"; {still}" if still else "") + (f"; {short}" if short else ""),
+                       ev, files)
         elif left:
             self.grade("86.drive", LOOK, f"drive stop left the logger running ({left}): stop it by hand, then "
                        "re-check", ev, files)
+        elif still:
+            self.grade("86.drive", LOOK, still + ": stop it by hand, then re-check", ev, files)
+        elif short:
+            self.grade("86.drive", LOOK, short, ev, files)
         elif wall and rate["seconds"] < DRIVE_COVER * wall:
             self.grade("86.drive", LOOK, f"the log covers {rate['seconds'] / 60:.1f} of the drive's {wall / 60:.1f} "
                        "min: the logger stopped early (power cut, unplugged adapter?)", ev, files)
@@ -1097,6 +1121,26 @@ class Session:
             caps.append((p, load_json(p)))
         off = capture.read_codes_off(csvp) if csvp else None
         off_ev, off_why = [], ""
+        watch = []   # the code watch wasn't on for the whole drive, though no _codewatch_off file says so
+        try:
+            with open(csvp, newline="", encoding="utf-8", errors="replace") as f:
+                head = next(csv.reader(f), [])
+            lack = [c for c in ("dtc_count", "dtc_mil") if c not in head]
+            if lack:
+                watch.append(f"{csvp.name}: no {', '.join(lack)} column (the code watch never ran)")
+        except (OSError, TypeError, StopIteration):
+            watch.append("drive log unreadable: can't tell whether the code watch ran")
+        outp = st.get("out") or (str(csvp.with_suffix("")) + "_obd.out" if csvp else None)
+        outp = (self.vdir / outp) if outp and not Path(outp).is_absolute() else Path(outp) if outp else None
+        if outp:
+            try:
+                lines = outp.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            hit = [l.strip() for l in lines if "captures off:" in l or "no new-code captures" in l]
+            watch += [f"{outp.name}: {l}" for l in hit]
+            if hit:
+                files = files + [outp]
         if off:
             offp = capture.codes_off_path(csvp)
             files = files + [offp]
@@ -1104,6 +1148,10 @@ class Session:
                        "after that weren't captured")
             off_ev = [f"{offp.name}: {off.get('line') or off_why}"] + [l.strip() for l in out.splitlines()
                                                                        if "Captures stopped" in l]
+        if watch:
+            off_why = (off_why + "; " if off_why else "") + "code watch wasn't on for the whole drive"
+            off_ev = off_ev + watch
+        off = off or bool(watch)
         start = self.ctx.get("stored_at_start") or {}
         old = set(start.get("codes") or [])
         hits = [(p, r) for p, r in caps if r and old & set(r.get("new_codes") or [])]
@@ -1126,6 +1174,9 @@ class Session:
         base, brate = earlier_drive(self.vdir, csvp) if csvp else (None, None)
         if not rate or not rate.get("rate"):
             self.grade("86.rate", FAIL, "couldn't read this drive's row rate", [], files)
+        elif short:
+            self.grade("86.rate", LOOK, short,
+                       [f"this drive: {rate['rate']:.3f} rows/s over {rate['seconds']:.0f} s"], files)
         elif not base:
             self.grade("86.rate", SKIP, "no baseline: no earlier drive log of 10+ minutes",
                        [f"this drive: {rate['rate']:.3f} rows/s over {rate['seconds']:.0f} s"], files)

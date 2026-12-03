@@ -53,6 +53,8 @@ class Car:
         self.unittest_rc = 0
         self.drive_rate = 2.0       # rows per second of the drive the fake logs
         self.drive_s = 900
+        self.drive_cols = ["dtc_mil", "dtc_count"]   # the drive logger's code-watch columns
+        self.logger_out = "Logging 12 PIDs to logs/x.csv\n"   # what the drive's logger printed (<stem>_obd.out)
         self.captures = []          # (trigger, new_codes)
         self.scan_n = 0
         self.dec2 = False
@@ -246,14 +248,16 @@ class Car:
         assert "--enhanced" not in args
         rel = f"logs/{DAY}_test_drive_1100.csv"
         self.drive_csv = self.vdir / rel
-        self.write_csv(self.drive_csv, 1, self.drive_rate)
+        self.write_csv(self.drive_csv, 1, self.drive_rate, self.drive_cols)
+        out = self.vdir / "logs" / f"{self.drive_csv.stem}_obd.out"
+        out.write_text(self.logger_out, encoding="utf-8")
         (self.vdir / "logs" / ".drive.json").write_text(json.dumps(
-            {"started": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "log": rel, "log_pid": 4242}),
-            encoding="utf-8")
+            {"started": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "log": rel, "log_pid": 4242,
+             "out": str(out)}), encoding="utf-8")
         return 0, f"Starting drive {DAY} 11:00\n  Logger running → {rel}\nStop after parking: drive stop\n"
 
     def dstop(self, args):
-        self.write_csv(self.drive_csv, int(self.drive_rate * self.drive_s), self.drive_rate)
+        self.write_csv(self.drive_csv, int(self.drive_rate * self.drive_s), self.drive_rate, self.drive_cols)
         st = json.loads((self.vdir / "logs" / ".drive.json").read_text())
         if self.stop_rc:
             return self.stop_rc, "Traceback (most recent call last):\nOSError: disk full\n"
@@ -1005,6 +1009,75 @@ class DriveStopConfirmed(Base):
         rc, st = self.run_(parked=True, interactive=False)
         self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
         self.assertIn("stopped early", st["items"]["86.drive"]["reason"])
+
+
+class Round5(Base):
+    """Round 5: short drives, hand stops and a code watch that was off without a _codewatch_off file."""
+
+    def test_short_drive_needs_a_look(self):
+        self.car.write_csv(self.vdir / "logs" / "2026-11-30_test_drive_0900.csv", 1300, 2.0)
+        self.car.drive_s = 120
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        for k in ("86.drive", "86.rate"):
+            self.assertEqual(st["items"][k]["grade"], cc.LOOK, k)
+            self.assertIn("drive was 2.0 min, the check needs 15+; drive again", st["items"][k]["reason"])
+
+    def test_hand_stop_is_never_a_pass(self):
+        self.run_("drive", interactive=False)
+        self.car.stop_log = "left alone (PID 4242 can't be confirmed as this drive's; if it is, stop it by hand)"
+        self.car(["drive", "stop"])                 # the owner, by hand: car_checks never sees this output
+        rc, st = self.run_(parked=True, interactive=False)
+        r = st["items"]["86.drive"]
+        self.assertEqual(r["grade"], cc.LOOK)
+        self.assertIn("stopped by hand: check that `drive stop` said `log stopped`", r["reason"])
+        self.assertEqual(self.car.calls.count("drive stop"), 1)   # only the owner's: car_checks didn't stop it
+
+    def test_log_written_after_the_stop(self):
+        self.run_("drive", interactive=False)
+        self.car(["drive", "stop"])
+        st = json.loads((self.vdir / "logs" / ".drive.json").read_text())
+        stop = dt.datetime.strptime(st["stopped"], "%Y-%m-%d %H:%M:%S").timestamp()
+        os.utime(self.car.drive_csv, (stop + 60, stop + 60))
+        rc, st = self.run_(parked=True, interactive=False)
+        r = st["items"]["86.drive"]
+        self.assertEqual(r["grade"], cc.LOOK)
+        self.assertIn("logger still running?", r["reason"])
+        self.assertIn("60 s after the stop", " ".join(r["evidence"]))
+
+    def test_no_dtc_columns_means_code_watch_off(self):
+        self.car.drive_cols = []
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        for k in ("86.no_old", "86.captures"):
+            r = st["items"][k]
+            self.assertEqual(r["grade"], cc.LOOK, k)
+            self.assertIn("code watch wasn't on for the whole drive", r["reason"])
+            self.assertTrue(any("no dtc_count, dtc_mil column" in e for e in r["evidence"]))
+
+    def test_logger_said_captures_off(self):
+        self.car.logger_out = ("Logging 12 PIDs\nECU doesn't report PID 01: no new-code captures this drive.\n")
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        for k in ("86.no_old", "86.captures"):
+            r = st["items"][k]
+            self.assertEqual(r["grade"], cc.LOOK, k)
+            self.assertIn("code watch wasn't on for the whole drive", r["reason"])
+            self.assertTrue(any("no new-code captures this drive" in e for e in r["evidence"]))
+
+    def test_logger_captures_off_mid_drive(self):
+        self.car.logger_out = "Logging 12 PIDs\n\ncaptures off: OSError: adapter gone\n"
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        self.assertEqual(self.grades(st)["86.captures"], cc.LOOK)
+        self.assertTrue(any("captures off: OSError" in e for e in st["items"]["86.no_old"]["evidence"]))
+
+    def test_normal_drive_still_passes(self):
+        self.answers = ["", ""]
+        rc, st = self.run_("drive")
+        g = self.grades(st)
+        self.assertEqual(g["86.drive"], cc.PASS)
+        self.assertEqual(g["86.no_old"], cc.PASS)
 
 
 class StoppedToolJson(Base):
