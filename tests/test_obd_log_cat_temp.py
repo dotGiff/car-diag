@@ -162,6 +162,7 @@ class WholeLogger(unittest.TestCase):
         argv = ["obd_log", test, str(secs), "--out", str(out)]
         with mock.patch.object(obd_log, "open_adapter", return_value=e), \
                 mock.patch.object(obd_log.time, "time", side_effect=lambda: next(clock)), \
+                mock.patch.object(obd_log.time, "monotonic", side_effect=lambda: next(clock)), \
                 mock.patch.object(obd_log.time, "sleep"), mock.patch.object(sys, "argv", argv), \
                 mock.patch("sys.stdout"):
             obd_log.main()
