@@ -114,6 +114,44 @@ class StaleDrivePids(InTempDir):
         self.assertNotIn("log_pid", st)
 
 
+# ------------------------------------------------------------------------------------------- #84
+class DriveStopCloudLine(InTempDir):  # the upload reminder appears right when the newest log is finished
+    def stop_output(self, profile=True):
+        if profile:
+            Path("profile.md").write_text("# test car\n", encoding="utf-8")
+        Path("logs/2026-12-02_test_drive_1700.csv").write_text("t_s,rpm\n0,800\n", encoding="utf-8")
+        st = {"started": "2026-12-02 17:00:00", "start_hms": "17:00:00",
+              "log": "logs/2026-12-02_test_drive_1700.csv", "boot_id": drive.boot_id()}
+        drive.STATE.write_text(json.dumps(st), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            drive.stop(types.SimpleNamespace(no_notes=True, apply=False, model=None))
+        return out.getvalue().rstrip("\n").split("\n")
+
+    def test_stop_ends_with_pending_upload_count(self):
+        Path(".cloud.json").write_text(json.dumps({"folders": {"": {"id": "top"}}, "files": {}}), encoding="utf-8")
+        last = self.stop_output()[-1]
+        self.assertIn("Drive upload:", last)
+        self.assertIn("2 files", last)   # profile.md + the new log; logs/.drive.json is never uploaded
+
+    def test_stop_says_when_there_is_no_drive_folder(self):
+        last = self.stop_output()[-1]
+        self.assertIn("Drive upload:", last)
+        self.assertIn("no Drive folder", last)
+
+    def test_broken_cloud_state_still_prints_the_line(self):  # never a false "up to date" or "no folder"
+        for bad in (json.dumps({"folders": {"": {"id": "top"}}, "files": "broken"}), "{not json"):
+            with self.subTest(bad=bad):
+                Path(".cloud.json").write_text(bad, encoding="utf-8")
+                last = self.stop_output()[-1]
+                self.assertIn("couldn't check", last)
+                self.assertNotIn("no Drive folder", last)
+
+    def test_prospect_without_profile_is_not_told_to_cloud_plan(self):  # review minor
+        out = self.stop_output(profile=False)
+        self.assertFalse(any("cloud plan" in l for l in out), out)
+
+
 # ------------------------------------------------------------------------------------------- #54
 class LogNames(InTempDir):
     def test_obd_log_restarts_never_overwrite(self):

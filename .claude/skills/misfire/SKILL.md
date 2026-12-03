@@ -9,7 +9,7 @@ Run from the repo root. `V=<slug>`, `D=vehicles/$V`. Read `$D/profile.md` first 
 Verdict rules, the data format and a worked case are in `reference.md` beside this file. The tool is `tools/misfire.py`.
 
 ## Rules for this whole skill
-- **Read-only.** Mode 06 and codes from `obd_tool scan`. No clears (Mode 06 TID 0x0C already holds the last drive's count, so the swap needs no clear), no actuator tests, no Mode 22.
+- **Read-only.** Mode 06 and codes from `obd_tool scan`. No clears (Mode 06 TID 0x0C already holds the last drive's count, so the swap needs no clear), no actuator tests, no writes. Mode 22/UDS only through the make-profile `module` tools: read-only, declared in the profile (CLAUDE.md ground rule 1).
 - **Flashing check engine light = active misfire that's cooking the catalytic converter.** No driving except gently to a safe spot. Idle-only checks until it stops flashing.
 - **Spread across 3+ cylinders is not a parts problem.** Go to `/lean-vacuum` (lean mixture, vacuum leak, fuel pressure, MAF).
 - **Hands-on steps are spoken AND written.** `./diag $V misfire say <step>` speaks a step of the saved plan (prints `CUE HH:MM:SS text` either way). It follows `./diag voice on|off`; never turn voice back on yourself.
