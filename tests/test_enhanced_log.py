@@ -42,7 +42,7 @@ sys.path.insert(0, str(FIX))
 import make_golden  # noqa: E402
 
 RESTORE = ["ATCRA", "ATSH 7DF", "ATH0"]        # module's restore: end of run
-BACK = ["ATCRA", "ATSH 7DF"]                   # the logger's state after each batch (headers stay on)
+BACK = ["ATCRA", "ATSH 7DF", "ATH1"]           # the logger's state after each batch (ATH1 sent, not assumed)
 OBDB = {"1E1C": [0x05, 0x1B], "0382": [0x01], "0398": [0xF9], "0334": [0x18, 0x53], "1166": [0x0E, 0xF4],
         "0345": [0, 0, 0, 0]}  # OBDb 2010 samples: 81.6875 °C, 0.015625, -0.109375, 97.296875 °C, 11.682 %
 
@@ -159,14 +159,14 @@ def rows(log):
 
 
 def batches(sent):
-    """The runs of commands from each ATSH 7E0 to the ATSH 7DF that puts the logger's state back."""
+    """The runs of commands from each ATSH 7E0 to the ATSH 7DF + ATH1 that put the logger's state back."""
     out, cur = [], None
     for c in sent:
         if c == "ATSH 7E0" and cur is None:
             cur = [c]
         elif cur is not None:
             cur.append(c)
-            if c == "ATSH 7DF":
+            if c == "ATH1" and cur[-2] == "ATSH 7DF":
                 out.append(cur)
                 cur = None
     return out
@@ -418,7 +418,7 @@ class HeaderHandling(unittest.TestCase):
         log, car, out, err = run(self.d, secs=60, car=car)
         self.assertIsNone(err)
         i = len(car.sent) - 1 - car.sent[::-1].index("22 1E1C")
-        self.assertEqual(car.sent[i + 1:i + 3], BACK)              # the batch restored at once
+        self.assertEqual(car.sent[i + 1:i + 4], BACK)              # the batch restored at once
         self.assert_restored_at_end(car, out)
         self.assertLess(float(rows(log)[-1]["t_s"]), 15)           # stopped there, file kept
         self.assertEqual(car.bad, [])
@@ -487,8 +487,8 @@ class Rotation(unittest.TestCase):
             self.assertEqual(b, ["ATSH 7E0", "ATCRA 7E8"] + [f"22 {x}" for x in want] + BACK, j)
         self.assertEqual(bs[0][2:5], ["22 0382", "22 0388", "22 038A"])          # misfire cylinders 1-3 first
         i = car.sent.index("ATSH 7E0")
-        self.assertEqual(car.sent[i - 1], "ATH1")       # only the first batch adds the link's ATH1
-        self.assertEqual(car.sent.count("ATH1"), 2)     # obd_log's own + that one: never one per batch
+        self.assertEqual(car.sent[i - 1], "ATH1")       # only the first batch adds the link's own ATH1
+        self.assertEqual(car.sent.count("ATH1"), 2 + len(bs))   # obd_log's + the link's + one per batch restore
         self.assertEqual(car.bad, [])
         rs = rows(log)
         self.assertEqual([c for c in order if rs[0][FORD.did(c).column]], order[:3])   # before a first read: blank
@@ -500,11 +500,12 @@ class Rotation(unittest.TestCase):
         on, car, _, _ = run(self.d, secs=300)
         off, _, _, _ = run(ford_dir(tempfile.mkdtemp(dir=self.d)), secs=300, enhanced=False)
         n_on, n_off = len(rows(on)), len(rows(off))
-        # every command costs the fake 0.12 s: 7 more per slow row (3 identifiers + 4 framing) on top of ~15
-        self.assertGreater(n_on / n_off, 0.58, (n_on, n_off))
-        extra = [c for c in car.sent if c.startswith("22") or c in ("ATSH 7E0", "ATCRA 7E8", "ATCRA", "ATSH 7DF")]
+        # every command costs the fake 0.12 s: 8 more per slow row (3 identifiers + 5 framing) on top of ~15
+        self.assertGreater(n_on / n_off, 0.55, (n_on, n_off))
+        extra = [c for c in car.sent
+                 if c.startswith("22") or c in ("ATSH 7E0", "ATCRA 7E8", "ATCRA", "ATSH 7DF", "ATH1", "ATH0")]
         slow = (n_on + 3) // 4
-        self.assertLessEqual(len(extra), 7 * slow + 3)  # + the end-of-run restore
+        self.assertLessEqual(len(extra), 8 * slow + 5)  # + obd_log's and the link's ATH1, the end-of-run restore
 
     def test_failed_read_blanks_only_its_own_column(self):
         ford_dir(self.d, supported=FORD.log_dids)
@@ -546,42 +547,80 @@ class Rotation(unittest.TestCase):
 
 
 class HeadersLostMidRun(unittest.TestCase):
-    """Review round 1, finding 2: the adapter comes back without headers after a batch. Mode 01 replies without
-    headers can't be read, so the logger retries the logger state every row and logs Mode 01 cells blank (not the
-    last value) until it answers OK, saying so once."""
+    """Review rounds 1-2: the adapter comes back without headers after a batch. Mode 01 replies without headers
+    can't be read, so no row is written (drive_watch then says the data stopped) while the logger state is
+    retried about once a second; Mode 01 is logged again once ATCRA, ATSH 7DF and ATH1 answer OK."""
 
-    def test_headers_retried_every_row_and_mode01_blank_until_back(self):
+    def test_no_rows_while_lost_and_retried_once_a_second(self):
         with tempfile.TemporaryDirectory() as d:
             ford_dir(d, supported=FORD.log_dids)
             car = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
-            orig, state = car.cmd, {"ath1_fails": 3}
+            orig, state = car.cmd, {"ath1_fails": 4}   # the batch restore's ATH1 + 3 retries
+            failed_at = []
+
+            def fail(c):
+                car.sent.append(c)
+                failed_at.append((c, car.clock.t))
+                car.clock.t += 0.12
+                return ["?"]
 
             def flaky(c, wait=5.0):
                 if c == "ATSH 7DF" and car.sent.count("ATSH 7DF") == 1:   # second batch: the adapter resets
-                    car.sent.append(c)
                     car.reset()
-                    return ["?"]
+                    return fail(c)
                 if c == "ATH1" and not car.h1 and car.sent.count("ATSH 7DF") >= 2 and state["ath1_fails"]:
                     state["ath1_fails"] -= 1
-                    car.sent.append(c)
-                    return ["?"]
+                    return fail(c)
                 return orig(c, wait)
             car.cmd = flaky
             log, car, out, err = run(d, secs=40, car=car)
             rs = rows(log)
         self.assertIsNone(err)
         mode01 = GOLDEN["warm_idle_fusion"]["csv"][0].split(",")[2:]
-        blank = [r for r in rs if all(r[c] == "" for c in mode01)]
-        self.assertEqual(len(blank), 3)                  # one row per failed ATH1 retry
-        self.assertTrue(all(r["iat_C"] == "" for r in blank))   # slow PIDs too: never the last value
-        after = rs[rs.index(blank[-1]) + 1:]
-        self.assertTrue(after and all(r["rpm"] == "800.0" for r in after))
-        self.assertEqual(out.count("Mode 01 columns stay blank"), 1)
+        self.assertEqual([r["t_s"] for r in rs if all(r[c] == "" for c in mode01)], [])   # never a blank row
+        self.assertTrue(all(r["rpm"] == "800.0" for r in rs))
+        ts = [float(r["t_s"]) for r in rs]
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        self.assertGreaterEqual(max(gaps), 3.0)           # 3 failed retries, 1 s apart: no rows meanwhile
+        self.assertLess(sorted(gaps)[-2], 2.0)             # one outage only
+        fails = [t for c, t in failed_at if c == "ATH1"]   # the batch restore's, then 3 retries
+        self.assertEqual(len(fails), 4)
+        retries = fails[1:]                                # the first retry comes at once, on the next row
+        self.assertTrue(all(b - a >= 1.0 for a, b in zip(retries, retries[1:])), fails)
+        self.assertEqual(out.count("No rows are logged until"), 1)
         self.assertIn("unplug and replug", out)
         self.assertIn("Mode 01 columns are logged again", out)
         self.assertEqual(car.bad, [])                     # no Mode 01 sent while headers were off
-        self.assertEqual(sum(1 for c in car.sent if c == "ATSH 7E0"), 2)   # enhanced reads stopped
-        self.assertTrue(all(r["tft_C"] == "" for r in after))
+        self.assertEqual(car.sent.count("ATSH 7E0"), 2)   # enhanced reads stopped
+        after = [r for r in rs if float(r["t_s"]) > ts[gaps.index(max(gaps))]]
+        self.assertTrue(after and all(r["tft_C"] == "" for r in after))
+        self.assertEqual(car.sent[-3:], RESTORE)
+
+    def test_adapter_reset_between_two_reads_is_put_right_by_the_batch_restore(self):
+        """Review round 2, finding 2: a power dip resets the adapter (headers off) between two 22 reads. The
+        batch restore sends ATH1 instead of trusting its cached state, so Mode 01 keeps being read."""
+        with tempfile.TemporaryDirectory() as d:
+            ford_dir(d, supported=FORD.log_dids)
+            car = PcmCar(tc.Clock(), lambda t: {}, tc.FUSION)
+            orig, state = car.cmd, {"done": False}
+
+            def flaky(c, wait=5.0):
+                if not state["done"] and c == "22 1E1C":   # second batch, after its first read
+                    state["done"] = True
+                    car.reset()
+                return orig(c, wait)
+            car.cmd = flaky
+            log, car, out, err = run(d, secs=60, car=car)
+            rs = rows(log)
+        self.assertIsNone(err)
+        self.assertTrue(state["done"])
+        self.assertEqual([r["t_s"] for r in rs if r["rpm"] == ""], [])   # Mode 01 never lost
+        # only the rest of the cut-off batch went out on the reset adapter's default header (read-only, unanswered)
+        self.assertEqual([b[0] for b in car.bad], ["22 1E1C", "22 0334"])
+        self.assertIn("tft_C: blank", out)                # the read the reset cut off is blank, not 0
+        bs = batches(car.sent)
+        self.assertGreater(len(bs), 3)                    # enhanced reads carried on after the reset
+        self.assertNotEqual(rs[-1]["misf_c1"], "")
         self.assertEqual(car.sent[-3:], RESTORE)
 
 

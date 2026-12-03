@@ -536,9 +536,9 @@ class ModuleLink:
         failed or a second Ctrl-C arrives; each failing step is named in restore_problems ("ATSH 7DF: expected
         OK, got ?"). A Ctrl-C during restore is re-raised after the last step.
         headers_on=True: back to a logger's running state instead (obd_log --enhanced between batches): receive
-        filter off and header 7DF, but no ATH0, so headers stay on and the next request needs no ATH1."""
+        filter off, header 7DF and ATH1 (sent, not assumed: an adapter that reset mid-batch comes back with headers off)."""
         self.restore_problems = []
-        steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK")] + ([] if headers_on else [("ATH0", "OK")])
+        steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK"), ("ATH1" if headers_on else "ATH0", "OK")]
         if not self._bus.default:
             steps += self._leave_steps()
         stop = None
@@ -552,7 +552,7 @@ class ModuleLink:
             if why:
                 self.restore_problems.append(why)
         self._bus, self._target = self.default, None
-        self._h1 = self._h1 and headers_on and not self.restore_problems
+        self._h1 = headers_on and not self.restore_problems
         self.restored = not self.restore_problems
         if stop:
             raise stop

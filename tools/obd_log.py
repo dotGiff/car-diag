@@ -39,13 +39,13 @@ purge22_pct), and only the ones `./diag <vehicle> module probe` marked supported
 Each slow row (every 4th, after the Mode 01 and code reads) asks the next PER_ROW (3) of them in turn, in the
 profile's order, and every column is forward-filled from its last good read. Mode 22 needs the module's own
 address, so each slow row switches the adapter to it (ATSH <request ID>, ATCRA <response ID>; ATH1 once on the
-first), reads one identifier per request, then puts back the logger's state (ATCRA, ATSH 7DF; headers stay on):
+first), reads one identifier per request, then puts back the logger's state (ATCRA, ATSH 7DF, ATH1):
 every Mode 01/03/07 request still goes to the functional address and every ECU's codes are still heard. A read
 that fails (no answer, "not supported", cut short) blanks that column until its next good read, never 0; the
 others keep their last good value, and a value not read again within STALE_ROTATIONS (3) full rotations is
 blanked. The run carries on. If the logger's state can't be confirmed after a batch, enhanced reads and new-code
-captures stop for the rest of the run, and the Mode 01 columns stay blank (not the last value) until ATCRA, ATSH
-7DF and ATH1 all answer OK again, retried every row (said once, with "unplug and replug" if it lasts). The run
+captures stop for the rest of the run, and no row is written (so drive_watch says the data stopped) until ATCRA,
+ATSH 7DF and ATH1 all answer OK again, retried every LOST_RETRY_S (1 s) (said once, with "unplug and replug"). The run
 ends with the adapter restored as `module` leaves it (ATCRA, ATSH 7DF, ATH0). No make profile, never probed, nothing
 supported, or not CAN 11-bit: the switch says why and the log is exactly as without it.
 """
@@ -100,12 +100,13 @@ def take_enhanced(args):
 
 PER_ROW = 3            # --enhanced: identifiers asked per slow row (a round-robin slice of the supported ones)
 STALE_ROTATIONS = 3    # a value not read again within this many full rotations is blanked, never carried on
+LOST_RETRY_S = 1.0     # adapter state unconfirmed: no rows, retried this often (s)
 
 
 class EnhancedLog:
     """The --enhanced columns: the make profile's log DIDs this car answered. Each slow row asks the next PER_ROW
     of them in turn (profile order, so Ford's misfire cylinders come first) through a make_profile.ModuleLink,
-    then puts the adapter back in the logger's state (ATCRA, ATSH 7DF; headers stay on). Build it with setup()."""
+    then puts the adapter back in the logger's state (ATCRA, ATSH 7DF, ATH1). Build it with setup()."""
 
     def __init__(self, e, profile, dids):
         self.e, self.profile, self.dids = e, profile, dids
@@ -499,16 +500,17 @@ def main():
         try:
             while time.time() - t0 < secs:
                 vals = {}
-                lost = bool(enh and enh.unsure)
-                if lost and enh.recover():   # retried every row until the adapter answers OK again
-                    lost = False
-                    print("\nadapter back to the logger's state: Mode 01 columns are logged again.", flush=True)
-                if lost:   # replies may come without headers (unreadable): blank, never the last value
+                if enh and enh.unsure:
+                    # Mode 01 replies may come without headers (unreadable): no row at all, so drive_watch's
+                    # "data stopped" alert fires, and the logger state is retried about once a second.
+                    if not enh.recover():
+                        time.sleep(LOST_RETRY_S)
+                        continue
                     last_sec.clear()
-                else:
-                    for c in chunks(pri, per):
-                        vals.update(query(e, c))
-                if not lost and n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
+                    print("\nadapter back to the logger's state: Mode 01 columns are logged again.", flush=True)
+                for c in chunks(pri, per):
+                    vals.update(query(e, c))
+                if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
                     for c in chunks(sec, per):
                         vals.update(query(e, c))
                     if alone and codes and codes.due(time.time() - t0):
@@ -536,16 +538,14 @@ def main():
                         print(f"\nenhanced reads off: {enh.broken}", flush=True)
                         if enh.unsure:
                             codes_off("the adapter may still be filtered to one module after the enhanced reads")
-                            print("Mode 01 columns stay blank until the adapter answers OK to ATCRA, ATSH 7DF and "
-                                  "ATH1 (retried every row). If they stay blank, stop the log (Ctrl-C) and unplug "
-                                  "and replug the adapter.", flush=True)
+                            print("No rows are logged until the adapter answers OK to ATCRA, ATSH 7DF and ATH1 "
+                                  f"(retried every {LOST_RETRY_S:g} s). If the log stays stopped, stop it (Ctrl-C) "
+                                  "and unplug and replug the adapter.", flush=True)
                 last_sec.update({k: v for k, v in row.items() if k in sec_cols})
                 row = {**last_sec, **row}  # forward-fill secondary PIDs between reads
-                if stop_enh or (enh and enh.unsure):  # later rows are blank, never the last value
+                if stop_enh:  # later rows are blank, never the last value
                     for col in enh.columns:
                         last_sec.pop(col, None)
-                    if enh.unsure:
-                        last_sec.clear()
                 row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
                 w.writerow(row)
                 f.flush()
