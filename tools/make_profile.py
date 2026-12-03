@@ -531,12 +531,14 @@ class ModuleLink:
                     time.sleep(0.05)
         return rep
 
-    def restore(self):
+    def restore(self, headers_on=False):
         """Put the adapter back the way the other tools expect. Every step is sent even if an earlier one
         failed or a second Ctrl-C arrives; each failing step is named in restore_problems ("ATSH 7DF: expected
-        OK, got ?"). A Ctrl-C during restore is re-raised after the last step."""
+        OK, got ?"). A Ctrl-C during restore is re-raised after the last step.
+        headers_on=True: back to a logger's running state instead (obd_log --enhanced between batches): receive
+        filter off and header 7DF, but no ATH0, so headers stay on and the next request needs no ATH1."""
         self.restore_problems = []
-        steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK"), ("ATH0", "OK")]
+        steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK")] + ([] if headers_on else [("ATH0", "OK")])
         if not self._bus.default:
             steps += self._leave_steps()
         stop = None
@@ -549,7 +551,8 @@ class ModuleLink:
                 why = f"{cmd}: {ex or type(ex).__name__}"
             if why:
                 self.restore_problems.append(why)
-        self._bus, self._target, self._h1 = self.default, None, False
+        self._bus, self._target = self.default, None
+        self._h1 = self._h1 and headers_on and not self.restore_problems
         self.restored = not self.restore_problems
         if stop:
             raise stop

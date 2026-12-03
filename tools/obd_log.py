@@ -36,13 +36,17 @@ logs/<log stem>_capture_<HHMMSS>_<trigger>.json with the rows 60 s before and af
 Enhanced columns (--enhanced, issue #82). The logger stays make-neutral: the identifiers come from the car's make
 profile (`log_dids` in tools/makes/<make>.py; Ford: misf_c1..misf_c6, misf_events, tft_C, cht_C, knock1, knock2,
 purge22_pct), and only the ones `./diag <vehicle> module probe` marked supported in module_support.json are asked.
-They are read on the slow rows (every 4th) after the Mode 01 and code reads and forward-filled like the slow PIDs.
-Each slow row switches the adapter to the module (ATH1, ATSH <request ID>, ATCRA <response ID>), reads one
-identifier per request, then restores it (ATCRA, ATSH 7DF, ATH0) and turns headers back on (ATH1), so every Mode
-01/03/07 request still goes to the functional address and every ECU's codes are still heard. A read that fails
-(no answer, "not supported", cut short) leaves that cell blank until the next good read, never 0; the run carries
-on. If the adapter can't be confirmed restored, enhanced reads and new-code captures stop for the rest of the run
-(said once). The run ends with the adapter restored as `module` leaves it. No make profile, never probed, nothing
+Each slow row (every 4th, after the Mode 01 and code reads) asks the next PER_ROW (3) of them in turn, in the
+profile's order, and every column is forward-filled from its last good read. Mode 22 needs the module's own
+address, so each slow row switches the adapter to it (ATSH <request ID>, ATCRA <response ID>; ATH1 once on the
+first), reads one identifier per request, then puts back the logger's state (ATCRA, ATSH 7DF; headers stay on):
+every Mode 01/03/07 request still goes to the functional address and every ECU's codes are still heard. A read
+that fails (no answer, "not supported", cut short) blanks that column until its next good read, never 0; the
+others keep their last good value, and a value not read again within STALE_ROTATIONS (3) full rotations is
+blanked. The run carries on. If the logger's state can't be confirmed after a batch, enhanced reads and new-code
+captures stop for the rest of the run, and the Mode 01 columns stay blank (not the last value) until ATCRA, ATSH
+7DF and ATH1 all answer OK again, retried every row (said once, with "unplug and replug" if it lasts). The run
+ends with the adapter restored as `module` leaves it (ATCRA, ATSH 7DF, ATH0). No make profile, never probed, nothing
 supported, or not CAN 11-bit: the switch says why and the log is exactly as without it.
 """
 import csv
@@ -94,19 +98,32 @@ def take_enhanced(args):
     return [a for a in args if a != "--enhanced"], "--enhanced" in args
 
 
+PER_ROW = 3            # --enhanced: identifiers asked per slow row (a round-robin slice of the supported ones)
+STALE_ROTATIONS = 3    # a value not read again within this many full rotations is blanked, never carried on
+
+
 class EnhancedLog:
-    """The --enhanced columns: the make profile's log DIDs this car answered, read once per slow row through a
-    make_profile.ModuleLink that is restored after every batch. Build it with EnhancedLog.setup()."""
+    """The --enhanced columns: the make profile's log DIDs this car answered. Each slow row asks the next PER_ROW
+    of them in turn (profile order, so Ford's misfire cylinders come first) through a make_profile.ModuleLink,
+    then puts the adapter back in the logger's state (ATCRA, ATSH 7DF; headers stay on). Build it with setup()."""
 
     def __init__(self, e, profile, dids):
         self.e, self.profile, self.dids = e, profile, dids
         self.link = mp.ModuleLink(e, profile)
         self.columns = [d.column for d in dids]
-        self.reads = 0
+        self.next = 0            # index of the next identifier to ask
+        self.slow = 0            # slow rows (batches) so far
+        self.good = {}           # column -> (last good value, batch number it was read in)
+        self.reads = {}          # column -> times asked
         self.blank = {}          # column -> (times blank, last reason)
         self.broken = None       # why enhanced reads stopped for the rest of the run, else None
-        self.unsure = False      # the adapter couldn't be confirmed restored after a batch
+        self.unsure = False      # the logger's adapter state (7DF, no filter, headers on) isn't confirmed
         self.restored = None
+
+    @property
+    def stale_after(self):
+        """Batches after which a value that wasn't read again is blanked."""
+        return STALE_ROTATIONS * -(-len(self.dids) // PER_ROW)
 
     @classmethod
     def setup(cls, e, vehicle_dir, taken):
@@ -143,46 +160,70 @@ class EnhancedLog:
                   f"ATDPN {dpn or '?'}. Logging generic OBD-II only.")
             return None
         skipped = [x for x in map(mp.norm, profile.log_dids) if x not in by_id]
-        print(f"--enhanced ({profile.make}, {how}): {', '.join(d.column for d in dids)} on the slow rows"
+        me = cls(e, profile, dids)
+        print(f"--enhanced ({profile.make}, {how}): {', '.join(d.column for d in dids)}, {min(PER_ROW, len(dids))} "
+              f"per slow row in turn (each about every {me.stale_after // STALE_ROTATIONS * 4} rows)"
               + (f"; not supported at the last probe: {', '.join(skipped)}" if skipped else "") + ".")
-        return cls(e, profile, dids)
+        return me
+
+    def _blank(self, col, why):
+        n, _ = self.blank.get(col, (0, ""))
+        self.blank[col] = (n + 1, why)
 
     def read(self):
-        """One batch -> {column: value or None (blank)}. Always restores the adapter and turns headers back on,
-        also on an error or Ctrl-C (which then propagate). Sets self.broken when that can't be confirmed."""
-        out, why = {}, {}
-        self.reads += 1
+        """One slow row: ask the next slice, then restore the logger state -> {column: value or None (blank)} for
+        every column: a fresh read, else the last good one unless that is older than STALE_ROTATIONS rotations.
+        A failed read blanks only its own column. Always restores, also on an error or Ctrl-C (which then
+        propagate). Sets self.unsure and self.broken when the restore can't be confirmed."""
+        self.slow += 1
+        k = min(PER_ROW, len(self.dids))
+        batch = [self.dids[(self.next + i) % len(self.dids)] for i in range(k)]
+        self.next = (self.next + k) % len(self.dids)
+        done = set()
         try:
-            for d in self.dids:
+            for d in batch:
+                self.reads[d.column] = self.reads.get(d.column, 0) + 1
                 try:
                     r = mp.read_did(self.link, d)
                 except mp.LinkError as ex:   # a setup step didn't answer OK: nothing was asked
-                    why = {x.column: f"adapter setup failed: {ex}" for x in self.dids if x.column not in out}
+                    for x in batch:
+                        if x.column not in done:
+                            self.good.pop(x.column, None)
+                            self._blank(x.column, f"adapter setup failed: {ex}")
                     break
-                v = r["value"] if r["status"] == "ok" else None
-                out[d.column] = round(v, 6) if isinstance(v, float) else v
-                if v is None:
-                    why[d.column] = mp.STATUS_TEXT[r["status"]]
+                done.add(d.column)
+                if r["status"] == "ok" and r["value"] is not None:
+                    v = r["value"]
+                    self.good[d.column] = (round(v, 6) if isinstance(v, float) else v, self.slow)
+                else:
+                    self.good.pop(d.column, None)    # unknown now: never the older value
+                    self._blank(d.column, mp.STATUS_TEXT[r["status"]])
         except mp.Refused as ex:   # a profile/guard mismatch: never retried
             self.broken = f"refused by the module guard: {ex}"
         finally:
-            ok = self.link.restore()
-            if ok:
-                h = self.e.cmd("ATH1")
-                ok = any(l.strip().upper() == "OK" for l in h)
-                if not ok:
-                    self.link.restore_problems.append(f"ATH1: expected OK, got {' | '.join(h) or 'no reply'}")
-            if not ok:
+            if not self.link.restore(headers_on=True):
                 self.unsure = True
-            if not ok and not self.broken:
-                self.broken = ("couldn't confirm the adapter was restored ("
-                               + "; ".join(self.link.restore_problems or ["unknown"]) + ")")
-            for c in self.columns:
-                if out.get(c) is None:
-                    out[c] = None
-                    n, _ = self.blank.get(c, (0, ""))
-                    self.blank[c] = (n + 1, why.get(c, self.broken or "not asked"))
+                self.broken = self.broken or ("couldn't confirm the adapter was back to 7DF with no filter ("
+                                              + "; ".join(self.link.restore_problems or ["unknown"]) + ")")
+        out = {}
+        for c in self.columns:
+            g = self.good.get(c)
+            if g and self.slow - g[1] >= self.stale_after:
+                self.good.pop(c)
+                self._blank(c, f"not read again within {STALE_ROTATIONS} rotations")
+                g = None
+            out[c] = g[0] if g else None
         return out
+
+    def recover(self):
+        """While unsure: put the logger state back (ATCRA, ATSH 7DF, ATH1). True once every step answered OK."""
+        ok = True
+        for cmd in ("ATCRA", f"ATSH {mp.DEFAULT_HEADER}", "ATH1"):
+            r = self.e.cmd(cmd)
+            ok = any(l.strip().upper() == "OK" for l in r) and ok
+        if ok:
+            self.unsure = False
+        return ok
 
     def close(self):
         """End of run: put the adapter back exactly as `module` leaves it (ATCRA, ATSH 7DF, ATH0)."""
@@ -190,9 +231,10 @@ class EnhancedLog:
         return self.restored
 
     def summary(self):
-        lines = [f"Enhanced reads: {self.reads} batch(es) of {len(self.dids)}."]
+        lines = [f"Enhanced reads: {self.slow} slow row(s), {min(PER_ROW, len(self.dids))} of {len(self.dids)} "
+                 "identifiers each."]
         for c, (n, why) in self.blank.items():
-            lines.append(f"  {c}: blank {n} of {self.reads} reads (last: {why})")
+            lines.append(f"  {c}: blank {n} time(s) in {self.reads.get(c, 0)} reads (last: {why})")
         if self.broken:
             lines.append(f"  stopped early: {self.broken}")
         if self.restored:
@@ -457,9 +499,16 @@ def main():
         try:
             while time.time() - t0 < secs:
                 vals = {}
-                for c in chunks(pri, per):
-                    vals.update(query(e, c))
-                if n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
+                lost = bool(enh and enh.unsure)
+                if lost and enh.recover():   # retried every row until the adapter answers OK again
+                    lost = False
+                    print("\nadapter back to the logger's state: Mode 01 columns are logged again.", flush=True)
+                if lost:   # replies may come without headers (unreadable): blank, never the last value
+                    last_sec.clear()
+                else:
+                    for c in chunks(pri, per):
+                        vals.update(query(e, c))
+                if not lost and n % 4 == 0:  # secondary PIDs every 4th row to keep priority rate up
                     for c in chunks(sec, per):
                         vals.update(query(e, c))
                     if alone and codes and codes.due(time.time() - t0):
@@ -487,11 +536,16 @@ def main():
                         print(f"\nenhanced reads off: {enh.broken}", flush=True)
                         if enh.unsure:
                             codes_off("the adapter may still be filtered to one module after the enhanced reads")
+                            print("Mode 01 columns stay blank until the adapter answers OK to ATCRA, ATSH 7DF and "
+                                  "ATH1 (retried every row). If they stay blank, stop the log (Ctrl-C) and unplug "
+                                  "and replug the adapter.", flush=True)
                 last_sec.update({k: v for k, v in row.items() if k in sec_cols})
                 row = {**last_sec, **row}  # forward-fill secondary PIDs between reads
-                if stop_enh:  # no more enhanced reads: later rows are blank, never the last value
+                if stop_enh or (enh and enh.unsure):  # later rows are blank, never the last value
                     for col in enh.columns:
                         last_sec.pop(col, None)
+                    if enh.unsure:
+                        last_sec.clear()
                 row.update(t_s=round(time.time() - t0, 2), wall=dt.datetime.now().strftime("%H:%M:%S"))
                 w.writerow(row)
                 f.flush()
