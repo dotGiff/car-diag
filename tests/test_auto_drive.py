@@ -312,7 +312,7 @@ class Settings(unittest.TestCase):
     def test_defaults_match_the_issue(self):
         s = ad.load_settings({})
         self.assertEqual((s["start_v"], s["stop_v"], s["stop_after_s"], s["no_answer_s"], s["poll_s"]),
-                         (13.2, 12.8, 600, 60, 5))  # stop_after_s: 600 since review round 3 (start-stop)
+                         (13.2, 12.8, 60, 60, 5))  # stop_after_s: 60 as in #85; start-stop owners raise it
 
     def test_overrides_and_bad_values(self):
         s = ad.load_settings({"start_v": "13.4", "stop_after_s": 90})
@@ -772,22 +772,44 @@ class ReviewRound3(unittest.TestCase):
         self.assertEqual(len(r.starts()), 2, r.lines)
         self.assertTrue(2000 <= r.starts()[1][1] <= 2012, r.starts())
 
-    def test_start_stop_light_is_one_drive(self):  # misc.py E
-        r = Rig(self.PRE + [seg(400, RUN), seg(475, (12.3, True, 0)), seg(1400, RUN), seg(10**7, OFF)])
+    def test_start_stop_light_is_one_drive(self):  # misc.py E: a start-stop owner sets stop_after_s=600
+        r = Rig(self.PRE + [seg(400, RUN), seg(475, (12.3, True, 0)), seg(1400, RUN), seg(10**7, OFF)],
+                settings={"stop_after_s": 600})
         r.run_until(2000)
         self.assertEqual(len(r.starts()), 1, r.lines)
         self.assertEqual(len(r.stops()), 1)
         self.assertGreaterEqual(r.stops()[0][1], 1400)  # stopped by key off (no answer), not at the light
         self.assertIn("no answer", r.stops()[0][2])
 
-    def test_rpm_0_stop_is_a_slow_backstop(self):
-        self.assertEqual(ad.DEFAULTS["stop_after_s"], 600)
+    def test_rpm_0_stop_after_stop_after_s(self):
+        self.assertEqual(ad.DEFAULTS["stop_after_s"], 60)
         r = Rig(self.PRE + [seg(400, RUN), seg(10**7, (12.3, True, 0))])  # stalled/stopped, key left on
-        r.run_until(1100)
+        r.run_until(500)
         self.assertEqual(len(r.stops()), 1)
-        self.assertTrue(1000 <= r.stops()[0][1] <= 1020, r.stops())
+        self.assertTrue(460 <= r.stops()[0][1] <= 480, r.stops())
         r.run_until(3000)
         self.assertEqual(len(r.starts()), 1)  # key still on: the PCM answers, so no new drive
+        self.assertFalse([l for l in r.lines if ad.START_STOP_ADVICE in l], r.lines)  # engine never ran again
+
+    def test_a_start_stop_light_on_the_default_splits_and_says_so(self):
+        r = Rig(self.PRE + [seg(400, RUN), seg(475, (12.3, True, 0)), seg(1400, RUN), seg(10**7, OFF)])
+        r.run_until(2000)
+        self.assertTrue(r.stops() and 460 <= r.stops()[0][1] <= 480, r.stops())  # the documented split
+        self.assertEqual(len([l for l in r.lines if ad.START_STOP_ADVICE in l]), 1, r.lines)
+        log = "\n".join(r.lines)
+        self.assertIn("stop_after_s=600", ad.start_stop_advice(log, 60))
+        self.assertIsNone(ad.start_stop_advice(log, 600))  # already raised
+        self.assertIsNone(ad.start_stop_advice("2026-12-01 08:00:00 Stopping the drive log: key off.", 60))
+
+    def test_status_prints_the_start_stop_advice(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "STATE", Path(d) / "s.json"), \
+                mock.patch.object(ad, "LOG", Path(d) / "a.log"), mock.patch.object(ad, "alternator_advice", lambda: None):
+            ad.LOG.write_text(f"2026-12-01 08:00:00 {ad.START_STOP_ADVICE}\n" + "x\n" * 10)
+            for cfg, said in (({}, True), ({"auto_drive": {"stop_after_s": 600}}, False)):
+                out = io.StringIO()
+                with mock.patch.object(ad.pu, "load_config", lambda: cfg), contextlib.redirect_stdout(out):
+                    ad.cmd_status()
+                self.assertEqual("looks like start-stop" in out.getvalue(), said, out.getvalue())
 
     def test_smart_alternator_missed_key_on_is_caught_with_probe_every_s(self):  # misc.py F
         # the crank (346-348) falls between polls, so only key on (one poll) and a 13.0 V alternator are seen

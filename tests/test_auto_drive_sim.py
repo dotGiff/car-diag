@@ -59,6 +59,7 @@ STALL_SLACK_S = 60  # stall noticed (no_answer_s) -> PCM check -> restarted driv
 SEEDS = int(os.environ.get("AUTO_DRIVE_SIM_SEEDS", "300"))
 HOURS = float(os.environ.get("AUTO_DRIVE_SIM_HOURS", "6"))
 SMART_PROBE_EVERY_S = 300
+START_STOP_STOP_AFTER_S = 600
 COLD_DAYS = 0.3  # share of days with a slow (1-6 h) surface-charge decay
 # seeds that once failed (review rounds 4-6): a stall with the PCM checks used (9589, 9651), drives hidden by a
 # charger (16, 8140, 8729, 9410, 9653, 9884), a smart-alternator drive seen only as surface charge (9326)
@@ -86,6 +87,8 @@ class Day:
         self.smart = rng.random() < 0.3          # smart alternator: running volts often under 13.2
         self.start_stop = rng.random() < 0.3
         self.settings = {"probe_every_s": SMART_PROBE_EVERY_S} if self.smart else {}
+        if self.start_stop:  # the owner's setting for start-stop (docs): the 60 s default splits at long lights
+            self.settings["stop_after_s"] = START_STOP_STOP_AFTER_S
         self.errands, self.chargers, self.domes, self.restarts, self.flats = [], [], [], [], []
         self.err_p = rng.choice([0.0, 0.0, 0.01, 0.03])
         end = hours * 3600

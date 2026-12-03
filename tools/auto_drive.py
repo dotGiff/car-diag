@@ -34,8 +34,9 @@ drive's CSV. Stop, then the normal `drive stop`:
     writing rows (its own 0100s go unanswered) that's the key off, with no extra request; if it stopped
     writing rows (stalled) the next poll asks 0100 once: silent = key off, an answer = the engine still runs
     (voltage can't tell on a smart alternator), so a new drive, at most `max_restarts` (3) times in a row.
-  - RPM 0 and voltage under `stop_v` (12.8 V) for `stop_after_s` (600 s): a slow backstop for key on and no
-    start. Start-stop cars sit at RPM 0 and ~12.4 V at long lights, so it's 10 minutes, not one.
+  - RPM 0 and voltage under `stop_v` (12.8 V) for `stop_after_s` (60 s, as in #85): key on and no start, or a
+    stall. Start-stop cars sit at RPM 0 and ~12.4 V at lights, so their owners set 600; when the engine runs
+    again at the first check after such a stop, it logs START_STOP_ADVICE and `status` repeats it.
 After an RPM-0 stop or a hand stop (`drive stop` while the engine runs) it stays disarmed until the PCM confirms
 the engine is off: voltage only decides when to ask (a fall under `start_v`, or KEY_OFF_DROP_V (0.5 V) under
 the highest reading since); an answer keeps it disarmed and the next check waits `offcheck_every_s` (300 s);
@@ -74,7 +75,7 @@ DEFAULTS = {
     "poll_s": 5,              # ATRV this often while parked
     "start_v": 13.2,          # at or above (and the PCM answers): engine running -> start
     "stop_v": 12.8,           # RPM 0 and under this for stop_after_s -> stop
-    "stop_after_s": 600,      # slow backstop for "key on, engine off, left parked"; key off stops via no_answer_s
+    "stop_after_s": 60,       # key on, engine off (RPM 0, low volts): stop; start-stop cars raise it (600)
     "no_answer_s": 60,        # no new RPM in the log this long -> stop (key off, or the logger stalled)
     "wake_drop_v": 0.15,      # this far under the resting voltage ...
     "wake_polls": 2,          # ... for this many polls in a row = car waking: ask 0100
@@ -105,6 +106,8 @@ CHARGER_STEP_V = 0.4  # a charger's next stage rises at most this much at once; 
 FORGET_LEVELS_S = 600  # away from a charger's level this long (from the first fall off it): unplugged, forget it
 ADAPTER_MSGS = ("busy", "open", "none", "novolts", "ok", "io")
 KEY_OFF_DROP_V = 0.5  # while disarmed: a fall this far from the highest reading = worth asking the PCM (key off?)
+START_STOP_ADVICE = "This car looks like start-stop: drives were split at a stop. Set stop_after_s=600."
+START_STOP_STOP_S = 600  # stop_after_s at or over this: the start-stop advice is not given
 LOW_ALTERNATOR_V = 13.4  # a logged drive's median running volts under this: start_v can't catch a missed key on
 UNPLUG_V = 0.1  # a charger's off phase falling this far under its usual low point: unplugged (or a key on)
 MISSED_EVERY_S = 300  # a held-back possible start is recorded again after this long if it's still held back
@@ -239,6 +242,7 @@ class Watcher:
 
     def _fresh(self):
         self.first = True            # no reading yet since the Pi booted
+        self.rpm0_stop = False       # stopped by the RPM-0 backstop; the next PCM check tells start-stop from key on
         self.armed = True            # False after an engine-off / hand stop until the PCM is silent (key off)
         self.peak = None             # highest reading while disarmed since the last check (a fall from it = ask)
         self.recent = deque(maxlen=3)  # resting voltages (the baseline a key-on drop is measured from)
@@ -735,8 +739,11 @@ class Watcher:
             if len(self.confirms) >= s["confirm_cap_per_h"]:
                 return self._missed("off-cap", f"{v:.1f} V after a stop, and {len(self.confirms)} PCM checks this "
                                                "hour are used: can't ask whether the key is off yet")
+            rpm0, self.rpm0_stop = self.rpm0_stop, False
             if self._confirm(g, v):
                 self.peak, self.next_offcheck = v, now + s["offcheck_every_s"]
+                if rpm0 and v >= s["stop_v"] and s["stop_after_s"] < START_STOP_STOP_S:  # the engine runs again
+                    self.log(f"Advice: {START_STOP_ADVICE}")
                 return self._missed("disarmed", f"{v:.1f} V and the PCM still answers after a stop: the car is on, "
                                                 "and it's not being logged until the key goes off")
             self.armed, self.peak, self.next_offcheck = True, None, NEVER
@@ -899,6 +906,7 @@ class Watcher:
                     self.off_since = None
         if self.off_since is not None and now - self.off_since >= s["stop_after_s"]:
             why, engine_off = f"engine off (RPM 0, under {s['stop_v']:.1f} V) for {s['stop_after_s']:.0f} s", True
+            self.rpm0_stop = True
         elif now - self.last_answer >= s["no_answer_s"]:
             # the logger still writing rows with no RPM = its own 0100s go unanswered: key off. No new rows at
             # all = the logger stalled: the next parked poll asks the PCM.
@@ -1150,6 +1158,13 @@ def alternator_advice(logs=Path("logs")):
             "`auto_drive settings probe_every_s=300`.")
 
 
+def start_stop_advice(log_text, stop_after_s):
+    """The start-stop advice line when the watcher logged a split at a stop and stop_after_s is still low."""
+    if stop_after_s >= START_STOP_STOP_S or START_STOP_ADVICE not in log_text:
+        return None
+    return f"Advice: {START_STOP_ADVICE} `auto_drive settings stop_after_s=600`."
+
+
 def cmd_status():
     try:
         st = json.loads(STATE.read_text(encoding="utf-8"))
@@ -1170,17 +1185,19 @@ def cmd_status():
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         print("watcher: no state yet (not run in this vehicle dir)")
     try:
-        lines = LOG.read_text(encoding="utf-8").splitlines()[-5:]
+        text = LOG.read_text(encoding="utf-8")
     except OSError:
-        lines = []
+        text = ""
+    lines = text.splitlines()[-5:]
     print("last log lines:" + "".join(f"\n  {l}" for l in lines) if lines else "log: none yet")
     try:
-        every = load_settings(pu.load_config().get("auto_drive", {}))["probe_every_s"]
+        cur = load_settings(pu.load_config().get("auto_drive", {}))
     except (ValueError, OSError):
-        every = 0
-    advice = alternator_advice() if not every else None
-    if advice:
-        print(advice)
+        cur = DEFAULTS
+    for advice in (alternator_advice() if not cur["probe_every_s"] else None,
+                   start_stop_advice(text, cur["stop_after_s"])):
+        if advice:
+            print(advice)
 
 
 def cmd_settings(pairs):
