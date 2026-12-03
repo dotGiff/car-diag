@@ -1292,7 +1292,7 @@ class TestSetOverrulesPhoto(Base):
         self.assertEqual(inspection.strip_walkthrough("a · Walkthrough: x. y; q"), "a")  # unknown segment: as before
 
     def drive_notes_issue(self, drive_notes):
-        """drive_notes --apply with one remark flagging leaks as an issue (no audio, no alignment)."""
+        """drive_notes --apply with one remark, then Claude's decision that it flags leaks (no audio, no alignment)."""
         logs = self.d / "logs"
         logs.mkdir(exist_ok=True)
         (logs / "2026-12-02_test_drive.csv").write_text(
@@ -1302,6 +1302,7 @@ class TestSetOverrulesPhoto(Base):
                          "10:02:00,I smell something burning,smell,leaks,issue,remark\n", encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             drive_notes.analyze(str(self.d), str(notes), apply=True, align="none")
+            drive_notes.decide(str(self.d), "10:02:00", "leaks", "warn", "smell something burning")
 
     def pill_in_report(self, ch):
         """The override the report's pill shows (overrideInEffect), or the Python view if node is missing."""

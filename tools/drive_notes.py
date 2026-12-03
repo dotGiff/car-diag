@@ -5,6 +5,9 @@ check each spoken event against the data, and record what the driver felt.
   ./diag run drive_notes transcribe <audio> --out <notes.csv> [--start HH:MM:SS] [--model small.en]
   ./diag run drive_notes analyze <vehicle_dir> --notes <notes.csv> [--log <csv>] [--align auto|none] [--apply]
   ./diag run drive_notes run <vehicle_dir> <audio> [--start HH:MM:SS] [--apply]     # both steps
+  ./diag run drive_notes pending <vehicle_dir> [--json]      # undecided readings + ready `decide` lines
+  ./diag run drive_notes decide <vehicle_dir> --at HH:MM:SS --check <id> --as warn|ok|neutral --quote "their words"
+                                [--reason "..."] [--supersede "why"]
   (Windows cmd/PowerShell: .\\diag.cmd run drive_notes ...)
 
 The driver starts a voice recording on their phone (any voice recorder app: iPhone Voice Memos,
@@ -18,9 +21,24 @@ has only the modified time) with a warning, since copying the file can change it
 events the log can see (idle, hard accelerate, hard brake) refine the offset by up to ±120 s.
 
 Outputs: notes CSV (transcribe); <vehicle>/reports/<date>_drive-notes.md, an annotated copy of the log
-(<log>_annotated.csv with a `note` column), and with --apply: scorecard.json drive.notes + inspection
-checks set from what the driver said (an issue → warn, a remark that is only plain praise on a pending check → pass;
-anything hedged, conditional, past tense or unrecognized changes nothing).
+(<log>_annotated.csv with a `note` column).
+
+The tool suggests, Claude decides. Meaning comes from context ("Brakes. They're grinding." vs "Hard brake. It
+stopped."), which word lists can't read. So each remark gets a per-check suggestion (issue / ok / neutral), and
+--apply only saves the remarks into scorecard.json `drive.notes` (each with `suggested` and an empty `decisions`);
+words never set a check. The one exception is data: a flare in the log → trans_shifts warn. Then Claude runs
+`pending`, reads the whole transcript and records each reading with `decide`:
+  - the remark must be in drive.notes (--at its time); the check must be in the scorecard (any check, named or not);
+    --quote must be part of that remark's text (case and spacing ignored): the evidence.
+  - warn: a pending/pass/na check → warn, value "driver noticed", detail quoting time + words.
+  - ok: only a pending check → pass, value "driver: OK" (never over a warn, concern or fail; refused over a
+    walkthrough concern/fail: that needs `scorecard set --supersede`).
+  - neutral: recorded, changes nothing.
+  The check is settled from its base (what it was before any decision) plus every decision on it, so a re-decide
+  replaces the earlier one and undoes its effect. Once someone else writes the check, that write is the new base;
+  then making an earlier warn milder needs --supersede "why" and leaves the check as it is.
+Undecided readings change nothing and show as "not yet read (suggested: …)" in the report. Decisions survive
+`scorecard fill-obd` and a re-run of --apply on the same notes (same time and text).
 Read-only with respect to the car: this tool never talks to the adapter.
 """
 import argparse
@@ -28,6 +46,7 @@ import csv
 import datetime as dt
 import json
 import re
+import shlex
 import statistics as st
 import sys
 from pathlib import Path
@@ -52,23 +71,35 @@ EVENTS = [  # (label, regex) — first match wins
     ("turn", r"\bturn(ing)?\b|full lock|u-?turn|parking lot"),
     ("start", r"cold start|start(ing|ed)? (it|the (engine|car))|engine on"),
 ]
-OBS = [  # (check_id, regex for the topic)
+OBS = [  # (check_id, regex for the topic: a clause that matches names that check's part)
     ("trans_shifts", r"shift|slip|flare|transmission|\btrans\b|downshift|upshift|hesitat|shudder|lurch|delay"),
     ("brakes", r"\bbrak|pedal|rotor"),
     ("steering_suspension", r"clunk|knock|rattle|bump|pothole|wander|pull(s|ing|ed)? (to the )?(left|right)|vibrat|wobble|shimmy|\bshak|steering|alignment|play in"
                             r"|click\w* (when|while|on) turn"),
     ("leaks", r"smell|smoke|burning|steam|drip"),
-    ("electrics_ac", r"\ba/?c\b|air condition|heater|\bheat\b|window|radio|light(s)? (out|on)|warning light|dash light"),
+    # a bare "the light" is usually a traffic light: only named lights are the car's
+    ("electrics_ac", r"\ba/?c\b|air condition|heater|\bheat\b|window|radio|wipers?|blower|(head|tail|dash|warning|dome|interior"
+                     r"|brake|check engine) ?lights?|lights? (are|is) (out|on)"),
 ]
-# Word stems, matched from a word start (so "miss" never fires inside "transmission", "hum" inside "human").
-# Stems may take an ending ("slipping", "vibration"); the short ones that would hit other words are whole words.
-# These are complaints wherever they appear. Words that are also everyday narration ("stuck in traffic", "running
-# late") are PART_BOUND below: they count only when tied to a part.
-NEG_WORDS = (r"\b(clunk|knock|rattl|slip|flare|harsh|hard shift|delay|hesitat|shudder|lurch|squeal|squeak|grind|puls"
-             r"|soft|spongy|wander|vibrat|wobbl|shimmy|shak|whin(e|ing)|hum(s|ming)?\b|nois|smell"
-             r"|smok|burn|steam|drip|weird|strange|bad\b|rough|stall|di(es|ed|ing)\b|miss(es|ing|ed)?\b|misfir|surg"
-             r"|bog(s|ging|ged)?\b|jerk|broke|warning|problem|issue|leak|sluggish|sticking|dead\b|loud|clicking"
-             r"|quit(s|ting)?\b|stopped working|(is|are|went) out\b|weak|mushy|loose)")
+# ---- Complaint words, per check. Word stems, matched from a word start (so "miss" never fires inside
+# "transmission", "hum" inside "human"); short ones that would hit other words are whole words. A complaint counts
+# for a check only in a clause that names that check's part, or that carries it over with a pronoun ("Brakes.
+# They're grinding."). A clause that names nothing ("dead stop", "phone died", "loose gravel") is neutral for every
+# check. Words that are also everyday narration ("stuck in traffic", "running late") are PART_BOUND below.
+GENERIC_NEG = (r"nois|weird|strange|funny|bad\b|wrong\b|problem|issue|broke|loud|rough|clunk|knock|rattl|squeal|squeak"
+               r"|grind|whin(e|ing)\b|hum(s|ming)?\b|vibrat|shak|shudder|sluggish|warning|stopped working")
+CHECK_NEG = {
+    "brakes": r"puls|soft|spongy|mushy|weak|fad(e|es|ing)\b|sink|drag|wobbl|shimmy|sticking|metal",
+    "trans_shifts": r"slip|flare|harsh|hard shift|bang|jerk|lurch|delay|hesitat|slam|stall|surg|bog(s|ging|ged)?\b",
+    "steering_suspension": r"wander|wobbl|shimmy|loose|play\b|stiff|bounc|float|creak|click",
+    "leaks": r"smell|smok|burn|steam|drip|leak|puddle",
+    # "stopped/quit/died/went out" are complaints for things that run (AC, heater, lights), never for brakes
+    "electrics_ac": r"quit(s|ting)?\b|di(es|ed|ing)\b|dead\b|(is|are|went) out\b|weak|flicker|dim\b|sticking|mushy",
+}
+# Any complaint word, for a remark that names no check ("idle feels rough", "engine died at the light") and for
+# the "no clunk" form of ok.
+NEG_WORDS = (r"\b(" + GENERIC_NEG + "|" + "|".join(CHECK_NEG.values()) +
+             r"|stall|miss(es|ing|ed)?\b|misfir|surg|jerk|leak|problem|issue|stopped working)")
 # Praise words, shared by the plain list and the "negated praise is a complaint" list.
 PRAISE_WORDS = ["smooth", "fine", "good", "great", "clean", "solid", "quiet", "normal", "perfect", "tight", "crisp",
                 r"works?\b", "working", r"okay\b", "responsive"]
@@ -88,6 +119,9 @@ NEGATED = re.compile(rf"\b({NEGATORS})\s+((feel|seem|sound|look|hear|notice|see|
 # Anything that makes praise less than plain: limiters, conditions, hedges, contrast, a question. A remark with
 # any of these is never 'ok' (it can still be an issue). Allowlist logic: ok needs plain, unhedged praise.
 CONTRAST = r"\b(?:but|except|though|although|however|whereas|while|yet)\b"
+# A clause whose subject is one of these, right after a clause naming a part, is about that part.
+PRONOUNS = r"it|they|that|those|these"
+CARRY = re.compile(rf"\s*((and|so|now|also|still|yeah|oh)\s+)*({PRONOUNS})\b")
 
 # ---- OK is a template match, not "praise word present": a clause passes only when, after removing the check's
 # own topic words, it is exactly [subject] [present-tense verb] [intensifier] PRAISE [too], or a plain negated
@@ -158,12 +192,12 @@ def _norm(text):
 
 
 # ---- Part-bound complaints: words that are also everyday narration ("stuck in traffic", "heavy traffic", "running
-# late", "pulling out of the lot", "it stopped" after a hard brake). Positive signal, not a denylist: one counts
-# only when it is tied to a part in the same clause — the part right before it, joined by linking words only
-# ("steering feels heavy", "transmission is stuck", "shift was late", "brakes are pulling", "AC stopped"),
-# and followed by nothing but a direction, a stuck position, a degree or a condition ("stuck in second gear",
-# "pulls to the right when braking"). A pull with a direction is a steering pull on its own, and also a brake
-# pull when the clause or the one before names the brakes ("Brakes. Pulls to the left.").
+# late", "pulling out of the lot", "it stopped" after a hard brake). One counts only when it is tied to a part: the
+# part (or a pronoun carrying it over) right before it, joined by linking words only ("steering feels heavy",
+# "transmission is stuck", "shift was late", "brakes are pulling", "AC stopped", "Brakes. They're pulling."), and
+# followed by nothing but a direction, a stuck position, a degree or a condition ("stuck in second gear", "pulls to
+# the right when braking"). A pull with a direction is a steering pull on its own, and also a brake pull when the
+# clause or the one before names the brakes ("Brakes. Pulls to the left.").
 PART_BOUND = {  # word → the checks whose parts it can complain about
     r"pull(s|ing|ed)?": ("steering_suspension", "brakes"),
     r"stuck": ("trans_shifts", "electrics_ac", "brakes", "steering_suspension"),
@@ -179,7 +213,7 @@ TAIL = (rf"({DIRECTION})?(\s+(in (park|gear|neutral|drive|reverse|first|second|t
         r"|shut|down|up))?(\s+(a bit|a little|slightly|hard|badly))?(\s+(when|while|under|during|on)\s+.+)?\s*")
 
 
-def _tied(clause, prev_ids=()):
+def _tied(clause, prev_ids=(), carried=()):
     """The checks a part-bound complaint word in this clause is tied to (empty when it names no part)."""
     out = set()
     for rx, allowed in PART_BOUND.items():
@@ -187,8 +221,10 @@ def _tied(clause, prev_ids=()):
             tail = clause[m.end():]
             if not re.fullmatch(TAIL, tail):
                 continue  # "stuck in traffic", "pulling out of the lot", "late for work"
-            before = re.search(rf"\b(?P<part>{'|'.join(PARTS.values())}){LINK}$", clause[:m.start()])
-            if before:
+            before = re.search(rf"\b(?P<part>{'|'.join(PARTS.values())}|{PRONOUNS}){LINK}$", clause[:m.start()])
+            if before and re.fullmatch(PRONOUNS, before["part"]):
+                out |= {cid for cid in allowed if cid in carried}  # "Brakes. They're pulling."
+            elif before:
                 out |= {cid for cid in allowed if re.fullmatch(PARTS[cid], before["part"])}
             if rx.startswith("pull"):
                 if re.match(DIRECTION, tail):
@@ -200,26 +236,49 @@ def _tied(clause, prev_ids=()):
     return out
 
 
+def _complains(clause, cid):
+    """True when this clause holds a complaint word for check cid (its own words or a generic one), negated praise
+    ("not smooth", "won't shift", "AC not working"), or a wrong temperature (AC warm, heater cold)."""
+    bare = NEGATED.sub(" ", clause)
+    if re.search(rf"\b({GENERIC_NEG}|{CHECK_NEG[cid]})" if cid in CHECK_NEG else rf"\b({GENERIC_NEG})", bare):
+        return True
+    if cid == "electrics_ac":
+        if re.search(r"\b(air con\w*|a/?c)\b", clause) and not re.search(r"\bheat", clause) \
+                and re.search(r"\b(warm|hot)\b", bare):
+            return True  # "AC blows warm" (a heater blowing warm is fine)
+        if re.search(r"\bheat(er)?\b", clause) and not re.search(r"\b(air con\w*|a/?c)\b", clause) \
+                and re.search(r"\bcold\b", bare):
+            return True  # "heater blows cold"
+    return any(not re.match(NEG_WORDS, m["word"]) and re.match(NEGATED_POS, m["word"])
+               for m in NEGATED.finditer(clause))
+
+
 def clauses(text):
-    """[(clause, [check ids it mentions], 'issue'|'other', {checks a part-bound complaint is tied to})], split on
-    sentence ends, commas, colons, contrast. 'issue' is for complaints that count wherever they appear."""
+    """[(clause, [check ids it is about], 'issue'|'other', {checks it complains about})], split on sentence ends,
+    commas, colons, contrast. A clause that names no part but starts with a pronoun ("it", "they", "that"...) is
+    about the part(s) the clause right before it named. 'issue'|'other' is the remark-level reading (any complaint
+    word at all), used only when a remark names no check."""
     out, prev = [], ()
     for c in re.split(rf"[.;:!?,]|{CONTRAST}", _norm(text)):
-        if c.strip():
-            tied = _tied(NEGATED.sub(" ", c), prev)
-            ids = [cid for cid, rx in OBS if re.search(rx, c) or cid in tied]
-            out.append((c, ids, clause_polarity(c), tied))
-            prev = ids
+        if not c.strip():
+            continue
+        own = [cid for cid, rx in OBS if re.search(rx, c)]
+        carried = () if own else (prev if CARRY.match(c) else ())
+        tied = _tied(NEGATED.sub(" ", c), prev, carried)
+        ids = [cid for cid, _ in OBS if cid in own or cid in carried or cid in tied]
+        about = {cid for cid in ids if cid in tied or _complains(c, cid)}
+        out.append((c, ids, clause_polarity(c), about))
+        prev = ids
     return out
 
 
 def check_polarity(text, cid):
-    """Polarity of one remark for one inspection check. An issue needs a complaint in a clause that names this
-    check's part (or a part-bound word tied to it): a complaint clause that names no part ("dead stop", "phone
-    died", "loose gravel") never warns a check, it only keeps the remark from passing one. 'ok' only when every
-    clause is plain praise in the template (see _ok_clause)."""
+    """The suggested reading of one remark for one inspection check: 'issue', 'ok' or 'neutral'. A suggestion only:
+    Claude reads the transcript and records the decision (`decide`). An issue needs a complaint in a clause about
+    this check's part (named, or carried over by a pronoun). 'ok' only when every clause is plain praise in the
+    template (see _ok_clause) and nothing is hedged, contrasted or asked."""
     cl = clauses(text)
-    if any(p == "issue" or cid in tied for c, ids, p, tied in cl if cid in ids):
+    if any(cid in about for _, _, _, about in cl):
         return "issue"
     if "?" in (text or "") or re.search(CONTRAST, _norm(text)):
         return "neutral"
@@ -228,9 +287,9 @@ def check_polarity(text, cid):
 
 
 def polarity(text):
-    """'issue', 'ok' or 'neutral' for one remark as a whole (the notes file, the report). A remark that names a
-    check is an issue only when one of its checks is ("Brakes fine, phone died" is neutral); one that names no
-    check is an issue when any clause complains ("idle feels rough", "engine died at the light")."""
+    """'issue', 'ok' or 'neutral' for one remark as a whole (the notes file). A remark that names a check is an
+    issue only when one of its checks is ("Brakes fine, phone died" is neutral); one that names no check is an
+    issue when any clause complains ("idle feels rough", "engine died at the light")."""
     cl = clauses(text)
     ids = list(dict.fromkeys(cid for _, i, _, _ in cl for cid in i))
     if not ids:
@@ -243,27 +302,16 @@ def polarity(text):
 def classify(text):
     t = text.lower()
     label = next((l for l, rx in EVENTS if re.search(rx, t)), None)
-    named = {cid for _, ids, _, _ in clauses(t) for cid in ids}  # topic words, plus parts a complaint is tied to
-    checks = [c for c, rx in OBS if re.search(rx, t) or c in named]
+    named = {cid for _, ids, _, _ in clauses(t) for cid in ids}  # topic words, carried-over parts, tied parts
+    checks = [c for c, _ in OBS if c in named]
     pol = polarity(t)
     kind = "observation" if checks and pol != "neutral" else ("event" if label else ("observation" if checks else "note"))
     return label or "", checks, pol, kind
 
 
-def safe_polarity(note, cid=None):
-    """Polarity for --apply (per check when cid is given): the notes file's (it may be hand-corrected) and
-    today's reading of the text must agree on 'ok' before a check can pass; either one saying 'issue' wins.
-    Notes files written before the polarity fix ("AC not working" → ok) can't turn a check green."""
-    text = note.get("text") or ""
-    csv_pol, now = (note.get("polarity") or "neutral").strip(), polarity(text)
-    if cid:
-        if csv_pol == now:  # the file says what the text says: judge this check by its own clause
-            return check_polarity(text, cid)
-        now = check_polarity(text, cid)  # hand-corrected (or an older reading): merge, issue wins
-    pols = {csv_pol, now}
-    if "issue" in pols:
-        return "issue"
-    return "ok" if pols == {"ok"} else "neutral"
+def suggestions(text):
+    """{check: 'issue'|'ok'|'neutral'} for every check the remark is about: what `pending` proposes."""
+    return {cid: check_polarity(text, cid) for cid in classify(text)[1]}
 
 
 # ---------- time helpers ----------
@@ -534,6 +582,76 @@ def newest(d, pattern):
     return files[-1] if files else None
 
 
+# ---------- remarks in the scorecard: suggestions, decisions ----------
+AS = {"issue": "warn", "ok": "ok", "neutral": "neutral"}  # suggestion → the `decide --as` it proposes
+READING = "## What you said about the inspection checks"
+
+
+def _key(text):
+    """Text compared case- and space-insensitively (and with straight quotes): remark matching and --quote."""
+    return re.sub(r"\s+", " ", (text or "").lower().replace("’", "'").replace("‘", "'")).strip()
+
+
+def merge_notes(new, old):
+    """Carry each recorded decision from the scorecard's notes (`old`) onto the same remark in `new`: same wall time
+    and text, else the same text when it is unique on both sides. A decided remark that no longer appears is kept,
+    so a check it set still has its reason. Returns (notes, number kept that are not in `new`)."""
+    decided = [n for n in old or [] if n.get("decisions")]
+    count = lambda ns, t: sum(_key(n.get("text")) == t for n in ns)  # noqa: E731
+    used = set()
+    for n in new:
+        k = _key(n["text"])
+        m = next((o for o in decided if id(o) not in used and o.get("wall") == n["wall"] and _key(o.get("text")) == k),
+                 None)
+        if m is None and count(new, k) == 1 and count(decided, k) == 1:
+            m = next((o for o in decided if id(o) not in used and _key(o.get("text")) == k), None)
+        if m is not None:
+            used.add(id(m))
+            n["decisions"] = m["decisions"]
+    left = [o for o in decided if id(o) not in used]
+    return new + left, len(left)
+
+
+def reading(note, cid):
+    """How a remark reads for one check, for the report: the decision, else 'not yet read (suggested: …)'."""
+    d = (note.get("decisions") or {}).get(cid)
+    if d:
+        return f"{d['as']} (“{d['quote']}”)" + (f": {d['reason']}" if d.get("reason") else "")
+    return f"not yet read (suggested: {(note.get('suggested') or {}).get(cid, 'neutral')})"
+
+
+def reading_lines(notes):
+    """The report section: every remark × check, decided or not. Undecided ones change nothing in the scorecard."""
+    out = [READING, "",
+           "Only a recorded decision (`drive_notes decide`) changes a check; the suggestions are the tool's guess "
+           "from the words. Undecided remarks add no red flag."]
+    rows = [(n, cid) for n in notes for cid in dict.fromkeys(list(n.get("suggested") or {}) +
+                                                              list(n.get("decisions") or {}))]
+    if not rows:
+        return out + ["", "No remark named an inspection check."]
+    out.append("")
+    out += [f"- {n['wall']} {cid}: {reading(n, cid)} · “{n['text']}”" for n, cid in rows]
+    return out
+
+
+def write_reading(path, notes):
+    """Replace (or add) the report's reading section."""
+    p = Path(path)
+    if not p.exists():
+        return
+    text = p.read_text(encoding="utf-8")
+    i = text.find("\n" + READING)
+    text = (text[:i] if i >= 0 else text.rstrip("\n")) + "\n\n" + "\n".join(reading_lines(notes)) + "\n"
+    p.write_text(text, encoding="utf-8")
+
+
+def _old_notes(vdir):
+    p = vdir / "scorecard.json"
+    if not p.exists():
+        return None
+    return ((json.loads(p.read_text(encoding="utf-8")).get("drive") or {}).get("notes")) or []
+
+
 def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
     vdir = resolve_dir(vdir)
     log_path = Path(log_path) if log_path else newest(vdir / "logs", "*test_drive*.csv")
@@ -556,9 +674,11 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
     results = []
     for n in notes:
         t = nearest_day(hms_to_s(n["wall"]), log_a, log_b) + off
-        r = {"wall": s_to_hms(t), "t": t, "text": n["text"], "label": n["label"], "checks": n["checks"].split(),
-             "polarity": safe_polarity(n), "kind": n["kind"], "in_log": log_a <= t <= log_b}
-        r["check_polarity"] = {cid: safe_polarity(n, cid) for cid in r["checks"]}
+        # the checks and their suggested readings come from today's reading of the text (the notes file's columns
+        # may be from an older version); they are suggestions only
+        r = {"wall": s_to_hms(t), "t": t, "text": n["text"], "label": n["label"], "kind": n["kind"],
+             "in_log": log_a <= t <= log_b, "suggested": suggestions(n["text"])}
+        r["checks"] = list(r["suggested"])
         if n["label"] in ("idle", "hard_accel", "hard_brake", "reverse", "cruise") and r["in_log"]:
             r["data"], r["flags"] = check_event(n["label"], rows, t)
         else:
@@ -583,6 +703,12 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
             raw["note"] = " | ".join(note)
             w.writerow(raw)
 
+    # remarks as the scorecard keeps them, with any decisions already recorded for the same remark
+    saved = [{k: r[k] for k in ("wall", "text", "label", "checks", "suggested", "flags", "data")} | {"decisions": {}}
+             for r in results]
+    old = _old_notes(vdir)
+    saved, orphans = merge_notes(saved, old)
+
     # report
     day = log_path.name[:10] if re.match(r"\d{4}-\d{2}-\d{2}", log_path.name) else dt.date.today().isoformat()
     out = vdir / "reports" / f"{day}_drive-notes.md"
@@ -601,10 +727,7 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
             data = "outside the log"
         flags = "; ".join(r["flags"]) or ("✓" if r["label"] and r["in_log"] else "")
         lines.append(f"| {r['wall']} | {r['text']} | {data} | {flags} |")
-    issues = [r for r in results if r["polarity"] == "issue" and r["checks"]]
-    if issues:
-        lines += ["", "**What you felt (goes to the inspection checks):**"]
-        lines += [f"- {r['wall']} {', '.join(r['checks'])}: “{r['text']}”" for r in issues]
+    lines += [""] + reading_lines(saved)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # print phone-readable summary
@@ -617,43 +740,187 @@ def analyze(vdir, notes_path, log_path=None, align="auto", apply=False):
 
     if apply:
         sc_path = vdir / "scorecard.json"
-        if not sc_path.exists():
+        if old is None:
             print("No scorecard.json; skipped --apply.")
             return results
         sc = json.loads(sc_path.read_text(encoding="utf-8"))
-        sc.setdefault("drive", {})["notes"] = [{k: r[k] for k in ("wall", "text", "label", "checks", "polarity", "flags", "data")} for r in results]
-        sc["drive"]["notes_file"] = str(Path(notes_path).name)
-        checks = {c["id"]: c for c in sc.get("checks", [])}
+        d = sc.setdefault("drive", {})
+        d["notes"], d["notes_file"] = saved, str(Path(notes_path).name)
+        d["notes_report"] = out.relative_to(vdir).as_posix()
         changed = []
-
-        def stamp(c):  # who wrote the check (see scorecard.stamp); the walkthrough keys its base on it
-            c["set_by"], c["set_at"] = "drive_notes", dt.datetime.now().isoformat(timespec="seconds")
+        # Words never set a check here (Claude reads them and runs `decide`). Only the data can: a flare in the log.
+        checks = {c["id"]: c for c in sc.get("checks", [])}
         for r in results:
-            quote = f"{r['wall']} “{r['text']}”"
-            for cid in r["checks"]:
-                c = checks.get(cid)
-                if not c:
-                    continue
-                pol = r["check_polarity"][cid]
-                if pol == "issue" and c["status"] in ("pending", "pass", "na"):
-                    c["status"], c["value"] = "warn", "driver noticed"
-                    c["detail"] = (quote if not c.get("detail") or "assume" in c.get("detail", "") else c["detail"] + "; " + quote)
-                    changed.append(f"{cid} → warn")
-                    stamp(c)
-                elif pol == "ok" and c["status"] == "pending":
-                    c["status"], c["value"], c["detail"] = "pass", "driver: OK", quote
-                    changed.append(f"{cid} → pass")
-                    stamp(c)
             if "flare" in " ".join(r["flags"]):
                 c = checks.get("trans_shifts")
                 if c and c["status"] != "fail":
                     c["status"], c["value"] = "warn", "possible flare in data"
                     c["detail"] = "; ".join(x for x in [c.get("detail") if "assume" not in (c.get("detail") or "") else "", r["flags"][0]] if x)
                     changed.append("trans_shifts → warn (data)")
-                    stamp(c)
+                    c["set_by"], c["set_at"] = "drive_notes", dt.datetime.now().isoformat(timespec="seconds")
         sc_path.write_text(json.dumps(sc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print("Scorecard: " + (", ".join(changed) if changed else "notes saved, no check changes"))
+        todo = sum(1 for n in saved for cid in n.get("suggested") or {} if cid not in (n.get("decisions") or {}))
+        print("Scorecard: notes saved" + (", " + ", ".join(changed) if changed else ", no check changed")
+              + (f"; kept {orphans} decided remark(s) no longer in the notes" if orphans else ""))
+        if todo:
+            print(f"{todo} remark × check reading(s) not decided yet: they change nothing until decided. Next: "
+                  f"./diag run drive_notes pending {vdir}")
     return results
+
+
+# ---------- decide / pending ----------
+SNAP = ("status", "value", "detail", "set_by", "set_at", "override_write")
+
+
+def _snap(ch):
+    return {k: ch.get(k) for k in SNAP}
+
+
+def _quote_of(note):
+    return f"{note['wall']} “{note['text']}”"
+
+
+def settle(sc, cid, notes, fresh=None):
+    """The check's state from its base plus every recorded decision on it, and whether the decisions own it.
+    The base is what the check was before any decision touched it, while the check still holds exactly what
+    decisions last wrote (`drive.notes_checks[cid]`); once anyone else writes it, that write is the new base.
+    warn: a pending/pass/na base → warn ("driver noticed", quoting each remark). ok: a pending base → pass
+    ("driver: OK"), only with no warn. neutral changes nothing. Returns (target, base, owned)."""
+    import scorecard as S  # noqa: E402  (lazy: only decide needs it)
+    ch = S.check_map(sc)[cid]
+    rec = ((sc.get("drive") or {}).get("notes_checks") or {}).get(cid)
+    owned = bool(rec) and _snap(ch) == rec.get("wrote")
+    base = dict(rec["base"]) if owned else _snap(ch)
+    decs = [(n, (n.get("decisions") or {}).get(cid)) for n in notes]
+    warns = [_quote_of(n) for n, d in decs if d and d["as"] == "warn"]
+    oks = [_quote_of(n) for n, d in decs if d and d["as"] == "ok"]
+    target = dict(base)
+    if warns and base["status"] in ("pending", "pass", "na"):
+        keep = base.get("detail") if base.get("detail") and "assume" not in base["detail"] else None
+        target.update(status="warn", value="driver noticed", detail="; ".join(([keep] if keep else []) + warns))
+    elif oks and not warns and base["status"] == "pending":
+        target.update(status="pass", value="driver: OK", detail="; ".join(oks))
+    return target, base, owned
+
+
+def decide(vdir, at, cid, as_, quote, reason=None, by="claude", supersede=None):
+    """Record Claude's reading of one remark for one check and settle the check (see settle). Refusals exit."""
+    import scorecard as S  # noqa: E402
+    d = S.resolve_dir(vdir)
+    sc = S.load(d)
+    notes = (sc.get("drive") or {}).get("notes") or []
+    if not notes:
+        sys.exit("no drive notes in scorecard.json: run `drive_notes run|analyze ... --apply` first")
+    C = S.check_map(sc)
+    if cid not in C:
+        sys.exit(f"unknown check '{cid}'. Known: " + ", ".join(C))
+    try:
+        wall = s_to_hms(hms_to_s(at))
+    except ValueError:
+        sys.exit(f"--at takes HH:MM:SS, not {at!r}")
+    here = [n for n in notes if n.get("wall") == wall]
+    if not here:
+        sys.exit(f"no remark at {wall}. Remarks: " + ", ".join(n["wall"] for n in notes))
+    q = _key(quote)
+    if not q:
+        sys.exit("--quote is the remark's own words that show the reading (evidence)")
+    hits = [n for n in here if q in _key(n.get("text"))]
+    if not hits:
+        sys.exit(f"--quote {quote!r} isn't in the remark at {wall}: " + " | ".join(f"“{n['text']}”" for n in here))
+    if len(hits) > 1:
+        sys.exit(f"{len(hits)} remarks at {wall} contain that quote: quote more of the one you mean")
+    note = hits[0]
+    reason = " ".join(str(reason or "").split()) or None
+    supersede = " ".join(str(supersede or "").split()) or None
+    ch = C[cid]
+    prior = (note.get("decisions") or {}).get(cid)
+    before = _snap(ch)
+    # A milder re-decide whose earlier warn may still be on a check someone else has since written: we can't
+    # tell its warn from theirs, so (like `scorecard set` over a photo) it needs a reason and leaves the check.
+    owned = settle(sc, cid, notes)[2]
+    milder = prior and prior["as"] == "warn" and as_ != "warn" and prior.get("changed")
+    if milder and not owned and ch["status"] == "warn" and not supersede:
+        sys.exit(f"{cid} was written by {ch.get('set_by') or 'someone else'} after the {wall} warn decision, so its "
+                 f"warn may still come from that decision. Add --supersede \"why\" to record this reading (the check "
+                 f"stays as it is; change it with `scorecard set`), or re-run with the same --as.")
+    entry = {"as": as_, "quote": quote, "reason": reason, "by": by, "at": dt.datetime.now().isoformat(timespec="seconds")}
+    if supersede:
+        entry["supersede"] = supersede
+    if prior:
+        entry["replaced"] = {k: v for k, v in prior.items() if k != "replaced"}
+    note.setdefault("decisions", {})[cid] = entry
+    target, base, _ = settle(sc, cid, notes)
+    if as_ == "ok" and target["status"] == "pass" and before["status"] != "pass" and (
+            S.photo_backed(sc, ch, "pass") or S.eye_backed(sc, ch, "pass")):
+        sys.exit(f"{cid}: a walkthrough answer saw something, so a driver's OK can't pass it. Record --as neutral, or "
+                 f"overrule the walkthrough with `scorecard set {cid} pass --supersede \"why\"`.")
+    if S.SET_RANK.get(target["status"], 0) < S.SET_RANK.get(ch["status"], 0) and S.photo_backed(sc, ch, target["status"]):
+        sys.exit(f"{cid}: going back to {target['status']} would overrule a photo-backed walkthrough answer; use "
+                 f"`scorecard set {cid} {target['status']} --supersede \"why\"`.")
+    own = sc["drive"].setdefault("notes_checks", {})
+    if target == base:  # no decision moves it: the check is exactly its base again
+        if owned:
+            for k in SNAP:
+                if base.get(k) is None and k in ("set_by", "set_at", "override_write"):
+                    ch.pop(k, None)  # never written before the decisions: unstamped again
+                else:
+                    ch[k] = base.get(k)
+        own.pop(cid, None)
+    elif not (owned and all(ch.get(k) == target[k] for k in ("status", "value", "detail"))):
+        for k in ("status", "value", "detail"):
+            ch[k] = target[k]
+        ch.pop("override_write", None)  # a drive-notes result, not an override's hand decision (as scorecard.setc)
+        S.stamp(ch, "drive_notes")
+        own[cid] = {"base": base, "wrote": _snap(ch)}
+    entry["changed"] = _snap(ch) != before
+    rep = sc["drive"].get("notes_report")
+    S.save(d, sc)
+    if rep:
+        write_reading(d / rep, notes)
+    print(f"{wall} {cid}: {as_}  “{quote}”" + (f"  ({reason})" if reason else ""))
+    if entry["changed"]:
+        print(f"   → {cid} {before['status']} → {ch['status']}" + (f" ({ch['value']})" if ch.get("value") else ""))
+    else:
+        print(f"   → {cid} stays {ch['status']}" + ("" if as_ == "neutral" else
+              " (warn applies to a pending/pass/na check, ok only to a pending one)"))
+    left = [1 for n in notes for c in n.get("suggested") or {} if c not in (n.get("decisions") or {})]
+    print(f"{len(left)} reading(s) still undecided" if left else "Every remark × check is decided.")
+    return entry
+
+
+def pending(vdir):
+    """Every remark in time order, and for each check it seems to be about but has no decision: the text, the
+    suggestion and a ready `decide` command. Writes nothing."""
+    import scorecard as S  # noqa: E402
+    d = S.resolve_dir(vdir)
+    notes = (S.load(d).get("drive") or {}).get("notes") or []
+    rows = []
+    for n in notes:
+        for cid, sug in (n.get("suggested") or {}).items():
+            if cid in (n.get("decisions") or {}):
+                continue
+            cmd = (f"./diag run drive_notes decide {shlex.quote(str(vdir))} --at {n['wall']} --check {cid} "
+                   f"--as {AS.get(sug, 'neutral')} --quote {shlex.quote(n['text'])}")
+            rows.append({"wall": n["wall"], "text": n["text"], "check": cid, "suggested": sug, "command": cmd})
+    return notes, rows
+
+
+def print_pending(vdir, notes, rows):
+    if not notes:
+        print("No drive notes in scorecard.json: run `drive_notes run|analyze ... --apply` first.")
+        return
+    print("SUGGESTIONS ONLY (nothing written). Read the whole transcript, decide each reading from context, trim "
+          "--quote to the words that show it, and run it. Any check can be decided, named or not.")
+    todo = {}
+    for r in rows:
+        todo.setdefault((r["wall"], r["text"]), []).append(r)
+    for n in notes:
+        done = n.get("decisions") or {}
+        tags = "".join(f"  [{c}: {v['as']}]" for c, v in done.items())
+        print(f"\n{n['wall']}  “{n['text']}”{tags}")
+        for r in todo.get((n["wall"], n["text"]), []):
+            print(f"   {r['check']}: suggested {r['suggested']}\n   {r['command']}")
+    print(f"\n{len(rows)} undecided" if rows else "\nEvery remark × check is decided.")
 
 
 def main():
@@ -669,7 +936,7 @@ def main():
     a.add_argument("--notes", required=True)
     a.add_argument("--log")
     a.add_argument("--align", default="auto", choices=["auto", "none"])
-    a.add_argument("--apply", action="store_true")
+    a.add_argument("--apply", action="store_true", help="save the remarks (with suggestions) into scorecard.json")
     r = sub.add_parser("run")
     r.add_argument("vehicle_dir")
     r.add_argument("audio")
@@ -677,12 +944,32 @@ def main():
     r.add_argument("--log")
     r.add_argument("--model", default="small.en")
     r.add_argument("--align", default="auto", choices=["auto", "none"])
-    r.add_argument("--apply", action="store_true")
+    r.add_argument("--apply", action="store_true", help="save the remarks (with suggestions) into scorecard.json")
+    p = sub.add_parser("decide", help="record the reading of one remark for one check (sets the check)")
+    p.add_argument("vehicle_dir")
+    p.add_argument("--at", required=True, metavar="HH:MM:SS", help="the remark's time, as `pending` shows it")
+    p.add_argument("--check", required=True, help="a scorecard check id")
+    p.add_argument("--as", dest="as_", required=True, choices=["warn", "ok", "neutral"])
+    p.add_argument("--quote", required=True, help="the remark's own words that show this reading")
+    p.add_argument("--reason", help="why, in a few words (e.g. 'they = the brakes, said right before')")
+    p.add_argument("--supersede", metavar="WHY", help="needed to make an earlier warn milder after someone else "
+                                                      "wrote the check")
+    p = sub.add_parser("pending", help="undecided remark × check readings with ready `decide` commands (writes nothing)")
+    p.add_argument("vehicle_dir")
+    p.add_argument("--json", action="store_true")
     x = ap.parse_args()
     if x.cmd == "transcribe":
         transcribe(x.audio, x.out, x.start, x.model)
     elif x.cmd == "analyze":
         analyze(x.vehicle_dir, x.notes, x.log, x.align, x.apply)
+    elif x.cmd == "decide":
+        decide(x.vehicle_dir, x.at, x.check, x.as_, x.quote, x.reason, supersede=x.supersede)
+    elif x.cmd == "pending":
+        notes, rows = pending(x.vehicle_dir)
+        if x.json:
+            print(json.dumps({"remarks": notes, "pending": rows}, indent=1, ensure_ascii=False))
+        else:
+            print_pending(x.vehicle_dir, notes, rows)
     else:
         vdir = resolve_dir(x.vehicle_dir)
         stem = Path(x.audio).stem.replace(" ", "_")

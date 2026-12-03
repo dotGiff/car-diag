@@ -1,5 +1,6 @@
-"""tools/drive_notes.py: remark polarity (what --apply may write), midnight-crossing drives, --log paths,
-and scorecard fill-obd keeping the drive notes. All offline: synthetic notes/logs, no audio, no adapter."""
+"""tools/drive_notes.py: per-check suggestions (the tool suggests, Claude decides), --apply saving remarks without
+setting checks, `decide` / `pending`, midnight-crossing drives, --log paths, and scorecard fill-obd keeping the drive
+notes and decisions. All offline: synthetic notes/logs, no audio, no adapter."""
 import contextlib
 import csv
 import io
@@ -79,11 +80,6 @@ class Polarity(unittest.TestCase):
         for t in ("not sure about the brakes", "brakes feel fine, not sure about the steering",
                   "AC isn't blowing cold", "heater doesn't blow hot"):
             self.assertNotEqual(dn.polarity(t), "ok", t)
-
-    def test_csv_and_text_must_agree_before_ok(self):
-        self.assertEqual(dn.safe_polarity({"text": "AC not working", "polarity": "ok"}), "issue")  # old notes file
-        self.assertEqual(dn.safe_polarity({"text": "AC works", "polarity": "neutral"}), "neutral")  # hand-set
-        self.assertEqual(dn.safe_polarity({"text": "AC works", "polarity": "ok"}), "ok")
 
 
 HEDGED_PRAISE = [
@@ -258,6 +254,57 @@ class PartBoundComplaints(unittest.TestCase):
         self.assertNotEqual(dn.check_polarity("steering isn't heavy", "steering_suspension"), "issue")
 
 
+# Every phrase three review rounds saw falsely warn: the suggestion for the named check is neutral or ok.
+REVIEW_PHRASES = [
+    ("Hard brake, dead stop", "brakes"), ("Brakes fine, phone died", "brakes"),
+    ("shifts smooth, signal is weak", "trans_shifts"), ("Steering fine, loose gravel", "steering_suspension"),
+    ("Steering fine, the kid is loud", "steering_suspension"), ("brakes good, the light went out", "brakes"),
+    ("shifts smooth, sticking to the speed limit", "trans_shifts"), ("brakes good, clicking the blinker", "brakes"),
+    ("Hard brake. It stopped.", "brakes"), ("Brakes good, stuck in traffic", "brakes"),
+    ("shifts smooth, heavy traffic", "trans_shifts"), ("shifts smooth, running late", "trans_shifts"),
+    ("Steering is fine, pulling out of the lot", "steering_suspension"),
+]
+# Real complaints: each must still suggest issue for its check (pronoun carry-over, per-part words).
+REAL_COMPLAINTS = [
+    ("Brakes. They're grinding.", "brakes"), ("brakes are grinding", "brakes"),
+    ("steering feels heavy", "steering_suspension"), ("transmission is stuck in second gear", "trans_shifts"),
+    ("shift was late", "trans_shifts"), ("brakes are pulling", "brakes"), ("AC stopped", "electrics_ac"),
+    ("pulls to the right when braking", "brakes"), ("the AC quit", "electrics_ac"),
+    ("Brakes. It's grinding.", "brakes"), ("Shifts. That was harsh.", "trans_shifts"),
+]
+# Hedges, questions, complaints and past tense: never ok.
+NEVER_OK = [("AC not working", "electrics_ac"), ("heater blows cold", "electrics_ac"), ("brakes seem ok?", "brakes"),
+            ("brakes were fine", "brakes"), ("AC was fine until it got warm", "electrics_ac")]
+
+
+class Suggestions(unittest.TestCase):
+    """The suggestion `pending` proposes (Claude decides from context; this is the offline guess)."""
+
+    def test_review_phrases_are_neutral_or_ok(self):
+        for t, cid in REVIEW_PHRASES:
+            self.assertIn(dn.check_polarity(t, cid), ("neutral", "ok"), (t, cid))
+            self.assertNotIn("issue", dn.suggestions(t).values(), t)
+
+    def test_real_complaints_suggest_issue(self):
+        for t, cid in REAL_COMPLAINTS:
+            self.assertEqual(dn.suggestions(t).get(cid), "issue", (t, dn.suggestions(t)))
+
+    def test_hedges_questions_and_complaints_are_never_ok(self):
+        for t, cid in NEVER_OK:
+            self.assertNotEqual(dn.check_polarity(t, cid), "ok", t)
+
+    def test_pronoun_carries_the_part_only_from_the_clause_right_before(self):
+        self.assertEqual(dn.suggestions("Brakes. They're good."), {"brakes": "ok"})
+        self.assertEqual(dn.suggestions("Brakes good. Stuck in traffic. It's grinding.").get("brakes"), "neutral")
+        self.assertEqual(dn.suggestions("It's grinding."), {})  # names nothing: no check to suggest
+
+    def test_stopped_quit_died_are_complaints_for_things_that_run(self):
+        self.assertEqual(dn.check_polarity("Hard brake. It stopped.", "brakes"), "neutral")
+        self.assertEqual(dn.check_polarity("Brakes. They died.", "brakes"), "neutral")
+        for t in ("AC stopped", "the AC quit", "the heater died", "the radio is dead", "headlight went out"):
+            self.assertEqual(dn.check_polarity(t, "electrics_ac"), "issue", t)
+
+
 class ApplyAndMidnight(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -274,83 +321,47 @@ class ApplyAndMidnight(unittest.TestCase):
         sc = json.loads((self.tmp / "scorecard.json").read_text(encoding="utf-8"))
         return res, scorecard.check_map(sc), sc, log
 
-    def test_apply_never_passes_a_negated_praise(self):
-        """#46: "AC not working" (even from an old notes file that says ok) → warn, never pass."""
-        _, C, _, _ = self.run_apply([("10:01:00", "AC not working")], statuses={"electrics_ac": "pending"},
-                                    csv_pol="ok")
-        self.assertEqual(C["electrics_ac"]["status"], "warn")
-
-    def test_apply_never_passes_hedged_praise(self):
-        """Review of #46 end to end: hedged praise leaves pending checks pending (even if the file says ok)."""
-        remarks = [(f"10:0{i // 6}:{i % 6}0", t) for i, t in enumerate(HEDGED_PRAISE)]
-        ids = ("electrics_ac", "trans_shifts", "brakes", "steering_suspension")
-        for csv_pol in (None, "ok"):
-            _, C, _, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids}, csv_pol=csv_pol)
+    def test_apply_sets_no_check_from_words(self):
+        """The tool suggests, Claude decides: complaints, praise and narration all leave every check as it was."""
+        phrases = ([t for t, _ in TIED_COMPLAINTS + PART_BOUND_ISSUES + PLAIN_PRAISE + REAL_COMPLAINTS] +
+                   ["AC not working", "Transmission feels smooth", "brakes fine apart from the noise"] + HEDGED_PRAISE)
+        remarks = [(dn.s_to_hms(10 * 3600 + 30 + 2 * i), t) for i, t in enumerate(phrases)]
+        ids = ("electrics_ac", "trans_shifts", "brakes", "steering_suspension", "leaks")
+        for csv_pol in (None, "issue", "ok"):
+            _, C, sc, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids}, csv_pol=csv_pol)
             for c in ids:
-                self.assertNotEqual(C[c]["status"], "pass", (csv_pol, c, C[c]))
+                self.assertEqual((C[c]["status"], C[c].get("set_by")), ("pending", None), (csv_pol, c, C[c]))
+        notes = sc["drive"]["notes"]
+        self.assertEqual(len(notes), len(phrases))
+        self.assertTrue(all(n["decisions"] == {} for n in notes))
+        grind = next(n for n in notes if n["text"] == "Brakes. They're grinding.")
+        self.assertEqual(grind["suggested"], {"brakes": "issue"})
+        self.assertEqual(sc["drive"]["notes_report"], "reports/2026-12-01_drive-notes.md")
 
-    def test_apply_never_passes_untemplated_praise(self):
-        remarks = [(f"10:0{i // 6}:{i % 6}0", t) for i, t in enumerate(UNTEMPLATED)]
-        ids = ("electrics_ac", "trans_shifts", "brakes", "steering_suspension")
-        _, C, _, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids})
-        for c in ids:
-            self.assertNotEqual(C[c]["status"], "pass", (c, C[c]))
+    def test_undecided_remarks_add_no_red_flag(self):
+        """A complaint nobody decided yet: no warn on the check, no red flag in the grade, "not yet read" in the
+        report."""
+        _, C, sc, _ = self.run_apply([("10:01:00", "brakes are grinding")], statuses={"brakes": "pending"})
+        self.assertEqual(C["brakes"]["status"], "pending")
+        g = scorecard.compute_grade(sc)
+        self.assertNotIn("brakes", json.dumps(g.get("red_flags") or []))
+        rep = (self.tmp / "reports" / "2026-12-01_drive-notes.md").read_text(encoding="utf-8")
+        self.assertIn("brakes: not yet read (suggested: issue)", rep)
+        self.assertNotIn("driver noticed", rep)
 
-    def test_apply_never_passes_negated_complaint_with_trailing_word(self):
-        remarks = [(f"10:0{i // 6}:{i % 6}0", t) for i, t in enumerate(NEGATED_TRAILING)]
-        ids = ("trans_shifts", "steering_suspension", "leaks", "electrics_ac")
-        _, C, _, _ = self.run_apply(remarks, statuses={c: "pending" for c in ids})
-        for c in ids:
-            self.assertNotEqual(C[c]["status"], "pass", (c, C[c]))
-
-    def test_apply_brakes_complaint_after_praise_warns(self):
-        _, C, _, _ = self.run_apply([("10:01:00", "brakes fine apart from the noise")], statuses={"brakes": "pending"})
-        self.assertEqual(C["brakes"]["status"], "warn")
-
-    def test_apply_narration_never_warns(self):
-        """PR #72 review: traffic, lot and time talk on --apply leaves each check as it was (or passes it)."""
-        ids = ("brakes", "trans_shifts", "steering_suspension")
-        for t, cid in NOT_ISSUES[:5]:
-            _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={c: "pending" for c in ids})
-            for c in ids:
-                self.assertNotEqual(C[c]["status"], "warn", (t, c, C[c]))
-
-    def test_apply_loose_narration_never_warns(self):
-        """Re-review of PR #72: a complaint clause naming no part never warns; checks it shares a remark with
-        stay pending (it only blocks their ok)."""
-        ids = ("brakes", "trans_shifts", "steering_suspension", "electrics_ac", "leaks")
-        for t in LOOSE_NARRATION:
-            _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={c: "pending" for c in ids})
-            for c in ids:
-                self.assertEqual(C[c]["status"], "pending", (t, c, C[c]))
-
-    def test_apply_tied_complaints_warn(self):
-        for t, cid in TIED_COMPLAINTS:
-            _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={cid: "pending"})
-            self.assertEqual(C[cid]["status"], "warn", (t, C[cid]))
-
-    def test_apply_engine_died_warns_nothing_it_has_no_check(self):
-        """"engine died at the light" is a complaint (the notes say issue), but drive_notes has no engine check."""
-        self.assertEqual(dn.polarity("engine died at the light"), "issue")
-        ids = ("brakes", "trans_shifts", "steering_suspension", "electrics_ac", "leaks")
-        _, C, _, _ = self.run_apply([("10:01:00", "engine died at the light")], statuses={c: "pending" for c in ids})
-        self.assertEqual({C[c]["status"] for c in ids}, {"pending"})
-
-    def test_apply_part_bound_complaint_warns(self):
-        for t, cid in (("brakes are pulling", "brakes"), ("transmission is stuck", "trans_shifts"),
-                       ("steering feels heavy", "steering_suspension"), ("Brakes. Pulls to the left.", "brakes")):
-            _, C, _, _ = self.run_apply([("10:01:00", t)], statuses={cid: "pending"})
-            self.assertEqual(C[cid]["status"], "warn", (t, C[cid]))
-
-    def test_apply_smooth_transmission_is_not_a_warning(self):
-        _, C, _, _ = self.run_apply([("10:01:00", "Transmission feels smooth")],
-                                    statuses={"trans_shifts": "pending"})
-        self.assertEqual((C["trans_shifts"]["status"], C["trans_shifts"]["value"]), ("pass", "driver: OK"))
-
-    def test_apply_unclear_remark_leaves_pending(self):
-        _, C, _, _ = self.run_apply([("10:01:00", "brakes feel fine, not sure about the steering")],
-                                    statuses={"steering_suspension": "pending"})
-        self.assertEqual(C["steering_suspension"]["status"], "pending")
+    def test_apply_flare_in_data_still_warns(self):
+        """Data, not words: a flare in the log (RPM +500 while speed barely moves) → trans_shifts warn."""
+        log = self.tmp / "logs" / "2026-12-01_test_drive.csv"
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("t_s,wall,rpm,speed_kph,throttle_pct\n")
+            for i in range(40):
+                rpm = 2000 if i < 20 else 2600
+                f.write(f"{i * 0.5},{dn.s_to_hms(36000 + i // 2)},{rpm},{30 / dn.MPH:.1f},70\n")
+        notes = write_notes(self.tmp / "logs" / "notes.csv", [("10:00:05", "hard accelerate")])
+        (self.tmp / "scorecard.json").write_text(json.dumps(card({"trans_shifts": "pending"})), encoding="utf-8")
+        quiet(dn.analyze, str(self.tmp), str(notes), None, "none", True)
+        C = scorecard.check_map(json.loads((self.tmp / "scorecard.json").read_text(encoding="utf-8")))
+        self.assertEqual((C["trans_shifts"]["status"], C["trans_shifts"]["value"]), ("warn", "possible flare in data"))
 
     def test_note_after_midnight_is_in_the_log(self):
         """#51: log 23:58 → 00:03, remark at 00:01:00 is inside the log and annotates the 00:01:00 row."""
@@ -381,6 +392,177 @@ class ApplyAndMidnight(unittest.TestCase):
             quiet(dn.analyze, str(self.tmp), str(notes), "logs/nope.csv", "none", False)
 
 
+class DecideAndPending(unittest.TestCase):
+    """`decide` records Claude's reading of one remark for one check; `pending` lists what's left."""
+    REMARKS = [("10:01:00", "Brakes. They're grinding."), ("10:02:00", "Hard brake. It stopped."),
+               ("10:03:00", "shifts smooth, heavy traffic"), ("10:04:00", "AC works great")]
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "logs").mkdir()
+        self.log = write_log(self.tmp / "logs" / "2026-12-01_test_drive.csv", 10 * 3600, 300)
+        self.notes = write_notes(self.tmp / "logs" / "notes.csv", self.REMARKS)
+        (self.tmp / "scorecard.json").write_text(json.dumps(card({c: "pending" for c in (
+            "brakes", "trans_shifts", "electrics_ac", "steering_suspension")})), encoding="utf-8")
+        self.apply()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def apply(self):
+        quiet(dn.analyze, str(self.tmp), str(self.notes), None, "none", True)
+
+    def sc(self):
+        return json.loads((self.tmp / "scorecard.json").read_text(encoding="utf-8"))
+
+    def C(self, cid):
+        return scorecard.check_map(self.sc())[cid]
+
+    def decide(self, at, cid, as_, quote, **k):
+        return quiet(dn.decide, str(self.tmp), at, cid, as_, quote, **k)
+
+    def refused(self, *a, **k):
+        with self.assertRaises(SystemExit) as e:
+            self.decide(*a, **k)
+        return str(e.exception.code)
+
+    def note(self, at):
+        return next(n for n in self.sc()["drive"]["notes"] if n["wall"] == at)
+
+    def test_warn_sets_the_check_and_records_the_decision(self):
+        self.decide("10:01:00", "brakes", "warn", "They're GRINDING", reason="they = the brakes")
+        c = self.C("brakes")
+        self.assertEqual((c["status"], c["value"], c["set_by"]), ("warn", "driver noticed", "drive_notes"))
+        self.assertEqual(c["detail"], "10:01:00 “Brakes. They're grinding.”")
+        d = self.note("10:01:00")["decisions"]["brakes"]
+        self.assertEqual((d["as"], d["quote"], d["reason"], d["by"]), ("warn", "They're GRINDING", "they = the brakes",
+                                                                         "claude"))
+        self.assertTrue(d["at"] and d["changed"])
+        rep = (self.tmp / "reports" / "2026-12-01_drive-notes.md").read_text(encoding="utf-8")
+        self.assertIn("10:01:00 brakes: warn (“They're GRINDING”): they = the brakes", rep)
+        self.assertIn("10:03:00 trans_shifts: not yet read (suggested: neutral)", rep)
+
+    def test_warn_over_pass_and_na_but_never_fail(self):
+        sc = self.sc()
+        C = scorecard.check_map(sc)
+        C["brakes"]["status"], C["trans_shifts"]["status"], C["electrics_ac"]["status"] = "pass", "na", "fail"
+        (self.tmp / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        self.decide("10:03:00", "trans_shifts", "warn", "shifts smooth")
+        self.decide("10:04:00", "electrics_ac", "warn", "AC works")
+        self.assertEqual([self.C(c)["status"] for c in ("brakes", "trans_shifts", "electrics_ac")],
+                         ["warn", "warn", "fail"])
+
+    def test_ok_only_fills_a_pending_check(self):
+        self.decide("10:04:00", "electrics_ac", "ok", "AC works great")
+        self.assertEqual((self.C("electrics_ac")["status"], self.C("electrics_ac")["value"]), ("pass", "driver: OK"))
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        self.decide("10:02:00", "brakes", "ok", "It stopped")  # never overrides a warn
+        self.assertEqual(self.C("brakes")["status"], "warn")
+
+    def test_ok_refused_over_a_walkthrough_concern(self):
+        sc = self.sc()
+        sc["inspection"] = {"steps": [{"id": "ac_vents", "check": "electrics_ac", "status": "concern", "history": [
+            {"result": "concern", "evidence": "photo"}]}]}
+        (self.tmp / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
+        with mock.patch("inspection.window", lambda st: st["history"]):
+            msg = self.refused("10:04:00", "electrics_ac", "ok", "works great")
+        self.assertIn("supersede", msg)
+        self.assertEqual(self.C("electrics_ac")["status"], "pending")
+
+    def test_neutral_changes_nothing(self):
+        before = self.C("brakes")
+        self.decide("10:02:00", "brakes", "neutral", "It stopped", reason="the car stopped, not the brakes")
+        self.assertEqual(self.C("brakes"), before)
+        self.assertEqual(self.note("10:02:00")["decisions"]["brakes"]["as"], "neutral")
+
+    def test_refusals(self):
+        self.assertIn("isn't in the remark", self.refused("10:01:00", "brakes", "warn", "squealing"))
+        self.assertIn("no remark at 10:09:00", self.refused("10:09:00", "brakes", "warn", "grinding"))
+        self.assertIn("unknown check", self.refused("10:01:00", "rotors", "warn", "grinding"))
+        self.assertIn("HH:MM:SS", self.refused("ten", "brakes", "warn", "grinding"))
+        self.assertTrue(all(n["decisions"] == {} for n in self.sc()["drive"]["notes"]))
+
+    def test_any_check_can_be_decided(self):
+        """Context can tie a remark to a check the words didn't name."""
+        self.decide("10:02:00", "steering_suspension", "warn", "It stopped", reason="pulled hard on that stop")
+        self.assertEqual(self.C("steering_suspension")["status"], "warn")
+
+    def test_redecide_replaces_and_undoes(self):
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        self.decide("10:01:00", "brakes", "neutral", "grinding", reason="it was the gravel")
+        c = self.C("brakes")
+        self.assertEqual((c["status"], c["value"], c.get("set_by")), ("pending", None, None))
+        d = self.note("10:01:00")["decisions"]["brakes"]
+        self.assertEqual((d["as"], d["replaced"]["as"]), ("neutral", "warn"))
+        self.assertNotIn("brakes", self.sc()["drive"].get("notes_checks", {}))
+        self.decide("10:01:00", "brakes", "ok", "grinding")  # (a silly reading, but its effect is clean)
+        self.assertEqual(self.C("brakes")["status"], "pass")
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        self.assertEqual(self.C("brakes")["status"], "warn")
+
+    def test_two_warns_then_one_undone_keeps_the_other(self):
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        self.decide("10:02:00", "brakes", "warn", "Hard brake")
+        self.assertIn("10:02:00", self.C("brakes")["detail"])
+        self.decide("10:01:00", "brakes", "neutral", "grinding")
+        c = self.C("brakes")
+        self.assertEqual((c["status"], c["detail"]), ("warn", "10:02:00 “Hard brake. It stopped.”"))
+
+    def test_milder_redecide_after_another_writer_needs_supersede(self):
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        quiet(scorecard.cmd_set, mock.Mock(dir=str(self.tmp), check_id="brakes", status="warn", value="seen on lift",
+                                           detail="scored rotor", supersede=None))
+        msg = self.refused("10:01:00", "brakes", "neutral", "grinding")
+        self.assertIn("--supersede", msg)
+        self.decide("10:01:00", "brakes", "neutral", "grinding", supersede="mechanic's call stands")
+        c = self.C("brakes")
+        self.assertEqual((c["status"], c["value"], c["set_by"]), ("warn", "seen on lift", "manual"))
+        self.assertEqual(self.note("10:01:00")["decisions"]["brakes"]["supersede"], "mechanic's call stands")
+
+    def test_decisions_survive_reapply_and_fill_obd(self):
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        self.decide("10:04:00", "electrics_ac", "ok", "works great")
+        self.apply()  # same notes again
+        self.assertEqual(self.note("10:01:00")["decisions"]["brakes"]["as"], "warn")
+        self.assertEqual(self.note("10:04:00")["decisions"]["electrics_ac"]["as"], "ok")
+        self.assertEqual(self.C("brakes")["status"], "warn")
+        shutil.copytree(FUSION / "scans", self.tmp / "scans")
+        quiet(scorecard.cmd_fill_obd, mock.Mock(dir=str(self.tmp), scan=None, log=str(self.log)))
+        self.assertEqual(self.note("10:01:00")["decisions"]["brakes"]["as"], "warn")
+        self.decide("10:01:00", "brakes", "neutral", "grinding")  # still owned: the undo still works
+        self.assertEqual(self.C("brakes")["status"], "pending")
+
+    def test_reapply_drops_nothing_decided(self):
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        self.notes = write_notes(self.tmp / "logs" / "notes.csv", self.REMARKS[1:])  # that remark is gone
+        self.apply()
+        self.assertEqual(self.note("10:01:00")["decisions"]["brakes"]["as"], "warn")
+
+    def test_pending_lists_undecided_with_commands(self):
+        self.decide("10:01:00", "brakes", "warn", "grinding")
+        notes, rows = dn.pending(str(self.tmp))
+        self.assertEqual(len(notes), 4)
+        got = {(r["wall"], r["check"], r["suggested"]) for r in rows}
+        self.assertEqual(got, {("10:02:00", "brakes", "neutral"), ("10:03:00", "trans_shifts", "neutral"),
+                               ("10:04:00", "electrics_ac", "ok")})
+        ac = next(r for r in rows if r["check"] == "electrics_ac")
+        self.assertIn("drive_notes decide", ac["command"])
+        self.assertIn("--at 10:04:00 --check electrics_ac --as ok --quote 'AC works great'", ac["command"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dn.print_pending(str(self.tmp), notes, rows)
+        text = out.getvalue()
+        self.assertIn("SUGGESTIONS ONLY", text)
+        self.assertIn("[brakes: warn]", text)
+        self.assertIn("3 undecided", text)
+        with mock.patch.object(sys, "argv", ["drive_notes", "pending", str(self.tmp), "--json"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                dn.main()
+        self.assertEqual(len(json.loads(out.getvalue())["pending"]), 3)
+
+
 class FillObdKeepsNotes(unittest.TestCase):
     """#45: fill-obd --log rebuilds the log-derived drive keys but keeps drive_notes' remarks."""
 
@@ -390,14 +572,20 @@ class FillObdKeepsNotes(unittest.TestCase):
             shutil.copytree(FUSION / "scans", tmp / "scans")
             shutil.copytree(FUSION / "logs", tmp / "logs", ignore=shutil.ignore_patterns("*leak*", "*cruise*"))
             sc = card({})
-            notes = [{"wall": "16:40:00", "text": "clunk over that bump", "polarity": "issue"}]
-            sc["drive"] = {"notes": notes, "notes_file": "n.csv", "lambda_cruise": [9.9, 9.9]}  # stale log key
+            dec = {"steering_suspension": {"as": "warn", "quote": "clunk", "reason": None, "by": "claude",
+                                           "at": "2026-12-01T16:50:00", "changed": True}}
+            notes = [{"wall": "16:40:00", "text": "clunk over that bump", "suggested": {"steering_suspension": "issue"},
+                      "decisions": dec}]
+            own = {"steering_suspension": {"base": {"status": "pending"}, "wrote": {"status": "warn"}}}
+            sc["drive"] = {"notes": notes, "notes_file": "n.csv", "notes_checks": own,
+                           "lambda_cruise": [9.9, 9.9]}  # stale log key
             (tmp / "scorecard.json").write_text(json.dumps(sc), encoding="utf-8")
             args = mock.Mock(dir=str(tmp), scan=None, log=str(tmp / "logs" / "2026-12-01_test_drive.csv"))
             quiet(scorecard.cmd_fill_obd, args)
             d = json.loads((tmp / "scorecard.json").read_text(encoding="utf-8"))["drive"]
             self.assertEqual(d["notes"], notes)
             self.assertEqual(d["notes_file"], "n.csv")
+            self.assertEqual(d["notes_checks"], own)  # what decisions wrote, so a re-decide can still undo it
             self.assertEqual(d["log"], "logs/2026-12-01_test_drive.csv")
             self.assertNotEqual(d.get("lambda_cruise"), [9.9, 9.9])  # log keys come from the new log only
         finally:
