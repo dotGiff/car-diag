@@ -586,6 +586,94 @@ class ReviewRound1(unittest.TestCase):
         self.assertIn("3FA", FORD.wmis)
 
 
+class ReviewRound2(unittest.TestCase):
+    """#78 review round 2: canonical bus commands, checked setup replies, response = request + 8."""
+
+    PCM = FORD.module("PCM")
+
+    def bus_profile(self, enter="STP 53", leave="STP 33"):
+        return mp.MakeProfile(**dict(dummy_profile().__dict__, buses=(
+            mp.Bus(name="BUS-A", protocol="6", default=True),
+            mp.Bus(name="BUS-B", protocol="6", enter=(enter,), leave=(leave,), confirm=("STPR", "33"))),
+            modules=(mp.Module(name="BODY", request_id="726", response_id="72E", bus="BUS-B",
+                               confidence="reported", source="t"),),
+            dids=(mp.Did(did="ABCD", name="x", module="BODY", nbytes=1, unit="", confidence="reported",
+                         source="t"),)))
+
+    def test_control_characters_in_bus_commands_refused(self):
+        for cmd in ["STP\r53", "STP\n53", "STP 53\r", "STP\t53", "STP  53", "stp 53", "STP53", " STP 53"]:
+            for where in ("enter", "leave"):
+                with self.subTest(cmd=cmd, where=where):
+                    with self.assertRaises(mp.ProfileError):
+                        mp.validate(self.bus_profile(**{where: cmd}))
+        with self.assertRaises(mp.ProfileError):
+            mp.validate(mp.MakeProfile(**dict(self.bus_profile().__dict__, buses=(
+                mp.Bus(name="BUS-A", protocol="6", default=True),
+                mp.Bus(name="BUS-B", protocol="6", enter=("STP 53",), leave=("STP 33",),
+                       confirm=("STPR\r", "33"))))))
+
+    def test_transport_sends_only_canonical_core_strings(self):
+        prof = mp.validate(self.bus_profile())
+        e = FakeElm({"22 ABCD": ["72E 04 62 AB CD 01"], "STPR": ["33"]})
+        with mp.ModuleLink(e, prof) as link:
+            link.request(prof.module("BODY"), "22 ABCD")
+        self.assertTrue(link.restored)
+        for c in e.sent:
+            self.assertIsNone(re.search(r"[\x00-\x1f]", c))
+        self.assertTrue({"STP 53", "STP 33", "STPR"} <= set(e.sent))
+
+    def test_send_refuses_control_characters(self):
+        e = FakeElm()
+        link = mp.ModuleLink(e, FORD)
+        for c in ["STP\r53", "ATH1\n", "22\x001E1C"]:
+            with self.subTest(repr(c)):
+                with self.assertRaises(mp.Refused):
+                    link._send(c)
+        self.assertEqual(e.sent, [])
+
+    def test_setup_reply_must_be_ok(self):
+        for step in ("ATH1", "ATSH 7E0", "ATCRA 7E8"):
+            for bad in (["?"], []):
+                with self.subTest(step=step, reply=bad):
+                    e = FakeElm({step: bad, "22 1E1C": ["7E8 05 62 1E 1C 05 1B"]})
+                    with self.assertRaises(mp.LinkError):
+                        with mp.ModuleLink(e, FORD) as link:
+                            link.request(self.PCM, "22 1E1C")
+                    self.assertNotIn("22 1E1C", e.sent)
+                    self.assertEqual(e.sent[e.sent.index(step) + 1:], RESTORE)
+                    self.assertTrue(link.restored)
+
+    def test_bus_enter_reply_must_be_ok(self):
+        prof = mp.validate(self.bus_profile())
+        e = FakeElm({"STP 53": ["?"], "STPR": ["33"]})
+        with self.assertRaises(mp.LinkError):
+            with mp.ModuleLink(e, prof) as link:
+                link.request(prof.module("BODY"), "22 ABCD")
+        self.assertNotIn("22 ABCD", e.sent)
+        self.assertNotIn("ATSH 726", e.sent)
+        self.assertEqual(e.sent[-2:], ["STP 33", "STPR"])  # still leaves the half-switched bus
+
+    def test_run_stops_with_reason_and_no_value(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("sys.stdout"):
+            e = FakeElm({"0100": ["7E8 06 41 00 BE 3F A8 13"], "ATDPN": ["A6"], "ATSH 7E0": ["?"],
+                         "22 1E1C": ["7E8 05 62 1E 1C 05 1B"]})
+            md, js = modcmd.run(e, FORD, d, "read", dids=["1E1C"], today="2026-12-02", stamp="2026-12-02_1000")
+            rec = json.loads(js.read_text())
+            self.assertEqual(rec["modules"], {})
+            self.assertIn("ATSH 7E0", rec["error"])
+            self.assertTrue(rec["adapter_restored"])
+            self.assertFalse((Path(d) / mp.SUPPORT_FILE).exists())
+            self.assertNotIn("22 1E1C", e.sent)
+
+    def test_response_is_request_plus_8(self):
+        mk = ReviewRound1.module_ids
+        for q, r in (("7A0", "700"), ("7A0", "7C0"), ("7E0", "7E9"), ("700", "6F8")):
+            with self.subTest(q=q, r=r):
+                with self.assertRaises(mp.ProfileError):
+                    mp.validate(mk(None, (q, r)))
+        mp.validate(mk(None, ("7E0", "7E8"), ("720", "728"), ("7D0", "7D8")))
+
+
 def dataclasses_replace(obj, **kw):
     import dataclasses
     return dataclasses.replace(obj, **kw)

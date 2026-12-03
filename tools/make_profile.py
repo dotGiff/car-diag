@@ -22,7 +22,12 @@ Safety (core, a profile can't widen it):
     request ID must be in the profile's module table on that bus, the service must be one the profile enables,
     a 22 read must name exactly one DID from the profile's table for that module. Adapter commands (ATSH,
     ATCAF0, STPX...) are never accepted as a request: ModuleLink composes them itself.
-  - Bus-switch commands a profile supplies must be in BUS_CMDS (STP 33, STP 53, STPR).
+  - Bus-switch commands a profile supplies must be exactly one of BUS_CMDS (STP 33, STP 53, STPR); the
+    transport sends core's own string, never the profile's text, and refuses any command with a control
+    character (a CR would split it into two commands).
+  - Module IDs: request in 700-7F7 (not 7DF or the J1979 response IDs), response = request + 8, matching the
+    adapter's automatic ISO-TP flow control (sent to response - 8), so flow control only goes to a declared
+    request ID.
 
 Replies: 7F <sid> 31 = "not supported on this car", 7F <sid> 78 = busy (keep listening), silence = "no answer",
 a cut-short or mismatched reply = "unreadable". None of them is ever a value of zero.
@@ -49,7 +54,7 @@ ENABLEABLE = {"22": 6,      # read data by identifier: 22 + one 2-byte DID
               "1901": 6,    # number of DTCs by status mask: 19 01 <mask>
               "1902": 6,    # DTCs by status mask: 19 02 <mask>
               "3E00": 4}    # tester present, no sub-function bits
-BUS_CMDS = {"STP33", "STP53", "STPR"}  # OBDLink FRPM 8.6: HS-CAN ISO 15765 11/500, MS-CAN ISO 15765 11/125, query
+BUS_CMDS = ("STP 33", "STP 53", "STPR")  # OBDLink FRPM 8.6: HS-CAN ISO 15765 11/500, MS-CAN ISO 15765 11/125, query
 DEFAULT_HEADER = "7DF"  # SAE J1979 functional request ID, CAN 11-bit: what every other tool sends to
 # Module IDs a profile may use (CAN 11-bit diagnostic range). Requests: 700-7F7 minus the functional broadcast and
 # the J1979 response IDs (OBD_RESPONSE_IDS); responses: 700-7FF minus the broadcast, never equal to a request. Anything else
@@ -74,7 +79,11 @@ class Refused(Exception):
     """The guard refused a request; nothing was sent."""
 
 
-class BusError(RuntimeError):
+class LinkError(RuntimeError):
+    """An adapter setup step (ATH1, ATSH, ATCRA, a bus switch) didn't answer as expected: nothing was asked."""
+
+
+class BusError(LinkError):
     """A bus switch the adapter didn't accept."""
 
 
@@ -192,8 +201,11 @@ def validate(p):
     for b in p.buses:
         cmds = list(b.enter) + list(b.leave) + ([b.confirm[0]] if b.confirm else [])
         for c in cmds:
-            if norm(c) not in BUS_CMDS:
-                bad(f"bus {b.name}: adapter command {c!r} is not on the core bus-switch list ({', '.join(BUS_CMDS)})")
+            if c not in BUS_CMDS:
+                bad(f"bus {b.name}: adapter command {c!r} is not exactly one of the core bus-switch commands "
+                    f"({', '.join(BUS_CMDS)})")
+        if b.confirm and (len(b.confirm) != 2 or not re.fullmatch(r"[0-9A-Z]{1,8}", str(b.confirm[1]))):
+            bad(f"bus {b.name}: confirm must be (command, expected reply) with a plain expected reply")
         if b.default and (b.enter or b.leave):
             bad(f"default bus {b.name} can't have switch commands")
         if not b.default and not (b.enter and b.leave):
@@ -218,6 +230,9 @@ def validate(p):
                 f"({RESPONSE_ID_RANGE[0]:X}-{RESPONSE_ID_RANGE[1]:X})")
         if q == r:
             bad(f"module {m.name}: request and response ID are the same")
+        if r != q + 8:
+            bad(f"module {m.name}: response ID must be request ID + 8 ({q + 8:03X}): the adapter sends ISO-TP "
+                "flow control to response - 8, which must be this module's request ID")
         if m.request_id in responses:
             bad(f"module {m.name}: request ID {m.request_id} is another module's response ID")
         if not p.bus(m.bus):
@@ -399,26 +414,40 @@ class ModuleLink:
         self.restore()
         return False
 
+    def _send(self, cmd):
+        """The one place this link writes to the adapter. A control character (CR, LF, NUL...) would split or
+        corrupt the command, so it is refused before anything is written."""
+        if re.search(r"[\x00-\x1f\x7f]", cmd):
+            raise Refused(f"adapter command {cmd!r} contains a control character")
+        return self.elm.cmd(cmd, wait=self.wait)
+
+    @staticmethod
+    def _core(cmd):
+        """Core's own string for a profile's bus command (validated to be exactly one of BUS_CMDS)."""
+        return BUS_CMDS[BUS_CMDS.index(cmd)]
+
     def _switch(self, bus):
         if bus.name == self._bus.name:
             return
+        self._target = None
         if not self._bus.default:
             self._leave()
         if not bus.default:
             for c in bus.enter:
-                r = self.elm.cmd(c, wait=self.wait)
                 self._bus = bus  # from here on, restore must leave it
-                if any("?" in l for l in r):
-                    raise BusError(f"{bus.name}: the adapter refused {c} ({' '.join(r)}): not available on this "
-                                   "adapter or firmware")
-        self._target = None
+                why = self._step(self._core(c), "OK")
+                if why:
+                    raise BusError(f"{bus.name}: {why}: not available on this adapter or firmware")
 
     def _leave_steps(self):
-        return [(c, "OK") for c in self._bus.leave] + ([tuple(self._bus.confirm)] if self._bus.confirm else [])
+        steps = [(self._core(c), "OK") for c in self._bus.leave]
+        if self._bus.confirm:
+            steps.append((self._core(self._bus.confirm[0]), str(self._bus.confirm[1])))
+        return steps
 
     def _step(self, cmd, want):
         """Send one adapter command; None when its reply has the expected line, else what went wrong."""
-        r = self.elm.cmd(cmd, wait=self.wait)
+        r = self._send(cmd)
         if any(l.strip().upper() == want for l in r):
             return None
         return f"{cmd}: expected {want}, got {' | '.join(r) if r else 'no reply'}"
@@ -440,14 +469,18 @@ class ModuleLink:
             raise Refused(why)
         self._switch(self.profile.bus(mod.bus))
         if self._target != mod.name:
-            if not self._h1:
-                self.elm.cmd("ATH1", wait=self.wait)
-                self._h1 = True
-            self.elm.cmd(f"ATSH {mod.request_id}", wait=self.wait)
-            self.elm.cmd(f"ATCRA {mod.response_id}", wait=self.wait)
+            self._target = None  # until every setup step answered OK
+            steps = ([] if self._h1 else [("ATH1", "OK")]) + [(f"ATSH {mod.request_id}", "OK"),
+                                                              (f"ATCRA {mod.response_id}", "OK")]
+            for cmd, want in steps:
+                why = self._step(cmd, want)
+                if why:
+                    raise LinkError(f"adapter setup for the {mod.name} failed ({why}); nothing was asked")
+                if cmd == "ATH1":
+                    self._h1 = True
             self._target = mod.name
         c = norm(request)
-        lines = self.elm.cmd(f"{c[:2]} {c[2:]}".strip(), wait=self.wait)
+        lines = self._send(f"{c[:2]} {c[2:]}".strip())
         rep = classify(lines, mod, c)
         msgs = sd.ecu_messages(lines).get(mod.response_id, [])
         if rep.status == "no_answer" and msgs and all(_pending(m) for m in msgs):  # busy: keep listening

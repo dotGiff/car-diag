@@ -91,7 +91,7 @@ def run(elm, profile, vehicle_dir, kind, dids=None, today=None, stamp=None, chos
     except KeyboardInterrupt:
         interrupted = True
         print("\nStopped (Ctrl-C).")
-    except (mp.Refused, mp.BusError, OSError) as ex:
+    except (mp.Refused, mp.LinkError, OSError) as ex:
         error = str(ex)
         print(f"\nStopped: {error}")
 
