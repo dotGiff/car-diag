@@ -226,7 +226,9 @@ class Watcher:
         self.said = {}               # message group -> last one-off message key (see _once)
         self.missed = []             # [time, why]: possible starts held back (caps, charger, disarmed); status shows
         self.missed_at = {}          # reason key -> when it was last recorded (MISSED_EVERY_S)
-        self.missed_v = {}           # reason key -> the voltage its last line was about
+        self.missed_v = {}           # reason key -> the voltage its hold-back's last event line was about
+        self.moved_at = {}           # reason key -> when a voltage move last wrote its line again as an event
+        self.event_v = (NEVER, None)  # (when, volts) of the last event line about a voltage, any key
         self.last_answer = self.off_since = self.row_id = self.last_row = None
         self.rebooted = False  # restored from a watcher of an earlier boot (see saved_state)
         self._fresh()
@@ -490,9 +492,19 @@ class Watcher:
         Recorded with its time for `auto_drive status`, again every MISSED_EVERY_S while it's still held back."""
         now = self.now()
         self.last_entry = None
-        lv = self.missed_v.get(key)  # a line about a voltage: a new level (LEVEL_V, or across start_v) is a new event
-        moved = v is not None and lv is not None and (abs(v - lv) >= LEVEL_V - 1e-9
-                                                      or (v >= self.s["start_v"]) != (lv >= self.s["start_v"]))
+        held = now - self.missed_at.get(key, NEVER) <= 2 * MISSED_EVERY_S + 60  # the same hold-back goes on
+        # a held-back line about a voltage is written again at once, as a new event, only when the voltage crosses
+        # start_v upward, or jumps more than a charger's stage (CHARGER_STEP_V) over the last event line about a
+        # voltage while that was a parked level (under start_v + CHARGER_STEP_V: surface charge, a charger's float):
+        # an engine started under a cap. At most once per MISSED_EVERY_S, so a regulating alternator or a hunting
+        # or stepping charger can't flood the list
+        lv = self.missed_v.get(key)
+        ev = self.event_v[1] if now - self.event_v[0] <= 2 * MISSED_EVERY_S + 60 else None  # any key's, lately
+        ref = None if lv is None else max(lv, ev or lv)
+        moved = held and v is not None and lv is not None and (
+            lv < self.s["start_v"] <= v
+            or ref < self.s["start_v"] + CHARGER_STEP_V - 1e-9 and v > ref + CHARGER_STEP_V + 1e-9) \
+            and now - self.moved_at.get(key, NEVER) >= MISSED_EVERY_S
         if now - self.missed_at.get(key, NEVER) < MISSED_EVERY_S and not moved:
             return None
         if key in SESSION_KEYS:  # a maintainer's cycle repeats all day: once while its levels are known
@@ -501,10 +513,13 @@ class Watcher:
             self.session.add(key)
         # a repeat of the same hold-back (a dome light's probe cap, a flat battery's crank cap, every
         # MISSED_EVERY_S) is noise; its first line, and every surface-charge line, is tied to one event
-        repeat = key != "surface" and not moved and now - self.missed_at.get(key, NEVER) <= 2 * MISSED_EVERY_S + 60
+        repeat = key != "surface" and not moved and held
         self.missed_at[key] = now
-        if v is not None:
+        if moved:
+            self.moved_at[key] = now
+        if v is not None and not repeat:  # the voltage of the hold-back's last event line
             self.missed_v[key] = v
+            self.event_v = (now, v)
         t = self.wall()
         entry = [t.strftime("%Y-%m-%d %H:%M:%S"), why] + (
             ["charger"] if key in ROUTINE_KEYS else ["noise"] if key.startswith(NOISE_KEYS) or repeat else [])
@@ -748,11 +763,11 @@ class Watcher:
         elif self.next_charger_check == NEVER:
             self.next_charger_check = now + s["charger_check_s"]
         elif now >= self.next_charger_check and len(self.confirms) >= s["confirm_cap_per_h"]:
-            p = self.prev_volts  # a step up isn't waited on here: it's a new level, recorded below (ccap) at once
-            if not (high and p is not None and v >= p + LEVEL_V - 1e-9):
+            p = self.prev_volts  # a step up to a new level isn't waited on here: it's recorded below (ccap) at once
+            if not (high and p is not None and v >= p + LEVEL_V - 1e-9 and not self._known_level(v)):
                 return self._missed("chg-paced", f"{v:.1f} V with a charger's or surface-charge level held, and "
                                                  f"{len(self.confirms)} PCM checks this hour are used: the paced "
-                                                 "check waits for a free one", v)
+                                                 "check waits for a free one")
         elif now >= self.next_charger_check:
             self.next_charger_check = now + s["charger_check_s"]
             self.chg_dip = None
@@ -923,8 +938,7 @@ class Watcher:
             delay = self.tick()
             if state_path:
                 try:
-                    Path(state_path).write_text(json.dumps({**self.status(), "boot_id": boot}, indent=2),
-                                                encoding="utf-8")
+                    write_state(Path(state_path), {**self.status(), "boot_id": boot})
                 except OSError:
                     pass
             self.sleep(delay)
@@ -1068,6 +1082,17 @@ def file_log(msg):
             f.write(line + "\n")
     except OSError:
         pass
+
+
+def write_state(path, st):
+    """Atomically: a temp file, fsync, then os.replace (as capture.py does), so a brown-out mid-write leaves the
+    last whole state, never a torn one that would reset the hour's PCM-check count."""
+    tmp = path.with_name("." + path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(st, indent=2))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def saved_state(boot):

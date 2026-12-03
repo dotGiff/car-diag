@@ -1685,6 +1685,131 @@ class ReviewRound9(unittest.TestCase):
         self.assertNotIn("hidden by the charger", note)
 
 
+class ReviewRound10(unittest.TestCase):
+    """Round-10 review: a held-back line is written again as an event only on an engine-like jump, so a regulating
+    alternator or a hunting charger with the hour's PCM checks used can't push earlier event lines out."""
+
+    @staticmethod
+    def missed_short_drive_then(then):  # a short drive the watcher misses (port busy 100-410 s), then `then`
+        def f(t):
+            if t < 100:
+                return 12.6, False, 0
+            if t < 400:
+                return 14.2, True, 760
+            return then(t)
+        r = Rig([seg(1, OFF)], busy=lambda: 100 <= r.clock.t < 410 or r.busy_extra(r.clock.t))
+        r.busy_extra = lambda t: False
+        r.car = FnCar(r.clock, f)
+        return r
+
+    @staticmethod
+    def q(v):  # ATRV's 0.1 V resolution
+        return round(round(v * 10) / 10, 1)
+
+    def test_a_swinging_alternator_under_a_cap_writes_few_event_lines(self):  # ccap_swing.py
+        a = 3000  # the engine starts here (crank not seen), the hour's PCM checks used
+        for seed in (1, 2, 3):
+            rng, sw = random.Random(seed), {}
+
+            def then(t, rng=rng, sw=sw):
+                if t < a - 20:
+                    return self.q(12.6 + 0.8 * math.exp(-(t - 400) / 300)), False, 0
+                if t < a:
+                    return (12.4, True, 0) if t < a - 2 else (10.0, True, 200)
+                if t < a + 1500:  # regulation under load: anywhere in 13.3-14.6 V each poll
+                    return self.q(sw.setdefault(int(t // 5), rng.uniform(13.3, 14.6))), True, 760
+                return 12.7, False, 0
+            r = self.missed_short_drive_then(then)
+            r.busy_extra = lambda t: a - 25 <= t < a + 3
+            r.run_until(a - 30)
+            earlier = [m for m in r.w.missed if len(m) == 2]
+            r.w.confirms = [r.clock.t - 3600 + 1900 + 10 * i for i in range(6)]
+            r.run_until(a + 2100)
+            with self.subTest(seed=seed):
+                self.assertTrue(earlier)
+                self.assertTrue(all(m in r.w.missed for m in earlier))
+                self.assertLessEqual(len([m for m in r.w.missed if len(m) == 2]) - len(earlier), 3, r.w.missed)
+                self.assertLessEqual(len(r.w.missed), 8, r.w.missed)
+
+    def test_which_voltage_moves_write_a_held_back_line_again(self):
+        def lines(*steps):  # (seconds later, volts) for one hold-back's _missed calls -> the tier of each written
+            r = Rig([seg(10**7, OFF)])
+            r.clock.t = 600
+            out = []
+            for dt, v in steps:
+                r.clock.t += dt
+                r.w._missed("ccap", f"{v:.1f} V, and 6 PCM checks this hour are used", v)
+                e = r.w.last_entry
+                out.append(None if e is None else ("noise" if "noise" in e[2:] else "event"))
+            return out
+        self.assertEqual(lines((0, 13.3), (60, 14.2)), ["event", "event"])  # an engine started under the cap
+        self.assertEqual(lines((0, 13.3), (60, 13.6)), ["event", None])  # a charger's stage: no new event
+        self.assertEqual(lines((0, 13.0), (60, 13.3)), ["event", "event"])  # crossing start_v upward
+        self.assertEqual(lines((0, 14.2), (60, 14.7), (300, 14.8)), ["event", None, "noise"])  # regulation
+        self.assertEqual(lines((0, 13.0), (60, 13.2), (60, 13.7)), ["event", "event", None])  # once per 5 min
+        self.assertEqual(lines((0, 13.3), (60, 14.2), (300, 13.3), (60, 14.2)), ["event", "event", "noise", None])
+
+    def test_a_hunting_charger_with_the_checks_used_keeps_the_earlier_line(self):  # hunt.py
+        for seed, mid, amp in ((1, 13.65, 0.3), (7, 14.0, 0.6)):
+            rng, noise = random.Random(seed), {}
+
+            def then(t, rng=rng, noise=noise, mid=mid, amp=amp):
+                if t < 900:
+                    return self.q(12.6 + 0.8 * math.exp(-(t - 400) / 300)), False, 0
+                return self.q(mid + noise.setdefault(int(t // 5), rng.uniform(-amp, amp))), False, 0
+            r = self.missed_short_drive_then(then)
+            r.run_until(900)
+            earlier = [m for m in r.w.missed if len(m) == 2]
+            r.run_until(2100)
+            r.w.confirms = [r.clock.t - 60 + i for i in range(6)]
+            n0 = len(r.lines)
+            r.run_until(2100 + 3600)
+            hour = [l for l in r.lines[n0:] if l.startswith("Possible drive")]
+            with self.subTest(seed=seed):
+                self.assertTrue(earlier)
+                self.assertTrue(all(m in r.w.missed for m in earlier))
+                self.assertLessEqual(len(hour), 30)
+                self.assertLessEqual(len([m for m in r.w.missed if len(m) == 2]), 6, r.w.missed)
+
+
+class StateFile(unittest.TestCase):
+    """Round-10 review: logs/.auto_drive.json is written atomically; a torn or missing one falls back safely."""
+
+    def test_a_failed_write_leaves_the_last_whole_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / ".auto_drive.json"
+            ad.write_state(path, {"confirms": [1, 2], "boot_id": "b"})
+            with mock.patch.object(ad.os, "replace", side_effect=OSError("brown-out")), self.assertRaises(OSError):
+                ad.write_state(path, {"confirms": [], "boot_id": "b"})
+            self.assertEqual(json.loads(path.read_text())["confirms"], [1, 2])
+            with mock.patch.object(ad.os, "fsync") as fs:
+                ad.write_state(path, {"confirms": [3], "boot_id": "b"})
+            fs.assert_called_once()  # on disk before it replaces the old file
+            self.assertEqual(json.loads(path.read_text())["confirms"], [3])
+
+    def test_the_run_loop_writes_through_write_state(self):
+        r = Rig([seg(10**7, OFF)])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ad, "write_state") as ws:
+            r.w.sleep = mock.Mock(side_effect=[None, KeyboardInterrupt])
+            with self.assertRaises(KeyboardInterrupt):
+                r.w.run(state_path=Path(d) / ".auto_drive.json", boot="b")
+            self.assertGreaterEqual(ws.call_count, 1)
+
+    def test_a_torn_or_missing_state_starts_fresh_without_a_first_check(self):
+        for content in (None, '{"confirms": [1', ""):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(ad, "STATE", Path(d) / ".auto_drive.json"):
+                if content is not None:
+                    ad.STATE.write_text(content)
+                saved = ad.saved_state("new")
+                self.assertIsNone(saved)
+                r = Rig([seg(10**7, (12.9, False, 0))])
+                r.w = ad.Watcher(r.w.s, open_adapter=r.open_adapter, drive=r, now=r.clock.now, wall=r.clock.wall,
+                                 sleep=r.clock.sleep, log=r.lines.append, saved=saved)
+                r.run_until(600)
+                self.assertEqual([c for _t, c in r.obd_requests_with_key_off() if c.startswith("01")], [])
+
+
 class SettingsValidation(unittest.TestCase):
     def test_bad_values_are_refused(self):
         for k, v in [("poll_s", "abc"), ("poll_s", "nan"), ("poll_s", "inf"), ("stop_after_s", "inf"),
