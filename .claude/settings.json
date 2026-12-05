@@ -19,5 +19,17 @@
       "Bash(*obd_tool* clear*)",
       "Bash(*diag* obd_tool clear*)"
     ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"$CLAUDE_PROJECT_DIR/pi/autostart.sh\" ] && bash \"$CLAUDE_PROJECT_DIR/pi/autostart.sh\" notice 2>/dev/null || true"
+          }
+        ]
+      }
+    ]
   }
 }

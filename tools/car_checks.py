@@ -1520,7 +1520,7 @@ class Session:
             except OSError:
                 now = None
             if rel in skipped:
-                state[rel] = "over 100 MB: copy by hand"
+                state[rel] = f"over {cloud.MAX_MB} MB: copy by hand"
             elif rel in planned:
                 state[rel] = f"pending ({planned[rel]})"
             elif not entry:

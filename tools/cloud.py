@@ -7,7 +7,7 @@
   ./diag <vehicle> cloud mark <rel> <drive_id> [--url URL]      record a folder (rel "", "logs", ...)
   ./diag <vehicle> cloud status        folder link, car file, how many files are up to date / pending (and which)
   ./diag <vehicle> cloud pending       files not in Drive yet (new or changed); exit 3 if any, 4 if the only
-                                       ones left are too big to upload (over 100 MB: copy by hand), 0 if none,
+                                       ones left are too big to upload (over 10 MB: copy by hand), 0 if none,
                                        1 if it can't check (unreadable .cloud.json, no vehicles dir)
   ./diag run cloud pending --all       the same for every vehicle under vehicles/ that has a Drive folder
                                        (env CAR_DIAG_VEHICLES or --vehicles DIR overrides; pi/power.sh off uses it)
@@ -34,7 +34,7 @@ import sys
 from pathlib import Path
 
 STATE = ".cloud.json"
-MAX_MB = 100
+MAX_MB = 10   # Claude's Google Drive connector refuses uploads over 10 MB (seen on the Pi, 2026-12-04)
 PENDING_EXIT = 3    # `cloud pending`: files are waiting (1 stays "the check itself failed")
 OVERSIZE_EXIT = 4   # only files too big for the connector are left: shown, but they can't block a shutdown
 
@@ -45,7 +45,7 @@ SKIP_NAMES = {STATE, ".drive.json", ".gitkeep", ".DS_Store"}
 MIME = {".csv": "text/csv", ".md": "text/markdown", ".json": "application/json", ".txt": "text/plain",
         ".html": "text/html", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
         ".heic": "image/heic", ".mka": "audio/x-matroska", ".m4a": "audio/mp4", ".wav": "audio/wav",
-        ".pdf": "application/pdf"}
+        ".pdf": "application/pdf", ".mov": "video/quicktime", ".mp4": "video/mp4"}
 
 
 def load(vdir):

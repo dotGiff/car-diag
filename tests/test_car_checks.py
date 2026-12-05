@@ -304,7 +304,7 @@ class Car:
             lines = [json.dumps({"action": "create", "rel": f"scans/scan_{cc.DEC2}_1830.json"}),
                      json.dumps({"action": "create", "rel": f"logs/{cc.DEC2}_test_drive_1840.csv"})]
         if self.plan_skip:
-            lines.append(json.dumps({"action": "skip", "rel": self.plan_skip, "note": "over 100 MB"}))
+            lines.append(json.dumps({"action": "skip", "rel": self.plan_skip, "note": "over 10 MB"}))
         return 0, "\n".join(lines + [json.dumps({"action": "none"})]) + "\n"
 
 
@@ -754,7 +754,7 @@ class PhaseD(Base):
         rc, st = self.run_("pi")
         r = st["items"]["84.upload"]
         self.assertEqual(r["grade"], cc.LOOK)
-        self.assertIn(f"{log} (over 100 MB: copy by hand)", r["reason"])
+        self.assertIn(f"{log} (over 10 MB: copy by hand)", r["reason"])
         self.assertNotIn("scan_", r["reason"].split("not done:")[1])
 
 
