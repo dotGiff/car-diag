@@ -21,7 +21,7 @@ import cloud  # noqa: E402
 def plan(vdir):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        cloud.plan(vdir, 100)
+        cloud.plan(vdir, cloud.MAX_MB)
     return [json.loads(x) for x in out.getvalue().splitlines()]
 
 
@@ -84,7 +84,7 @@ def make_vehicle(vdir, folder=True):
     return vdir
 
 
-BIG = 101_000_000   # just over cloud.MAX_MB (sparse: no 100 MB written)
+BIG = 10_600_000   # over cloud.MAX_MB, shows as "11 MB" (sparse: nothing written)
 
 
 def big(p, size=BIG):
@@ -304,7 +304,7 @@ class Oversize(unittest.TestCase):  # review #2: over MAX_MB never uploads, so s
         big(self.v / "logs" / "drive_memo.mka")
         r = self.cli()
         self.assertEqual(r.returncode, cloud.OVERSIZE_EXIT, r.stdout + r.stderr)
-        self.assertIn("too big to upload (1): logs/drive_memo.mka (101 MB)", r.stdout)
+        self.assertIn("too big to upload (1): logs/drive_memo.mka (11 MB)", r.stdout)
 
     def test_cli_pending_and_oversize_exits_3_and_lists_both(self):
         big(self.v / "logs" / "drive_memo.mka")
