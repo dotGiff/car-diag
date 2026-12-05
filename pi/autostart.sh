@@ -30,7 +30,8 @@ run() {
     getent hosts api.anthropic.com >/dev/null 2>&1 && { online=yes; break; }
     sleep 2
   done
-  update_repo
+  local update_ok=yes
+  update_repo || update_ok=no
   command -v claude >/dev/null || { echo "claude not found in ~/.local/bin"; exit 1; }
   # When Claude exits, the window drops to a shell instead of closing, so the session stays attachable.
   tmux new-session -d -s car -c "$REPO" "claude --remote-control '$NAME'; echo; echo 'Claude exited. Start again: claude --remote-control $NAME'; exec bash -l"
@@ -38,16 +39,16 @@ run() {
   # Headless box: say it's up (follows `./diag voice on|off`; silent without a speaker).
   sleep 5  # give Remote Control a moment to connect
   if [ "$online" = yes ]; then announce "Car diag ready."; else announce "Car diag ready, but no internet. Turn on the hotspot."; fi
-  [ -z "$UPDATE_SAY" ] || announce "$UPDATE_SAY"
+  [ "$update_ok" = yes ] || announce "Update failed. Using the old version."
 }
 
 announce() {
-  (cd "$REPO" && timeout 30 ./diag run cue "$1" >/dev/null 2>&1) || true
+  (cd "$REPO" && _timeout 30 ./diag run cue "$1" >/dev/null 2>&1) || true
 }
 
-NOTICE="$HOME/.cache/car-diag-update-notice"   # update failed: shown at every Claude session start until an update works
-NOTE="$HOME/.cache/car-diag-update-note"       # one-off note (e.g. "reset after a history rewrite"): shown once
-UPDATE_SAY=""                                  # spoken after "Car diag ready." when the update failed
+FAILED_NOTICE="$HOME/.cache/car-diag-update-notice"  # update failed: shown at every Claude session start until one works
+ONE_TIME_NOTE="$HOME/.cache/car-diag-update-note"    # e.g. "reset after a history rewrite": shown at one session start
+LOG="$HOME/.cache/car-diag-autostart.log"
 
 stamp() {
   # No battery clock: until NTP syncs, the Pi's time is the last saved one, so say so in the log.
@@ -56,43 +57,54 @@ stamp() {
   printf '%s' "$s"
 }
 
+log_line() { echo "$(stamp) $*" | tee -a "$LOG"; }   # printed and kept in the log
 _git() { git -C "$REPO" "$@"; }
 _timeout() { if command -v timeout >/dev/null; then timeout "$@"; else shift; "$@"; fi; }  # macOS has none (tests)
 
 pi_only_commits() {
   # Commits on the Pi with no counterpart on GitHub: not the same patch (git cherry "-") and not the same
-  # author time + subject (a history rewrite such as filter-repo keeps both but changes every hash).
+  # author time + committer time + subject. A history rewrite such as filter-repo keeps all three and changes
+  # every hash; amending or rebasing a commit on the Pi gives it a new committer time, so it counts as Pi-only.
   local up="$1" keys sign c k
-  keys=$(_git log --format='%at %s' "$up")
+  keys=$(_git log --format='%at %ct %s' "$up")
   _git cherry "$up" HEAD | while read -r sign c; do
     [ "$sign" = "+" ] || continue
-    k=$(_git log -1 --format='%at %s' "$c")
+    k=$(_git log -1 --format='%at %ct %s' "$c")
     grep -qxF -- "$k" <<<"$keys" || printf '%s ' "${c:0:7}"
   done
 }
 
+blocking_files() {
+  # Local files the fast-forward would overwrite: tracked edits and untracked files that GitHub's update changes.
+  local up="$1" theirs mine
+  theirs=$(_git diff --name-only HEAD "$up")
+  mine=$( { _git diff --name-only HEAD; _git ls-files --others --exclude-standard; } | sort -u)
+  comm -12 <(sort -u <<<"$theirs") <(printf '%s\n' "$mine") | paste -sd' ' -
+}
+
 update_repo() {
   # Bring the tools/skills up to date before Claude starts (so it loads the new CLAUDE.md and settings).
-  # Never merges and never loses work. vehicles/ and devlog/ are git-ignored, so updates never touch car data.
-  #   behind GitHub          fast-forward (fails, and says why, if uncommitted edits touch the same files)
+  # Never merges; committed work is never reset away and uncommitted edits are saved before any reset.
+  # vehicles/ and devlog/ are git-ignored, so updates never touch car data.
+  #   behind GitHub          fast-forward (fails, and names the files, if local edits would be overwritten)
   #   diverged, nothing lost GitHub's history was rewritten and every Pi commit is already there under a new
   #                          hash: save any uncommitted edits to a patch, then reset to GitHub
   #   diverged, Pi-only work leave it alone
-  # Any failure is logged with its real reason, spoken at boot and shown at the start of every Claude session
-  # (`pi/autostart.sh notice`, a SessionStart hook) until an update works. CAR_DIAG_NO_PULL=1 skips it.
-  [ -n "${CAR_DIAG_NO_PULL:-}" ] && return 0
-  local log="$HOME/.cache/car-diag-autostart.log" before after up reason="" note="" own patch dirty
-  mkdir -p "$(dirname "$log")"
+  # Returns 1 on failure, after logging the real reason and writing $FAILED_NOTICE, which Claude's
+  # SessionStart hook shows (`pi/autostart.sh notice`) until an update works. CAR_DIAG_NO_PULL=1 skips it.
+  mkdir -p "$(dirname "$LOG")"
+  if [ -n "${CAR_DIAG_NO_PULL:-}" ]; then rm -f "$FAILED_NOTICE"; return 0; fi   # updates are off on purpose
+  local before after up reason="" note="" own patch files changed
   before=$(_git rev-parse HEAD 2>/dev/null || echo none)
   up=$(_git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
   if [ -z "$up" ]; then
     reason="the checkout isn't on a branch that tracks GitHub (run: git -C $REPO switch main)"
-  elif ! _timeout 60 git -C "$REPO" fetch -q "${up%%/*}" >>"$log" 2>&1; then
+  elif ! _timeout 60 git -C "$REPO" fetch -q >>"$LOG" 2>&1; then   # the branch's own remote, whatever its name
     reason="offline: couldn't reach GitHub"
   elif _git merge-base --is-ancestor HEAD "$up"; then
-    if ! _git merge --ff-only -q "$up" >>"$log" 2>&1; then
-      dirty=$(_git status --porcelain --untracked-files=no | cut -c4- | paste -sd' ' -)
-      reason="uncommitted edits on the Pi block the update (${dirty:-unknown files}); commit them from a dev machine, then: git -C $REPO checkout -- . && pi/autostart.sh update"
+    if ! _git merge --ff-only -q "$up" >>"$LOG" 2>&1; then
+      files=$(blocking_files "$up")
+      reason="local files on the Pi would be overwritten (${files:-see $LOG}); commit the changes from a dev machine, then remove them on the Pi and run: pi/autostart.sh update"
     fi
   else
     own=$(pi_only_commits "$up")
@@ -102,41 +114,52 @@ update_repo() {
       patch=""
       if [ -n "$(_git status --porcelain --untracked-files=no)" ]; then
         patch="$HOME/.cache/car-diag-local-edits-$(date +%Y%m%d-%H%M%S).patch"
-        _git diff --binary HEAD >"$patch"
+        if ! _git diff --binary HEAD >"$patch" 2>>"$LOG" || [ ! -s "$patch" ]; then
+          reason="GitHub's history was rewritten, but the Pi's uncommitted edits couldn't be saved to $patch, so nothing was reset"
+        fi
       fi
-      if _git reset -q --hard "$up" >>"$log" 2>&1; then
-        note="GitHub's history was rewritten; every Pi commit was already there, so the Pi was reset from ${before:0:7} to $up"
-        [ -n "$patch" ] && note="$note. Uncommitted Pi edits were saved to $patch: commit what's worth keeping from a dev machine"
-      else
-        reason="history on GitHub was rewritten and the reset to $up failed (see $log)"
+      if [ -z "$reason" ]; then
+        if _git reset -q --hard "$up" >>"$LOG" 2>&1; then
+          note="GitHub's history was rewritten; every Pi commit was already there, so the Pi was reset from ${before:0:7} to $up"
+          [ -n "$patch" ] && note="$note. Uncommitted Pi edits were saved to $patch: commit what's worth keeping from a dev machine"
+        else
+          reason="GitHub's history was rewritten and the reset to $up failed (see $LOG)"
+        fi
       fi
     fi
   fi
-  after=$(_git rev-parse HEAD 2>/dev/null || echo none)
   if [ -n "$reason" ]; then
-    echo "$(stamp) update FAILED: $reason; still on ${before:0:7}" | tee -a "$log"
+    log_line "update FAILED: $reason; still on ${before:0:7}"
     printf 'Pi update FAILED (%s): %s. This checkout is still on %s, so CLAUDE.md, skills and tools may be out of date. Tell the owner before anything else.\n' \
-      "$(stamp)" "$reason" "${before:0:7}" >"$NOTICE"
-    UPDATE_SAY="Update failed. Using the old version."
-    return 0
+      "$(stamp)" "$reason" "${before:0:7}" >"$FAILED_NOTICE"
+    return 1
   fi
-  rm -f "$NOTICE"
-  [ -n "$note" ] && { echo "$(stamp) $note" | tee -a "$log"; printf 'Pi update (%s): %s.\n' "$(stamp)" "$note" >"$NOTE"; }
-  if [ "$before" != "$after" ]; then
-    [ -n "$note" ] || echo "$(stamp) updated ${before:0:7} -> ${after:0:7}" | tee -a "$log"
-    if [ "$before" = none ] || _git diff --name-only "$before" "$after" 2>/dev/null | grep -qx 'requirements.txt'; then
-      timeout 600 "$REPO/.venv/bin/pip" install -q -r "$REPO/requirements.txt" >>"$log" 2>&1 \
-        || echo "$(stamp) pip install failed; run ./setup.sh" | tee -a "$log"
-    fi
+  rm -f "$FAILED_NOTICE"
+  after=$(_git rev-parse HEAD 2>/dev/null || echo none)
+  if [ -n "$note" ]; then
+    log_line "$note"
+    printf 'Pi update (%s): %s.\n' "$(stamp)" "$note" >"$ONE_TIME_NOTE"
+  elif [ "$before" != "$after" ]; then
+    log_line "updated ${before:0:7} -> ${after:0:7}"
   else
-    echo "$(stamp) already up to date (${after:0:7})" >>"$log"
+    echo "$(stamp) already up to date (${after:0:7})" >>"$LOG"
   fi
+  if [ "$before" != "$after" ]; then
+    changed=$(_git diff --name-only "$before" "$after" 2>/dev/null || echo requirements.txt)   # no pipe: grep -q can't SIGPIPE it
+    if [ "$before" = none ] || grep -qx 'requirements.txt' <<<"$changed"; then
+      _timeout 600 "$REPO/.venv/bin/pip" install -q -r "$REPO/requirements.txt" >>"$LOG" 2>&1 \
+        || log_line "pip install failed; run ./setup.sh"
+    fi
+  fi
+  return 0
 }
 
 notice() {
-  # For Claude's SessionStart hook: the failed-update notice (until an update works), then any one-off note.
-  [ -f "$NOTICE" ] && cat "$NOTICE"
-  if [ -f "$NOTE" ]; then cat "$NOTE"; rm -f "$NOTE"; fi
+  # For Claude's SessionStart hook: the failed-update notice (until an update works), then the one-time note.
+  # Only where the autostart service is installed (the Pi): a dev machine that ran `update` by hand stays quiet.
+  [ -f "$UNIT_DIR/$UNIT" ] || return 0
+  [ -f "$FAILED_NOTICE" ] && cat "$FAILED_NOTICE"
+  if [ -f "$ONE_TIME_NOTE" ]; then cat "$ONE_TIME_NOTE"; rm -f "$ONE_TIME_NOTE"; fi
   return 0
 }
 
@@ -177,7 +200,7 @@ uninstall() {
 status() {
   echo "service: $(systemctl --user is-enabled "$UNIT" 2>/dev/null || echo not installed), $(systemctl --user is-active "$UNIT" 2>/dev/null || true)"
   echo "last update: $(tail -n1 "$HOME/.cache/car-diag-autostart.log" 2>/dev/null || echo none)"
-  [ -f "$NOTICE" ] && cat "$NOTICE"
+  [ -f "$FAILED_NOTICE" ] && cat "$FAILED_NOTICE"
   echo "linger:  $(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo unknown)"
   if tmux has-session -t car 2>/dev/null; then echo "tmux 'car': running"; else echo "tmux 'car': not running"; fi
 }
@@ -187,7 +210,7 @@ case "${1:-}" in
   install) install ;;
   uninstall) uninstall ;;
   status) status ;;
-  update) update_repo; [ -z "$UPDATE_SAY" ] || { cat "$NOTICE"; exit 1; } ;;
+  update) update_repo || { cat "$FAILED_NOTICE"; exit 1; } ;;
   notice) notice ;;
   *) sed -n '2,12p' "$0"; exit 2 ;;
 esac
