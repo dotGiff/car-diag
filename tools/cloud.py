@@ -45,7 +45,7 @@ SKIP_NAMES = {STATE, ".drive.json", ".gitkeep", ".DS_Store"}
 MIME = {".csv": "text/csv", ".md": "text/markdown", ".json": "application/json", ".txt": "text/plain",
         ".html": "text/html", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
         ".heic": "image/heic", ".mka": "audio/x-matroska", ".m4a": "audio/mp4", ".wav": "audio/wav",
-        ".pdf": "application/pdf"}
+        ".pdf": "application/pdf", ".mov": "video/quicktime", ".mp4": "video/mp4"}
 
 
 def load(vdir):
