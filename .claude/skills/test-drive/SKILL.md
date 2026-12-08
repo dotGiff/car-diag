@@ -60,7 +60,7 @@ Follow **`/cold-start` §3–§6** (`.claude/skills/cold-start/SKILL.md`) with t
    - `ALERT` lines (overheating, charging out of range, lean at speed, data stopped). Say what it means and what to do ("Coolant 110 °C / 230 °F: pull over safely and idle; don't shut it off hot").
    - A SUMMARY that shows a `watchlist` item (e.g. bank 1 λ > 1.05 at cruise).
    - `ENDED`: the logger stopped. Usually the engine was shut off; ask if they've parked.
-   `MOVING` (the car's first move: the drive clock starts there) and `CUE` lines are informational: **stay quiet** on them (the watcher already spoke any cue). Drive time in SUMMARY counts from the first move, never from logging start.
+   `MOVING` (the car's first move: the drive clock starts there) is informational: **stay quiet** on it. A `CUE` line (e.g. "15 minutes driven. Park when safe.") was spoken: write its words in chat, nothing more (#103). Drive time in SUMMARY counts from the first move, never from logging start.
    For a SUMMARY with nothing notable, **write nothing** and follow the global quiet-tick rule (no text; mark the session read if the sidebar tool exists). Per-minute chatter was noisy on 2026-12-01.
 
 ## 5. After parking ("parked", "I'm home", "back")

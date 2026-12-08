@@ -300,11 +300,14 @@ class Watcher(unittest.TestCase):
             p = Path(d) / "x_test_drive.csv"
             idle_then_drive(p, idle_s=600, drive_s=1200, light=(300, 540))   # 4 min at a light, 20 min span
             spoken = []
-            with mock.patch("drive_watch.pu.speak", lambda m, **k: spoken.append(m)):
+            real = drive_watch.pu.say_cue
+            with mock.patch("drive_watch.pu.say_cue", lambda m, **k: (spoken.append(m), real(m, **k))):
                 out = self.feed(p, drive_cue=15, speak=True)
+            quiet = self.feed(p, drive_cue=15)   # without --speak: the CUE line only, nothing spoken
         self.assertEqual(out.count("CUE "), 1, out)
         self.assertIn("CUE 10:25:00 15 minutes driven. Park when safe.", out)   # 10:10 first move + 15 min
-        self.assertEqual(spoken.count("15 minutes driven. Park when safe."), 1)
+        self.assertEqual(spoken, ["15 minutes driven. Park when safe."])
+        self.assertEqual(quiet.count("CUE 10:25:00 15 minutes driven. Park when safe."), 1)
 
     def test_no_drive_cue_by_default(self):
         with tempfile.TemporaryDirectory() as d:
@@ -361,9 +364,9 @@ class Watcher(unittest.TestCase):
             said = self.run_watcher(p, ["--speak"], rows)
             idle_then_drive(p, idle_s=660, drive_s=0)
             quiet = self.run_watcher(p, ["--speak", "--no-ready-cue"], rows)
-        self.assertIn(">> Logging. Drive when ready.", said)
+        self.assertIn("Logging. Drive when ready.", said)
         self.assertNotIn("Drive when ready", quiet)
-        self.assertIn(">> Data stopped", quiet)   # other spoken lines are unchanged
+        self.assertIn("Data stopped", quiet)   # other spoken lines are unchanged
 
 
 class DriveStartFlags(unittest.TestCase):

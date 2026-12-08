@@ -407,7 +407,7 @@ def start(a):
     else:
         print(f"  ⚠ Logger isn't writing yet{' (it exited)' if not alive(st['log_pid']) else ''}. Its output:")
         print("    " + tail_text(st["out"]).replace("\n", "\n    "))
-        pu.speak("Logger problem. Check the adapter.")
+        pu.say_cue("Logger problem. Check the adapter.")
     if st.get("watch"):
         print(f"  Spoken alerts on → {st['watch']}")
     if a.mic is not None:
@@ -415,7 +415,7 @@ def start(a):
             print(f"  Recording → {st['memo']}  (talk normally: \"idle\", \"hard accelerate\", \"clunk over that bump\")")
         else:
             print("  ⚠ Mic recording failed:", tail_text(str(stem) + "_mic.out"), "(see `drive mics`)")
-            pu.speak("Microphone problem.")
+            pu.say_cue("Microphone problem.")
     note = clock_note()
     if note:
         print("  ⚠ " + note)
@@ -522,7 +522,7 @@ def stop(a):
         for k in ("log_pid", "watch_pid", "mic_pid", "log_ctime", "watch_ctime", "mic_ctime"):
             st.pop(k, None)
         STATE.write_text(json.dumps(st, indent=2), encoding="utf-8")
-    pu.speak("Drive stopped.")
+    pu.say_cue("Drive stopped.")
     s = csv_stats(st["log"]) or {"rows": 0}
     print(f"Drive {st['started']} stopped: " + ", ".join(f"{k} {v}" for k, v in res.items()))
     print(f"  Log {st['log']}: {s['rows']} rows" + (f", {s['from']}–{s['to']}" if s.get("rows") else ""))

@@ -54,7 +54,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 
 | Tool | What it does |
 |---|---|
-| `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report plus a JSON twin for other tools. Raw read-only commands. Guarded code clear. |
+| `obd_tool ports / probe / scan / raw / clear --yes` | List serial ports (never opens one). Adapter check. Full scan: VIN, codes per ECU, readiness, freeze frame, Mode 06 → markdown report plus a JSON twin for other tools. Raw read-only commands (key off: one `KEY OFF:` line, the rest skipped, exit 3; `--wait S` waits for key on; adapter silent: `NO ANSWER:`, exit 4). Guarded code clear. |
 | `module info / probe / read / discover` | Manufacturer-enhanced values (Mode 22) from the engine computer through the car's make profile (Ford first: transmission temp, per-cylinder misfire, head temp, cam timing, generator command). Read-only: a core allow-list guard refuses writes, clears, sessions, security access and actuation, and no make profile can widen it. `probe` records which values this car answers; `read` saves a markdown report plus a JSON twin. `module discover` lists which of the make profile's modules answer, with part numbers, and saves that with the vehicle. `obd_tool scan --modules` adds every module's trouble codes (ABS, airbag, cluster...; UDS 19 02) to the scan, next to the engine codes. On a Ford both also reach the MS-CAN body bus (pins 3/11: body module, audio, climate, front controls) through the OBDLink EX's own transceiver switch, car parked, and always put the adapter back on HS-CAN. Cars without a make profile stay generic OBD-II |
 | `car_checks` | One guided pass at the car through the open hardware checks (#78–#86): key on, warm idle, a 15-minute drive, then the upload and Pi checks. It runs the existing tools one at a time, grades each check pass / fail / needs a look / skipped from their own output, and writes `reports/<date>_car-checks.md`. `--resume` continues after a replug or Ctrl-C. See [Car checks](#car-checks) |
 | `obd_log <test> [secs]` | Multi-PID logger at about 2 Hz (trims, MAF, wideband λ, O2, temperatures, speed...) → CSV. `--enhanced` adds the make profile's Mode 22 values as extra columns ([Enhanced log columns](#enhanced-log-columns)) |
@@ -80,7 +80,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `scorecard handoff` | One-page mechanic handoff for the pre-purchase inspection: what OBD already cleared (with evidence), red flags to confirm on a lift, and the checks only a lift can do. Printable, phone-readable, no price, VIN last 6 only |
 | `previsit` | Before the trip: seller message, title / history-report checklist, and the seller's answers recorded as typed facts → scorecard. A code clear the seller admits grades "can't judge yet" (25% of value held back) until the key-on scan |
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
-| `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`) |
+| `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`). Every cue (and every spoken alert) is also printed as `CUE HH:MM:SS text`. `cue --stats` speaks the newest scan, or that day's newest key-on scan (light, codes, monitors not ready, volts) from files only |
 | `brief` | What to bring before a hands-on test (tools, consumables, helper, time, one safety line), one shared definition per test in `tools/briefs.json`: `./diag run brief leak-hunt`. `check` validates the skills against it |
 | `cloud` | Keeps each car in a Google Drive folder (a "car file" Doc plus the raw logs) through Claude's Google Drive connector, so another Claude session can pick it up while the Pi is off. `cloud status` / `cloud pending` list files not uploaded yet; `pi/power.sh off` refuses while any are waiting (`--anyway` overrides) |
 | `maintenance` | Maintenance due list: overdue / due / unknown / ok for the car's engine at the owner's odometer (`due --odometer N`), from a cited per-vehicle schedule (`maintenance.json`) and `repair-log.csv`. `--explain` shows which log row each item matched (log one done job per row, named plainly in `work_done`, e.g. "Oil change"). `log <item> --odometer N` appends a `[maint:<item>]` row that is read exactly. `show` prints the schedule and sources |
@@ -107,8 +107,15 @@ Bring the adapter and laptop (lid open) or the Pi, park outdoors or somewhere ve
 route. A FORScan code report from the same day is useful for comparing module codes. `car_checks list` shows every
 check; `--phase warm` or `--only 80,81` runs part of it; `status` and `report` read the saved results. A wrong VIN
 stops everything. If a tool can't confirm the adapter is back to normal, it stops and asks you to unplug and replug
-the adapter, then `--resume`. If the engine isn't warm after 15 minutes it asks whether to keep waiting (or, with
-no terminal, stops); `--resume` picks up the skipped or stopped phases in the same report. When a check says to
+the adapter, then `--resume`. The warm-up wait depends on the coolant when the engine is first seen running, and
+counts from then: 8 minutes plus 24 seconds per °C below 80 °C, 15 to 45 minutes (about 39 minutes from 3 °C in
+winter); an engine never started stops it after 15 minutes. If the engine isn't warm by then it asks
+whether to keep waiting (or, with no terminal, stops); `--resume` picks up the skipped or stopped phases in the same
+report. One pass makes one report: while today's pass is open a plain `run` stops with the `--resume` command (a
+terminal asks to continue it); a finished one points to `--resume --redo <phase>` or `--new` (a terminal asks "Start a
+second pass with its own report? [y/N]"); old state is kept in `logs/.car_checks_<started>.json`. A resume or a new
+pass over saved state reads RPM first: engine running, or no RPM answer at 13.0 V or more, leaves phase A for later
+without a word (finish it with `car_checks run --resume --phase keyon`, engine off). When a check says to
 rerun or drive again, it prints the command: `car_checks run --resume --redo warm --only 82` re-does only the warm
 idle steps for #82 and re-grades those items, keeping the rest of the pass (`--redo drive` for a new drive, once
 the last one is graded). A drive won't start while the last drive's logger may still be running (its log was

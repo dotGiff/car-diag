@@ -18,7 +18,7 @@ from pathlib import Path
 
 from obd_tool import open_adapter
 from obd_log import chunks, flatten, pids_per_request, query, supported
-from platform_util import open_new, speak, take_port_arg
+from platform_util import open_new, say_cue, take_port_arg
 
 DROP = 8.0       # % below rolling baseline that counts as a hit
 LDROP = 0.035    # lambda drop below baseline that counts as a hit (works even when STFT is pinned)
@@ -26,7 +26,7 @@ COOLDOWN = 5.0   # s between announcements
 
 
 def say(msg):
-    speak(msg)
+    say_cue(msg)  # prints `CUE HH:MM:SS msg`, then speaks it when voice is on (#103)
 
 
 def main():

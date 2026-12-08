@@ -324,6 +324,169 @@ class RawGuardAllowList(unittest.TestCase):
                 obd_tool.raw(["0100", "ATCAF0", "0104"])
 
 
+class FakeElm:
+    """Adapter stand-in for `raw`: replies[cmd] is a list of successive replies (the last repeats)."""
+
+    def __init__(self, replies, late=None, clock=None, cmd_s=1.0):
+        self.replies, self.sent, self.closed = {k: list(v) for k, v in replies.items()}, [], False
+        self.late = list(late or [])     # successive Elm.more() replies ([] = nothing more)
+        self.clock, self.cmd_s = clock, cmd_s
+
+    def cmd(self, c, wait=5.0):
+        self.sent.append(c)
+        if self.clock is not None:
+            self.clock[0] += self.cmd_s
+        seq = self.replies.get(c, [["OK"]])
+        return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    def more(self, wait=1.0):
+        self.sent.append("<more>")
+        return self.late.pop(0) if self.late else []
+
+    def close(self):
+        self.closed = True
+
+
+KEY_OFF = ["SEARCHING...", "UNABLE TO CONNECT"]
+
+
+@unittest.skipUnless(HAVE_SERIAL, "needs the repo venv (pyserial)")
+class RawKeyOff(unittest.TestCase):
+    """#103: a key-off batch says "key off" once, not UNABLE TO CONNECT per PID."""
+
+    def run_raw(self, args, replies, late=None, cmd_s=1.0):
+        import io
+        from unittest import mock
+        clock = [1000.0]   # fake monotonic clock: each request takes cmd_s, each sleep its seconds
+
+        def sleep(s):
+            slept.append(s)
+            clock[0] += s
+        e, out, slept = FakeElm(replies, late, clock, cmd_s), io.StringIO(), []
+        with mock.patch.object(obd_tool, "open_adapter", return_value=e), \
+                mock.patch.object(obd_tool.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(obd_tool.time, "sleep", side_effect=sleep), mock.patch("sys.stdout", out):
+            try:
+                obd_tool.raw(args)
+                rc = 0
+            except SystemExit as x:
+                rc = x.code
+        return rc, out.getvalue(), e, slept
+
+    def test_key_off_one_message_rest_skipped_at_still_run(self):
+        rc, out, e, _ = self.run_raw(["ATRV", "010C", "0105", "ATI", "010D"],
+                                     {"ATRV": [["12.4V"]], "010C": [KEY_OFF], "ATI": [["ELM327 v1.4b"]]})
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out.count("KEY OFF:"), 1)
+        self.assertEqual(out.count("UNABLE TO CONNECT"), 1)   # only inside the one key-off line
+        self.assertIn("Turn the key on", out)
+        self.assertEqual(e.sent, ["ATRV", "010C", "ATI"])     # 0105/010D never sent; AT commands still run
+        self.assertIn("ATRV: ['12.4V']", out)
+        self.assertIn("ATI: ['ELM327 v1.4b']", out)
+        self.assertIn("Skipped (key off): 0105 010D", out)
+        self.assertTrue(e.closed)
+
+    def test_bus_init_error_is_key_off_no_data_is_not(self):
+        self.assertTrue(obd_tool.key_off_reply(["BUS INIT: ...ERROR"]))
+        self.assertTrue(obd_tool.key_off_reply(KEY_OFF))
+        self.assertFalse(obd_tool.key_off_reply(["NO DATA"]))
+        self.assertFalse(obd_tool.key_off_reply(["41 0C 0B B8"]))
+
+    def test_key_on_batch_unchanged(self):
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["41 0C 0B B8"]], "0105": [["NO DATA"]]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "010C: ['41 0C 0B B8']\n0105: ['NO DATA']\n")
+
+    def test_wait_until_key_on(self):
+        rc, out, e, slept = self.run_raw(["--wait", "10", "010C", "0105"],
+                                         {"010C": [KEY_OFF, KEY_OFF, ["41 0C 00 00"]], "0105": [["41 05 3C"]]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(slept, [obd_tool.KEY_OFF_POLL_S] * 2)
+        self.assertNotIn("KEY OFF:", out)
+        self.assertIn("010C: ['41 0C 00 00']", out)
+        self.assertIn("0105: ['41 05 3C']", out)
+
+    def test_wait_gives_up_on_a_wall_clock_deadline(self):
+        """Review: each re-ask takes up to 10 s with the key off, so --wait counts real time, not just sleeps."""
+        rc, out, e, slept = self.run_raw(["--wait", "60", "010C", "0105"], {"010C": [KEY_OFF]}, cmd_s=10.0)
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertEqual(out.count("KEY OFF:"), 1)
+        self.assertNotIn("0105", e.sent)
+        asks = e.sent.count("010C")
+        # 60 s at 12 s per (2 s sleep + 10 s ask): 1 first ask + 5 re-asks, not 30 re-asks (sleep sum = 60)
+        self.assertLessEqual(asks, 6)
+        self.assertLess(sum(slept), 60)
+
+    def test_wait_short_deadline(self):
+        rc, out, e, slept = self.run_raw(["--wait", "4", "010C"], {"010C": [KEY_OFF]})
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertLessEqual(sum(slept), 4)
+        self.assertEqual(out.count("KEY OFF:"), 1)
+
+    def test_searching_only_reads_the_late_reply(self):
+        """Review: a reply that is only SEARCHING... (search outlasted the wait) is read on, so a late UNABLE TO
+        CONNECT isn't lost and 0105 never goes to a busy adapter."""
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["SEARCHING..."]]}, late=[["UNABLE TO CONNECT"]])
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertEqual(e.sent, ["010C", "<more>"])
+        self.assertEqual(out.count("KEY OFF:"), 1)
+        self.assertIn("Skipped (key off): 0105", out)
+
+    def test_searching_only_late_data_is_printed(self):
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["SEARCHING..."]], "0105": [["41 05 7B"]]},
+                                     late=[["41 0C 00 00"]])
+        self.assertEqual(rc, 0)
+        self.assertIn("010C: ['SEARCHING...', '41 0C 00 00']", out)
+        self.assertIn("0105: ['41 05 7B']", out)
+
+    def test_searching_with_nothing_late_asks_once_more_then_no_answer(self):
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["SEARCHING..."]]})
+        self.assertEqual(rc, obd_tool.NO_ANSWER_EXIT)
+        self.assertEqual(e.sent, ["010C", "<more>", "010C"])   # one retry, then the checks
+        self.assertNotIn("KEY OFF:", out)
+        self.assertEqual(out.count("NO ANSWER:"), 1)
+        self.assertNotIn("0105", e.sent)
+
+    def test_empty_reply_is_adapter_no_answer_not_key_off(self):
+        """Review 2: an adapter that sends nothing is not "key off" (all() over [] was True)."""
+        self.assertFalse(obd_tool.searching_only([]))
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [[]]})
+        self.assertEqual(rc, obd_tool.NO_ANSWER_EXIT)
+        self.assertNotEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertEqual(e.sent, ["010C", "<more>", "010C"])
+        self.assertIn("NO ANSWER: the adapter didn't answer 010C (no reply", out)
+        self.assertNotIn("KEY OFF", out)
+        self.assertIn("Skipped (no answer): 0105", out)
+        import car_checks as cc
+        self.assertFalse(cc.raw_key_off(rc, out))
+        self.assertEqual(cc.rpm_coolant(out), (None, None))
+
+    def test_stopped_is_no_answer_not_data(self):
+        for first in (["STOPPED"], ["SEARCHING...", "STOPPED"]):
+            with self.subTest(first):
+                rc, out, e, _ = self.run_raw(["010C"], {"010C": [first, first]})
+                self.assertEqual(rc, obd_tool.NO_ANSWER_EXIT)
+                self.assertNotIn("010C: [", out)
+                self.assertEqual(e.sent, ["010C", "<more>", "010C"])
+        rc, out, _, _ = self.run_raw(["010C"], {"010C": [["STOPPED"], ["41 0C 00 00"]]})   # the retry answers
+        self.assertEqual(rc, 0)
+        self.assertIn("010C: ['41 0C 00 00']", out)
+
+    def test_wait_equals_form(self):
+        self.assertEqual(obd_tool.raw_args(["--wait=120", "010C"]), (["010C"], 120.0))
+        self.assertEqual(obd_tool.raw_args(["010C", "--wait", "30"]), (["010C"], 30.0))
+        with self.assertRaises(SystemExit):
+            obd_tool.raw_args(["--wait=x"])
+
+    def test_gate_parser_reads_key_off_output(self):
+        """car_checks' gate parses this output: no reply lines, so rpm/coolant are None and raw_key_off is True."""
+        import car_checks as cc
+        rc, out, _, _ = self.run_raw(["010C", "0105"], {"010C": [KEY_OFF]})
+        self.assertEqual(cc.rpm_coolant(out), (None, None))
+        self.assertTrue(cc.raw_key_off(rc, out))
+
+
 class ReviewErrorReplies(unittest.TestCase):
     """Review of #39: error replies and truncated multi-frame replies are undecoded, never "none" or complete."""
 

@@ -801,7 +801,8 @@ class CapturesAcrossAnOutage(unittest.TestCase):
         # drive_watch turns the file into a spoken alert
         import drive_watch
         w = drive_watch.Watch(dict(drive_watch.DEFAULTS), speak=True)
-        with mock.patch("drive_watch.pu.speak") as sp, contextlib.redirect_stdout(buf := io.StringIO()):
+        with mock.patch("drive_watch.pu.voice_enabled", return_value=True), mock.patch("drive_watch.pu.speak") as sp, \
+                contextlib.redirect_stdout(buf := io.StringIO()):
             w.codes_off(off)
         sp.assert_called_once_with(off["say"])
         self.assertIn("ALERT code watch off from", buf.getvalue())

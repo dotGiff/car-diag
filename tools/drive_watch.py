@@ -189,8 +189,10 @@ class Watch:
         return (self.last_move_t - self.move_t) if self.move_t is not None and self.last_move_t is not None else 0.0
 
     def say(self, words):
+        """--speak: print `CUE HH:MM:SS words` (the same line `cue` prints, so the session can write the spoken
+        words in chat), then say them; a speech failure never stops the watch."""
         if self.speak:
-            pu.speak(words)
+            pu.say_cue(words)
 
     def alert(self, msg, words=None):
         self.alerts += 1
@@ -300,8 +302,10 @@ class Watch:
         if self.drive_cue and not self.cue_said and self.move_t is not None and self.drive_s() >= self.drive_cue * 60:
             self.cue_said = True
             words = f"{self.drive_cue:g} minutes driven. Park when safe."
-            emit(f"CUE {wall} {words}")
-            self.say(words)
+            if self.speak:   # say_cue prints the one CUE line (stamped with the log row's time), then speaks
+                pu.say_cue(words, stamp=wall)
+            else:
+                emit(f"CUE {wall} {words}")
 
     def summary(self, period):
         w, self.win = self.win, []
