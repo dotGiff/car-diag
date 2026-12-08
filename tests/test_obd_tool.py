@@ -440,12 +440,44 @@ class RawKeyOff(unittest.TestCase):
         self.assertIn("010C: ['SEARCHING...', '41 0C 00 00']", out)
         self.assertIn("0105: ['41 05 7B']", out)
 
-    def test_searching_with_nothing_late_asks_once_more_then_key_off(self):
+    def test_searching_with_nothing_late_asks_once_more_then_no_answer(self):
         rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["SEARCHING..."]]})
-        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
-        self.assertEqual(e.sent, ["010C", "<more>", "010C"])   # one retry, then the key-off check
-        self.assertEqual(out.count("KEY OFF:"), 1)
+        self.assertEqual(rc, obd_tool.NO_ANSWER_EXIT)
+        self.assertEqual(e.sent, ["010C", "<more>", "010C"])   # one retry, then the checks
+        self.assertNotIn("KEY OFF:", out)
+        self.assertEqual(out.count("NO ANSWER:"), 1)
         self.assertNotIn("0105", e.sent)
+
+    def test_empty_reply_is_adapter_no_answer_not_key_off(self):
+        """Review 2: an adapter that sends nothing is not "key off" (all() over [] was True)."""
+        self.assertFalse(obd_tool.searching_only([]))
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [[]]})
+        self.assertEqual(rc, obd_tool.NO_ANSWER_EXIT)
+        self.assertNotEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertEqual(e.sent, ["010C", "<more>", "010C"])
+        self.assertIn("NO ANSWER: the adapter didn't answer 010C (no reply", out)
+        self.assertNotIn("KEY OFF", out)
+        self.assertIn("Skipped (no answer): 0105", out)
+        import car_checks as cc
+        self.assertFalse(cc.raw_key_off(rc, out))
+        self.assertEqual(cc.rpm_coolant(out), (None, None))
+
+    def test_stopped_is_no_answer_not_data(self):
+        for first in (["STOPPED"], ["SEARCHING...", "STOPPED"]):
+            with self.subTest(first):
+                rc, out, e, _ = self.run_raw(["010C"], {"010C": [first, first]})
+                self.assertEqual(rc, obd_tool.NO_ANSWER_EXIT)
+                self.assertNotIn("010C: [", out)
+                self.assertEqual(e.sent, ["010C", "<more>", "010C"])
+        rc, out, _, _ = self.run_raw(["010C"], {"010C": [["STOPPED"], ["41 0C 00 00"]]})   # the retry answers
+        self.assertEqual(rc, 0)
+        self.assertIn("010C: ['41 0C 00 00']", out)
+
+    def test_wait_equals_form(self):
+        self.assertEqual(obd_tool.raw_args(["--wait=120", "010C"]), (["010C"], 120.0))
+        self.assertEqual(obd_tool.raw_args(["010C", "--wait", "30"]), (["010C"], 30.0))
+        with self.assertRaises(SystemExit):
+            obd_tool.raw_args(["--wait=x"])
 
     def test_gate_parser_reads_key_off_output(self):
         """car_checks' gate parses this output: no reply lines, so rpm/coolant are None and raw_key_off is True."""

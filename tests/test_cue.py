@@ -119,7 +119,7 @@ class Stats(unittest.TestCase):
                   readiness={"MISFIRE_MONITORING": "complete", "CATALYST_MONITORING": "incomplete",
                              "EVAPORATIVE_SYSTEM_MONITORING": "incomplete", "EGR_SYSTEM": "not_supported"})
         t = cue.stats_text(self.v)
-        self.assertEqual(t, "Last scan 12/05 at 10:14. Check engine light off. 1 stored code: P0456. "
+        self.assertEqual(t, "Scan 12/05 at 10:14. Check engine light off. 1 stored code: P0456. "
                             "No pending codes. 2 permanent codes: P0456, P0442. 2 monitors not ready. "
                             "Battery 12.4 volts.")
 
@@ -129,14 +129,31 @@ class Stats(unittest.TestCase):
         self.save("2026-12-05_0930", mil=False, pids={"RPM": {"value": 780.0, "units": "rpm"}},
                   codes={"stored": [], "pending": [], "permanent": []})
         t = cue.stats_text(self.v)
-        self.assertTrue(t.startswith("Last scan 12/05 at 09:00."), t)
+        self.assertTrue(t.startswith("Key-on scan 12/05 at 09:00."), t)
         self.assertIn("1 stored code: P0456.", t)
 
     def test_falls_back_to_newest_when_no_key_on_scan(self):
         for stamp, rpm in (("2026-12-04_0900", 700.0), ("2026-12-05_0930", 780.0)):
             self.save(stamp, mil=False, pids={"RPM": {"value": rpm, "units": "rpm"}},
                       codes={"stored": [], "pending": [], "permanent": []})
-        self.assertTrue(cue.stats_text(self.v).startswith("Last scan 12/05 at 09:30."))
+        self.assertTrue(cue.stats_text(self.v).startswith("Scan 12/05 at 09:30."))
+
+    def test_old_key_on_scan_not_preferred_over_newer_day(self):
+        """Review 2: a key-on scan from an earlier day never stands in for today's hot scan."""
+        self.save("2026-12-01_0800", mil=True, pids={"RPM": {"value": 0, "units": "rpm"}},
+                  codes={"stored": ["P0300"], "pending": [], "permanent": []})
+        self.save("2026-12-05_0930", mil=False, pids={"RPM": {"value": 780.0, "units": "rpm"}},
+                  codes={"stored": [], "pending": [], "permanent": []})
+        t = cue.stats_text(self.v)
+        self.assertTrue(t.startswith("Scan 12/05 at 09:30."), t)
+        self.assertNotIn("P0300", t)
+        self.assertNotIn("Last scan", t)
+
+    def test_rpm_not_read_is_not_key_on(self):
+        self.save("2026-12-05_0900", mil=False, not_read=["pids"], codes={"stored": [], "pending": [], "permanent": []})
+        self.save("2026-12-05_0930", mil=False, pids={"RPM": {"value": 780.0, "units": "rpm"}},
+                  codes={"stored": [], "pending": [], "permanent": []})
+        self.assertTrue(cue.stats_text(self.v).startswith("Scan 12/05 at 09:30."))
 
     def test_unknowns_are_never_none(self):
         self.save("2026-12-05_1014", mil=None, dtc_undecoded=["03"], not_read=["readiness", "pids"],
@@ -158,7 +175,7 @@ class Stats(unittest.TestCase):
         self.assertEqual(rc, 0)
         said = sp.call_args[0][0]
         self.assertIn("Check engine light off. No stored codes.", said)
-        self.assertRegex(out, CUE_LINE.format(r"Last scan 12/05 at 10:14\..*"))
+        self.assertRegex(out, CUE_LINE.format(r"Scan 12/05 at 10:14\..*"))
         self.assertIn(said, out)   # the spoken words are the printed words
 
     def test_cli_no_scans(self):

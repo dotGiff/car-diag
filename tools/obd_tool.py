@@ -14,7 +14,9 @@ macOS (tested), Linux and Windows. Windows cmd/PowerShell: `.\\diag.cmd` instead
   ./diag <vehicle> obd_tool live [secs]    # engine running: log fuel trims/O2/etc to CSV
   ./diag <vehicle> obd_tool raw 0100 ...   # send raw commands, print raw replies (read-only modes only)
   ./diag <vehicle> obd_tool raw --wait 120 010C 0105  # key off (UNABLE TO CONNECT): one KEY OFF line, the
-                                           #   other OBD requests skipped, exit 3; --wait S: wait for key on
+                                           #   other OBD requests skipped, exit 3; --wait S (or --wait=S): wait
+                                           #   for key on; adapter silent = NO ANSWER line, exit 4. Key-off
+                                           #   detection needs ATSP0 (default); after ATSP6 it's CAN ERROR/NO DATA
   ./diag <vehicle> obd_tool clear --yes    # WRITE: Mode 04 clear codes. Key ON, engine OFF.
                                            #   Only with the owner's explicit approval this session.
 
@@ -586,41 +588,48 @@ def key_off_reply(lines):
     return False
 
 
+NO_ANSWER_EXIT = 4      # `raw` exit code when the adapter itself gave no usable reply (not key off)
+NO_ANSWER_MARK = "NO ANSWER:"
+
+
 def searching_only(lines):
-    """True when the reply is only `SEARCHING...` (or nothing): the protocol search outlasted the wait, so the
-    answer (data or UNABLE TO CONNECT) is still coming and the adapter is busy."""
-    return all("SEARCHING" in l.upper() for l in lines or [])
+    """True when the reply is non-empty and every line is `SEARCHING...`: the protocol search outlasted the wait,
+    so the answer (data or UNABLE TO CONNECT) is still coming and the adapter is busy."""
+    return bool(lines) and all("SEARCHING" in l.upper() for l in lines)
 
 
-def no_ecu(lines):
-    """Key off / no ECU: UNABLE TO CONNECT or BUS INIT ERROR, or a search that never finished (see raw_ask)."""
-    return key_off_reply(lines) or searching_only(lines)
+def no_reply(lines):
+    """True when the reply carries nothing: empty, or only SEARCHING... / STOPPED lines (STOPPED = the adapter cut
+    the request short). Never data, never key off by itself."""
+    return all(("SEARCHING" in l.upper() or l.strip().upper() == "STOPPED") for l in lines or [])
 
 
 def raw_ask(e, n, wait=10):
-    """Send one request; a SEARCHING...-only reply gets its late lines read (Elm.more), and if there are still none
-    the request is asked once more, so a late UNABLE TO CONNECT isn't lost and the next request never goes to a
-    busy adapter."""
+    """Send one request; a reply with nothing in it (no_reply: SEARCHING... only, STOPPED, empty) gets its late
+    lines read (Elm.more), and if there are still none the request is asked once more, so a late UNABLE TO CONNECT
+    isn't lost and the next request never goes to a busy adapter."""
     r = e.cmd(n, wait=wait)
-    if searching_only(r):
+    if no_reply(r):
         r = r + e.more(wait=wait)
-        if searching_only(r):
+        if no_reply(r):
             r = e.cmd(n, wait=wait)
     return r
 
 
 def raw_args(args):
-    """(commands, wait seconds) from `raw [--wait S] cmd ...`."""
+    """(commands, wait seconds) from `raw [--wait S | --wait=S] cmd ...`."""
     cmds, wait, i = [], 0.0, 0
     while i < len(args):
-        if args[i] == "--wait":
+        a = args[i]
+        if a == "--wait" or a.startswith("--wait="):
+            val = a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < len(args) else "")
             try:
-                wait = float(args[i + 1])
-            except (IndexError, ValueError):
+                wait = float(val)
+            except ValueError:
                 sys.exit("raw --wait needs seconds, e.g. --wait 120")
-            i += 2
+            i += 1 if "=" in a else 2
             continue
-        cmds.append(args[i])
+        cmds.append(a)
         i += 1
     return cmds, wait
 
@@ -629,7 +638,11 @@ def raw(args):
     """Send read-only commands. Key off (UNABLE TO CONNECT): one KEY OFF line, the remaining OBD requests are
     skipped (AT/ST commands still run) and the exit code is KEY_OFF_EXIT; `--wait S` first re-asks that request
     every KEY_OFF_POLL_S seconds until S seconds (wall clock) have passed for the key to come on; a re-ask under
-    way at the deadline may finish past it. A SEARCHING...-only reply is read on / asked once more (raw_ask)."""
+    way at the deadline may finish past it. A reply with nothing in it (SEARCHING... only, STOPPED, empty) is read
+    on and asked once more (raw_ask); still nothing = NO ANSWER line ("adapter didn't answer"), the remaining OBD
+    requests skipped, exit NO_ANSWER_EXIT (not key off).
+    Key-off detection relies on ATSP0 (auto protocol search, open_adapter's default): after an explicit ATSP6 in the
+    batch the adapter answers a key-off car with CAN ERROR / NO DATA instead, which `raw` prints as replies."""
     cmds, wait = raw_args(args)
     bad = [(c, blocked(c)) for c in cmds if blocked(c)]
     if bad:  # refuse before touching the adapter
@@ -638,37 +651,44 @@ def raw(args):
         sys.exit("Allowed: modes " + ", ".join(sorted(READ_MODES)) + " and informational AT/ST commands. "
                  "To clear codes (owner approval required): ./diag <vehicle> obd_tool clear --yes")
     e = open_adapter()
-    key_off, skipped = None, []
+    stop, skipped = None, []   # stop: "key off" | "no answer" once an OBD request got that
     try:
         for c in cmds:
             n = normalize(c)
             obd = not n.startswith(("AT", "ST"))
-            if obd and key_off:
+            if obd and stop:
                 skipped.append(c)
                 continue
             r = raw_ask(e, n) if obd else e.cmd(n, wait=10)
-            if obd and no_ecu(r) and wait > 0:
+            empty = lambda x: key_off_reply(x) or no_reply(x)  # noqa: E731
+            if obd and empty(r) and wait > 0:
                 print(f"No ECU answered {c} (key off?): waiting up to {wait:.0f} s for the key to come on...",
                       flush=True)
                 deadline = time.monotonic() + wait   # a real deadline: each re-ask can itself take 10-30 s
-                while no_ecu(r) and time.monotonic() < deadline:
+                while empty(r) and time.monotonic() < deadline:
                     time.sleep(max(0.0, min(KEY_OFF_POLL_S, deadline - time.monotonic())))
                     if time.monotonic() >= deadline:
                         break
                     r = raw_ask(e, n)
-            if obd and no_ecu(r):
-                key_off = c
-                print(f"{KEY_OFF_MARK} no ECU answered {c} (adapter: {' / '.join(r) or 'no reply'}). Turn the key on "
+            if obd and key_off_reply(r):
+                stop = "key off"
+                print(f"{KEY_OFF_MARK} no ECU answered {c} (adapter: {' / '.join(r)}). Turn the key on "
                       "(engine off is fine), then retry. If the key is on, no engine computer is answering on "
                       "this port.", flush=True)
+                continue
+            if obd and no_reply(r):
+                stop = "no answer"
+                print(f"{NO_ANSWER_MARK} the adapter didn't answer {c} ({' / '.join(r) or 'no reply'}, asked twice). "
+                      "Not a key-off reply: check the adapter is seated and powered, or unplug and replug it, then "
+                      "retry.", flush=True)
                 continue
             print(f"{c}: {r}")
     finally:
         e.close()
-    if key_off:
+    if stop:
         if skipped:
-            print("Skipped (key off): " + " ".join(skipped))
-        sys.exit(KEY_OFF_EXIT)
+            print(f"Skipped ({stop}): " + " ".join(skipped))
+        sys.exit(KEY_OFF_EXIT if stop == "key off" else NO_ANSWER_EXIT)
 
 
 def parse_clear_reply(lines):

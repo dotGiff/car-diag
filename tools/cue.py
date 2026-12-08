@@ -17,8 +17,8 @@ Then say TEXT, and optionally:
                        meets COND, then say --then if given (e.g. confirm 'rpm>=2300' after "Raise to 2,500")
 
 Or, instead of TEXT:
-  --stats              say a short summary of the newest key-on scan (RPM 0 or none; else the newest scan): light,
-                       stored/pending/permanent codes, monitors not ready, battery volts. Files only, no adapter.
+  --stats              say a short summary of the newest scan, or of that day's newest key-on scan (RPM 0):
+                       light, stored/pending/permanent codes, monitors not ready, battery volts. Files only, no adapter.
 
 Prints `CUE HH:MM:SS <text>` for every cue, before speaking (also when voice is off or speech fails), so the
 session can write the same words in chat: the owner may be out of earshot.
@@ -48,24 +48,34 @@ def _n(n, word):
 
 
 def stats_text(vdir):
-    """Short spoken summary of the newest key-on scan (engine off: RPM 0 or not read), else the newest scan
-    (scans/scan_*): check engine light, codes, monitors not ready, battery volts. Read-only: files only, never
-    the adapter. None when there's no scan."""
+    """Short spoken summary of a saved scan (scans/scan_*): the newest key-on scan (pids read, RPM exactly 0) from
+    the same day as the newest scan, else the newest scan. Says which: "Key-on scan <date time>" or "Scan <date
+    time>". Check engine light, codes, monitors not ready, battery volts. Read-only: files only, never the adapter.
+    None when there's no scan."""
     import scan_data as sd
     files = sd.scan_files(vdir)
     if not files:
         return None
-    rec = None
-    for p in reversed(files):
-        r = sd.load_scan(p) or {}
+
+    def key_on(r):
+        if "pids" in sd.not_read(r):
+            return False
         rpm = ((r.get("pids") or {}).get("RPM") or {}).get("value")
-        if rec is None:
-            rec = r                     # the newest scan: the fallback
-        if rpm in (None, 0, 0.0):
+        return isinstance(rpm, (int, float)) and not isinstance(rpm, bool) and rpm == 0
+
+    newest = sd.load_scan(files[-1]) or {}
+    day = str(newest.get("taken_at") or "")[:10]
+    rec = newest
+    for p in reversed(files):
+        r = newest if p == files[-1] else (sd.load_scan(p) or {})
+        if str(r.get("taken_at") or "")[:10] != day:
+            break   # older days: fall back to the newest scan
+        if key_on(r):
             rec = r
             break
     taken = str(rec.get("taken_at") or "")
-    parts = [f"Last scan {taken[5:10].replace('-', '/')} at {taken[11:16]}." if len(taken) >= 16 else "Last scan."]
+    label = "Key-on scan" if key_on(rec) else "Scan"
+    parts = [f"{label} {taken[5:10].replace('-', '/')} at {taken[11:16]}." if len(taken) >= 16 else f"{label}."]
     nr, bad = sd.not_read(rec), sd.unreadable(rec)
     mil = rec.get("mil")
     parts.append("Check engine light unknown." if mil is None or "readiness" in nr else
@@ -134,7 +144,7 @@ def countdown(secs, then):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="diag <vehicle> cue", description=__doc__.split("\n")[0])
     ap.add_argument("text", nargs="?")
-    ap.add_argument("--stats", action="store_true", help="say a summary of the newest key-on scan (read-only)")
+    ap.add_argument("--stats", action="store_true", help="say a summary of the newest (key-on) scan (read-only)")
     ap.add_argument("--when", metavar="GLOB")
     ap.add_argument("--active", action="store_true")
     ap.add_argument("--until", action="append", default=[], metavar="COND")
