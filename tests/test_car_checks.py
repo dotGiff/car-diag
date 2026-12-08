@@ -788,14 +788,15 @@ class WholePass(Base):
         self.assertEqual(rc, 2)
         self.car.modules_restored = True
         n = len(self.car.calls)
+        self.said.clear()
         rc, st = self.run_("keyon", resume=True)
         self.assertEqual(rc, 0)
         again = self.car.calls[n:]
         self.assertNotIn("module discover", again)
-        # #100: a resume reads RPM before phase A says anything; that read stands in for the gate's own
-        self.assertEqual(again, ["obd_tool raw 010C 0105", "obd_tool probe", "obd_tool scan",
-                                 "obd_tool scan --modules", "obd_tool scan"])
-        self.assertIn("Key on. Engine off.", self.said)   # engine off: phase A runs as before
+        # #100: a resume reads RPM before phase A says anything, and the gate reads it again after probe
+        self.assertEqual(again, ["obd_tool raw 010C 0105", "obd_tool probe", "obd_tool raw 010C 0105",
+                                 "obd_tool scan", "obd_tool scan --modules", "obd_tool scan"])
+        self.assertEqual(self.said, ["Phase A. Scanning, engine off."])   # engine off: an informational cue only
         self.assertEqual(self.grades(st)["80.restored"], cc.PASS)
 
     def test_new_run_keeps_unfinished_state(self):
@@ -1958,6 +1959,19 @@ class OnePassOneReport(Base):
         self.assertIn("Start a second pass with its own report? [y/N]", self.asked[-1])
         self.assertNotEqual(st["report"], first["report"])
         self.assertEqual(self.reports(), [f"{DAY}_car-checks.md", f"{DAY}_car-checks_2.md"])
+        kept = list((self.vdir / "logs").glob(".car_checks_*.json"))   # the finished pass is archived, not lost
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(json.loads(kept[0].read_text())["report"], first["report"])
+
+    def test_new_over_a_finished_pass_archives_it(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = ["", ""]
+        rc, first = self.run_()
+        rc, st = self.run_("pi", interactive=False, new=True)
+        self.assertEqual(rc, 0)
+        kept = list((self.vdir / "logs").glob(".car_checks_*.json"))
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(all(v["status"] == "done" for v in json.loads(kept[0].read_text())["phases"].values()))
 
     def test_finished_pass_terminal_default_is_no(self):
         self.car.rpm = [0, 0, 750]
@@ -2099,7 +2113,32 @@ class ResumeFitsTheEngine(Base):
         rc, st = self.run_("keyon", resume=True, interactive=False)
         self.assertEqual(rc, 0)
         self.assertEqual(st["phases"]["keyon"]["status"], "done")
-        self.assertEqual(self.said, ["Key on. Engine off."])          # only after the gate saw the engine off
+        self.assertEqual(self.said, ["Phase A. Scanning, engine off."])   # only after the gate saw it off
+
+    def test_crank_during_probe_is_seen_by_the_gate(self):
+        self.start_pass()
+        self.car.rpm = [0, 780]                                        # off at the pre-read, cranked during probe
+        n = len(self.car.calls)
+        rc, st = self.run_("keyon", resume=True, interactive=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.said, [])
+        self.assertEqual(self.car.calls[n:], ["obd_tool raw 010C 0105", "obd_tool probe", "obd_tool raw 010C 0105"])
+        self.assertEqual(st["phases"]["keyon"]["status"], "skipped")
+
+    def test_resume_without_a_saved_pass_still_reads_first(self):
+        self.car.rpm, self.car.coolant = [780], [88]                   # no logs/.car_checks.json (other machine)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc, st = self.run_("keyon", resume=True, interactive=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("no saved car checks pass here", out.getvalue())
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.said, [])
+        for cue in self.KEYOFF:
+            self.assertNotIn(cue, self.said)
+        self.assertEqual(self.car.calls, ["obd_tool raw 010C 0105"])
+        self.assertEqual(st["phases"]["keyon"]["status"], "skipped")
 
     def test_engine_off_resume_runs_phase_a(self):
         self.start_pass()
@@ -2161,6 +2200,19 @@ class WarmGateScales(Base):
         self.assertGreaterEqual(sum(self.slept), cc.warm_gate_s(3) - cc.GATE_EVERY_S)
         self.assertLessEqual(sum(self.slept), cc.warm_gate_s(3) + cc.GATE_EVERY_S)
         self.assertIn("engine not warm yet (coolant 3 °C", st["phases"]["warm"]["reason"])
+
+    def test_wait_starts_when_the_engine_runs(self):
+        self.car.rpm, self.car.coolant = [0] * 6 + [750], [3]         # 3 min before the owner starts it
+        rc, st = self.run_("warm", interactive=False)
+        self.assertEqual(rc, 2)
+        self.assertGreaterEqual(sum(self.slept), 6 * cc.GATE_EVERY_S + cc.warm_gate_s(3))
+        self.assertLessEqual(sum(self.slept), 6 * cc.GATE_EVERY_S + cc.warm_gate_s(3) + cc.GATE_EVERY_S)
+
+    def test_engine_never_started_stops_after_15_min(self):
+        self.car.rpm, self.car.coolant = [0], [3]
+        rc, st = self.run_("warm", interactive=False)
+        self.assertEqual(rc, 2)
+        self.assertEqual(sum(self.slept), cc.GATE_MAX_S)
 
     def test_no_coolant_answer_then_cold_times_from_the_first_answer(self):
         self.car.rpm, self.car.coolant = [750], [None] * 4 + [5]      # first coolant answer after 2 min
