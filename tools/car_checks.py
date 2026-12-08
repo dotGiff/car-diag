@@ -21,7 +21,9 @@ Phases, in the order that changes the car's state least:
   warm   B. engine warm idle     gate rpm > 400 and coolant >= 80 C (polled every 30 s, up to 15 min, spoken cue);
                                  module probe (#78, #82), module read (#78), obd_log off/on --enhanced (#82),
                                  cat_temp_capture + its unittest (#83), plain scan after
-  drive  C. a 15-minute drive    drive start, Enter after parking, drive stop (#86): captures and row rate
+  drive  C. a 15-minute drive    drive start, Enter as you pull away, Enter after parking, drive stop (#86):
+                                 captures and row rate. The 15 minutes count from the first moving row (speed
+                                 above 0) or that first Enter, whichever is first, never from drive start (#99)
   pi     D. no adapter           cloud status / plan for the Dec 2 files (#84); the auto_drive steps on the Pi (#85)
 
 No terminal (Claude running it from chat, the Pi) or --no-prompt: nothing waits for input. Gates wait and then
@@ -54,6 +56,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
+import drive_clock  # noqa: E402  (#99: drive time counts from the first moving row)
 
 STATE_NAME = ".car_checks.json"
 SCHEMA = 1
@@ -1192,6 +1195,8 @@ class Session:
             raise Stop(why)
         self.ctx["stored_at_start"] = self.latest_stored()   # always the newest scan before this drive
         self.ctx["drive_t0"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.ctx["driving_at"] = None   # #99: when the owner said "I'm driving" (the drive clock), not yet
+        self.ctx["parked_said"] = False
         self.ctx["drive_running"] = True
         self.save()
         rc, out, log = self.tool("drive_start", ["drive", "start"])
@@ -1213,11 +1218,13 @@ class Session:
         if st.get("log") and st["log"] not in self.ctx.setdefault("pass_drives", []):
             self.ctx["pass_drives"].append(st["log"])
         self.save()
+        # #99: logging runs from now, but the 15 minutes count from the first moving row (or "I'm driving")
         if self.interactive:
-            self.say("Logging. Drive 15 minutes, then park and press Enter.")
+            self.say("Logging. Press Enter as you pull away.")
         else:
-            self.say("Logging. Drive 15 minutes, park, then run car checks parked.")
-            print(f"Logging. Drive 15 minutes, park, then run `{self.diag()} {self.vdir.name} car_checks parked`")
+            self.say("Logging. The 15 minutes start when the car moves. Park, then run car checks parked.")
+            print(f"Logging. The 15 minutes count from when the car first moves, not from now. Drive 15 minutes, "
+                  f"park, then run `{self.diag()} {self.vdir.name} car_checks parked`")
         print("Nobody touches the laptop while driving.")
         return True
 
@@ -1229,11 +1236,32 @@ class Session:
             if not self.interactive:
                 return "driving", msg
             try:
-                self.ask("Press Enter after you've parked: ")
+                # #99: the drive clock starts here or at the first moving row, whichever is first; never at
+                # `drive start` (the car may idle parked a long time first). A late Enter can't shorten it.
+                if not self.ctx.get("driving_at") and not self.ctx.get("parked_said"):
+                    a = self.ask("Press Enter as you pull away: the 15 minutes count from then, or from when the "
+                                 "car first moves (type 'p' if you've already driven and parked): ")
+                    if a.strip().lower().startswith("p"):
+                        self.ctx["parked_said"] = True
+                    else:
+                        self.ctx["driving_at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        self.say("Drive clock started. Drive 15 minutes, then park and press Enter.")
+                    self.save()
+                if not self.ctx.get("parked_said"):
+                    self.ask("Press Enter after you've parked: ")
             except EOFError:
                 return "driving", msg
         self.c_stop_and_grade()
         return "done", ""
+
+    def drive_clock(self, csvp, started):
+        """#99: the drive log's clocks; the drive clock starts at its first moving row or when the owner said
+        "I'm driving" (that time as seconds after `drive start`, which is about the log's t_s), whichever is first."""
+        said = None
+        at, t0 = _when(self.ctx.get("driving_at")), started
+        if at and t0:
+            said = max(0.0, (at - t0).total_seconds())
+        return drive_clock.clock(csvp, said) if csvp else None
 
     def own_json(self):
         """.drive.json when it is this pass's drive (started at or after drive_t0) and not stopped, else None."""
@@ -1330,10 +1358,26 @@ class Session:
             self.ctx["left_running_pid"] = stray
             self.ctx["left_running_boot"] = st.get("boot_id") or self.boot_id()   # the logger's boot
             self.ctx["left_running_ctime"] = st.get("log_ctime") or self.ctx.get("drive_ctime")
-        length = wall or (rate or {}).get("seconds") or 0
-        short = (f"drive was {length / 60:.1f} min, the check needs {DRIVE_MIN_S // 60}+; drive again: "
-                 + self.redo_cmd("drive", 86)
-                 if rate and rate["rows"] and length < DRIVE_MIN_S else "")
+        clk = self.drive_clock(csvp, a)
+        ev.append(drive_clock.describe(clk))
+        length = clk["drive_s"] if clk else 0   # #99: from the first moving row (or "I'm driving"), never key on
+        if not rate or not rate["rows"]:
+            short = ""
+        elif not clk or not clk["has_speed"]:
+            short = "can't tell when the drive began (no speed column in the drive log): drive again: " \
+                + self.redo_cmd("drive", 86)
+        elif clk["start"] is None:
+            short = (f"the car never moved in the log (speed 0 for all {clk['capture_s'] / 60:.1f} min of logging): "
+                     "drive again: " + self.redo_cmd("drive", 86))
+        elif length < DRIVE_MIN_S:
+            short = (f"drive was {length / 60:.1f} min from "
+                     + ("the first moving row" if clk["start"] == "moving" else "when you said you were driving")
+                     + (f" (logging ran {clk['capture_s'] / 60:.1f} min, {clk['before_s'] / 60:.1f} of it before)"
+                        if clk["before_s"] >= 60 else "")
+                     + f", the check needs {DRIVE_MIN_S // 60}+; drive again: " + self.redo_cmd("drive", 86))
+        else:
+            short = ""
+        self.ctx["drive_clock"] = drive_clock.record(clk)
         if not rate or not rate["rows"]:
             self.grade("86.drive", FAIL, f"couldn't read: drive log {'unreadable' if not rate else 'empty'} "
                        f"(drive stop exit {rc})", ev, files)
@@ -1357,7 +1401,9 @@ class Session:
             self.grade("86.drive", LOOK, f"the log covers {rate['seconds'] / 60:.1f} of the drive's {wall / 60:.1f} "
                        "min: the logger stopped early (power cut, unplugged adapter?)", ev, files)
         else:
-            self.grade("86.drive", PASS, f"stopped; {rate['rows']} rows over {rate['seconds'] / 60:.1f} min"
+            self.grade("86.drive", PASS, f"stopped; drove {length / 60:.1f} min from "
+                       + ("the first moving row" if clk["start"] == "moving" else "when you said you were driving")
+                       + f"; {rate['rows']} rows over {rate['seconds'] / 60:.1f} min of logging"
                        + (f" of {wall / 60:.1f}" if wall else ""), ev, files)
         import capture
         caps = []

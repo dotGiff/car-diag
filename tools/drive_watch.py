@@ -12,7 +12,10 @@ Each stdout line is one notification, so output is sparse and flushed per line:
   WATCHING ...  once at start
   ALERT ...     immediately: coolant hot, charging voltage out of range while running, sustained lean
                 at speed, log stalled (no new rows for 60 s)
-  SUMMARY ...   every --every seconds: speed, rpm, total fuel trim (idle vs moving), wideband λ medians,
+  MOVING ...    once, at the first row with speed above 0: the drive clock starts there (#99). Logging may
+                start earlier (key on, parked idle); that time is never counted as drive time
+  SUMMARY ...   every --every seconds: drive time since the car first moved ("drive 12min", or "not moving
+                yet"), then speed, rpm, total fuel trim (idle vs moving), wideband λ medians,
                 coolant, volts, downstream O2 0.45 V crossings, for the rows since the last summary
   WATCH ...     (--evap only) once, when fuel level leaves 25–75%: the evap monitor won't run this drive
   ALERT ... capture   a capture trigger fired (new engine code / check engine light): the logger saved
@@ -22,7 +25,8 @@ Each stdout line is one notification, so output is sparse and flushed per line:
                 (<log stem>_codewatch_off.json): codes after that time aren't captured; --speak says
                 "Code watch off. Codes after HH:MM aren't captured."
   RESUMED ...   rows started arriving again after a stall alert
-  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals, then exit 0. Not while the logger
+  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals (drive time from the first
+                moving row), then exit 0. Not while the logger
                 is alive and retrying an adapter that isn't answering (its heartbeat file, capture.logger_paused)
 
 Starts at the current end of the file (only rows written after start are analysed); waits for the
@@ -146,6 +150,7 @@ class Watch:
         self.tot = {"mph": 0.0, "rpm": 0.0, "cool": None, "vmin": None, "vmax": None}
         self.alerts = 0
         self.running_since = None
+        self.move_t, self.move_wall, self.last_t = None, None, None   # the drive clock: first moving row (#99)
         self.ep = {"hot": Episode(2), "vlow": Episode(3), "vhigh": Episode(3),
                    "leanB1": Episode(th["lambda_secs"]), "leanB2": Episode(th["lambda_secs"])}
 
@@ -178,6 +183,11 @@ class Watch:
         self.n_all += 1
         self.first_wall = self.first_wall or r["wall"]
         self.last_wall = r["wall"]
+        if r.get("t_s") is not None:
+            self.last_t = r["t_s"]
+            if self.move_t is None and r["mph"] is not None and r["mph"] > 0:
+                self.move_t, self.move_wall = r["t_s"], r["wall"]
+                emit(f"MOVING {r['wall']} the car first moved: the drive clock starts now")
         self.check(r)
         self.totals(r)
 
@@ -234,6 +244,12 @@ class Watch:
                            f"{r['mph']:.0f} mph (closed loop wants 0.97–1.03)",
                            f"Bank {bank[1]} running lean at speed.")
 
+    def drive_clock(self):
+        """Drive time from the first moving row, never from the first logged row (#99)."""
+        if self.move_t is None or self.last_t is None:
+            return "not moving yet"
+        return f"drive {max(0.0, self.last_t - self.move_t) / 60:.0f}min"
+
     def summary(self, period):
         w, self.win = self.win, []
         if not w:
@@ -262,7 +278,7 @@ class Watch:
         cool, volts = col("coolant_C"), [r["module_V"] for r in w
                                           if r.get("module_V") is not None and (r.get("rpm") or 0) > 500]
         span = f"{period / 60:.0f}min" if period >= 120 else f"{period:.0f}s"
-        parts = [f"SUMMARY {w[-1]['wall']} last {span} n={len(w)}",
+        parts = [f"SUMMARY {w[-1]['wall']} {self.drive_clock()}, last {span} n={len(w)}",
                  f"mph {min(mph):.0f}/{statistics.mean(mph):.0f}/{max(mph):.0f}" if mph else "mph -",
                  f"rpm avg {statistics.mean(rpm):.0f} max {max(rpm):.0f}" if rpm else "rpm -",
                  f"trim idle {trims(idle)} moving {trims(moving)}",
@@ -278,7 +294,9 @@ class Watch:
             return f"ENDED no rows arrived in {quiet:.0f}s (logger never started?)"
         v = f"{T['vmin']:.1f}-{T['vmax']:.1f} V" if T["vmin"] is not None else "V -"
         cool = f"{T['cool']:.0f}" if T["cool"] is not None else "-"
-        return (f"ENDED no new rows for {quiet:.0f}s; watched {self.first_wall}-{self.last_wall}, "
+        moved = (f"{self.drive_clock()} from the first move at {self.move_wall}" if self.move_t is not None
+                 else "never moved")
+        return (f"ENDED no new rows for {quiet:.0f}s; watched {self.first_wall}-{self.last_wall}, {moved}, "
                 f"{self.n_all} rows, max {T['mph']:.0f} mph, max {T['rpm']:.0f} rpm, "
                 f"coolant max {cool}C, {v}, {self.alerts} alerts")
 
