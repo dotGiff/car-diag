@@ -324,6 +324,90 @@ class RawGuardAllowList(unittest.TestCase):
                 obd_tool.raw(["0100", "ATCAF0", "0104"])
 
 
+class FakeElm:
+    """Adapter stand-in for `raw`: replies[cmd] is a list of successive replies (the last repeats)."""
+
+    def __init__(self, replies):
+        self.replies, self.sent, self.closed = {k: list(v) for k, v in replies.items()}, [], False
+
+    def cmd(self, c, wait=5.0):
+        self.sent.append(c)
+        seq = self.replies.get(c, [["OK"]])
+        return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    def close(self):
+        self.closed = True
+
+
+KEY_OFF = ["SEARCHING...", "UNABLE TO CONNECT"]
+
+
+@unittest.skipUnless(HAVE_SERIAL, "needs the repo venv (pyserial)")
+class RawKeyOff(unittest.TestCase):
+    """#103: a key-off batch says "key off" once, not UNABLE TO CONNECT per PID."""
+
+    def run_raw(self, args, replies):
+        import io
+        from unittest import mock
+        e, out, slept = FakeElm(replies), io.StringIO(), []
+        with mock.patch.object(obd_tool, "open_adapter", return_value=e), \
+                mock.patch.object(obd_tool.time, "sleep", side_effect=slept.append), mock.patch("sys.stdout", out):
+            try:
+                obd_tool.raw(args)
+                rc = 0
+            except SystemExit as x:
+                rc = x.code
+        return rc, out.getvalue(), e, slept
+
+    def test_key_off_one_message_rest_skipped_at_still_run(self):
+        rc, out, e, _ = self.run_raw(["ATRV", "010C", "0105", "ATI", "010D"],
+                                     {"ATRV": [["12.4V"]], "010C": [KEY_OFF], "ATI": [["ELM327 v1.4b"]]})
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out.count("KEY OFF:"), 1)
+        self.assertEqual(out.count("UNABLE TO CONNECT"), 1)   # only inside the one key-off line
+        self.assertIn("Turn the key on", out)
+        self.assertEqual(e.sent, ["ATRV", "010C", "ATI"])     # 0105/010D never sent; AT commands still run
+        self.assertIn("ATRV: ['12.4V']", out)
+        self.assertIn("ATI: ['ELM327 v1.4b']", out)
+        self.assertIn("Skipped (key off): 0105 010D", out)
+        self.assertTrue(e.closed)
+
+    def test_bus_init_error_is_key_off_no_data_is_not(self):
+        self.assertTrue(obd_tool.key_off_reply(["BUS INIT: ...ERROR"]))
+        self.assertTrue(obd_tool.key_off_reply(KEY_OFF))
+        self.assertFalse(obd_tool.key_off_reply(["NO DATA"]))
+        self.assertFalse(obd_tool.key_off_reply(["41 0C 0B B8"]))
+
+    def test_key_on_batch_unchanged(self):
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["41 0C 0B B8"]], "0105": [["NO DATA"]]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "010C: ['41 0C 0B B8']\n0105: ['NO DATA']\n")
+
+    def test_wait_until_key_on(self):
+        rc, out, e, slept = self.run_raw(["--wait", "10", "010C", "0105"],
+                                         {"010C": [KEY_OFF, KEY_OFF, ["41 0C 00 00"]], "0105": [["41 05 3C"]]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(slept, [obd_tool.KEY_OFF_POLL_S] * 2)
+        self.assertNotIn("KEY OFF:", out)
+        self.assertIn("010C: ['41 0C 00 00']", out)
+        self.assertIn("0105: ['41 05 3C']", out)
+
+    def test_wait_gives_up(self):
+        rc, out, e, slept = self.run_raw(["--wait", "4", "010C", "0105"], {"010C": [KEY_OFF]})
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertEqual(sum(slept), 4)
+        self.assertEqual(out.count("KEY OFF:"), 1)
+        self.assertNotIn("0105", e.sent)
+
+    def test_gate_parser_reads_key_off_output(self):
+        """car_checks' gate parses this output: no reply lines, so rpm/coolant are None and raw_key_off is True."""
+        import car_checks as cc
+        rc, out, _, _ = self.run_raw(["010C", "0105"], {"010C": [KEY_OFF]})
+        self.assertEqual(cc.rpm_coolant(out), (None, None))
+        self.assertTrue(cc.raw_key_off(rc, out))
+
+
 class ReviewErrorReplies(unittest.TestCase):
     """Review of #39: error replies and truncated multi-frame replies are undecoded, never "none" or complete."""
 

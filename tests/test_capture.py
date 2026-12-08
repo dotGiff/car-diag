@@ -459,8 +459,9 @@ class AroundTheLogger(unittest.TestCase):
             for c in seen.new():  # second poll: nothing again
                 w.capture(c)
         lines = out.getvalue().splitlines()
-        self.assertEqual(len(lines), 1)
+        self.assertEqual(len(lines), 2)   # the alert, then the spoken words as a CUE line (#103)
         self.assertTrue(lines[0].startswith("ALERT "))
+        self.assertRegex(lines[1], r"^CUE \d\d:\d\d:\d\d New engine code\. Saved\.$")
         self.assertIn("P0301", lines[0])
         self.assertIn(p.name, lines[0])
         sp.assert_called_once_with("New engine code. Saved.")

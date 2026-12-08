@@ -150,8 +150,14 @@ class Watch:
                    "leanB1": Episode(th["lambda_secs"]), "leanB2": Episode(th["lambda_secs"])}
 
     def say(self, words):
+        """--speak: print `CUE HH:MM:SS words` (the same line `cue` prints, so the session can write the spoken
+        words in chat), then say them; a speech failure never stops the watch."""
         if self.speak:
-            pu.speak(words)
+            emit(f"CUE {time.strftime('%H:%M:%S')} {words}")
+            try:
+                pu.speak(words)
+            except Exception as ex:  # noqa: BLE001
+                emit(f"(not spoken: {ex})")
 
     def alert(self, msg, words=None):
         self.alerts += 1

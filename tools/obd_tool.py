@@ -13,6 +13,8 @@ macOS (tested), Linux and Windows. Windows cmd/PowerShell: `.\\diag.cmd` instead
                                            #   module_codes.py); --all asks modules discovery found silent
   ./diag <vehicle> obd_tool live [secs]    # engine running: log fuel trims/O2/etc to CSV
   ./diag <vehicle> obd_tool raw 0100 ...   # send raw commands, print raw replies (read-only modes only)
+  ./diag <vehicle> obd_tool raw --wait 120 010C 0105  # key off (UNABLE TO CONNECT): one KEY OFF line, the
+                                           #   other OBD requests skipped, exit 3; --wait S: wait for key on
   ./diag <vehicle> obd_tool clear --yes    # WRITE: Mode 04 clear codes. Key ON, engine OFF.
                                            #   Only with the owner's explicit approval this session.
 
@@ -569,7 +571,42 @@ def blocked(cmd):
     return f"mode {c[:2]} = " + KNOWN_WRITES.get(c[:2], "not a read-only OBD mode")
 
 
-def raw(cmds):
+KEY_OFF_EXIT = 3        # `raw` exit code when no ECU answered (key off): car_checks' gates read it as "not yet"
+KEY_OFF_MARK = "KEY OFF:"
+KEY_OFF_POLL_S = 2.0
+
+
+def key_off_reply(lines):
+    """True when the adapter says no ECU answered at all: CAN `UNABLE TO CONNECT`, or a non-CAN `BUS INIT: ...ERROR`
+    (key off, or no ECU on the port). NO DATA is not key off: an ECU answered the bus but not that PID."""
+    for l in lines or []:
+        u = l.upper()
+        if "UNABLE TO CONNECT" in u or ("BUS INIT" in u and "ERROR" in u):
+            return True
+    return False
+
+
+def raw_args(args):
+    """(commands, wait seconds) from `raw [--wait S] cmd ...`."""
+    cmds, wait, i = [], 0.0, 0
+    while i < len(args):
+        if args[i] == "--wait":
+            try:
+                wait = float(args[i + 1])
+            except (IndexError, ValueError):
+                sys.exit("raw --wait needs seconds, e.g. --wait 120")
+            i += 2
+            continue
+        cmds.append(args[i])
+        i += 1
+    return cmds, wait
+
+
+def raw(args):
+    """Send read-only commands. Key off (UNABLE TO CONNECT): one KEY OFF line, the remaining OBD requests are
+    skipped (AT/ST commands still run) and the exit code is KEY_OFF_EXIT; `--wait S` first re-asks that request
+    every KEY_OFF_POLL_S seconds for up to S seconds for the key to come on."""
+    cmds, wait = raw_args(args)
     bad = [(c, blocked(c)) for c in cmds if blocked(c)]
     if bad:  # refuse before touching the adapter
         for c, why in bad:
@@ -577,9 +614,36 @@ def raw(cmds):
         sys.exit("Allowed: modes " + ", ".join(sorted(READ_MODES)) + " and informational AT/ST commands. "
                  "To clear codes (owner approval required): ./diag <vehicle> obd_tool clear --yes")
     e = open_adapter()
-    for c in cmds:
-        print(f"{c}: {e.cmd(normalize(c), wait=10)}")
-    e.close()
+    key_off, skipped = None, []
+    try:
+        for c in cmds:
+            n = normalize(c)
+            obd = not n.startswith(("AT", "ST"))
+            if obd and key_off:
+                skipped.append(c)
+                continue
+            r = e.cmd(n, wait=10)
+            if obd and key_off_reply(r) and wait > 0:
+                print(f"No ECU answered {c} (key off?): waiting up to {wait:.0f} s for the key to come on...",
+                      flush=True)
+                waited = 0.0
+                while key_off_reply(r) and waited < wait:
+                    time.sleep(KEY_OFF_POLL_S)
+                    waited += KEY_OFF_POLL_S
+                    r = e.cmd(n, wait=10)
+            if obd and key_off_reply(r):
+                key_off = c
+                print(f"{KEY_OFF_MARK} no ECU answered {c} (adapter: {' / '.join(r)}). Turn the key on "
+                      "(engine off is fine), then retry. If the key is on, no engine computer is answering on "
+                      "this port.", flush=True)
+                continue
+            print(f"{c}: {r}")
+    finally:
+        e.close()
+    if key_off:
+        if skipped:
+            print("Skipped (key off): " + " ".join(skipped))
+        sys.exit(KEY_OFF_EXIT)
 
 
 def parse_clear_reply(lines):
