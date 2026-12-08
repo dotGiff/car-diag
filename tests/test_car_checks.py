@@ -115,7 +115,13 @@ class Car:
     def raw(self, args):
         assert args[2:] == ["010C", "0105"], args
         rpm, cool = self._next(self.rpm), self._next(self.coolant)
-        a = "['NO DATA']" if rpm is None else f"['SEARCHING...', '41 0C {int(rpm * 4) >> 8:02X} {int(rpm * 4) & 255:02X}']"
+        if rpm == "off":   # key off: obd_tool raw's one KEY OFF line, the rest skipped, exit 3 (#103)
+            return 3, ("KEY OFF: no ECU answered 010C (adapter: SEARCHING... / UNABLE TO CONNECT). Turn the key on "
+                       "(engine off is fine), then retry.\nSkipped (key off): 0105\n")
+        if rpm == "noanswer":   # adapter silent: NO ANSWER line, exit 4, not key off
+            return 4, ("NO ANSWER: the adapter didn't answer 010C (no reply, asked twice). Not a key-off reply: "
+                       "check the adapter...\nSkipped (no answer): 0105\n")
+        a ="['NO DATA']" if rpm is None else f"['SEARCHING...', '41 0C {int(rpm * 4) >> 8:02X} {int(rpm * 4) & 255:02X}']"
         b = "['NO DATA']" if cool is None else f"['41 05 {int(cool + 40):02X}']"
         return 0, f"010C: {a}\n0105: {b}\n"
 
@@ -415,6 +421,37 @@ class PhaseA(Base):
         self.assertEqual(self.grades(st)["79.discover"], cc.PASS)
         self.assertEqual(self.asked, [])
 
+    def test_gate_key_off_asks_for_key_on_then_passes(self):
+        """#103: raw's KEY OFF (exit 3) is "not ready yet": never read as engine off from 12.4 V, asks, retries."""
+        self.car.rpm = ["off", 0]
+        self.answers = [""]
+        rc, st = self.run_("keyon")
+        self.assertIn("key off", self.asked[0])
+        self.assertIn("Turn the key on", self.asked[0])
+        self.assertIn("Turn the key on. Engine off.", self.said)
+        self.assertEqual(self.car.calls.count("obd_tool raw 010C 0105"), 2)
+        self.assertEqual(self.grades(st)["79.discover"], cc.PASS)
+
+    def test_gate_key_off_no_prompt_stops_with_key_on_hint(self):
+        self.car.rpm = ["off"]
+        rc, st = self.run_("keyon", interactive=False)
+        self.assertEqual(st["phases"]["keyon"]["status"], "stopped")
+        self.assertIn("Turn the key on", st["phases"]["keyon"]["reason"])
+        self.assertNotIn("obd_tool scan", self.car.calls)
+
+    def test_gate_adapter_no_answer_is_not_key_off(self):
+        """Review 2: raw's NO ANSWER (exit 4) is a plain no answer: never "Turn the key on"."""
+        self.car.rpm = ["noanswer"]
+        rc, st = self.run_("keyon")
+        self.assertNotIn("Turn the key on. Engine off.", self.said)
+        self.assertEqual(self.asked, [])          # same as any no-RPM answer at 12.4 V
+        self.assertEqual(self.grades(st)["79.discover"], cc.PASS)
+
+    def test_raw_key_off_helper(self):
+        self.assertTrue(cc.raw_key_off(3, ""))
+        self.assertTrue(cc.raw_key_off(1, "KEY OFF: no ECU answered 010C"))
+        self.assertFalse(cc.raw_key_off(0, "010C: ['NO DATA']\n"))
+
     def test_gate_no_rpm_high_volts_asks(self):
         self.car.rpm, self.car.volts = [None], 13.9
         self.answers = ["s"]
@@ -503,6 +540,16 @@ class PhaseB(Base):
         self.assertNoUnsafeCalls()
         self.assertFalse((self.vdir.parent / "tests").exists())   # no fixture copied, no profile edit
         self.assertNotIn("cat_temp", (self.vdir / "profile.md").read_text())
+
+    def test_gate_key_off_keeps_waiting(self):
+        """#103: a key-off poll in the warm gate is "not warm yet", polled again, not an error."""
+        self.car.rpm, self.car.coolant = ["off", 750], [88]
+        rc, st = self.run_("warm", only={83})
+        self.assertEqual(self.slept[:1], [30])
+        raws = [i for i, c in enumerate(self.car.calls) if c == "obd_tool raw 010C 0105"]
+        self.assertEqual(len(raws), 2)
+        self.assertEqual(raws[1], raws[0] + 1)   # polled again, nothing else sent in between
+        self.assertNotEqual(st["phases"]["warm"]["status"], "stopped")
 
     def test_gate_times_out_owner_stops_waiting(self):
         self.car.rpm, self.car.coolant = [750], [40]

@@ -351,6 +351,11 @@ def rpm_coolant(out):
     return rpm, (c[0] - 40.0 if c else None)
 
 
+def raw_key_off(rc, out):
+    """True when `obd_tool raw` said no ECU answered (key off): its KEY OFF line / exit 3. Not ready yet, retry."""
+    return rc == 3 or "KEY OFF:" in (out or "")
+
+
 def probe_volts(out):
     m = VOLTS.search(out or "")
     return float(m.group(1)) if m else None
@@ -740,19 +745,22 @@ class Session:
                            "car's OBD port and the USB cable in?")
                            + f" Then: {self.diag()} {self.vdir.name} car_checks run --resume")
             volts = probe_volts(out)
-            _rc, _out, rpm, _cool, _log = self.poll_gate("gate_keyon")
-            print(f"Gate: {'no answer' if rpm is None else f'{rpm:.0f} rpm'}, "
-                  f"{'?' if volts is None else f'{volts:.1f} V'} at the OBD port")
-            if rpm == 0 or (rpm is None and volts is not None and volts < RUNNING_V):
+            g_rc, g_out, rpm, _cool, _log = self.poll_gate("gate_keyon")
+            off = raw_key_off(g_rc, g_out)   # key off: not ready yet (never "engine off" from silence)
+            print(f"Gate: {'key off (no ECU answered)' if off else 'no answer' if rpm is None else f'{rpm:.0f} rpm'}"
+                  f", {'?' if volts is None else f'{volts:.1f} V'} at the OBD port")
+            if not off and (rpm == 0 or (rpm is None and volts is not None and volts < RUNNING_V)):
                 return {"rpm": rpm, "volts": volts}
-            why = (f"engine running ({rpm:.0f} rpm)" if rpm else
+            why = ("key off: no ECU answered" if off else
+                   f"engine running ({rpm:.0f} rpm)" if rpm else
                    f"battery {volts:.1f} V (13.0 V or more: engine running?)" if volts is not None else
                    "couldn't read RPM or volts")
-            self.say("Turn the engine off. Key stays on.")
+            do = "Turn the key on" if off else "Turn the engine off"
+            self.say("Turn the key on. Engine off." if off else "Turn the engine off. Key stays on.")
             if not self.interactive:
-                raise Stop(f"phase A needs the engine OFF, key ON ({why}). Turn the engine off, then: {self.diag()} "
+                raise Stop(f"phase A needs the engine OFF, key ON ({why}). {do}, then: {self.diag()} "
                            f"{self.vdir.name} car_checks run --resume (or --phase warm to leave phase A for later)")
-            a = self.prompt(f"Phase A needs the engine OFF, key ON ({why}). Turn it off and press Enter, or type "
+            a = self.prompt(f"Phase A needs the engine OFF, key ON ({why}). {do} and press Enter, or type "
                             "'skip' to skip phase A: ")
             if a.startswith("s"):
                 return {"skipped": f"phase A skipped by the owner ({why})"}
@@ -966,12 +974,14 @@ class Session:
     def gate_warm(self):
         t0, cued, limit = self.clock(), False, GATE_MAX_S
         while True:
-            _rc, _out, rpm, cool, _log = self.poll_gate("gate_warm")
+            g_rc, g_out, rpm, cool, _log = self.poll_gate("gate_warm")
+            off = raw_key_off(g_rc, g_out)   # key off: not ready yet, keep polling
             if rpm is not None and rpm > WARM_RPM and cool is not None and cool >= WARM_COOLANT_C:
                 print(f"Gate: {rpm:.0f} rpm, coolant {cool:.0f} C: warm.")
                 return {"rpm": rpm, "coolant_C": cool}
             left = limit - (self.clock() - t0)
-            print(f"Gate: {'no answer' if rpm is None else f'{rpm:.0f} rpm'}, coolant "
+            print(f"Gate: {'key off (no ECU answered)' if off else 'no answer' if rpm is None else f'{rpm:.0f} rpm'}"
+                  ", coolant "
                   f"{'?' if cool is None else f'{cool:.0f} C'}: waiting for rpm > {WARM_RPM} and coolant >= "
                   f"{WARM_COOLANT_C:.0f} C ({max(0, left) / 60:.0f} min left)", flush=True)
             if not cued:
