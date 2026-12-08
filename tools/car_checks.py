@@ -2,7 +2,7 @@
 """One pass through every open car check (issues #78-#86) at the car, graded from the tools' own output.
 
   ./diag <vehicle> car_checks list                        the checks, grouped by phase (what to bring, how long)
-  ./diag <vehicle> car_checks run [--phase keyon|warm|drive|pi] [--only 80,81] [--resume] [--no-prompt]
+  ./diag <vehicle> car_checks run [--phase keyon|warm|drive|pi] [--only 80,81] [--resume] [--no-prompt] [--new]
   ./diag <vehicle> car_checks run --resume --redo <phase|item> [--only N]
                                                           re-open a finished phase (or one item's steps) of
                                                           the pass, re-run and re-grade just those items
@@ -18,7 +18,8 @@ gate's `obd_tool raw 010C 0105` (RPM and coolant, Mode 01, on raw's allow-list).
 Phases, in the order that changes the car's state least:
   keyon  A. key on, engine off   probe (gate), scan (VIN check: probe has no VIN), module discover (#79, #81),
                                  scan --modules (#80, #81), plain scan straight after (adapter back to normal)
-  warm   B. engine warm idle     gate rpm > 400 and coolant >= 80 C (polled every 30 s, up to 15 min, spoken cue);
+  warm   B. engine warm idle     gate rpm > 400 and coolant >= 80 C (polled every 30 s, spoken cue);
+                                 waits 15-45 min by the coolant once running, timed from then (warm_gate_s: 3 C -> ~39 min)
                                  module probe (#78, #82), module read (#78), obd_log off/on --enhanced (#82),
                                  cat_temp_capture + its unittest (#83), plain scan after
   drive  C. a 15-minute drive    drive start, Enter after parking, drive stop (#86): captures and row rate
@@ -26,7 +27,13 @@ Phases, in the order that changes the car's state least:
 
 No terminal (Claude running it from chat, the Pi) or --no-prompt: nothing waits for input. Gates wait and then
 halt with what to do; the drive is two commands: `run` starts it and exits, `parked` stops and grades it.
---resume re-runs skipped, stopped or unfinished phases of the same pass into the same report. A finished
+--resume re-runs skipped, stopped or unfinished phases of the same pass into the same report. One pass, one
+report: `run` without --resume while today's pass is open stops with the --resume command (on a terminal it asks
+"Continue it?"); a finished one points to --redo; a second pass the same day only with --new (after the drive is
+graded; the earlier pass is archived, never overwritten). --resume (also with no saved pass) and a new pass over
+saved state read RPM first and speak nothing unless RPM 0 was read: running, no RPM answer at 13.0 V or more, or
+no RPM and no volts answer, phase A is left for later (the note says `--resume --phase keyon` with the engine off) and the
+other phases go on. A finished
 phase is re-done with --redo (e.g. `--redo warm --only 82` after "rerun"): only its steps for those issues run
 again and only their items are re-graded; the rest of the pass and the report stay. A drive redo follows the
 same rules as a first drive (an ungraded drive is graded first with `parked`; never two drives).
@@ -61,7 +68,9 @@ DEC2 = "2026-12-02"            # #84: the day the newest scan and the drive-home
 ENHANCED_DIDS = ("1E1C", "0382", "0388", "038A", "038B", "038C", "0398")  # PR #95's car step
 MISF_COLS = tuple(f"misf_c{i}" for i in range(1, 7))
 WARM_RPM, WARM_COOLANT_C = 400, 80.0
-GATE_EVERY_S, GATE_MAX_S, GATE_MORE_S = 30, 15 * 60, 10 * 60
+GATE_EVERY_S, GATE_MAX_S, GATE_MORE_S = 30, 15 * 60, 10 * 60   # GATE_MAX_S: the warm gate's shortest wait
+GATE_CAP_S = 45 * 60           # the warm gate's longest first wait (then: keep waiting? on a terminal)
+WARM_SETTLE_S, WARM_S_PER_C = 8 * 60, 24   # warm gate: 8 min to start and settle + 24 s per °C still to go
 from obd_tool import RUNNING_V   # obd_tool clear's rule: 13.0 V or more = engine running
 TFT_SANE_C = (0.0, 130.0)      # transmission fluid at warm idle
 MISF_SANE = 2.0                # #78: a misfire DID is 1 byte signed / 64, so |value| <= 2
@@ -74,7 +83,20 @@ COL_MIN_FILL = 0.5            # #82: each Ford column filled in at least half th
 BASELINE_MIN_S = 600           # the earlier drive must be 10+ minutes
 LOG_S = 300                    # #82: each warm idle log
 
+
+def warm_gate_s(coolant_c):
+    """Seconds the warm gate waits before asking (or halting), from the coolant once the engine runs (#100):
+    8 min + 24 s per °C below 80 °C (2.5 °C/min; a winter idle went 3 -> 78 °C in ~28 min at 2 °C ambient,
+    ~2.7 °C/min), never under 15 or over 45 min. 3 °C -> ~39 min, 40 °C -> 24 min, 65 °C and up -> 15 min.
+    No coolant answer: 15 min."""
+    if coolant_c is None:
+        return GATE_MAX_S
+    need = WARM_SETTLE_S + WARM_S_PER_C * max(0.0, WARM_COOLANT_C - coolant_c)
+    return int(min(GATE_CAP_S, max(GATE_MAX_S, need)))
+
+
 PASS, FAIL, LOOK, SKIP = "pass", "fail", "needs a look", "skipped"
+LATER = "left for later"       # a phase a resume postponed (phase A with the engine running, #100)
 READ_RESULTS = ("codes", "no_codes")   # module_codes.READABLE: anything else is "not read", never "no codes"
 GRADES = (PASS, FAIL, LOOK, SKIP)
 
@@ -92,6 +114,7 @@ ISSUES = {
 }
 
 PHASES = ("keyon", "warm", "drive", "pi")
+PHASE_ISSUES = {"keyon": (79, 80, 81), "warm": (78, 82, 83), "drive": (86,), "pi": (84, 85)}
 # step name -> (phase, issues it serves): what `--redo` clears so the step runs again
 STEP_ISSUES = {"A.scan_first": ("keyon", (79, 80, 81)), "A.discover": ("keyon", (79, 81)),
                "A.scan_modules": ("keyon", (80, 81)), "A.scan_after": ("keyon", (79, 80, 81)),
@@ -351,6 +374,11 @@ def rpm_coolant(out):
     return rpm, (c[0] - 40.0 if c else None)
 
 
+def raw_key_off(rc, out):
+    """True when `obd_tool raw` said no ECU answered (key off): its KEY OFF line / exit 3. Not ready yet, retry."""
+    return rc == 3 or "KEY OFF:" in (out or "")
+
+
 def probe_volts(out):
     m = VOLTS.search(out or "")
     return float(m.group(1)) if m else None
@@ -465,6 +493,9 @@ class Session:
         self.force_drive = force_drive   # --force-drive: skip only the saved-PID check when its program is unknown
         self.parked = False
         self.prev = {}        # phase -> its status before this invocation
+        # a resume, or a new pass over saved state (--new, a terminal "y", yesterday's open pass replaced): phase A
+        # reads RPM before anything is spoken and never runs or asks for key-off at RPM > 0 (#100)
+        self.read_first = False
 
     # ------------------------------------------------------------------ state
     def new_state(self):
@@ -623,14 +654,37 @@ class Session:
 
     def poll_gate(self, label):
         rc, out, log = self.tool(label, ["obd_tool", "raw", "010C", "0105"])
-        rpm, cool = rpm_coolant(out)
+        # a failed read = no answer; raw's key-off (3) / no-answer (4) exits still print what did answer (#103)
+        rpm, cool = rpm_coolant(out) if rc in (0, None, 3, 4) else (None, None)
         return rc, out, rpm, cool, log
 
     # ------------------------------------------------------------------ phase A
+    def keyon_later(self, rpm, cool, volts=None):
+        """Phase A left for later: a resumed pass found the engine running, or couldn't rule it out (no RPM answer
+        and 13.0 V or more, or no volts either) (#100). Nothing is spoken (never ask a warm engine to be turned off
+        mid-pass); the other phases go on, and the note says how to finish A."""
+        seen = (f"engine running ({rpm:.0f} rpm" if rpm else
+                f"engine maybe running (no RPM answer, {volts:.1f} V at the OBD port" if volts is not None else
+                "engine maybe running (no RPM or volts answer")
+        why = (seen + (f", coolant {cool:.0f} °C" if cool is not None else "")
+               + f"): phase A needs the engine off, {LATER}; after the other phases, engine off "
+               f"and key on, then `{self.diag()} {self.vdir.name} car_checks run --resume --phase keyon`")
+        print(f"\n{PHASE_TITLE['keyon']}: not now, {why}.", flush=True)
+        return why
+
     def phase_keyon(self):
         print("\n== A. Key on, engine off ==")
-        self.say("Key on. Engine off.")
-        data = self.gate_keyon()   # always re-checked, also on --resume (the car may have changed)
+        if self.read_first:   # read the engine before anything is spoken (#100)
+            _rc, _out, rpm, cool, _log = self.poll_gate("gate_resume")
+            if rpm:
+                return "skipped", self.keyon_later(rpm, cool)
+        else:
+            self.say("Key on. Engine off.")
+        data = self.gate_keyon()   # always re-checked after probe, also on --resume (the car may have changed)
+        if data.get("later"):
+            return "skipped", data["later"]
+        if self.read_first and data.get("rpm") == 0:   # RPM 0 read: an informational cue, never an instruction
+            self.say("Phase A. Scanning, engine off.")
         if data.get("skipped"):
             self.skip_phase_items("keyon", data["skipped"])
             return "skipped", data["skipped"]
@@ -740,19 +794,25 @@ class Session:
                            "car's OBD port and the USB cable in?")
                            + f" Then: {self.diag()} {self.vdir.name} car_checks run --resume")
             volts = probe_volts(out)
-            _rc, _out, rpm, _cool, _log = self.poll_gate("gate_keyon")
-            print(f"Gate: {'no answer' if rpm is None else f'{rpm:.0f} rpm'}, "
-                  f"{'?' if volts is None else f'{volts:.1f} V'} at the OBD port")
-            if rpm == 0 or (rpm is None and volts is not None and volts < RUNNING_V):
+            g_rc, g_out, rpm, cool, _log = self.poll_gate("gate_keyon")   # after probe: a crank meanwhile shows
+            off = raw_key_off(g_rc, g_out)   # key off: not ready yet (never "engine off" from silence)
+            print(f"Gate: {'key off (no ECU answered)' if off else 'no answer' if rpm is None else f'{rpm:.0f} rpm'}"
+                  f", {'?' if volts is None else f'{volts:.1f} V'} at the OBD port")
+            if not off and (rpm == 0 or (rpm is None and volts is not None and volts < RUNNING_V)):
                 return {"rpm": rpm, "volts": volts}
-            why = (f"engine running ({rpm:.0f} rpm)" if rpm else
+            why = ("key off: no ECU answered" if off else
+                   f"engine running ({rpm:.0f} rpm)" if rpm else
                    f"battery {volts:.1f} V (13.0 V or more: engine running?)" if volts is not None else
                    "couldn't read RPM or volts")
-            self.say("Turn the engine off. Key stays on.")
+            if self.read_first and not off:   # running or can't tell: never a key-off prompt on a resume (#100)
+                return {"later": self.keyon_later(rpm, cool, volts)}
+            do = "Turn the key on" if off else "Turn the engine off"   # key off (#103): asking for key on is safe
+            self.say("Turn the key on. Engine off." if off else "Turn the engine off. Key stays on.")
             if not self.interactive:
-                raise Stop(f"phase A needs the engine OFF, key ON ({why}). Turn the engine off, then: {self.diag()} "
-                           f"{self.vdir.name} car_checks run --resume (or --phase warm to leave phase A for later)")
-            a = self.prompt(f"Phase A needs the engine OFF, key ON ({why}). Turn it off and press Enter, or type "
+                raise Stop(f"phase A needs the engine OFF, key ON ({why}). {do}, then: {self.diag()} "
+                           f"{self.vdir.name} car_checks run --resume (or `{self.diag()} {self.vdir.name} car_checks "
+                           "run --resume --phase warm` to leave phase A for later)")
+            a = self.prompt(f"Phase A needs the engine OFF, key ON ({why}). {do} and press Enter, or type "
                             "'skip' to skip phase A: ")
             if a.startswith("s"):
                 return {"skipped": f"phase A skipped by the owner ({why})"}
@@ -964,14 +1024,18 @@ class Session:
         return "done", ""
 
     def gate_warm(self):
-        t0, cued, limit = self.clock(), False, GATE_MAX_S
+        t0, cued, limit, sized = self.clock(), False, GATE_MAX_S, False   # engine never started: 15 min
         while True:
-            _rc, _out, rpm, cool, _log = self.poll_gate("gate_warm")
+            g_rc, g_out, rpm, cool, _log = self.poll_gate("gate_warm")
+            off = raw_key_off(g_rc, g_out)   # key off: not ready yet, keep polling
+            if not sized and rpm and cool is not None:   # sized and timed once the engine runs (#100): time
+                t0, limit, sized = self.clock(), warm_gate_s(cool), True   # before the start doesn't count
             if rpm is not None and rpm > WARM_RPM and cool is not None and cool >= WARM_COOLANT_C:
                 print(f"Gate: {rpm:.0f} rpm, coolant {cool:.0f} C: warm.")
                 return {"rpm": rpm, "coolant_C": cool}
             left = limit - (self.clock() - t0)
-            print(f"Gate: {'no answer' if rpm is None else f'{rpm:.0f} rpm'}, coolant "
+            print(f"Gate: {'key off (no ECU answered)' if off else 'no answer' if rpm is None else f'{rpm:.0f} rpm'}"
+                  ", coolant "
                   f"{'?' if cool is None else f'{cool:.0f} C'}: waiting for rpm > {WARM_RPM} and coolant >= "
                   f"{WARM_COOLANT_C:.0f} C ({max(0, left) / 60:.0f} min left)", flush=True)
             if not cued:
@@ -1570,7 +1634,7 @@ class Session:
             return False
         return bool(self.drive_live(st))
 
-    def run(self, phase=None, resume=False, parked=False, redo=None):
+    def run(self, phase=None, resume=False, parked=False, redo=None, new=False):
         old = self.load()
         self.parked = parked
         if redo:
@@ -1581,7 +1645,18 @@ class Session:
         if parked and not drive_pending(old):
             old = self.adopt_archived_drive(old) or old
         pending = drive_pending(old)
+        if new and pending:
+            raise Stop(f"this pass's drive isn't graded yet: grade the drive first: {self.diag()} {self.vdir.name} "
+                       "car_checks parked (then --new starts a new pass)")
         cont = bool(old) and (resume or parked or pending)
+        if old and not cont and not new and old.get("date") == self.today:
+            cont = resume = self.same_day_pass(old, phase)   # never a second pass (and report) by accident
+        # an explicit --resume, and any new pass that replaces saved state (--new, a terminal "y", yesterday's open
+        # pass), read the engine first; only a plain run with no saved pass (or after a finished earlier day's) doesn't
+        self.read_first = bool(cont or resume or new or (old and (old.get("date") == self.today
+                                                                   or self.open_phases(old))))
+        if resume and not cont:
+            print("--resume: no saved car checks pass here (logs/.car_checks.json), so a new one starts.")
         phases = ["drive", "pi"] if parked else [phase] if phase else list(PHASES)
         todo = [p for p in phases if not (cont and old["phases"].get(p, {}).get("status") == "done")]
         if any(p in ("keyon", "warm") for p in todo) or ("drive" in todo and not pending):
@@ -1600,15 +1675,16 @@ class Session:
             raise Stop(f"no car checks pass here: nothing to stop. `{self.diag()} {self.vdir.name} drive stop` "
                        "stops any drive.")
         else:
-            if old and any(v.get("status") != "done" for v in old.get("phases", {}).values()):
+            if old:   # never overwritten: a finished pass is kept too
                 keep = self.archive(old)
-                print(f"The last pass ({old['started']}) wasn't finished; kept as {self.rel(keep)}. Starting a new "
-                      "one (use --resume to continue a pass).")
+                print(f"The last pass ({old['started']}) " + ("wasn't finished" if self.open_phases(old) else
+                      "was finished") + f"; kept as {self.rel(keep)}. Starting a new one (use --resume to continue "
+                      "a pass).")
             self.state = self.new_state()
             self.save()
         self.prev = {k: v.get("status") for k, v in self.state["phases"].items()}
         fns = {"keyon": self.phase_keyon, "warm": self.phase_warm, "drive": self.phase_drive, "pi": self.phase_pi}
-        need = {"keyon": (79, 80, 81), "warm": (78, 82, 83), "drive": (86,), "pi": (84, 85)}
+        need = PHASE_ISSUES
         current = None
         try:
             for ph in phases:
@@ -1629,6 +1705,7 @@ class Session:
                 self.write_report()
                 if status == "driving":
                     print(f"\nDriving: {why}", flush=True)
+                    self.print_later()
                     return 0
             current = None
         except KeyboardInterrupt:
@@ -1652,7 +1729,54 @@ class Session:
         md = self.write_report()
         print(f"\nReport: {self.rel(md)}")
         self.print_summary()
+        self.print_later()
         return 0
+
+    def print_later(self):
+        """A phase a resume left for later (engine running at phase A), with the command to finish it."""
+        for ph in PHASES:
+            st = self.state["phases"].get(ph) or {}
+            if st.get("status") == "skipped" and LATER in (st.get("reason") or ""):
+                print(f"Left for later: {PHASE_TITLE[ph]}: {st['reason']}", flush=True)
+
+    def open_phases(self, st):
+        """Phases of a saved pass's scope that aren't done (not run, stopped, skipped, driving)."""
+        only = set(st["only"]) if st.get("only") else None
+        return [ph for ph in PHASES if (only is None or only & set(PHASE_ISSUES[ph]))
+                and (st.get("phases") or {}).get(ph, {}).get("status") != "done"]
+
+    def same_day_pass(self, old, phase):
+        """`run` without --resume while a pass from today exists (#100): one pass, one report. An open pass is
+        continued only when the owner says so on a terminal; else this stops with the --resume command. A finished
+        pass: a re-do is --redo; a second pass only with --new (or a yes on a terminal). -> True = continue it."""
+        left = self.open_phases(old)
+        base = f"{self.diag()} {self.vdir.name} car_checks run"
+        ph = f" --phase {phase}" if phase else ""
+        pass_only = set(old["only"]) if old.get("only") else None
+        outside = bool(pass_only and self.only and not self.only <= pass_only)   # --redo would refuse these
+        if left and phase in PHASES and phase not in left and not outside:
+            # --resume --phase X on a done phase does nothing: say how to re-do it
+            raise Stop(f"Today's car checks pass (started {old['started']}) already did {PHASE_TITLE[phase]}. To "
+                       f"re-do it: {base} --resume --redo {phase}; for a second pass with its own report: "
+                       f"{base} --new{ph}")
+        if outside:
+            raise Stop(f"Today's car checks pass (started {old['started']}) covers issue(s) "
+                       f"{', '.join('#' + str(i) for i in sorted(pass_only))}, not "
+                       f"{', '.join('#' + str(i) for i in sorted(self.only - pass_only))}. For those, a second pass "
+                       f"with its own report: {base} --new{ph}" + (f" --only {','.join(map(str, sorted(self.only)))}"))
+        if left:
+            what = (f"Today's car checks pass (started {old['started']}, report {old.get('report') or 'not yet'}) "
+                    f"is still open: {', '.join(PHASE_TITLE[p] for p in left)} not done.")
+            if self.interactive and not self.prompt(what + " Continue it (same report)? [Y/n] ").startswith("n"):
+                print(f"Continuing it (next time: {base} --resume{ph}).")
+                return True
+            raise Stop(f"{what} Continue it with: {base} --resume{ph} (a new pass would split today's results "
+                       f"across two reports; to start over anyway: {base} --new{ph})")
+        what = f"Today's car checks pass (started {old['started']}) is finished ({old.get('report')})."
+        if self.interactive and self.prompt(what + " Start a second pass with its own report? [y/N] ").startswith("y"):
+            return False
+        raise Stop(f"{what} To re-do part of it: {base} --resume --redo {phase or '<phase>'}; for a second pass "
+                   f"with its own report: {base} --new{ph}")
 
     def open_redo(self, redo, old):
         """`--redo <phase|item>`: re-open that phase of the saved pass for the run's issues (--only, else the
@@ -1933,6 +2057,8 @@ def main(argv=None, vehicle_dir=None, **kw):
     r.add_argument("--redo", metavar="PHASE|ITEM", help="re-open a finished phase (or one item's steps) of the "
                    "saved pass and re-grade just those items, e.g. --redo warm --only 82 (implies --resume)")
     r.add_argument("--no-prompt", action="store_true", help="never ask (also when there's no terminal)")
+    r.add_argument("--new", action="store_true", help="start a new pass although one from today exists (its "
+                   "own report); without it, run continues today's open pass only with --resume")
     pk = sub.add_parser("parked", help="after the drive: stop the drive log, grade it, then the rest of the pass")
     pk.add_argument("--no-prompt", action="store_true")
     sub.add_parser("status")
@@ -1967,7 +2093,9 @@ def main(argv=None, vehicle_dir=None, **kw):
             return s.run(parked=True)
         if a.redo and a.phase:
             sys.exit("--redo names the phase itself: drop --phase")
-        return s.run(phase=a.phase, resume=a.resume, redo=a.redo)
+        if a.new and (a.resume or a.redo):
+            sys.exit("--new starts a new pass: drop --resume / --redo")
+        return s.run(phase=a.phase, resume=a.resume, redo=a.redo, new=a.new)
     except Stop as ex:   # before any phase started (e.g. a drive already logging)
         print(f"STOPPED: {ex}")
         return 2

@@ -7,6 +7,7 @@
   take_port_arg(argv)   strip `--port X` / `--port=X` from argv into OBD_PORT
   speak(msg, wait=False) say something out loud (non-blocking unless wait); print + bell if there's no voice.
                          Prints only (no sound) when voice is off: `diag voice off`, or CAR_DIAG_VOICE=0
+  say_cue(msg)          print `CUE HH:MM:SS msg`, then speak it if voice is on: use this for every spoken line
   voice_enabled()       the on/off setting: CAR_DIAG_VOICE env (1/0, on/off) > .car-diag.json > on
   keep_awake(pid)       stop the computer sleeping while a long run is going (see diag.py)
   open_new(path)        open a new log file for writing, never replacing one: <stem>_2, _3 ... if taken
@@ -238,6 +239,21 @@ def speak(msg, wait=False):
                     _voice = False
     print(f"\a>> {msg}", flush=True)
     return False
+
+
+def say_cue(msg, wait=False, stamp=None):
+    """Every spoken line goes through here (#103): print `CUE HH:MM:SS msg` first, always, so the session can
+    write the same words in chat (the owner may be out of earshot), then speak it only when voice is on. A speech
+    failure is a note on stderr, never an exception. stamp: the HH:MM:SS to print (default now)."""
+    import time
+    print(f"CUE {stamp or time.strftime('%H:%M:%S')} {msg}", flush=True)
+    if not voice_enabled():
+        return False
+    try:
+        return speak(msg, wait=True) if wait else speak(msg)
+    except Exception as ex:  # noqa: BLE001  (speech is extra: the printed line already carries the words)
+        print(f"(not spoken: {ex}; write it in chat)", file=sys.stderr, flush=True)
+        return False
 
 
 # ---------------------------------------------------------------------------------------- keep awake
