@@ -87,38 +87,10 @@ class Clock(unittest.TestCase):
         self.assertEqual((c["moving_s"], c["drive_s"]), (0.0, 0.0))
         self.assertIn("drive clock not started", drive_clock.describe(c))
 
-    def test_owner_said_driving_without_moving_is_no_drive(self):
-        idle_then_drive(self.p, idle_s=1800, drive_s=0)
-        c = drive_clock.clock(self.p, said_wall="10:00:30")
-        self.assertEqual(c["said_t"], 30.0)
-        self.assertFalse(c["moved"])
-        self.assertIsNone(c["start"])
-        self.assertEqual(c["moving_s"], 0.0)
-
-    def test_owner_time_is_recorded_only(self):
-        """The owner's "I'm driving" Enter is matched to the log's wall clock and kept, but the drive clock always
-        starts at the first moving row: an Enter before (or after) the move changes no drive or moving time."""
-        idle_then_drive(self.p)   # first move 10:20:00 = t 1200
-        for said, said_t in (("10:19:00", 1140.0), ("10:00:10", 10.0), ("10:25:00", 1500.0)):
-            c = drive_clock.clock(self.p, said_wall=said)
-            self.assertEqual(c["said_t"], said_t)
-            self.assertEqual((c["start"], c["start_t"], c["before_s"]), ("moving", 1200.0, 1200.0))
-            self.assertEqual((c["drive_s"], c["moving_s"]), (600.0, 540.0))
-        c = drive_clock.clock(self.p, said_wall="09:59:00")   # before the first row (logger connecting)
-        self.assertEqual(c["said_t"], 0.0)
-
-    def test_owner_time_across_midnight(self):
-        with open(self.p, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["t_s", "wall", "speed_kph"])
-            for i, wall in enumerate(("23:59:58", "23:59:59", "00:00:00", "00:00:01", "00:00:02")):
-                w.writerow([i, wall, 0 if i < 4 else 30])
-        c = drive_clock.clock(self.p, said_wall="00:00:01")
-        self.assertEqual(c["said_t"], 3.0)
-
     def test_logging_gap_while_moving_is_not_moving_time(self):
         """Moving rows with a 10-min hole between them (adapter dropped out): only intervals of 5 s or less count,
-        and the hole, over 3 min, is left out of drive time too."""
+        and the hole, over 3 min with speed above 0 on both sides, is a logging gap (gaps_s), left out of drive time
+        and not counted as parked."""
         with open(self.p, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["t_s", "wall", "speed_kph"])
@@ -128,12 +100,31 @@ class Clock(unittest.TestCase):
                 w.writerow([t, f"10:{t // 60:02d}:{t % 60:02d}", 50])
         c = drive_clock.clock(self.p)
         self.assertEqual(c["moving_s"], 120.0)
-        self.assertEqual((c["drive_s"], c["stops_parked_s"]), (120.0, 600.0))
+        self.assertEqual((c["drive_s"], c["stops_parked_s"], c["gaps_s"]), (120.0, 0.0, 600.0))
+        self.assertIn("10.0 min logging gap left out", drive_clock.describe(c))
+        self.assertNotIn("parked", drive_clock.describe(c))
+        self.assertEqual(drive_clock.record(c)["gaps_s"], 600.0)
         w = drive_watch.Watch(dict(drive_watch.DEFAULTS))
         with open(self.p, newline="", encoding="utf-8") as f, contextlib.redirect_stdout(io.StringIO()):
             for r in csv.DictReader(f):
                 w.add(r)
         self.assertEqual((w.moving_s, w.drive_s()), (120.0, 120.0))
+
+    def test_gap_after_a_stop_is_parked_not_a_logging_gap(self):
+        """Speed 0 rows, then 5 min with no rows, then moving again: the car was seen stopped, so the break counts
+        as parked (stops_parked_s), not a logging gap."""
+        with open(self.p, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["t_s", "wall", "speed_kph"])
+            for t in range(0, 61):
+                w.writerow([t, "10:00:00", 50])
+            for t in range(61, 71):
+                w.writerow([t, "10:01:00", 0])
+            for t in range(370, 431):
+                w.writerow([t, "10:06:10", 50])
+        c = drive_clock.clock(self.p)
+        self.assertEqual(c["gaps_s"], 0.0)
+        self.assertGreater(c["stops_parked_s"], 180)
 
     def test_reposition_then_idle_then_drive(self):
         """15 s of creeping at 5 km/h (moving the car), 10 min of idle, then a 6-min drive: 6 min, not 16.3."""
@@ -251,17 +242,6 @@ class DriveCommand(unittest.TestCase):
         self.assertNotEqual(self.sj.stat().st_mtime, 1_000_000)
         self.assertEqual(self.start_rec()["moving_s"], 900.0)
 
-    def test_owner_time_from_start_json_is_recorded_only(self):
-        rec = self.start_rec()
-        rec["owner_said_driving_at"] = "2099-01-01 10:19:00"
-        self.sj.write_text(json.dumps(rec), encoding="utf-8")
-        self.status()
-        rec = self.start_rec()
-        self.assertEqual((rec["owner_said_driving_t_s"], rec["first_moving_t_s"], rec["logging_before_drive_s"]),
-                         (1140.0, 1200.0, 1200.0))
-        self.assertNotIn("drive_clock_start", rec)
-        self.assertEqual(rec["owner_said_driving_at"], "2099-01-01 10:19:00")
-
     def test_stop_summary_counts_drive_time(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -299,6 +279,14 @@ class Watcher(unittest.TestCase):
         self.assertIn("MOVING 10:20:00 the car first moved", out)
         self.assertIn(" drive 10min (9min moving), last 5min", out)
         self.assertIn("drive 10min (9min moving) from the first move at 10:20:00", out)
+
+    def test_summary_minutes_are_floored(self):
+        """9 min 59 s of driving reads "9min", never rounded up to a 10 the driver hasn't done."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x_test_drive.csv"
+            idle_then_drive(p, idle_s=0, drive_s=599.5, light=(999, 999), every=1)
+            out = self.feed(p)
+        self.assertIn(" drive 9min (9min moving),", out)
 
     def test_idle_after_parking_is_not_drive_time(self):
         with tempfile.TemporaryDirectory() as d:

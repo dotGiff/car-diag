@@ -355,14 +355,25 @@ class Base(unittest.TestCase):
         self.asked, self.said, self.slept = [], [], []
         self.answers = []
         self.t = [0.0]
+        self.ask_overflow = False
+        self.auto_drive = True   # #99: the fake car drives and parks before the "parked" prompt (see ask)
 
     def tearDown(self):
         self.tmp.cleanup()
+        # a prompt that looped (#99 "Still moving" / "hasn't driven") is a failure, not a pass
+        self.assertFalse(self.ask_overflow, f"asked over 50 times; last: {self.asked[-1:]}")
 
     def ask(self, prompt):
         self.asked.append(prompt)
-        if len(self.asked) > 50:   # a prompt that loops forever (#99 "Still moving") must not hang the suite
-            raise EOFError
+        if len(self.asked) > 50:   # never hang the suite: end the loop and fail the test in tearDown
+            self.ask_overflow = True
+            return "stop"
+        if self.auto_drive and "after you've parked" in prompt and getattr(self.car, "drive_csv", None):
+            # the owner drove and parked before pressing Enter: the log so far, ending parked
+            park_s = self.car.park_s
+            self.car.park_s = park_s or 1
+            self.car.drive_rows(int(self.car.drive_rate * self.car.drive_s) + 1)
+            self.car.park_s = park_s
         a = self.answers.pop(0) if self.answers else ""
         if isinstance(a, BaseException):
             raise a
@@ -714,8 +725,8 @@ class PhaseC(Base):
         self.assertEqual(g["86.rate"], cc.SKIP)
         self.assertIn("no baseline", st["items"]["86.rate"]["reason"])
         self.assertEqual(g["86.captures"], cc.SKIP)
-        self.assertTrue(any(x.startswith("Logging. The 15 minutes start when the car moves. Park, then press Enter.")
-                            for x in self.said), self.said)
+        self.assertTrue(any(x.startswith("Logging. Drive when ready; the 15 minutes start when the car moves. ")
+                            and x.endswith(" Then park and press Enter.") for x in self.said), self.said)
         self.assertEqual(self.car.calls[-2:], ["drive start", "drive stop"])
 
     def test_short_earlier_drive_is_no_baseline(self):
@@ -909,8 +920,8 @@ class NoTerminal(Base):
         self.assertEqual(self.asked, [])
         self.assertEqual(st["phases"]["drive"]["status"], "driving")
         self.assertIn("car_checks parked", st["phases"]["drive"]["reason"])
-        self.assertTrue(any(x.startswith("Logging. The 15 minutes start when the car moves. Park, then run car checks "
-                                         "parked.") for x in self.said), self.said)
+        self.assertTrue(any(x.startswith("Logging. Drive when ready; the 15 minutes start when the car moves. ")
+                            and x.endswith(" Then park and run car checks parked.") for x in self.said), self.said)
         self.assertEqual(self.car.calls[-1], "drive start")
         self.assertNotIn("cloud plan", self.car.calls)     # nothing after the drive starts
         rc, st = self.run_(interactive=False, resume=True)  # a resume while driving keeps driving
@@ -1178,15 +1189,16 @@ class DriveClock(Base):
         self.assertEqual((clk["drive_s"], clk["moving_s"], clk["logging_before_drive_s"]), (900.0, 660.0, 600.0))
 
     def test_drive_start_gets_the_15_min_cue(self):
-        """car_checks asks drive start for the spoken "15 minutes driven" cue; interactive, it says "ready" itself,
-        so the watcher's "Drive when ready" is off; with no terminal, the watcher's prompt stays."""
+        """car_checks asks drive start for the spoken "15 minutes driven" cue and says "Logging" itself, so the
+        watcher's own "Logging. Drive when ready." is off on both paths."""
         self.answers = ["", ""]
         self.run_("drive")
         self.assertEqual(self.car.drive_start_args, [["--drive-cue", "15", "--no-ready-cue"]])
 
-    def test_no_terminal_drive_keeps_the_watchers_ready_cue(self):
+    def test_no_terminal_drive_has_only_car_checks_ready_cue(self):
         self.run_("drive", interactive=False)
-        self.assertEqual(self.car.drive_start_args, [["--drive-cue", "15"]])
+        self.assertEqual(self.car.drive_start_args, [["--drive-cue", "15", "--no-ready-cue"]])
+        self.assertEqual(sum(x.startswith("Logging.") for x in self.said), 1, self.said)
 
     def test_parked_enter_while_the_log_still_moves_is_asked_again(self):
         """An Enter while the log's last speed is above 0 never stops the drive: "Still moving", asked again; the
@@ -1200,6 +1212,7 @@ class DriveClock(Base):
             self.car.drive_rows(rows)   # still driving at the first Enter: the last row is moving
             return r
         self.car.dstart = dstart
+        self.auto_drive = False
         asks = []
 
         def ask(prompt):
@@ -1238,7 +1251,19 @@ class DriveClock(Base):
         with mock.patch.object(cc.Session, "voice_on", return_value=True):
             self.run_("drive")
         line = next(x for x in self.said if x.startswith("Logging."))
-        self.assertIn("You'll hear when 15 minutes are driven.", line)
+        self.assertIn("You'll hear when they're done.", line)
+
+    def test_voice_on_without_a_speech_engine_says_time_it_yourself(self):
+        """Voice on but nothing to speak with (platform_util finds no engine): the cue would only print, so the
+        line says to time it, never "You'll hear"."""
+        import platform_util as pu
+        self.answers = ["", ""]
+        with mock.patch.object(pu, "voice_enabled", return_value=True), \
+                mock.patch.object(pu, "_pick_voice", return_value=None):
+            self.run_("drive")
+        line = next(x for x in self.said if x.startswith("Logging."))
+        self.assertIn("Voice is off: time the 15 minutes yourself", line)
+        self.assertNotIn("hear", line)
 
     def test_reposition_then_idle_then_short_drive_is_short(self):
         """15 s of creeping, 10 min of idle, then a 6-min drive: 6 min (the reposition doesn't start the clock)."""
@@ -1259,7 +1284,28 @@ class DriveClock(Base):
         self.assertEqual(r["grade"], cc.PASS, r["reason"])
         self.assertIn(" to the last (16.0 moving; 4.0 min parked mid-drive left out)", r["reason"])
         clk = st["context"]["drive_clock"]
-        self.assertEqual((clk["drive_s"], clk["stops_parked_s"]), (1080.0, 240.0))
+        self.assertEqual((clk["drive_s"], clk["stops_parked_s"], clk["gaps_s"]), (1080.0, 240.0, 0))
+
+    def test_logging_gap_while_moving_is_a_gap_not_parked(self):
+        """The logger lost the car for 4 min (no rows) between two moving rows: a "logging gap", left out of drive
+        time and kept apart from parked stops."""
+        self.car.idle_s, self.car.drive_s = 0, 1320
+        orig = self.car.dstop
+
+        def dstop(args):
+            r = orig(args)
+            lines = self.car.drive_csv.read_text(encoding="utf-8").splitlines(keepends=True)
+            keep = [ln for ln in lines[1:] if not 600 <= float(ln.split(",")[0]) < 840]
+            self.car.drive_csv.write_text(lines[0] + "".join(keep), encoding="utf-8")
+            return r
+        self.car.dstop = dstop
+        self.run_("drive", interactive=False)
+        rc, st = self.run_(parked=True, interactive=False)
+        r = st["items"]["86.drive"]
+        self.assertIn("; 4.0 min logging gap left out", r["reason"])
+        self.assertNotIn("parked mid-drive", r["reason"])
+        clk = st["context"]["drive_clock"]
+        self.assertEqual((clk["drive_s"], clk["stops_parked_s"], clk["gaps_s"]), (1079.5, 0, 240.5))   # last row before the gap at 599.5 s
 
     def test_idling_after_parking_is_not_drive_time(self):
         """3 min of driving, then 13 min parked with the logger still running: 3 min, not 16."""
@@ -1281,10 +1327,14 @@ class DriveClock(Base):
                       st["items"]["86.drive"]["reason"])
 
     def test_parked_enter_after_30_min_idle_without_moving_is_not_a_drive(self):
-        """Logging started, the car idled 30 min and never moved, then the parked Enter: no drive."""
+        """Logging started, the car idled 30 min and never moved, then the parked Enter: "hasn't driven yet",
+        asked again; `stop` ends it with no drive."""
         self.car.idle_s, self.car.drive_s = 10 ** 6, 1800
-        self.answers = ["", ""]
+        self.answers = ["", "", "stop"]
         rc, st = self.run_("drive")
+        self.assertIn("The car hasn't driven yet. Drive first, or type stop to end without a drive.", self.said)
+        self.assertEqual(sum("after you've parked" in a for a in self.asked), 2, self.asked)
+        self.assertEqual(self.car.calls.count("drive stop"), 1)
         self.assertNotIn("driving_at", st["context"])
         self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
         self.assertIn("the car never drove", st["items"]["86.drive"]["reason"])
@@ -1298,7 +1348,6 @@ class DriveClock(Base):
         self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
         self.assertIn("drove 16.0 min from the first move at ", st["items"]["86.drive"]["reason"])
         clk = st["context"]["drive_clock"]
-        self.assertNotIn("drive_clock_start", clk)
         self.assertEqual((clk["first_moving_t_s"], clk["logging_before_drive_s"], clk["drive_s"]),
                          (1200.0, 1200.0, 960.0))
 
@@ -1309,6 +1358,66 @@ class DriveClock(Base):
         self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
         self.assertIn("can't tell when the drive began", st["items"]["86.drive"]["reason"])
 
+    def test_enter_before_any_movement_does_not_stop_the_drive(self):
+        """An Enter right after drive start (car still parked, never moved) is asked again; the owner then drives
+        and parks, and the next Enter stops the drive once."""
+        self.auto_drive = False
+        asks = []
+
+        def ask(prompt):
+            asks.append(prompt)
+            if sum("after you've parked" in a for a in asks) == 2:   # drove and parked before the second Enter
+                self.car.park_s = 60
+                self.car.drive_rows(int(self.car.drive_rate * self.car.drive_s) + 1)
+            return Base.ask(self, prompt)
+        self.ask = ask
+        self.car.idle_s, self.car.drive_s = 60, 60 + 960
+        rc, st = self.run_("drive")
+        self.assertIn("The car hasn't driven yet. Drive first, or type stop to end without a drive.", self.said)
+        self.assertIn("(or type stop)", [a for a in asks if "after you've parked" in a][1])
+        self.assertEqual(self.car.calls.count("drive stop"), 1)
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+
+    def test_stop_typed_while_still_moving_ends_the_drive(self):
+        """`stop` at a re-ask ends it even while the live log still shows movement."""
+        self.auto_drive = False
+        self.car.idle_s, self.car.drive_s = 60, 60 + 960
+        orig = self.car.dstart
+
+        def dstart(args):
+            r = orig(args)
+            self.car.drive_rows(int(self.car.drive_rate * self.car.drive_s) + 1)   # last row moving, fresh
+            return r
+        self.car.dstart = dstart
+        self.answers = ["", "", "stop"]
+        self.run_("drive")
+        self.assertIn("Still moving: press Enter again once parked.", self.said)
+        self.assertEqual(sum("after you've parked" in a for a in self.asked), 2, self.asked)
+        self.assertEqual(self.car.calls.count("drive stop"), 1)
+
+    def test_stale_log_on_a_moving_row_stops_once(self):
+        """The logger stopped mid-move (adapter knocked loose): the last row is moving but the file is old. One
+        Enter says when and how fast the log stopped, and stops the drive once; no loop."""
+        self.auto_drive = False
+        self.car.idle_s, self.car.drive_s = 60, 60 + 960
+        orig = self.car.dstart
+
+        def dstart(args):
+            r = orig(args)
+            self.car.drive_rows(int(self.car.drive_rate * self.car.drive_s) + 1)
+            old = time.time() - 120
+            os.utime(self.car.drive_csv, (old, old))   # nothing written for 2 min
+            return r
+        self.car.dstart = dstart
+        self.answers = ["", ""]
+        self.run_("drive")
+        msg = [x for x in self.said if x.startswith("The log stopped at ")]
+        self.assertEqual(len(msg), 1, self.said)
+        self.assertRegex(msg[0], r"^The log stopped at \d\d:\d\d at 30 mph; stopping now\.$")
+        self.assertNotIn("Still moving: press Enter again once parked.", self.said)
+        self.assertEqual(sum("after you've parked" in a for a in self.asked), 1, self.asked)
+        self.assertEqual(self.car.calls.count("drive stop"), 1)
+
     def test_interactive_asks_only_parked_after_drive_start(self):
         """The terminal path: Enter to start logging (car still parked), drive start, then only "after you've
         parked". Nobody is asked to touch the laptop while the car moves."""
@@ -1318,8 +1427,9 @@ class DriveClock(Base):
         self.assertIn("Press Enter to start logging, car still parked", self.asked[0])
         self.assertIn("after you've parked", self.asked[1])
         self.assertFalse(any("pull away" in a for a in self.asked + self.said))
-        self.assertTrue(self.said[0].startswith("Logging. The 15 minutes start when the car moves. Park, then press "
-                                                "Enter."), self.said)
+        self.assertTrue(self.said[0].startswith("Logging. Drive when ready; the 15 minutes start when the car "
+                                                "moves. "), self.said)
+        self.assertTrue(self.said[0].endswith(" Then park and press Enter."), self.said)
         self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
 
 

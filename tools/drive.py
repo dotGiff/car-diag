@@ -455,13 +455,12 @@ def start_json(st):
 
 
 def clock_line(st):
-    """Drive time from the first sustained movement (#99), logging time apart; once the car has moved, when it first moved
-    goes into <stem>_start.json. Never raises: a summary line must not break status or stop."""
+    """Drive time from the first sustained movement (#99), logging time apart; once the car has moved, when it
+    first moved goes into <stem>_start.json. Never raises: a summary line must not break status or stop."""
     try:
         p = start_json(st)
         rec = json.loads(p.read_text(encoding="utf-8")) if p and p.exists() else None
-        said = str((rec or {}).get("owner_said_driving_at") or "").split(" ")[-1] or None   # car_checks' Enter
-        c = drive_clock.clock(st["log"], said_wall=said)
+        c = drive_clock.clock(st["log"])
         if c and c["moved"] and rec is not None:
             new = {**rec, **drive_clock.record(c)}
             new.setdefault("drive_clock", DRIVE_CLOCK_RULE)

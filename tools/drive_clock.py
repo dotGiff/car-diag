@@ -8,11 +8,11 @@ sustained movement (speed above 0 for SUSTAIN_S, forward-filled: slow PIDs are b
 the last movement: stops in traffic count, a stop over STOP_PARKED_S doesn't (parked), and neither does parked
 idle before or after. Moving time (seconds with the speed above 0) is shown beside it as information. A gap
 between rows longer than GAP_MAX_S (logger stalled) never counts as moving. The capture clock (first to last
-logged row) only says how long logging ran. No sustained movement = no drive. The owner's "I'm driving" is recorded
-(matched to the log's wall column) but never moves the drive clock.
+logged row) only says how long logging ran. No sustained movement = no drive. A logging gap over STOP_PARKED_S
+with the car moving on both sides is left out too, as gaps_s (worded "logging gap", not parked).
 
     import drive_clock
-    c = drive_clock.clock("logs/2026-12-05_test_drive_1100.csv", said_wall="11:20:05")
+    c = drive_clock.clock("logs/2026-12-05_test_drive_1100.csv")
     c["drive_s"], c["moving_s"], drive_clock.describe(c)
 
 Reads a saved CSV only; never opens a port.
@@ -33,41 +33,6 @@ def _num(x):
         return None
 
 
-def _sec(wall):
-    """HH:MM:SS -> seconds of the day, or None."""
-    try:
-        h, m, s = (int(float(x)) for x in str(wall).strip().split(":"))
-        return h * 3600 + m * 60 + s
-    except (TypeError, ValueError):
-        return None
-
-
-def _said_t(rows, said_wall):
-    """The log's t_s at the owner's "I'm driving" time of day, matched on the wall column (the logger's t_s starts
-    at its own t0 after connecting, not at `drive start`). A log that runs past midnight is followed."""
-    target = _sec(said_wall)
-    if target is None:
-        return None
-    day, prev, first = 0, None, None
-    for t, _s, wall in rows:
-        sec = _sec(wall)
-        if sec is None:
-            continue
-        if prev is not None and sec < prev - 43200:
-            day += 86400
-        prev = sec
-        sec += day
-        if first is None:
-            first = sec
-            if target < first - 43200:   # said after midnight, log started before it
-                target += 86400
-            if target <= first:
-                return t
-        if sec >= target:
-            return t
-    return None   # after the last row
-
-
 class Tracker:
     """The drive clock, one row at a time (clock() and drive_watch both use it, so they always agree).
 
@@ -75,15 +40,17 @@ class Tracker:
     GAP_MAX_S apart (a logging gap is not driving). Back-to-back intervals make a movement. The clock starts at the
     first sustained movement (SUSTAIN_S of logged movement without a break), so a one-row speed spike or a short
     reposition before a long idle doesn't start it. Drive time = first sustained move to the end of the last
-    movement, minus any stop longer than STOP_PARKED_S inside that span (parked: kept apart as stops_parked_s);
-    shorter stops (lights, traffic) count. Moving time (from the start) is shown beside it."""
+    movement, minus any break longer than STOP_PARKED_S inside that span: a stop with speed 0 logged is parked
+    (stops_parked_s), a stretch with no rows and the car moving on both sides is a logging gap (gaps_s). Shorter
+    breaks (lights, traffic) count. Moving time (from the start) is shown beside it."""
 
     def __init__(self):
         self.last_t = self.last_speed = self.last_wall = None
         self.seg = None                       # [start_t, end_t, start_wall] of the latest movement
         self.move_t = self.move_wall = None   # the drive clock's start (first sustained movement)
         self.last_move_t = self.last_move_wall = None
-        self.moving_s = self.stops_parked_s = 0.0
+        self.moving_s = self.stops_parked_s = self.gaps_s = 0.0
+        self.saw_stop = False                 # a row with speed 0 since the latest movement
 
     def add(self, t, speed, wall=""):
         """One row (speed forward-filled by the caller). Returns True when this row starts the drive clock."""
@@ -96,8 +63,12 @@ class Tracker:
                 self.seg[1] = t
             else:
                 if self.move_t is not None and a - self.last_move_t > STOP_PARKED_S:
-                    self.stops_parked_s += a - self.last_move_t   # parked mid-drive: not drive time
+                    if self.saw_stop:
+                        self.stops_parked_s += a - self.last_move_t   # parked mid-drive: not drive time
+                    else:
+                        self.gaps_s += a - self.last_move_t   # no rows while moving: unknown, not drive time
                 self.seg = [a, t, self.last_wall or None]
+                self.saw_stop = False
             if self.move_t is not None:
                 self.moving_s += t - a
                 self.last_move_t, self.last_move_wall = t, wall or None
@@ -106,6 +77,8 @@ class Tracker:
                 self.moving_s = self.seg[1] - self.seg[0]
                 self.last_move_t, self.last_move_wall = t, wall or None
                 started = True
+        if self.move_t is not None and not (speed and speed > 0):
+            self.saw_stop = True
         self.last_t, self.last_speed, self.last_wall = t, speed, wall
         return started
 
@@ -114,18 +87,17 @@ class Tracker:
         return self.move_t is not None
 
     def drive_s(self):
-        return max(0.0, self.last_move_t - self.move_t - self.stops_parked_s) if self.moved else 0.0
+        return max(0.0, self.last_move_t - self.move_t - self.stops_parked_s - self.gaps_s) if self.moved else 0.0
 
 
-def clock(path, said_wall=None, upto=None):
-    """Clocks of a drive log, or None when it can't be read. `said_wall`: when the owner said "I'm driving"
-    (HH:MM:SS, matched to the log's wall column; recorded only). `upto`: read only the first `upto` bytes (a
+def clock(path, upto=None):
+    """Clocks of a drive log, or None when it can't be read. `upto`: read only the first `upto` bytes (a
     watcher that starts at that offset reads the rest itself). Keys:
-      rows, has_speed, first_t / last_t, last_speed (forward-filled), capture_s (logging), moved,
+      rows, has_speed, first_t / last_t, last_speed (forward-filled), last_wall, capture_s (logging), moved,
       move_t / move_wall (start of the first sustained movement), last_move_t / last_move_wall (end of the last
-      movement), said_t, start ("moving" / None), start_t (= move_t), drive_s (first sustained move to the end of
-      the last movement, short stops included, stops over STOP_PARKED_S left out), stops_parked_s (those long
-      stops), moving_s (seconds moving since the start), before_s (logging before the start), after_s (logging
+      movement), start ("moving" / None), start_t (= move_t), drive_s (first sustained move to the end of
+      the last movement, short stops included, breaks over STOP_PARKED_S left out), stops_parked_s (long stops),
+      gaps_s (long logging gaps while moving), moving_s (seconds moving since the start), before_s (logging before the start), after_s (logging
       after the last movement: parked idle), tracker (the Tracker, for a watcher to carry on from)."""
     try:
         if upto is None:
@@ -154,14 +126,13 @@ def clock(path, said_wall=None, upto=None):
         trk.add(t, sp, w)
     c = {"rows": len(rows), "has_speed": has_speed, "first_t": None, "last_t": None, "last_speed": None,
          "capture_s": 0.0, "moved": trk.moved, "move_t": trk.move_t, "move_wall": trk.move_wall,
-         "last_move_t": trk.last_move_t, "last_move_wall": trk.last_move_wall, "said_t": None, "start": None,
+         "last_move_t": trk.last_move_t, "last_move_wall": trk.last_move_wall, "last_wall": None, "start": None,
          "start_t": None, "moving_s": round(trk.moving_s, 1), "drive_s": round(trk.drive_s(), 1),
-         "stops_parked_s": round(trk.stops_parked_s, 1), "before_s": 0.0, "after_s": 0.0, "tracker": trk}
+         "stops_parked_s": round(trk.stops_parked_s, 1), "gaps_s": round(trk.gaps_s, 1), "before_s": 0.0, "after_s": 0.0, "tracker": trk}
     if not rows:
         return c
-    c["first_t"], c["last_t"], c["last_speed"] = rows[0][0], rows[-1][0], rows[-1][1]
+    c["first_t"], c["last_t"], c["last_speed"], c["last_wall"] = rows[0][0], rows[-1][0], rows[-1][1], rows[-1][2]
     c["capture_s"] = round(max(0.0, c["last_t"] - c["first_t"]), 1)
-    c["said_t"] = _said_t(rows, said_wall) if said_wall else None
     if c["moved"]:
         c["start"], c["start_t"] = "moving", c["move_t"]
         c["before_s"] = round(c["move_t"] - c["first_t"], 1)
@@ -185,7 +156,8 @@ def describe(c):
         return (f"drive clock not started: the car hasn't moved (speed 0); logging ran {_min(c['capture_s'])}, "
                 "the drive clock starts when the car moves")
     first = f" at {c['move_wall']}" if c["move_wall"] else ""
-    parked = f", {_min(c['stops_parked_s'])} parked mid-drive left out" if c.get("stops_parked_s") else ""
+    parked = (f", {_min(c['stops_parked_s'])} parked mid-drive left out" if c.get("stops_parked_s") else "") \
+        + (f", {_min(c['gaps_s'])} logging gap left out" if c.get("gaps_s") else "")
     return (f"driving {_min(c['drive_s'])} since the car first moved{first} ({_min(c['moving_s'])} moving{parked}); "
             f"logging ran {_min(c['capture_s'])}: {_min(c['before_s'])} before the drive, {_min(c['after_s'])} "
             "after the last movement")
@@ -197,6 +169,6 @@ def record(c):
         return {}
     return {"first_moving_wall": c["move_wall"], "first_moving_t_s": c["move_t"],
             "last_moving_wall": c["last_move_wall"], "drive_s": c["drive_s"], "moving_s": c["moving_s"],
-            "stops_parked_s": c.get("stops_parked_s", 0.0),
+            "stops_parked_s": c.get("stops_parked_s", 0.0), "gaps_s": c.get("gaps_s", 0.0),
             "logging_s": c["capture_s"], "logging_before_drive_s": c["before_s"],
-            "logging_after_drive_s": c["after_s"], "owner_said_driving_t_s": c["said_t"]}
+            "logging_after_drive_s": c["after_s"]}

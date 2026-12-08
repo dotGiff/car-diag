@@ -281,11 +281,12 @@ class Watch:
                            f"Bank {bank[1]} running lean at speed.")
 
     def drive_clock(self):
-        """Drive time = first moving row to the latest one (traffic stops count), never logging time: parked
-        idle before the first move or after the last doesn't count (#99). Moving time alongside."""
+        """Drive time (drive_clock.Tracker, #99) = first sustained movement (20 s) to the latest movement: traffic
+        stops count; stops and logging gaps over 3 min, and parked idle before the start or after the last
+        movement, don't. Never logging time. Moving time alongside. Whole minutes, floored (14.9 is "14min")."""
         if self.move_t is None:
             return "not moving yet"
-        return f"drive {self.drive_s() / 60:.0f}min ({self.moving_s / 60:.0f}min moving)"
+        return f"drive {int(self.drive_s() // 60)}min ({int(self.moving_s // 60)}min moving)"
 
     def drive_cue_check(self, wall):
         """--drive-cue MIN: once, when drive time reaches MIN minutes, tell the driver to park."""
