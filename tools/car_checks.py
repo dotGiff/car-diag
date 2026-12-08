@@ -12,7 +12,7 @@
 
 It only orchestrates the existing tools, one at a time through ./diag (one process owns the serial port):
 obd_tool probe / scan / scan --modules, module discover / probe / read, obd_log, cat_temp_capture,
-drive start / stop, cloud status / plan. It never talks to the adapter itself. The one direct read is a phase
+drive start / stop, cloud status / pending. It never talks to the adapter itself. The one direct read is a phase
 gate's `obd_tool raw 010C 0105` (RPM and coolant, Mode 01, on raw's allow-list). It never clears codes.
 
 Phases, in the order that changes the car's state least:
@@ -28,7 +28,7 @@ Phases, in the order that changes the car's state least:
                                  to the last, traffic stops included, stops over 3 min and parked idle before or
                                  after left out, never time since drive start (#99); the watcher says "15 minutes
                                  driven. Park when safe." (voice off: the owner times it)
-  pi     D. no adapter           cloud status / plan for the Dec 2 files (#84); the auto_drive steps on the Pi (#85)
+  pi     D. no adapter           cloud status / pending for the Dec 2 files (#84); the auto_drive steps on the Pi (#85)
 
 No terminal (Claude running it from chat, the Pi) or --no-prompt: nothing waits for input. Gates wait and then
 halt with what to do; the drive is two commands: `run` starts it and exits, `parked` stops and grades it.
@@ -115,7 +115,7 @@ ISSUES = {
     81: ("MS-CAN modules on the OBDLink EX (STP 53)", 93),
     82: ("Ford PCM values in drive logs (obd_log --enhanced)", 95),
     83: ("Catalyst temp bank 1 = bank 2 (cat_temp_capture)", 87),
-    84: ("Pending Drive uploads (Dec 2 files)", 88),
+    84: ("Pending uploads (Dec 2 files)", 88),
     85: ("Auto-start the drive log on the Pi", 96),
     86: ("Evidence when a new engine code appears (captures)", 92),
 }
@@ -167,9 +167,9 @@ ITEMS = (
     ("86.no_old", 86, "drive", "No capture for a code that was already stored at the drive start"),
     ("86.rate", 86, "drive", "Drive rows per second within 5 % of the latest earlier 10+ minute drive"),
     ("86.captures", 86, "drive", "Any new capture has its before/after window, code, ECU and notes"),
-    ("84.dec2", 84, "pi", "Dec 2 scan and drive CSV: pending in cloud plan? entries in .cloud.json? "
+    ("84.dec2", 84, "pi", "Dec 2 scan and drive CSV: pending in `cloud pending`? "
                           "(cause goes in PR #88)"),
-    ("84.upload", 84, "pi", "Dec 2 scan and drive log uploaded to the Drive folder"),
+    ("84.upload", 84, "pi", "Dec 2 scan and drive log in the private car-diag-devlog repo"),
     ("85.pi", 85, "pi", "auto_drive auto-start steps on the Pi (docs/raspberry-pi.md)"),
 )
 ITEM = {i[0]: i for i in ITEMS}
@@ -1627,62 +1627,55 @@ class Session:
 
     def d_cloud(self):
         rc1, out1, log1 = self.tool("cloud_status", ["cloud", "status"])
-        rc2, out2, log2 = self.tool("cloud_plan", ["cloud", "plan"])
-        plan = []
+        rc2, out2, log2 = self.tool("cloud_pending", ["cloud", "pending", "--json"])
+        plan, done_line = [], None
         for line in out2.splitlines():
             try:
                 x = json.loads(line)
             except ValueError:
                 continue
             if isinstance(x, dict):
-                plan.append(x)
-        st = load_json(self.vdir / ".cloud.json") or {}
-        done = st.get("files") or {}
+                if x.get("done"):
+                    done_line = x
+                elif x.get("target") == self.vdir.name:
+                    plan.append(x)
         dec2 = sorted(p for p in (list((self.vdir / "scans").glob(f"scan_{DEC2}_*"))
                                   + [q for q in (self.vdir / "logs").glob(f"{DEC2}*drive*.csv")
                                      if not q.name.endswith("_annotated.csv")]) if p.is_file())
         files = [log1, log2]
-        if rc1 != 0 or rc2 != 0:
-            self.grade("84.dec2", FAIL, f"couldn't read: cloud status exit {rc1}, cloud plan exit {rc2}",
+        if rc1 != 0 or rc2 not in (0, 3, 4):   # cloud pending: 3 = files waiting, 4 = only too-big ones
+            self.grade("84.dec2", FAIL, f"couldn't read: cloud status exit {rc1}, cloud pending exit {rc2}",
                        _tail(out1) + _tail(out2), files)
-            self.grade("84.upload", FAIL, "couldn't check the upload state", [], files)
+            self.grade("84.upload", FAIL, "couldn't check the sync state", [], files)
             return {}
-        if not plan:
-            self.grade("84.dec2", FAIL, "couldn't read: cloud plan printed no plan lines", _tail(out2), files)
-            self.grade("84.upload", FAIL, "couldn't read the upload state", [], files)
+        if not done_line:
+            self.grade("84.dec2", FAIL, "couldn't read: cloud pending printed no summary line", _tail(out2), files)
+            self.grade("84.upload", FAIL, "couldn't read the sync state", [], files)
             return {}
-        import cloud
-        planned = {x.get("rel"): x.get("action") for x in plan if x.get("action") in ("create", "update")}
-        skipped = set()   # cloud plan never uploads these (over its size limit): not uploaded, whatever .cloud.json says
-        for x in plan:
-            if x.get("action") == "skip":
-                r = x.get("rel")
-                skipped.update(r if isinstance(r, list) else [r] if r else [])
+        if done_line.get("setup") is False:
+            self.grade("84.dec2", FAIL, "couldn't check: repo sync is not set up (docs/raspberry-pi.md)", [], files)
+            self.grade("84.upload", FAIL, "repo sync is not set up", [], files)
+            return {}
+        planned = {x.get("rel"): x.get("reason") for x in plan}
+        why = {x.get("rel"): x.get("why") for x in plan}
+        mb = done_line.get("max_mb")
         state, rows = {}, []
         for p in dec2:
             rel = self.rel(p)
-            entry = done.get(rel) or {}
-            try:
-                now = cloud.sha256(p)
-            except OSError:
-                now = None
-            if rel in skipped:
-                state[rel] = f"over {cloud.MAX_MB} MB: copy by hand"
+            if planned.get(rel) == "oversize":
+                state[rel] = (why.get(rel) if why.get(rel) and why.get(rel) != "too big" else
+                              f"over {mb:g} MB" if isinstance(mb, (int, float)) else "too big") + ": copy by hand"
+            elif planned.get(rel) in ("changed elsewhere", "new elsewhere"):
+                state[rel] = "newer in the repo: run `cloud pull`"
             elif rel in planned:
                 state[rel] = f"pending ({planned[rel]})"
-            elif not entry:
-                state[rel] = "not uploaded"
-            elif not now or entry.get("sha256") != now:
-                state[rel] = "changed since upload" if now else "couldn't hash it"
             else:
-                state[rel] = "uploaded, unchanged"
-            rows.append(f"{rel}: {state[rel]}; .cloud.json: "
-                        + (f"entry {str(entry.get('sha256') or '?')[:12]}, now {str(now or '?')[:12]}" if entry
-                           else "no entry"))
+                state[rel] = "in the repo, unchanged"
+            rows.append(f"{rel}: {state[rel]}")
         kinds = {"scan": [p for p in dec2 if p.parent.name == "scans"],
                  "drive log": [p for p in dec2 if p.parent.name == "logs"]}
         missing = [k for k, v in kinds.items() if not v]
-        status_line = next((l for l in out1.splitlines() if l.startswith("Files:")), "")
+        status_line = next((l for l in out1.splitlines() if l.startswith(self.vdir.name)), "")
         if not dec2:
             self.grade("84.dec2", SKIP, f"no {DEC2} scan or drive log on this machine (they're on the Pi): on the Pi "
                        f"(Linux) run `./diag {self.vdir.name} car_checks run --phase pi`", [status_line], files)
@@ -1692,15 +1685,14 @@ class Session:
         self.grade("84.dec2", LOOK, "write the cause in PR #88 (session ended before upload, plan ran while the "
                    "log was still growing, or something else)" + (f"; {miss_text}" if missing else ""),
                    [status_line] + rows, files + dec2)
-        left = [f"{r} ({v})" for r, v in state.items() if v != "uploaded, unchanged"]
+        left = [f"{r} ({v})" for r, v in state.items() if v != "in the repo, unchanged"]
         if left:
-            self.grade("84.upload", LOOK, "Claude does this: `cloud plan`, upload each line with the Google Drive "
-                       "connector, then `cloud mark <rel> <id> --sha256 <hex>`; not done: " + ", ".join(left)
-                       + (f"; {miss_text}" if missing else ""), rows, files)
+            self.grade("84.upload", LOOK, "run `cloud sync` (pushes to the private car-diag-devlog repo); not done: "
+                       + ", ".join(left) + (f"; {miss_text}" if missing else ""), rows, files)
         elif missing:
-            self.grade("84.upload", LOOK, f"the {DEC2} files here are uploaded, but {miss_text}", rows, files)
+            self.grade("84.upload", LOOK, f"the {DEC2} files here are in the repo, but {miss_text}", rows, files)
         else:
-            self.grade("84.upload", PASS, f"every {DEC2} file is marked uploaded and unchanged", rows, files)
+            self.grade("84.upload", PASS, f"every {DEC2} file is in the repo, unchanged", rows, files)
         return {"dec2": [self.rel(p) for p in dec2]}
 
     def d_auto(self):

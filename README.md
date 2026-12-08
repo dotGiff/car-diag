@@ -82,7 +82,7 @@ It uses the venv's Python, and keeps the computer awake while `obd_log`, `leak_h
 | `nhtsa` | NHTSA VIN decode, recalls, complaints (free public API) |
 | `cue` | Spoken cue for a hands-on step: `cue "Hold 2,500" --for 60 --then "Let go"`, or wait for a log condition first (`--when logs/*.csv --until 'event!=fan-cycle'`). Every cue (and every spoken alert) is also printed as `CUE HH:MM:SS text`. `cue --stats` speaks the newest scan, or that day's newest key-on scan (light, codes, monitors not ready, volts) from files only |
 | `brief` | What to bring before a hands-on test (tools, consumables, helper, time, one safety line), one shared definition per test in `tools/briefs.json`: `./diag run brief leak-hunt`. `check` validates the skills against it |
-| `cloud` | Keeps each car in a Google Drive folder (a "car file" Doc plus the raw logs) through Claude's Google Drive connector, so another Claude session can pick it up while the Pi is off. `cloud status` / `cloud pending` list files not uploaded yet; `pi/power.sh off` refuses while any are waiting (`--anyway` overrides) |
+| `cloud` | Pushes `devlog/` and each owned car folder (with `profile.md`; prospects stay local) to your private repo `car-diag-devlog` (`devlog/`, `profiles/<car>/`) with a deploy key, so another Claude session can pick a car up while the Pi is off. `cloud sync` (also run in the background by `drive stop`; queued with no network, retried at boot), `cloud pull` (bring in files changed elsewhere; text changed on both sides is merged, lines both machines added at the end and devlog entries from two machines are both kept; edits that overlap are listed with the repo's copy in `<file>.remote` and settled with `cloud resolve`, never overwritten), `cloud status` / `cloud pending` list files not pushed yet; `pi/power.sh off` refuses while any are waiting (`--anyway` overrides). Audio/video and files over 10 MB are never pushed. One-time setup: docs/raspberry-pi.md, "Back up to the private repo" |
 | `maintenance` | Maintenance due list: overdue / due / unknown / ok for the car's engine at the owner's odometer (`due --odometer N`), from a cited per-vehicle schedule (`maintenance.json`) and `repair-log.csv`. `--explain` shows which log row each item matched (log one done job per row, named plainly in `work_done`, e.g. "Oil change"). `log <item> --odometer N` appends a `[maint:<item>]` row that is read exactly. `show` prints the schedule and sources |
 | `photo` | Phone photo/screenshot (HEIC, PNG...) → JPEG, with EXIF/GPS removed |
 | `inspection` | Used-car photo walkthrough: an ordered checklist per model (fluids, leaks, tires, brakes, body, rust, plus that model's weak spots, e.g. the Fusion's transmission seal). Claude reads each photo; the tool records pass / concern / fail / not checked into the scorecard. Unanswered steps show as not checked, never as a pass. Overruling a photo's concern or fail by hand (`scorecard set`) needs a `--supersede` reason |
@@ -100,7 +100,7 @@ car least, roughly 35–45 minutes plus warm-up:
 3. **Drive** (15–20 min): it starts the drive log and says when to go; press Enter after parking. Run from
    chat or the Pi (no terminal, or `--no-prompt`), it starts the drive and exits; after parking run
    `./diag <vehicle> car_checks parked`.
-4. **Uploads and Pi** (2 min, no adapter): which Dec 2 files are still waiting for Drive, and the Pi auto-start
+4. **Uploads and Pi** (2 min, no adapter): which Dec 2 files are still waiting for the repo sync, and the Pi auto-start
    steps to do by hand.
 
 Bring the adapter and laptop (lid open) or the Pi, park outdoors or somewhere ventilated, and plan a 15-minute
@@ -132,7 +132,7 @@ car-diag-autodrive.service`, run the checks, then `systemctl --user start car-di
 for the first time only after the pass's drive is graded.
 
 ### Captures: evidence when something happens
-On a drive log (`drive start`, or any `obd_log` test name containing "drive"), the logger watches for trigger conditions and, when one fires, saves a small evidence file next to the log: `logs/<drive log>_capture_<HHMMSS>_<trigger>.json` with what triggered it, the time, the codes before and after, and the log rows from 60 s before to 60 s after (taken from the running CSV). The file is written at the moment (`"status": "collecting"`), finished once the after-window is logged (`"complete"`), or at stop with what exists (`"cut_short"`, with a note saying how much). `drive_watch` says the trigger's line ("New engine code. Saved.") if voice is on, `drive stop` lists the captures, and `cloud plan` uploads them with the rest of the vehicle folder.
+On a drive log (`drive start`, or any `obd_log` test name containing "drive"), the logger watches for trigger conditions and, when one fires, saves a small evidence file next to the log: `logs/<drive log>_capture_<HHMMSS>_<trigger>.json` with what triggered it, the time, the codes before and after, and the log rows from 60 s before to 60 s after (taken from the running CSV). The file is written at the moment (`"status": "collecting"`), finished once the after-window is logged (`"complete"`), or at stop with what exists (`"cut_short"`, with a note saying how much). `drive_watch` says the trigger's line ("New engine code. Saved.") if voice is on, `drive stop` lists the captures, and `cloud sync` pushes them with the rest of the vehicle folder.
 
 The live trigger, `new_engine_code`, runs on drive logs only. It saves a capture when:
 - a pending or stored code appears that wasn't on that kind's start-of-drive list (a pending code is caught within about 30 s);
@@ -197,7 +197,7 @@ Triggers are a data-only list in `tools/triggers.json`, so a later trigger is a 
 `CLAUDE.md` is the playbook Claude follows: ground rules, analysis rules (fuel trims, λ, catalyst, misfire, evap) and hard-won tooling lessons. It's worth reading even if you don't use Claude. `docs/purchase-check-spec.md` is the scorecard and grading contract.
 
 ## Your data stays local
-`vehicles/` (VINs, logs, photos, reports), `devlog/` entries and session handoffs are git-ignored. Only the tools, skills and docs are tracked. Drive narration is transcribed on your machine. `nhtsa.py` sends only the VIN or make/model/year to NHTSA's public API.
+`vehicles/` (VINs, logs, photos, reports), `devlog/` entries and session handoffs are git-ignored. Only the tools, skills and docs are tracked. `cloud sync` copies `devlog/` and owned cars from `vehicles/` (not prospects, audio/video or files over 10 MB) to a repo named `car-diag-devlog` (on GitHub over SSH, owned by the account you set up; create it private), refuses remotes with any other name, host or HTTPS, and refuses to push if the repo can be read anonymously (public). It never pushes to this public repo. Drive narration is transcribed on your machine. `nhtsa.py` sends only the VIN or make/model/year to NHTSA's public API.
 
 ## Layout
 ```

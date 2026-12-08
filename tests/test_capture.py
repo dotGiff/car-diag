@@ -1,5 +1,5 @@
 """Condition-triggered captures during a drive (issue #86): tools/capture.py, tools/triggers.json, and the
-hooks in obd_log, drive_watch, drive stop, cloud plan and the diag file helpers.
+hooks in obd_log, drive_watch, drive stop, cloud sync and the diag file helpers.
 
 Fixture drives run obd_log.main() against a scripted fake adapter (CAN 11-bit replies built from a scenario)
 and a fake clock: no serial port, no voice.
@@ -509,14 +509,11 @@ class AroundTheLogger(unittest.TestCase):
         self.assertIn("Captures stopped: code watch off from 12:03:10: couldn't read the codes after the adapter "
                       "came back. Codes that set after that weren't captured", out.getvalue())
 
-    def test_cloud_plan_uploads_captures(self):
+    def test_cloud_sync_pushes_captures(self):
         _, p = write_capture(self.v)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            cloud.plan(self.v, 100)
-        rels = [json.loads(x).get("rel") for x in out.getvalue().splitlines()]
+        rels = [f.relative_to(self.v).as_posix() for f in cloud.files(self.v)]
         self.assertIn(p.relative_to(self.v).as_posix(), rels)
-        self.assertFalse(any(r and "/." in "/" + r for r in rels))  # no temp files
+        self.assertFalse(any("/." in "/" + r for r in rels))  # no temp files
 
     def test_file_helpers_never_match_captures(self):
         log, p = write_capture(self.v)

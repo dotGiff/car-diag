@@ -115,7 +115,7 @@ class StaleDrivePids(InTempDir):
 
 
 # ------------------------------------------------------------------------------------------- #84
-class DriveStopCloudLine(InTempDir):  # the upload reminder appears right when the newest log is finished
+class DriveStopCloudLine(InTempDir):  # drive stop pushes to the private repo once the newest log is finished
     def stop_output(self, profile=True):
         if profile:
             Path("profile.md").write_text("# test car\n", encoding="utf-8")
@@ -128,28 +128,47 @@ class DriveStopCloudLine(InTempDir):  # the upload reminder appears right when t
             drive.stop(types.SimpleNamespace(no_notes=True, apply=False, model=None))
         return out.getvalue().rstrip("\n").split("\n")
 
-    def test_stop_ends_with_pending_upload_count(self):
-        Path(".cloud.json").write_text(json.dumps({"folders": {"": {"id": "top"}}, "files": {}}), encoding="utf-8")
-        last = self.stop_output()[-1]
-        self.assertIn("Drive upload:", last)
-        self.assertIn("2 files", last)   # profile.md + the new log; logs/.drive.json is never uploaded
+    def setUp(self):
+        super().setUp()
+        self.spawned = []
+        env = {"CAR_DIAG_SYNC_REMOTE": str(Path(self._tmp.name) / "car-diag-devlog.git"),
+               "CAR_DIAG_SYNC_CLONE": str(Path(self._tmp.name) / "clone"),
+               "CAR_DIAG_VEHICLES": str(Path(self._tmp.name) / "none"),
+               "CAR_DIAG_DEVLOG": str(Path(self._tmp.name) / "no-devlog")}
+        self.patches = [mock.patch.dict(os.environ, env),
+                        mock.patch("cloud.spawn_background", side_effect=lambda *a: self.spawned.append(a) or 1)]
+        for x in self.patches:
+            x.start()
 
-    def test_stop_says_when_there_is_no_drive_folder(self):
-        last = self.stop_output()[-1]
-        self.assertIn("Drive upload:", last)
-        self.assertIn("no Drive folder", last)
+    def tearDown(self):
+        for x in self.patches:
+            x.stop()
+        super().tearDown()
 
-    def test_broken_cloud_state_still_prints_the_line(self):  # never a false "up to date" or "no folder"
-        for bad in (json.dumps({"folders": {"": {"id": "top"}}, "files": "broken"}), "{not json"):
-            with self.subTest(bad=bad):
-                Path(".cloud.json").write_text(bad, encoding="utf-8")
-                last = self.stop_output()[-1]
-                self.assertIn("couldn't check", last)
-                self.assertNotIn("no Drive folder", last)
+    def test_stop_starts_the_push_in_the_background(self):
+        with mock.patch("cloud.blob_sha", side_effect=AssertionError("no hashing in drive stop")):
+            last = self.stop_output()[-1]
+        self.assertIn("Repo sync: pushing devlog/ and the cars", last)
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(self.spawned[0][1], "devlog: 2026-12-02 drive 1700")   # the commit message (#104)
 
-    def test_prospect_without_profile_is_not_told_to_cloud_plan(self):  # review minor
+    def test_stop_says_when_sync_is_not_set_up(self):
+        with mock.patch.dict(os.environ, {"CAR_DIAG_SYNC_REMOTE": ""}), \
+                mock.patch("cloud.pu.load_config", return_value={}):
+            last = self.stop_output()[-1]
+        self.assertIn("Repo sync: not set up, nothing is backed up", last)
+        self.assertEqual(self.spawned, [])
+
+    def test_wrong_remote_is_refused_not_pushed(self):  # never the public repo
+        with mock.patch.dict(os.environ, {"CAR_DIAG_SYNC_REMOTE": "git@github.com:dotGiff/car-diag.git"}):
+            last = self.stop_output()[-1]
+        self.assertIn("refusing to sync", last)
+        self.assertEqual(self.spawned, [])
+
+    def test_prospect_still_pushes_devlog(self):  # the prospect itself is never a target (no profile.md)
         out = self.stop_output(profile=False)
-        self.assertFalse(any("cloud plan" in l for l in out), out)
+        self.assertIn("Repo sync: pushing devlog/", out[-1])
+        self.assertEqual(len(self.spawned), 1)
 
 
 # ------------------------------------------------------------------------------------------- #54

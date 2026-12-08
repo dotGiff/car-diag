@@ -32,7 +32,9 @@ stop   Stops all three cleanly (the logger saves its file), says "Drive stopped"
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
        --apply also saves your remarks into scorecard.json; they set no check until Claude reads them with
        `drive_notes pending` / `decide`). Same clock for log and memo, so no --start time is needed.
-       Ends with the Drive upload line: how many files (the new log among them) aren't in Google Drive yet.
+       Ends by starting a background push of devlog/ and the cars to the private car-diag-devlog repo
+       (`cloud sync`; queued if there's no network) and says so in one line; the files are counted and pushed
+       in the background (`cloud status` shows the result).
 status What's running, drive (moving) time since the car first moved (logging time apart), the latest log row.
 
 Mic DEVICE (or env CAR_DIAG_MIC): macOS an AVFoundation audio index (default 0), Linux an ALSA device
@@ -555,18 +557,24 @@ def stop(a):
             rc = subprocess.call(argv + (["--apply"] if a.apply else []))
     elif memo:
         print(f"  Recording {memo}: {'skipped (--no-notes)' if a.no_notes else 'empty or missing'}")
-    line = cloud_line()  # last, so the reminder shows right when the newest log is finished (#84)
-    if line:  # None: a prospect (no profile.md, no Drive folder); the Drive copy is for owned cars
+    line = cloud_line(st)  # last, so the push includes the finished log and drive notes (#84, #104)
+    if line:  # a prospect too: devlog/ still goes (the prospect itself is never synced)
         print(line)
     if rc:
         sys.exit(rc)
 
 
-def cloud_line():
+def cloud_line(st):
+    """Start the background push of devlog/ and the cars to the private repo (#104/#105) and say so."""
     try:
-        return cloud.pending_line(Path.cwd())
-    except Exception as ex:  # noqa: BLE001  (a broken state file must not hide the drive summary)
-        return f"Drive upload: couldn't check ({ex}); run `cloud status`"
+        started = datetime.strptime(st.get("started", ""), "%Y-%m-%d %H:%M:%S")
+        msg = cloud.default_message(drive=f"{started:%H%M}", now=started)
+    except ValueError:
+        msg = cloud.default_message()
+    try:
+        return cloud.drive_stop_line(msg)
+    except Exception as ex:  # noqa: BLE001  (a sync problem must not hide the drive summary)
+        return f"Repo sync: couldn't start ({ex}); run `cloud status`"
 
 
 def main():

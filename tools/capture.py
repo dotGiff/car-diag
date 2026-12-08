@@ -22,7 +22,7 @@ Used by obd_log (drive logs only: test names containing "drive"), drive_watch (s
                            by a ledger (CodeWatch): re-read every 5 s while unresolved.
   column rules     (off)   {"all": [{column, op, value}, ...], "for_s": N} on the logged columns.
 
-Capture file: logs/<drive log stem>_capture_<HHMMSS>_<trigger>.json next to the drive log (so `cloud plan`
+Capture file: logs/<drive log stem>_capture_<HHMMSS>_<trigger>.json next to the drive log (so `cloud sync`
 uploads it; the diag file helpers never match it). Written at the trigger with status "collecting", then
 rewritten "complete" once after_s seconds after the trigger have been logged, or "cut_short" at stop with
 whatever exists (note says how much; also when the before-window is short, before_logged_s). Rows come from the running CSV; nothing extra is read from the car.
@@ -775,7 +775,7 @@ PAUSED_FRESH_S = 15.0
 
 def paused_path(log):
     log = Path(log)
-    return log.with_name(f".{log.stem}{PAUSED_TAG}.json")   # dot-file: cloud plan skips it
+    return log.with_name(f".{log.stem}{PAUSED_TAG}.json")   # dot-file: cloud sync skips it
 
 
 def mark_paused(log, since):
@@ -853,7 +853,7 @@ def _gaps(ts, t, reach):
 
 
 def _write(path, rec):
-    tmp = path.with_name("." + path.name + ".tmp")  # dot-file: cloud plan skips it
+    tmp = path.with_name("." + path.name + ".tmp")  # dot-file: cloud sync skips it
     tmp.write_text(json.dumps(rec, indent=1) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
