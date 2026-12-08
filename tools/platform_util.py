@@ -253,14 +253,31 @@ def _release_key(tag):
     return None
 
 
+RELEASES_NS = "refs/car-diag/releases/"   # where pi/autostart.sh fetches GitHub's release tags (never refs/tags)
+
+
+def config_is_object():
+    """False when the settings file exists but isn't a JSON object (unreadable, not JSON, a list...): saving would
+    replace whatever is in it, so callers refuse instead."""
+    if not CONFIG.exists():
+        return True
+    try:
+        return isinstance(json.loads(CONFIG.read_text(encoding="utf-8")), dict)
+    except (OSError, ValueError):
+        return False
+
+
 def release_hint(repo):
-    """For `./diag update-mode release`: where the next release update takes this checkout, from the release tags
-    (vX.Y.Z) this checkout knows (pi/autostart.sh fetches GitHub's list first). "" when git can't tell."""
+    """For `./diag update-mode release`: where the next release update takes this checkout, from GitHub's release
+    tags (vX.Y.Z) as last fetched into refs/car-diag/releases/ (the update fetches the list first). Local tags
+    don't count. "" when git can't tell."""
     def git(*args):
         r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=15)
         return r.stdout.split() if r.returncode == 0 else None
     try:
-        head, tags, here = git("rev-parse", "HEAD"), git("tag", "--list", "v*"), git("tag", "--points-at", "HEAD")
+        head = git("rev-parse", "HEAD")
+        tags = git("for-each-ref", "--format=%(refname:lstrip=3)", RELEASES_NS)
+        here = git("for-each-ref", "--points-at", "HEAD", "--format=%(refname:lstrip=3)", RELEASES_NS)
     except (OSError, subprocess.SubprocessError):
         return ""
     if not head or tags is None:
@@ -269,8 +286,8 @@ def release_hint(repo):
     current = sorted((t for t in here or [] if _release_key(t)), key=_release_key)
     where = current[-1] if current else head[0][:7]
     if not releases:
-        return (f"No release yet (no vX.Y.Z tag known here): the next boot (or pi/autostart.sh update release) "
-                f"stays on {where} until there is one.")
+        return (f"No release known here yet: the next boot (or pi/autostart.sh update release) checks GitHub and "
+                f"moves to its highest vX.Y.Z, or stays on {where} if there is none.")
     newest = releases[-1]
     if newest in current:
         return f"This checkout is on {newest}, the newest release known here."

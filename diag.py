@@ -314,6 +314,9 @@ def main(argv):
         import platform_util as pu
         arg = argv[1].lower() if len(argv) > 1 else ""
         if arg in pu.UPDATE_MODES:
+            if not pu.config_is_object():
+                die(f"{pu.CONFIG} isn't a JSON object, so it wasn't changed: fix or remove it, then run "
+                    f"./diag update-mode {arg} again")
             pu.save_config(update=arg)
         elif arg:
             die("usage: diag update-mode [off|release|main]")
