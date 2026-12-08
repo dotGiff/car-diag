@@ -19,8 +19,11 @@ devlog/*
 *.m4a
 *.wav
 
-# Local settings (voice on/off, ...)
+# Local settings (voice on/off, repo sync, ...)
 .car-diag.json
+
+# Local clone of the private car-diag-devlog repo (cloud sync) and its queue/lock/log files
+.devlog-repo*
 
 # Agent worktrees
 .claude/worktrees/

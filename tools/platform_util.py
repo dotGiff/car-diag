@@ -187,7 +187,7 @@ def _pick_voice():
     return False
 
 
-CONFIG = Path(__file__).resolve().parent.parent / ".car-diag.json"  # local settings, git-ignored
+CONFIG = Path(os.environ.get("CAR_DIAG_CONFIG") or Path(__file__).resolve().parent.parent / ".car-diag.json")  # local settings, git-ignored; env for tests
 
 
 def load_config():

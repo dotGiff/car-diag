@@ -1,4 +1,5 @@
-"""cloud plan/mark (tools/cloud.py) on a temp vehicle dir: no Google Drive calls.
+"""cloud sync (tools/cloud.py) against a local bare repo standing in for the private car-diag-devlog repo
+(#104, #105): no network, no GitHub, no keys.
 
 Run: python -m unittest discover -s tests
 """
@@ -12,464 +13,318 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import cloud  # noqa: E402
 
-
-def plan(vdir):
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        cloud.plan(vdir, cloud.MAX_MB)
-    return [json.loads(x) for x in out.getvalue().splitlines()]
+HAS_GIT = shutil.which("git") is not None
 
 
-def quiet(fn, *a):
-    with contextlib.redirect_stdout(io.StringIO()):
-        return fn(*a)
+def git(*args, cwd=None):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd,
+                          capture_output=True, text=True, check=True).stdout
 
 
-class Mark(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.v = Path(self.tmp.name)
-        (self.v / "profile.md").write_text("# test car\n", encoding="utf-8")
-        (self.v / "logs").mkdir()
-        self.log = self.v / "logs" / "drive.csv"
-        self.log.write_text("t_s,rpm\n0,800\n", encoding="utf-8")
-        quiet(cloud.mark, self.v, "", "top-id", None)
-        quiet(cloud.mark, self.v, "logs", "logs-id", None)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def line(self, rel):
-        return next(x for x in plan(self.v) if x.get("rel") == rel)
-
-    def test_file_that_grew_after_plan_is_planned_again(self):  # issue #67
-        planned = self.line("logs/drive.csv")
-        self.log.write_text("t_s,rpm\n0,800\n1,810\n", encoding="utf-8")   # logger kept writing
-        out = quiet(cloud.mark, self.v, "logs/drive.csv", "file-id", None, planned["sha256"])
-        self.assertIsNone(out)
-        st = json.loads((self.v / ".cloud.json").read_text(encoding="utf-8"))
-        self.assertEqual(st["files"]["logs/drive.csv"]["sha256"], planned["sha256"])
-        again = self.line("logs/drive.csv")
-        self.assertEqual(again["action"], "update")
-        self.assertEqual(again["id"], "file-id")
-
-    def test_unchanged_file_is_up_to_date_after_mark(self):
-        for x in plan(self.v):
-            if x["action"] == "create":
-                quiet(cloud.mark, self.v, x["rel"], "id-" + x["rel"], None, x["ref"])   # the ref works too
-        self.assertEqual([x["action"] for x in plan(self.v)], ["none"])
-
-    def test_file_mark_without_planned_hash_is_refused(self):  # issue #67
-        for sha in (None, "", "abc"):
-            with self.subTest(sha=sha), self.assertRaises(SystemExit):
-                quiet(cloud.mark, self.v, "logs/drive.csv", "file-id", None, sha)
-        st = json.loads((self.v / ".cloud.json").read_text(encoding="utf-8"))
-        self.assertNotIn("logs/drive.csv", st.get("files", {}))
-
-
-def make_vehicle(vdir, folder=True):
-    vdir.mkdir(parents=True, exist_ok=True)
-    (vdir / "profile.md").write_text("# test car\n", encoding="utf-8")
-    (vdir / "scans").mkdir(exist_ok=True)
-    (vdir / "logs").mkdir(exist_ok=True)
-    if folder:
-        quiet(cloud.mark, vdir, "", "top-" + vdir.name, None)
-        quiet(cloud.mark, vdir, "scans", "scans-" + vdir.name, None)
-        quiet(cloud.mark, vdir, "logs", "logs-" + vdir.name, None)
-    return vdir
-
-
-BIG = 10_600_000   # over cloud.MAX_MB, shows as "11 MB" (sparse: nothing written)
-
-
-def big(p, size=BIG):
-    with open(p, "ab") as f:
-        f.truncate(size)
-    return p
-
-
-def upload_all(vdir):
-    """What Claude does after a plan: upload each file and mark it with the plan line's sha256."""
-    for x in plan(vdir):
-        if x["action"] in ("create", "update"):
-            quiet(cloud.mark, vdir, x["rel"], "id-" + x["rel"], None, x["sha256"])
-
-
-class Pending(unittest.TestCase):  # issue #84
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name) / "vehicles"
-        self.v = make_vehicle(self.root / "2012-test-car")
-        (self.v / "scans" / "scan_2026-12-01.md").write_text("# scan\n", encoding="utf-8")
-        (self.v / "logs" / "2026-12-01_test_drive_0900.csv").write_text("t_s,rpm\n0,800\n", encoding="utf-8")
-        upload_all(self.v)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_fully_uploaded_vehicle_has_nothing_pending(self):
-        self.assertEqual(cloud.pending(self.v), [])
-        self.assertIn("up to date", cloud.pending_line(self.v))
-
-    def test_unmarked_file_is_pending_as_new(self):
-        (self.v / "scans" / "scan_2026-12-02.md").write_text("# newest scan\n", encoding="utf-8")
-        got = cloud.pending(self.v)
-        self.assertEqual([(x["rel"], x["reason"]) for x in got], [("scans/scan_2026-12-02.md", "new")])
-        self.assertIn("1 file", cloud.pending_line(self.v))
-
-    def test_changed_file_is_pending_as_changed(self):
-        log = self.v / "logs" / "2026-12-01_test_drive_0900.csv"
-        log.write_text("t_s,rpm\n0,800\n1,810\n", encoding="utf-8")   # grew after it was uploaded
-        got = cloud.pending(self.v)
-        self.assertEqual([(x["rel"], x["reason"]) for x in got], [("logs/2026-12-01_test_drive_0900.csv", "changed")])
-
-    def test_marked_after_growth_mid_plan_stays_pending(self):  # #67 + #84: the plan's hash, not the file's
-        log = self.v / "logs" / "2026-12-02_test_drive_1700.csv"
-        log.write_text("t_s,rpm\n0,800\n", encoding="utf-8")
-        line = next(x for x in plan(self.v) if x.get("rel") == "logs/2026-12-02_test_drive_1700.csv")
-        log.write_text("t_s,rpm\n0,800\n1,820\n", encoding="utf-8")
-        quiet(cloud.mark, self.v, line["rel"], "id-x", None, line["sha256"])
-        self.assertEqual([x["reason"] for x in cloud.pending(self.v)], ["changed"])
-
-    def test_pending_matches_plan(self):
-        (self.v / "scans" / "scan_2026-12-02.md").write_text("# newest scan\n", encoding="utf-8")
-        (self.v / "logs" / "2026-12-01_test_drive_0900.csv").write_text("t_s\n0\n1\n", encoding="utf-8")
-        planned = sorted(x["rel"] for x in plan(self.v) if x["action"] in ("create", "update"))
-        self.assertEqual(sorted(x["rel"] for x in cloud.pending(self.v)), planned)
-
-    def test_drive_vehicles_finds_only_those_with_a_drive_folder(self):
-        prospect = make_vehicle(self.root / "prospects" / "2026-12-01-2014-test-wagon")
-        make_vehicle(self.root / "2009-never-uploaded", folder=False)
-        found = [p.relative_to(self.root).as_posix() for p in cloud.drive_vehicles(self.root)]
-        self.assertEqual(found, ["2012-test-car", "prospects/2026-12-01-2014-test-wagon"])
-        self.assertTrue(cloud.has_folder(prospect))
-        self.assertFalse(cloud.has_folder(self.root / "2009-never-uploaded"))
-
-    def test_no_drive_folder_line_says_so(self):
-        v = make_vehicle(self.root / "2009-never-uploaded", folder=False)
-        self.assertIn("no Drive folder", cloud.pending_line(v))
-
-
-class PendingCli(unittest.TestCase):  # issue #84: what pi/power.sh calls
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name) / "vehicles"
-        self.v = make_vehicle(self.root / "2012-test-car")
-        (self.v / "scans" / "scan_2026-12-01.md").write_text("# scan\n", encoding="utf-8")
-        upload_all(self.v)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def run_cli(self, *args):
-        return subprocess.run([sys.executable, str(ROOT / "tools" / "cloud.py"), "pending", *args],
-                              cwd=self.tmp.name, capture_output=True, text=True,
-                              env=dict(os.environ, CAR_DIAG_VOICE="0"))
-
-    def test_all_uploaded_exits_0(self):
-        r = self.run_cli("--all", "--vehicles", str(self.root))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-
-    def test_pending_exits_3_and_lists_files(self):
-        (self.v / "scans" / "scan_2026-12-02.md").write_text("# newest\n", encoding="utf-8")
-        (self.v / "scans" / "scan_2026-12-01.md").write_text("# scan, edited\n", encoding="utf-8")
-        r = self.run_cli("--all", "--vehicles", str(self.root))
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("2012-test-car: 2 files", r.stdout)
-        self.assertIn("scans/scan_2026-12-02.md (new)", r.stdout)
-        self.assertIn("scans/scan_2026-12-01.md (changed)", r.stdout)
-
-    def test_one_vehicle_from_its_dir(self):
-        (self.v / "logs" / "x.csv").write_text("t\n", encoding="utf-8")
-        r = subprocess.run([sys.executable, str(ROOT / "tools" / "cloud.py"), "pending"], cwd=self.v,
-                           capture_output=True, text=True)
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("logs/x.csv (new)", r.stdout)
-
-
-class CorruptState(unittest.TestCase):  # review #1: a state file that can't be read is an error, never "empty"
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name) / "vehicles"
-        self.v = make_vehicle(self.root / "2012-test-car")
-        (self.v / "scans" / "scan_2026-12-01.md").write_text("# scan\n", encoding="utf-8")
-        upload_all(self.v)
-        self.state = self.v / ".cloud.json"
-
-    def tearDown(self):
-        if self.state.exists():
-            self.state.chmod(0o644)
-        self.tmp.cleanup()
-
-    def cli(self, *args, cwd=None):
-        return subprocess.run([sys.executable, str(ROOT / "tools" / "cloud.py"), *args], cwd=cwd or self.v,
-                              capture_output=True, text=True)
-
-    def corrupt(self):
-        self.state.write_text("{not json", encoding="utf-8")
-
-    def test_invalid_json_is_an_error(self):
-        self.corrupt()
-        with self.assertRaises(cloud.StateError):
-            cloud.pending(self.v)
-        with self.assertRaises(cloud.StateError):
-            cloud.pending_line(self.v)
-        r = self.cli("pending", "--all", "--vehicles", str(self.root))
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("2012-test-car/.cloud.json", r.stdout + r.stderr)
-
-    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "chmod 000 (POSIX, not root)")
-    def test_unreadable_state_is_an_error(self):
-        self.state.chmod(0)
-        r = self.cli("pending", "--all", "--vehicles", str(self.root))
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn(".cloud.json", r.stdout + r.stderr)
-
-    def test_plan_mark_status_and_car_file_refuse_and_keep_the_file(self):
-        self.corrupt()
-        for args in (["plan"], ["mark", "scans", "x"], ["mark", "scans/scan_2026-12-01.md", "x", "--sha256", "0" * 64],
-                     ["status"], ["car-file", "doc-id", "https://docs.google.com/x"]):
-            with self.subTest(args=args):
-                r = self.cli(*args)
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertIn(".cloud.json", r.stdout + r.stderr)
-                self.assertEqual(self.state.read_text(encoding="utf-8"), "{not json")
-
-    def test_missing_vehicles_dir_is_an_error(self):  # review #3
-        r = self.cli("pending", "--all", "--vehicles", str(Path(self.tmp.name) / "nope"))
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("nope", r.stdout + r.stderr)
-
-    def test_uploads_but_no_top_folder_exits_1(self):  # review round 2
-        st = json.loads(self.state.read_text(encoding="utf-8"))
-        del st["folders"][""]
-        self.state.write_text(json.dumps(st), encoding="utf-8")
-        with self.assertRaises(cloud.StateError):
-            cloud.drive_vehicles(self.root)
-        r = self.cli("pending", "--all", "--vehicles", str(self.root))
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("has uploads but no top Drive folder", r.stdout + r.stderr)
-        self.assertIn("2012-test-car/.cloud.json", r.stdout + r.stderr)
-
-    def test_empty_state_is_named_not_dropped(self):  # review round 2
-        other = make_vehicle(self.root / "2009-empty-state", folder=False)
-        (other / ".cloud.json").write_text("{}", encoding="utf-8")
-        r = self.cli("pending", "--all", "--quiet", "--vehicles", str(self.root))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("2009-empty-state: no Drive folder yet", r.stdout)
-
-    def test_no_state_file_is_still_fine(self):
-        self.state.unlink()
-        self.assertFalse(cloud.has_folder(self.v))
-        self.assertEqual([x["reason"] for x in cloud.pending(self.v)], ["new"] * len(cloud.pending(self.v)))
-
-
-class Oversize(unittest.TestCase):  # review #2: over MAX_MB never uploads, so say so instead of hiding it
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name) / "vehicles"
-        self.v = make_vehicle(self.root / "2012-test-car")
-        (self.v / "scans" / "scan_2026-12-01.md").write_text("# scan\n", encoding="utf-8")
-        upload_all(self.v)
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def cli(self, *args):
-        return subprocess.run([sys.executable, str(ROOT / "tools" / "cloud.py"), "pending", *args], cwd=self.v,
-                              capture_output=True, text=True)
-
-    def test_oversize_is_its_own_group_not_pending(self):
-        big(self.v / "logs" / "drive_memo.mka")
-        c = cloud.check(self.v)
-        self.assertEqual(c["pending"], [])
-        self.assertEqual([(x["rel"], x["size"]) for x in c["oversize"]], [("logs/drive_memo.mka", BIG)])
-
-    def test_uploaded_file_that_grew_past_the_limit_is_oversize_not_up_to_date(self):
-        memo = self.v / "logs" / "drive_memo.mka"
-        memo.write_bytes(b"short")
-        upload_all(self.v)
-        self.assertEqual(cloud.check(self.v)["oversize"], [])
-        big(memo)
-        c = cloud.check(self.v)
-        self.assertEqual(c["pending"], [])
-        self.assertEqual([x["rel"] for x in c["oversize"]], ["logs/drive_memo.mka"])
-
-    def test_cli_only_oversize_exits_4_with_size(self):
-        big(self.v / "logs" / "drive_memo.mka")
-        r = self.cli()
-        self.assertEqual(r.returncode, cloud.OVERSIZE_EXIT, r.stdout + r.stderr)
-        self.assertIn("too big to upload (1): logs/drive_memo.mka (11 MB)", r.stdout)
-
-    def test_cli_pending_and_oversize_exits_3_and_lists_both(self):
-        big(self.v / "logs" / "drive_memo.mka")
-        (self.v / "logs" / "drive.csv").write_text("t\n", encoding="utf-8")
-        r = self.cli()
-        self.assertEqual(r.returncode, cloud.PENDING_EXIT, r.stdout + r.stderr)
-        self.assertIn("logs/drive.csv (new)", r.stdout)
-        self.assertIn("too big to upload (1)", r.stdout)
-
-    def test_pending_line_counts_oversize_recordings(self):
-        big(self.v / "logs" / "drive_memo.mka")
-        self.assertIn("1 recording too big to upload, copy it by hand", cloud.pending_line(self.v))
-        (self.v / "logs" / "drive.csv").write_text("t\n", encoding="utf-8")
-        line = cloud.pending_line(self.v)
-        self.assertIn("1 file new or changed", line)
-        self.assertIn(" · 1 recording too big to upload, copy it by hand", line)
-
-    def test_plan_still_skips_oversize(self):
-        big(self.v / "logs" / "drive_memo.mka")
-        skips = [x for x in plan(self.v) if x["action"] == "skip"]
-        self.assertEqual(skips[0]["rel"], ["logs/drive_memo.mka"])
-
-
-BASH = shutil.which("bash")
-
-
-@unittest.skipUnless(os.name != "nt" and BASH, "pi/power.sh is bash")
-class PowerOff(unittest.TestCase):  # issue #84: never really powers off: systemctl is a stub on PATH
+@unittest.skipUnless(HAS_GIT, "git not installed")
+class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
-        self.root = t / "vehicles"
-        self.v = make_vehicle(self.root / "2012-test-car")
-        (self.v / "scans" / "scan_2026-12-01.md").write_text("# scan\n", encoding="utf-8")
-        upload_all(self.v)
-        make_vehicle(self.root / "2009-never-uploaded", folder=False)   # no Drive folder: not checked
-        (self.root / "2009-never-uploaded" / "scans" / "scan.md").write_text("x\n", encoding="utf-8")
-        self.bin = t / "bin"
-        self.bin.mkdir()
-        self.calls = t / "systemctl.calls"
-        stub = self.bin / "systemctl"
-        stub.write_text(f'#!/bin/sh\necho "$@" >> "{self.calls}"\n', encoding="utf-8")
-        stub.chmod(0o755)
+        self.remote = t / "car-diag-devlog.git"
+        git("init", "-q", "--bare", str(self.remote))
+        git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.remote)
+        self.clone = t / "work" / ".devlog-repo"
+        self.vehicles = t / "vehicles"
+        self.devlog = t / "devlog"
+        self.car = self.vehicles / "2099-test-car"
+        (self.car / "logs").mkdir(parents=True)
+        (self.car / "profile.md").write_text("# test car\n", encoding="utf-8")
+        (self.car / "logs" / "2099-01-01_test_drive_1200.csv").write_text("t_s,rpm\n0,800\n", encoding="utf-8")
+        (self.car / "logs" / ".drive.json").write_text("{}", encoding="utf-8")   # dot-file: never pushed
+        (self.car / ".cloud.json").write_text("{}", encoding="utf-8")
+        (self.vehicles / "prospects" / "2099-01-01-a-b").mkdir(parents=True)   # prospects: not synced
+        (self.vehicles / "prospects" / "2099-01-01-a-b" / "scorecard.json").write_text("{}")
+        self.devlog.mkdir()
+        (self.devlog / "2099-01-01.md").write_text("# devlog\n", encoding="utf-8")   # no profile.md here
+        (self.devlog / "todo.md").write_text("- [ ] x\n", encoding="utf-8")
+        self.env = {"CAR_DIAG_SYNC_REMOTE": str(self.remote), "CAR_DIAG_SYNC_CLONE": str(self.clone),
+                    "CAR_DIAG_SYNC_KEY": "", "CAR_DIAG_VEHICLES": str(self.vehicles),
+                    "CAR_DIAG_DEVLOG": str(self.devlog), "CAR_DIAG_CONFIG": str(t / "car-diag.json")}
+        self.p = mock.patch.dict(os.environ, self.env)
+        self.p.start()
+        self.cfgp = mock.patch.object(cloud.pu, "CONFIG", t / "car-diag.json")
+        self.cfgp.start()
 
     def tearDown(self):
+        self.cfgp.stop()
+        self.p.stop()
         self.tmp.cleanup()
 
-    def power(self, *args):
-        env = dict(os.environ, CAR_DIAG_VOICE="0", CAR_DIAG_VEHICLES=str(self.root),
-                   PATH=f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}")
-        return subprocess.run([BASH, str(ROOT / "pi" / "power.sh"), *args], capture_output=True, text=True,
-                              env=env, timeout=60)
+    def s(self, **over):
+        s = cloud.settings()
+        s.update(over)
+        return s
 
-    def systemctl_calls(self):
-        return self.calls.read_text(encoding="utf-8").split("\n")[:-1] if self.calls.exists() else []
+    def sync(self, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r = cloud.sync(self.s(), **kw)
+        return r, out.getvalue()
 
-    def test_nothing_pending_powers_off_as_today(self):
-        r = self.power("off")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout, "Shutting down. Unplug when the green light stops blinking.\n")
-        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
+    def remote_files(self):
+        out = subprocess.run(["git", "ls-tree", "-r", "--name-only", "main"], cwd=self.remote,
+                             capture_output=True, text=True).stdout
+        return sorted(out.split())
 
-    def test_pending_files_are_listed_and_power_off_refused(self):
-        (self.v / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")
-        r = self.power("off")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(self.systemctl_calls(), [], "powered off with files still pending")
-        self.assertIn("logs/2026-12-02_test_drive_1700.csv (new)", r.stdout)
-        self.assertIn("2012-test-car: 1 file", r.stdout)
-        self.assertIn("--anyway", r.stdout)
-        self.assertNotIn("2009-never-uploaded", r.stdout)
+    def show(self, path):
+        return git("show", f"main:{path}", cwd=self.remote)
 
-    def test_anyway_powers_off_with_pending_files(self):
-        (self.v / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")
-        r = self.power("off", "--anyway")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
-        self.assertIn("logs/2026-12-02_test_drive_1700.csv", r.stdout)   # still says what it leaves behind
+    def cli(self, *args, cwd=None, env=None):
+        e = dict(os.environ, **(env or {}))
+        r = subprocess.run([sys.executable, str(ROOT / "tools" / "cloud.py"), *args], cwd=str(cwd or self.car),
+                           env=e, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout + r.stderr
 
-    def test_failed_check_refuses_too(self):  # never a false "nothing pending"
-        for bad in (json.dumps({"folders": {"": {"id": "top"}}, "files": "broken"}), "{not json"):
-            with self.subTest(bad=bad):
-                (self.v / ".cloud.json").write_text(bad, encoding="utf-8")
-                r = self.power("off")
-                self.assertNotEqual(r.returncode, 0)
-                self.assertEqual(self.systemctl_calls(), [])
-                self.assertIn("couldn't check", r.stdout)
-                self.assertIn("--anyway", r.stdout)
 
-    def test_missing_vehicles_dir_refuses(self):  # review #3
-        shutil.rmtree(self.root)
-        r = self.power("off")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(self.systemctl_calls(), [])
-        self.assertIn("couldn't check", r.stdout)
+class FirstSync(Base):
+    def test_first_sync_pushes_devlog_and_profiles(self):
+        r, out = self.sync()
+        self.assertEqual(r, "pushed", out)
+        self.assertEqual(self.remote_files(), [
+            "devlog/2099-01-01.md", "devlog/todo.md",
+            "profiles/2099-test-car/logs/2099-01-01_test_drive_1200.csv", "profiles/2099-test-car/profile.md"])
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car\n")
 
-    def test_no_drive_folder_anywhere_says_so_then_powers_off(self):  # review #3
-        shutil.rmtree(self.v)
-        r = self.power("off")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("no vehicle has a Drive folder", r.stdout)
-        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
+    def test_devlog_without_any_car_is_synced(self):  # #102: devlog/ has no profile.md
+        shutil.rmtree(self.vehicles)
+        r, _ = self.sync()
+        self.assertEqual(r, "pushed")
+        self.assertEqual(self.remote_files(), ["devlog/2099-01-01.md", "devlog/todo.md"])
 
-    def test_anyway_with_failed_check_says_couldnt_check(self):  # review minor
-        (self.v / ".cloud.json").write_text("{not json", encoding="utf-8")
-        r = self.power("off", "--anyway")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("couldn't check", r.stdout)
-        self.assertNotIn("Left on the Pi", r.stdout)
-        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
+    def test_commit_message(self):
+        self.sync(message="devlog: 2099-01-01 drive 1200")
+        self.assertEqual(git("log", "-1", "--format=%s", "main", cwd=self.remote).strip(),
+                         "devlog: 2099-01-01 drive 1200")
+        self.assertRegex(cloud.default_message(), r"^devlog: \d{4}-\d\d-\d\d \d{4}$")
 
-    def test_only_oversize_files_are_shown_but_do_not_block(self):  # review #2
-        big(self.v / "logs" / "2026-12-02_test_drive_1700_memo.mka")
-        r = self.power("off")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("too big to upload (1)", r.stdout)
-        self.assertIn("logs/2026-12-02_test_drive_1700_memo.mka", r.stdout)
-        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
+    def test_second_sync_with_nothing_new_is_up_to_date(self):
+        self.sync()
+        n = git("rev-list", "--count", "main", cwd=self.remote)
+        r, _ = self.sync()
+        self.assertEqual(r, "up to date")
+        self.assertEqual(git("rev-list", "--count", "main", cwd=self.remote), n)
 
-    def test_pending_plus_oversize_refuses_and_lists_both(self):  # review #2
-        big(self.v / "logs" / "2026-12-02_test_drive_1700_memo.mka")
-        (self.v / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")
-        r = self.power("off")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(self.systemctl_calls(), [])
-        self.assertIn("logs/2026-12-02_test_drive_1700.csv (new)", r.stdout)
-        self.assertIn("too big to upload (1)", r.stdout)
 
-    def test_symlinked_vehicle_dir_with_pending_files_refuses(self):  # review round 2
-        elsewhere = make_vehicle(Path(self.tmp.name) / "usb" / "2015-linked-car")
-        (elsewhere / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")
-        (self.root / "2015-linked-car").symlink_to(elsewhere, target_is_directory=True)
-        (self.root / "prospects").mkdir()
-        (self.root / "prospects" / "loop").symlink_to(self.root, target_is_directory=True)   # a cycle: no hang
-        r = self.power("off")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(self.systemctl_calls(), [])
-        self.assertIn("2015-linked-car: 2 files", r.stdout)   # never uploaded: profile.md + the log
-        self.assertIn("logs/2026-12-02_test_drive_1700.csv (new)", r.stdout)
-        self.assertEqual(r.stdout.count("2012-test-car"), 0)   # the loop didn't list the real car twice
+class OverwriteInPlace(Base):
+    def test_changed_file_is_overwritten_not_duplicated(self):  # #105
+        self.sync()
+        (self.car / "profile.md").write_text("# test car\nupdated\n", encoding="utf-8")
+        (self.devlog / "todo.md").write_text("- [x] x\n", encoding="utf-8")
+        r, _ = self.sync()
+        self.assertEqual(r, "pushed")
+        files = self.remote_files()
+        self.assertEqual(len([f for f in files if f.endswith("profile.md")]), 1)
+        self.assertEqual(len(files), 4)
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car\nupdated\n")
+        hist = git("log", "--format=%H", "main", "--", "profiles/2099-test-car/profile.md", cwd=self.remote)
+        self.assertEqual(len(hist.split()), 2)   # git keeps the history
 
-    def test_state_with_uploads_but_no_top_folder_refuses(self):  # review round 2
-        st = json.loads((self.v / ".cloud.json").read_text(encoding="utf-8"))
-        del st["folders"][""]
-        (self.v / ".cloud.json").write_text(json.dumps(st), encoding="utf-8")
-        r = self.power("off")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(self.systemctl_calls(), [])
-        self.assertIn("couldn't check", r.stdout)
-        self.assertIn("no top Drive folder", r.stdout)
+    def test_files_pushed_from_elsewhere_are_never_deleted(self):
+        self.sync()
+        other = Path(self.tmp.name) / "other"
+        git("clone", "-q", str(self.remote), str(other))
+        (other / "profiles" / "2099-test-car" / "from-laptop.md").write_text("x\n")
+        git("add", "-A", cwd=other)
+        git("commit", "-qm", "laptop", cwd=other)
+        git("push", "-q", "origin", "main", cwd=other)
+        (self.car / "profile.md").write_text("# test car\nv2\n", encoding="utf-8")
+        r, _ = self.sync()   # its clone is one commit behind: fetch, then push on top
+        self.assertEqual(r, "pushed")
+        self.assertIn("profiles/2099-test-car/from-laptop.md", self.remote_files())
 
-    def test_empty_state_names_the_car_then_powers_off(self):  # review round 2
-        shutil.rmtree(self.v)
-        (self.root / "2009-never-uploaded" / ".cloud.json").write_text("{}", encoding="utf-8")
-        r = self.power("off")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("2009-never-uploaded", r.stdout)
-        self.assertIn("no Drive folder yet", r.stdout)
-        self.assertEqual(self.systemctl_calls(), ["poweroff --no-ask-password"])
 
-    def test_reboot_is_unchanged(self):
-        (self.v / "logs" / "2026-12-02_test_drive_1700.csv").write_text("t_s\n0\n", encoding="utf-8")
-        r = self.power("reboot")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.systemctl_calls(), ["reboot --no-ask-password"])
+class Queue(Base):
+    def test_network_down_queues_then_retry_succeeds(self):  # #104/#105
+        gone = self.remote.with_name("moved.git")
+        self.remote.rename(gone)                         # "no network": the remote can't be reached
+        r, out = self.sync(message="devlog: 2099-01-01 drive 1200")
+        self.assertEqual(r, "queued")
+        self.assertIn("queued", out)
+        q = json.loads(cloud.state_paths(self.s())["queue"].read_text())
+        self.assertEqual(q["message"], "devlog: 2099-01-01 drive 1200")
+        rc, text = self.cli("pending")
+        self.assertEqual(rc, cloud.PENDING_EXIT, text)
+        gone.rename(self.remote)                          # back online
+        r, _ = self.sync(if_queued=True)                  # the boot retry
+        self.assertEqual(r, "pushed")
+        self.assertFalse(cloud.state_paths(self.s())["queue"].exists())
+        self.assertEqual(git("log", "-1", "--format=%s", "main", cwd=self.remote).strip(),
+                         "devlog: 2099-01-01 drive 1200")   # the queued drive's message
+        self.assertEqual(self.cli("pending")[0], 0)
+
+    def test_if_queued_does_nothing_when_nothing_is_queued(self):
+        r, _ = self.sync(if_queued=True)
+        self.assertEqual(r, "idle")
+        self.assertFalse(self.clone.exists())
+
+    def test_busy_queues_and_the_running_sync_takes_it(self):
+        paths = cloud.state_paths(self.s())
+        paths["lock"].parent.mkdir(parents=True, exist_ok=True)
+        paths["lock"].write_text(f"{os.getpid()} {__import__('time').time():.0f}\n")
+        r, _ = self.sync()
+        self.assertEqual(r, "busy")
+        self.assertTrue(paths["queue"].exists())
+        paths["lock"].unlink()
+        r, _ = self.sync(if_queued=True)
+        self.assertEqual(r, "pushed")
+
+    def test_background_sync_returns_at_once_and_pushes(self):
+        pid = cloud.spawn_background(self.s(), "devlog: 2099-01-01 drive 1200", self.car)
+        self.assertGreater(pid, 0)
+        os.waitpid(pid, 0) if os.name != "nt" else None
+        self.assertIn("profiles/2099-test-car/profile.md", self.remote_files())
+
+
+class Guard(Base):
+    def test_public_repo_remote_is_refused(self):  # nothing from devlog/ or vehicles/ in dotGiff/car-diag
+        for url in ("git@github.com:dotGiff/car-diag.git", "https://github.com/dotGiff/car-diag",
+                    "git@github.com:dotGiff/car-diag-devlog-public.git", ""):
+            with self.subTest(url=url), self.assertRaises(cloud.StateError):
+                cloud.sync(self.s(remote=url, setup=bool(url)))
+        self.assertTrue(cloud.is_devlog_remote("git@github.com:dotGiff/car-diag-devlog.git"))
+        self.assertTrue(cloud.is_devlog_remote("https://github.com/dotGiff/car-diag-devlog"))
+        self.assertEqual(self.remote_files(), [])
+
+    def test_clone_whose_origin_was_changed_is_refused(self):
+        self.sync()
+        public = Path(self.tmp.name) / "car-diag.git"
+        git("init", "-q", "--bare", str(public))
+        git("remote", "set-url", "--push", "origin", str(public), cwd=self.clone)
+        (self.devlog / "new.md").write_text("x\n")
+        with self.assertRaises(cloud.StateError), contextlib.redirect_stdout(io.StringIO()):
+            cloud.sync(self.s())
+        self.assertEqual(subprocess.run(["git", "rev-parse", "-q", "--verify", "main"], cwd=public,
+                                        capture_output=True).returncode, 1)   # nothing reached it
+
+    def test_clone_that_is_not_its_own_repo_is_refused(self):  # e.g. a plain folder inside the public checkout
+        outer = Path(self.tmp.name) / "public-checkout"
+        (outer / ".devlog-repo").mkdir(parents=True)
+        (outer / ".devlog-repo" / "x").write_text("x")
+        git("init", "-q", str(outer))
+        with self.assertRaises(cloud.StateError):
+            cloud.sync(self.s(clone=outer / ".devlog-repo"))
+        self.assertEqual(subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=outer,
+                                        capture_output=True).returncode, 1)   # no commit in the outer repo
+
+    def test_setup_refuses_a_non_devlog_remote_and_saves_a_good_one(self):
+        with self.assertRaises(SystemExit):
+            cloud.setup_cmd(mock.Mock(remote="git@github.com:dotGiff/car-diag.git", key=None, clone=None, max_mb=None))
+        key = Path(self.tmp.name) / "key"
+        key.write_text("not a real key")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cloud.setup_cmd(mock.Mock(remote=None, key=str(key), clone=None, max_mb=None))
+        cfg = json.loads(cloud.pu.CONFIG.read_text())["sync"]
+        self.assertEqual(cfg, {"remote": cloud.DEFAULT_REMOTE, "key": str(key)})
+
+    def test_deploy_key_goes_in_git_ssh_command(self):
+        env = cloud.git_env(self.s(key="/k/deploy"))
+        self.assertIn('-i "/k/deploy"', env["GIT_SSH_COMMAND"])
+        self.assertIn("IdentitiesOnly=yes", env["GIT_SSH_COMMAND"])
+        self.assertNotIn("GIT_SSH_COMMAND", cloud.git_env(self.s(key=None)))
+
+
+class Pending(Base):
+    """The exit-code contract pi/power.sh off relies on: 0 none, 3 pending, 4 only too big, 1 can't check."""
+
+    def test_exit_codes(self):
+        rc, out = self.cli("pending", "--all", "--quiet")
+        self.assertEqual(rc, cloud.PENDING_EXIT, out)
+        self.assertIn("devlog: 2 files", out)            # devlog is in the power-off check
+        self.assertIn("2099-test-car: 2 files", out)
+        self.assertNotIn(".drive.json", out)
+        self.sync()
+        rc, out = self.cli("pending", "--all", "--quiet")
+        self.assertEqual((rc, out), (0, ""))
+        (self.car / "logs" / "big.mka").write_bytes(b"\0" * 2_000_000)
+        rc, out = self.cli("pending", "--all", env={"CAR_DIAG_CONFIG": self.write_cfg(max_mb=1)})
+        self.assertEqual(rc, cloud.OVERSIZE_EXIT, out)
+        self.assertIn("big.mka (2 MB)", out)
+        (self.devlog / "new.md").write_text("x\n")
+        rc, _ = self.cli("pending", "--all", env={"CAR_DIAG_CONFIG": self.write_cfg(max_mb=1)})
+        self.assertEqual(rc, cloud.PENDING_EXIT)
+
+    def write_cfg(self, **sync):
+        p = Path(self.tmp.name) / "cfg2.json"
+        p.write_text(json.dumps({"sync": sync}))
+        return str(p)
+
+    def test_not_set_up_or_broken_clone_cannot_check(self):
+        rc, out = self.cli("pending", "--all", env={"CAR_DIAG_SYNC_REMOTE": ""})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not set up", out)
+        self.clone.mkdir(parents=True)
+        (self.clone / "junk").write_text("x")             # a folder, not a clone
+        rc, out = self.cli("pending", "--all")
+        self.assertEqual(rc, 1, out)
+
+    def test_oversize_file_is_never_pushed(self):
+        (self.car / "logs" / "big.mka").write_bytes(b"\0" * 2_000_000)
+        self.sync()
+        self.assertIn("profiles/2099-test-car/logs/big.mka", self.remote_files())   # 2 MB < 50 MB default
+        s = self.s(max_mb=1)
+        (self.car / "logs" / "bigger.mka").write_bytes(b"\1" * 2_000_000)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cloud.sync(s)
+        self.assertNotIn("profiles/2099-test-car/logs/bigger.mka", self.remote_files())
+        c = {x["label"]: x for x in cloud.check(s)}
+        self.assertEqual([x["rel"] for x in c["2099-test-car"]["oversize"]], ["logs/bigger.mka"])
+
+    def test_json_for_one_car(self):
+        rc, out = self.cli("pending", "--json")
+        lines = [json.loads(x) for x in out.splitlines()]
+        self.assertEqual(rc, cloud.PENDING_EXIT)
+        self.assertEqual(lines[-1]["done"], True)
+        self.assertIn({"target": "2099-test-car", "rel": "profile.md", "reason": "new"}, lines)
+        self.assertIn({"target": "devlog", "rel": "todo.md", "reason": "new"}, lines)
+
+    def test_status_lists_files_and_queue(self):
+        rc, out = self.cli("status")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("nothing pushed from this machine yet", out)
+        self.assertIn("2099-test-car", out)
+        self.assertIn("profile.md (new)", out)
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "pi/power.sh is bash on the Pi")
+class PowerOff(unittest.TestCase):
+    """pi/power.sh off against a stub ./diag (exit code of `cloud pending --all`) and a stub systemctl."""
+
+    def run_off(self, rc, *extra):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / "pi").mkdir()
+            shutil.copy(ROOT / "pi" / "power.sh", t / "pi" / "power.sh")
+            (t / "diag").write_text(f'#!/usr/bin/env bash\n[ "$2" = cloud ] || exit 0\necho "devlog: 1 file"\nexit {rc}\n')
+            (t / "bin").mkdir()
+            (t / "bin" / "systemctl").write_text("#!/usr/bin/env bash\necho POWEROFF\n")
+            for f in (t / "diag", t / "bin" / "systemctl"):
+                f.chmod(0o755)
+            r = subprocess.run(["bash", str(t / "pi" / "power.sh"), "off", *extra], capture_output=True, text=True,
+                               env=dict(os.environ, PATH=f"{t / 'bin'}:{os.environ['PATH']}"), timeout=30)
+            return r.returncode, r.stdout
+
+    def test_contract(self):
+        for rc, off in ((0, True), (cloud.OVERSIZE_EXIT, True), (cloud.PENDING_EXIT, False), (1, False)):
+            with self.subTest(rc=rc):
+                code, out = self.run_off(rc)
+                self.assertEqual("POWEROFF" in out, off, out)
+                if not off:
+                    self.assertEqual(code, 1)
+        code, out = self.run_off(cloud.PENDING_EXIT, "--anyway")
+        self.assertIn("POWEROFF", out)
+        self.assertIn("not in the car-diag-devlog repo", out)
 
 
 if __name__ == "__main__":

@@ -92,7 +92,7 @@ class Car:
               ("module", "discover"): self.discover, ("module", "probe"): self.mprobe,
               ("module", "read"): self.mread, ("cat_temp_capture",): self.cat, ("drive", "start"): self.dstart,
               ("drive", "stop"): self.dstop, ("cloud", "status"): self.cstatus,
-              ("cloud", "plan"): self.cplan}.get(k) or {("obd_log",): self.obd_log,
+              ("cloud", "pending"): self.cplan}.get(k) or {("obd_log",): self.obd_log,
                                                         ("cat_temp_capture",): self.cat}.get(k[:1])
         if fn is None:
             raise AssertionError(f"unexpected tool call {args}")
@@ -296,16 +296,20 @@ class Car:
 
     # -------------------------------------------------------------- cloud
     def cstatus(self, args):
-        return 0, "Files: 2 pending, 30 up to date\n"
+        return 0, f"{self.vdir.name}  30 in the repo, 2 new or changed\n"
 
-    def cplan(self, args):
+    def cplan(self, args):   # cloud pending --json
+        t = self.vdir.name
         lines = []
         if self.dec2 and self.dec2_pending:
-            lines = [json.dumps({"action": "create", "rel": f"scans/scan_{cc.DEC2}_1830.json"}),
-                     json.dumps({"action": "create", "rel": f"logs/{cc.DEC2}_test_drive_1840.csv"})]
-        if self.plan_skip:
-            lines.append(json.dumps({"action": "skip", "rel": self.plan_skip, "note": "over 10 MB"}))
-        return 0, "\n".join(lines + [json.dumps({"action": "none"})]) + "\n"
+            lines = [json.dumps({"target": t, "rel": f"scans/scan_{cc.DEC2}_1830.json", "reason": "new"}),
+                     json.dumps({"target": t, "rel": f"logs/{cc.DEC2}_test_drive_1840.csv", "reason": "new"})]
+        for r in self.plan_skip:
+            lines.append(json.dumps({"target": t, "rel": r, "reason": "oversize", "size": 60_000_000}))
+        lines.append(json.dumps({"target": "devlog", "rel": f"scans/scan_{cc.DEC2}_1830.json", "reason": "new"}))
+        rc = 3 if len(lines) > 1 else 0
+        return rc, "\n".join(lines + [json.dumps({"done": True, "pending": len(lines), "oversize": 0,
+                                                   "max_mb": 50.0})]) + "\n"
 
 
 class Base(unittest.TestCase):
@@ -697,7 +701,7 @@ class PhaseD(Base):
         g = self.grades(st)
         self.assertEqual(g["84.dec2"], cc.SKIP)
         self.assertEqual(g["85.pi"], cc.SKIP if not (cc.ROOT / "tools" / "auto_drive.py").exists() else cc.LOOK)
-        self.assertEqual(self.car.calls, ["cloud status", "cloud plan"])
+        self.assertEqual(self.car.calls, ["cloud status", "cloud pending --json"])
 
     def test_dec2_pending(self):
         (self.vdir / "scans").mkdir()
@@ -708,8 +712,8 @@ class PhaseD(Base):
         g = self.grades(st)
         self.assertEqual(g["84.dec2"], cc.LOOK)
         self.assertEqual(g["84.upload"], cc.LOOK)
-        self.assertIn("Claude does this", st["items"]["84.upload"]["reason"])
-        self.assertIn("pending (create)", " ".join(st["items"]["84.dec2"]["evidence"]))
+        self.assertIn("cloud sync", st["items"]["84.upload"]["reason"])
+        self.assertIn("pending (new)", " ".join(st["items"]["84.dec2"]["evidence"]))
 
     def test_dec2_uploaded(self):
         (self.vdir / "scans").mkdir()
@@ -718,12 +722,9 @@ class PhaseD(Base):
         rc, st = self.run_("pi")
         self.assertEqual(self.grades(st)["84.upload"], cc.PASS)
 
-    def upload(self, rels, sha=None):
-        import cloud
+    def upload(self, rels):
         for r in rels:
             (self.vdir / r).write_text("x")
-        (self.vdir / ".cloud.json").write_text(json.dumps(
-            {"files": {r: {"id": "1", "sha256": sha or cloud.sha256(self.vdir / r)} for r in rels}}))
         self.car.dec2, self.car.dec2_pending = True, False
 
     def test_dec2_partial_is_not_a_pass(self):
@@ -736,17 +737,20 @@ class PhaseD(Base):
         self.assertIn(f"no {cc.DEC2} drive log here: check on the Pi", r["reason"])
         self.assertIn("drive log", st["items"]["84.dec2"]["reason"])
 
-    def test_dec2_changed_since_upload(self):
-        """Round 4 #2: .cloud.json's sha256 no longer matches the file."""
+    def test_dec2_changed_since_push(self):
+        """`cloud pending` lists the file as changed (the repo has an older copy)."""
         (self.vdir / "scans").mkdir()
-        self.upload([f"scans/scan_{cc.DEC2}_1830.json", f"logs/{cc.DEC2}_test_drive_1840.csv"], sha="ab")
+        rel = f"scans/scan_{cc.DEC2}_1830.json"
+        self.upload([rel, f"logs/{cc.DEC2}_test_drive_1840.csv"])
+        self.car.cplan = lambda args: (3, json.dumps({"target": self.vdir.name, "rel": rel, "reason": "changed"})
+                                       + "\n" + json.dumps({"done": True, "pending": 1}) + "\n")
         rc, st = self.run_("pi")
         r = st["items"]["84.upload"]
         self.assertEqual(r["grade"], cc.LOOK)
-        self.assertIn("changed since upload", r["reason"])
+        self.assertIn(f"{rel} (pending (changed))", r["reason"])
 
     def test_dec2_skipped_by_plan(self):
-        """Round 4 #2: a file `cloud plan` skips (over its size limit) isn't uploaded, even with a matching entry."""
+        """Round 4 #2: a file `cloud pending` calls too big is never pushed: copy by hand."""
         (self.vdir / "scans").mkdir()
         log = f"logs/{cc.DEC2}_test_drive_1840.csv"
         self.upload([f"scans/scan_{cc.DEC2}_1830.json", log])
@@ -754,7 +758,7 @@ class PhaseD(Base):
         rc, st = self.run_("pi")
         r = st["items"]["84.upload"]
         self.assertEqual(r["grade"], cc.LOOK)
-        self.assertIn(f"{log} (over 10 MB: copy by hand)", r["reason"])
+        self.assertIn(f"{log} (over 50 MB: copy by hand)", r["reason"])
         self.assertNotIn("scan_", r["reason"].split("not done:")[1])
 
 
@@ -819,13 +823,13 @@ class NoTerminal(Base):
         self.assertIn("car_checks parked", st["phases"]["drive"]["reason"])
         self.assertIn("Logging. Drive 15 minutes, park, then run car checks parked.", self.said)
         self.assertEqual(self.car.calls[-1], "drive start")
-        self.assertNotIn("cloud plan", self.car.calls)     # nothing after the drive starts
+        self.assertNotIn("cloud pending --json", self.car.calls)     # nothing after the drive starts
         rc, st = self.run_(interactive=False, resume=True)  # a resume while driving keeps driving
         self.assertEqual(rc, 0)
         self.assertNotIn("drive stop", self.car.calls)
         rc, st = self.run_(interactive=False, parked=True)
         self.assertEqual(rc, 0)
-        self.assertEqual(self.car.calls[-3:], ["drive stop", "cloud status", "cloud plan"])
+        self.assertEqual(self.car.calls[-3:], ["drive stop", "cloud status", "cloud pending --json"])
         self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
         self.assertEqual(st["phases"]["drive"]["status"], "done")
 
@@ -1690,11 +1694,10 @@ class Round3(Base):
                                              "drive's; if it is, stop it by hand)"))
         self.assertTrue(cc.stop_left_running("Traceback"))
 
-    def test_cloud_plan_unreadable_is_not_uploaded(self):
+    def test_cloud_pending_unreadable_is_not_uploaded(self):
         (self.vdir / "scans").mkdir()
         rel = f"scans/scan_{cc.DEC2}_1830.json"
         (self.vdir / rel).write_text("x")
-        (self.vdir / ".cloud.json").write_text(json.dumps({"files": {rel: {"id": "1", "sha256": "ab"}}}))
         self.car.cplan = lambda args: (0, "Traceback: something odd\n")
         rc, st = self.run_("pi")
         self.assertEqual(self.grades(st)["84.upload"], cc.FAIL)

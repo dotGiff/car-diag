@@ -6,7 +6,8 @@
 #   pi/autostart.sh uninstall   remove it
 #   pi/autostart.sh status      is it installed, is the session running
 #   pi/autostart.sh run         what the service runs (also fine by hand): wait for internet, update the repo
-#                               (log: ~/.cache/car-diag-autostart.log), start the session, say "Car diag ready."
+#                               (log: ~/.cache/car-diag-autostart.log), retry a queued push to the private
+#                               car-diag-devlog repo in the background, start the session, say "Car diag ready."
 #   pi/autostart.sh update      update the repo now (exit 1 and the reason if it can't)
 #   pi/autostart.sh notice      a failed update's reason, for Claude's SessionStart hook (prints nothing if fine)
 #
@@ -32,6 +33,7 @@ run() {
   done
   local update_ok=yes
   update_repo || update_ok=no
+  retry_sync
   command -v claude >/dev/null || { echo "claude not found in ~/.local/bin"; exit 1; }
   # When Claude exits, the window drops to a shell instead of closing, so the session stays attachable.
   tmux new-session -d -s car -c "$REPO" "claude --remote-control '$NAME'; echo; echo 'Claude exited. Start again: claude --remote-control $NAME'; exec bash -l"
@@ -40,6 +42,12 @@ run() {
   sleep 5  # give Remote Control a moment to connect
   if [ "$online" = yes ]; then announce "Car diag ready."; else announce "Car diag ready, but no internet. Turn on the hotspot."; fi
   [ "$update_ok" = yes ] || announce "Update failed. Using the old version."
+}
+
+retry_sync() {
+  # A push to car-diag-devlog that was queued (no network at drive stop): retry it in the background, with
+  # a time limit, so it never holds up the session. Does nothing when nothing is queued or sync isn't set up.
+  (cd "$REPO" && _timeout 300 ./diag run cloud sync --if-queued >>"$LOG" 2>&1 &) || true
 }
 
 announce() {
