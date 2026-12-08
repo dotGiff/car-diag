@@ -12,11 +12,13 @@
 #   pi/autostart.sh update [release|main]
 #                               update the repo now (exit 1 and the reason if it can't); no mode = the saved one
 #   pi/autostart.sh notice      a failed update's reason, for Claude's SessionStart hook (prints nothing if fine)
+#   pi/autostart.sh mode        the boot update mode in effect: off, release or main
 #
-# Update mode (`./diag update-mode off|release|main`, saved in .car-diag.json; env CAR_DIAG_UPDATE overrides it,
-# and CAR_DIAG_NO_PULL=1 always means off):
+# Update mode (`./diag update-mode off|release|main`, saved in .car-diag.json or $CAR_DIAG_CONFIG; env
+# CAR_DIAG_UPDATE overrides it, and CAR_DIAG_NO_PULL=1/true/yes always means off):
 #   off      (default) never fetch or pull at boot: nothing changes on the Pi unless you update it yourself
-#   release  fast-forward to the newest release tag vX.Y.Z that comes after this checkout; never an untagged commit
+#   release  fast-forward to the newest release tag vX.Y.Z after this checkout on its line; never an untagged
+#            commit. Leaves the checkout detached at the tag (local main stays put; `update main` returns to it)
 #   main     pull the newest main (--ff-only): every commit as it lands, unreviewed. For the maintainer's own Pi
 #
 # Attach any time: tmux attach -t car   (leave without stopping Claude: Ctrl-b, then d)
@@ -80,16 +82,45 @@ _git() { git -C "$REPO" "$@"; }
 _timeout() { if command -v timeout >/dev/null; then timeout "$@"; else shift; "$@"; fi; }  # macOS has none (tests)
 
 pi_only_commits() {
-  # Commits on the Pi with no counterpart on GitHub: not the same patch (git cherry "-") and not the same
-  # author time + committer time + subject. A history rewrite such as filter-repo keeps all three and changes
-  # every hash; amending or rebasing a commit on the Pi gives it a new committer time, so it counts as Pi-only.
-  local up="$1" keys sign c k
-  keys=$(_git log --format='%at %ct %s' "$up")
-  _git cherry "$up" HEAD | while read -r sign c; do
-    [ "$sign" = "+" ] || continue
+  # Commits on the Pi with no counterpart on GitHub ($@ = GitHub's refs: the upstream branch, or --remotes --tags):
+  # not reachable from them, not the same patch (patch-id) and not the same author time + committer time +
+  # subject. A history rewrite such as filter-repo keeps all three and changes every hash; amending or rebasing
+  # a commit on the Pi gives it a new committer time, so it counts as Pi-only.
+  local keys pids c k pid
+  keys=$(_git log --format='%at %ct %s' "$@")
+  pids=$(_git log -p --no-merges --no-color "$@" --not HEAD | git patch-id --stable | cut -d' ' -f1)
+  for c in $(_git rev-list --reverse HEAD --not "$@"); do
     k=$(_git log -1 --format='%at %ct %s' "$c")
-    grep -qxF -- "$k" <<<"$keys" || printf '%s ' "${c:0:7}"
+    grep -qxF -- "$k" <<<"$keys" && continue
+    pid=$(_git show --no-color --format= -p "$c" | git patch-id --stable | cut -d' ' -f1)
+    [ -n "$pid" ] && grep -qxF -- "$pid" <<<"$pids" && continue
+    printf '%s ' "${c:0:7}"
   done
+}
+
+on_github() {
+  # HEAD is on a branch or tag GitHub has (after a fetch): nothing on it can be lost.
+  [ -n "$(_git branch -r --contains HEAD 2>/dev/null)" ] || [ -n "$(_git tag --contains HEAD 2>/dev/null)" ]
+}
+
+FETCH_REASON=""
+fetch_from() {
+  # git fetch $1 (a remote) with the options in $2...; on failure sets FETCH_REASON: "offline" only when git
+  # couldn't get through to the network (name lookup, no route, timeout), else what git said.
+  local remote="$1" err rc=0 last
+  shift
+  err=$(_timeout 60 git -C "$REPO" fetch -q "$@" "$remote" 2>&1) || rc=$?
+  [ -z "$err" ] || printf '%s\n' "$err" >>"$LOG"
+  [ "$rc" = 0 ] && return 0
+  if [ "$rc" = 124 ] || grep -qiE "could not resolve|name resolution|name or service not known|network is unreachable|no route to host|timed out" <<<"$err"; then
+    FETCH_REASON="offline: couldn't reach GitHub"
+  else
+    # git's first fatal/error line says what went wrong (the lines after it are generic advice)
+    last=$( { grep -E '^(fatal|error): ' <<<"$err" || grep -v '^[[:space:]]*$' <<<"$err" || true; } | sed -n 1p \
+      | sed -E 's/^(fatal|error): //; s/[.[:space:]]+$//' | cut -c1-200)
+    FETCH_REASON="fetching from GitHub ($remote) failed: ${last:-git exited $rc}"
+  fi
+  return 1
 }
 
 blocking_files() {
@@ -101,28 +132,36 @@ blocking_files() {
 }
 
 config_value() {
-  # One string value from .car-diag.json (the file ./diag writes), or nothing.
-  local py="$REPO/.venv/bin/python"
+  # One string value from the settings file ./diag writes ($CAR_DIAG_CONFIG, else .car-diag.json), or nothing.
+  # Not JSON, not an object, or not a string: nothing (like tools/platform_util.py load_config()).
+  local py="$REPO/.venv/bin/python" cfg="${CAR_DIAG_CONFIG:-$REPO/.car-diag.json}"
   [ -x "$py" ] || py=python3
-  [ -f "$REPO/.car-diag.json" ] || return 0
+  [ -f "$cfg" ] || return 0
   "$py" -I -c 'import json, sys
 try:
-    v = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], "")
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
-    v = ""
-print(v if isinstance(v, str) else "")' "$REPO/.car-diag.json" "$1" 2>/dev/null || true
+    d = {}
+v = d.get(sys.argv[2], "") if isinstance(d, dict) else ""
+sys.stdout.write(v if isinstance(v, str) else "")' "$cfg" "$1" 2>/dev/null || true
+}
+
+_trim_lower() {   # trim whitespace at the ends only, lowercase (ASCII): same as platform_util.update_mode()
+  local v="$1" ws=$' \t\n\r\v\f'
+  v="${v#"${v%%[!$ws]*}"}"
+  v="${v%"${v##*[!$ws]}"}"
+  printf '%s' "$v" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
 update_mode() {
-  # off | release | main: CAR_DIAG_NO_PULL (any value) = off, then CAR_DIAG_UPDATE, then "update" in .car-diag.json.
-  # Default and anything unknown: off. Keep in step with tools/platform_util.py update_mode().
+  # off | release | main: CAR_DIAG_NO_PULL=1/true/yes = off, then CAR_DIAG_UPDATE, then "update" in the settings
+  # file. Default and anything unknown: off. Keep in step with tools/platform_util.py update_mode().
   local m
-  if [ -n "${CAR_DIAG_NO_PULL:-}" ]; then m=off
-  elif [ -n "${CAR_DIAG_UPDATE:-}" ]; then m="$CAR_DIAG_UPDATE"
+  case "$(_trim_lower "${CAR_DIAG_NO_PULL:-}")" in 1|true|yes) echo off; return 0 ;; esac
+  if [ -n "${CAR_DIAG_UPDATE:-}" ]; then m="$CAR_DIAG_UPDATE"
   else m=$(config_value update)
   fi
-  m=$(printf '%s' "$m" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-  case "$m" in release|main) echo "$m" ;; *) echo off ;; esac
+  case "$(_trim_lower "$m")" in release) echo release ;; main) echo main ;; *) echo off ;; esac
 }
 
 RELEASE_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'   # release tags; anything else (v1.2.0-rc1, nightly) is never picked
@@ -132,8 +171,12 @@ update_repo() {
   # $1 = release|main from the command line, else the saved update mode (off by default: no fetch at all).
   # Never merges; committed work is never reset away and uncommitted edits are saved before any reset.
   # vehicles/ and devlog/ are git-ignored, so updates never touch car data.
-  # The target is GitHub's main (main) or the newest release tag after HEAD (release; none = nothing to do).
-  #   behind the target      fast-forward (fails, and names the files, if local edits would be overwritten)
+  # The target is GitHub's main (main) or the newest release tag that contains HEAD (release; none = nothing to do).
+  #   behind the target      fast-forward (fails, and names the files, if local edits would be overwritten).
+  #                          release: `checkout --detach <tag>`, so the local main branch never follows a release
+  #                          line; main from a detached release checkout: switch back to main first
+  #   on GitHub, other line  release only: HEAD is on a GitHub branch or tag but the newest release isn't after it
+  #                          (a hotfix tag cut on a branch, or the Pi on main past the newest tag): stay, no notice
   #   diverged, nothing lost GitHub's history was rewritten and every Pi commit is already there under a new
   #                          hash: save any uncommitted edits to a patch, then reset to the target
   #   diverged, Pi-only work leave it alone
@@ -147,37 +190,54 @@ update_repo() {
     log_line "boot updates are off; update now: pi/autostart.sh update release (or main); at every boot: ./diag update-mode release (or main)"
     return 0
   fi
-  local before after target="" label="" up remote branch tags newer newest info="" reason="" note="" own patch files changed
+  local switched=no before after target="" label="" up="" remote branch tags newer newest cur info="" reason="" note="" own patch files changed
   before=$(_git rev-parse HEAD 2>/dev/null || echo none)
+  branch=$(_git symbolic-ref -q --short HEAD 2>/dev/null || true)
   if [ "$mode" = main ]; then
-    up=$(_git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
-    if [ -z "$up" ]; then
-      reason="the checkout isn't on a branch that tracks GitHub (run: git -C $REPO switch main)"
-    elif ! _timeout 60 git -C "$REPO" fetch -q >>"$LOG" 2>&1; then   # the branch's own remote, whatever its name
-      reason="offline: couldn't reach GitHub"
+    # On a branch: its upstream. Detached (after a release update): local main's upstream, switched to below.
+    if [ -n "$branch" ]; then
+      up=$(_git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
     else
+      up=$(_git rev-parse --abbrev-ref --symbolic-full-name 'main@{u}' 2>/dev/null || true)
+    fi
+    remote=$(_git config "branch.${branch:-main}.remote" 2>/dev/null || true)
+    if [ -z "$up" ] || [ -z "$remote" ]; then
+      reason="the checkout isn't on a branch that tracks GitHub (run: git -C $REPO switch main)"
+    elif ! fetch_from "$remote"; then   # the branch's own remote, whatever its name
+      reason="$FETCH_REASON"
+    elif [ -z "$branch" ] && ! on_github; then
+      reason="the checkout is detached at ${before:0:7}, which isn't on GitHub; push or drop that work, then: git -C $REPO switch main"
+    elif [ -z "$branch" ] && ! _git checkout -q main -- >>"$LOG" 2>&1; then
+      reason="couldn't switch from the release checkout (${before:0:7}) back to main (local edits in the way? see $LOG)"
+    else
+      [ -n "$branch" ] || switched=yes
       target="$up"; label="$up"
     fi
   else   # release: on a branch or a detached HEAD; fetch from the branch's remote, else origin
-    branch=$(_git symbolic-ref -q --short HEAD 2>/dev/null || true)
     remote=""
     [ -n "$branch" ] && remote=$(_git config "branch.$branch.remote" 2>/dev/null || true)
     [ -n "$remote" ] || remote=origin
     if ! _git remote get-url "$remote" >/dev/null 2>&1; then
       reason="the checkout has no remote '$remote' to fetch releases from"
-    elif ! _timeout 60 git -C "$REPO" fetch -q --tags "$remote" >>"$LOG" 2>&1; then
-      reason="offline: couldn't reach GitHub"
+    # --force: take a tag GitHub moved; --prune-tags: drop tags GitHub deleted (and Pi-only tags), never pick them
+    elif ! fetch_from "$remote" --tags --force --prune --prune-tags; then
+      reason="$FETCH_REASON"
     else
       tags=$(_git tag --list 'v[0-9]*' --sort=-v:refname | grep -E "$RELEASE_RE" || true)
+      # only tags that contain HEAD: moving there is always a fast-forward along this checkout's line
       newer=$(_git tag --list 'v[0-9]*' --contains HEAD --sort=-v:refname | grep -E "$RELEASE_RE" | sed -n 1p || true)
       newest=$(sed -n 1p <<<"$tags")
+      cur=$(_git tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname | grep -E "$RELEASE_RE" | sed -n 1p || true)
+      [ -n "$cur" ] || cur="${before:0:7}"
       if [ -z "$tags" ]; then
-        info="no release tags (vX.Y.Z) on GitHub yet; staying on ${before:0:7}"
+        info="no release tags (vX.Y.Z) on GitHub yet; staying on $cur"
       elif [ -n "$newer" ] && [ "$(_git rev-parse "$newer^{commit}")" != "$before" ]; then
         target="$newer^{commit}"; label="$newer"
       elif _git merge-base --is-ancestor "$newest^{commit}" HEAD; then
-        info="no release newer than this checkout (newest: $newest); staying on ${before:0:7}"
-      else   # the newest release isn't on this history (a rewrite): handled like main below
+        info="no release newer than this checkout (newest: $newest); staying on $cur"
+      elif on_github; then   # a release on another line (hotfix branch), or the Pi on main past the newest tag
+        info="release $newest isn't on this line; staying on $cur"
+      else   # HEAD is on no GitHub branch or tag: a history rewrite or Pi-only work, decided below
         target="$newest^{commit}"; label="$newest"
       fi
     fi
@@ -189,12 +249,18 @@ update_repo() {
   fi
   if [ -z "$reason" ]; then
     if _git merge-base --is-ancestor HEAD "$target"; then
-      if ! _git merge --ff-only -q "$target" >>"$LOG" 2>&1; then
+      local ff=ok
+      if [ "$mode" = release ]; then
+        _git checkout -q --detach "$target" >>"$LOG" 2>&1 || ff=failed
+      else
+        _git merge --ff-only -q "$target" >>"$LOG" 2>&1 || ff=failed
+      fi
+      if [ "$ff" = failed ]; then
         files=$(blocking_files "$target")
         reason="local files on the Pi would be overwritten (${files:-see $LOG}); commit the changes from a dev machine, then remove them on the Pi and run: pi/autostart.sh update $mode"
       fi
     else
-      own=$(pi_only_commits "$target")
+      if [ "$mode" = release ]; then own=$(pi_only_commits --remotes --tags); else own=$(pi_only_commits "$target"); fi
       if [ -n "$own" ]; then
         reason="the Pi has commits that aren't on GitHub (${own% }); push or drop them, then: pi/autostart.sh update $mode"
       else
@@ -206,7 +272,8 @@ update_repo() {
           fi
         fi
         if [ -z "$reason" ]; then
-          if _git reset -q --hard "$target" >>"$LOG" 2>&1; then
+          # release: detach first, so the reset moves HEAD only and the local main branch stays where it was
+          if { [ "$mode" != release ] || _git checkout -q --detach >>"$LOG" 2>&1; } && _git reset -q --hard "$target" >>"$LOG" 2>&1; then
             note="GitHub's history was rewritten; every Pi commit was already there, so the Pi was reset from ${before:0:7} to $label"
             [ -n "$patch" ] && note="$note. Uncommitted Pi edits were saved to $patch: commit what's worth keeping from a dev machine"
           else
@@ -217,6 +284,8 @@ update_repo() {
     fi
   fi
   if [ -n "$reason" ]; then
+    # left the release checkout for main but couldn't update it: go back, so "still on" is true
+    [ "$switched" = no ] || _git checkout -q --detach "$before" >>"$LOG" 2>&1 || true
     log_line "update ($mode) FAILED: $reason; still on ${before:0:7}"
     printf 'Pi update FAILED (%s): %s. This checkout is still on %s, so CLAUDE.md, skills and tools may be out of date. Tell the owner before anything else.\n' \
       "$(stamp)" "$reason" "${before:0:7}" >"$FAILED_NOTICE"
@@ -304,5 +373,6 @@ case "${1:-}" in
     case "${2:-}" in ""|release|main) ;; *) echo "usage: pi/autostart.sh update [release|main]"; exit 2 ;; esac
     update_repo "${2:-}" || { cat "$FAILED_NOTICE"; exit 1; } ;;
   notice) notice ;;
-  *) sed -n '2,21p' "$0"; exit 2 ;;
+  mode) update_mode ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

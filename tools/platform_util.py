@@ -192,10 +192,12 @@ CONFIG = Path(os.environ.get("CAR_DIAG_CONFIG") or Path(__file__).resolve().pare
 
 
 def load_config():
+    """The settings dict; a missing, unreadable or non-JSON file, or JSON that isn't an object, is {}."""
     try:
-        return json.loads(CONFIG.read_text(encoding="utf-8"))
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def save_config(**kv):
@@ -214,20 +216,34 @@ def voice_enabled():
 
 
 UPDATE_MODES = ("off", "release", "main")
+_WS = " \t\n\r\v\f"   # the whitespace pi/autostart.sh trims: ends only, ASCII
+
+
+def _trim_lower(v):
+    return v.strip(_WS).translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
+
+
+def no_pull():
+    """CAR_DIAG_NO_PULL=1/true/yes (any case, ends trimmed) turns boot updates off; any other value (0, no) doesn't."""
+    return _trim_lower(os.environ.get("CAR_DIAG_NO_PULL", "")) in ("1", "true", "yes")
 
 
 def update_mode():
-    """Pi boot-time update mode for pi/autostart.sh: (mode, source). CAR_DIAG_NO_PULL (any value) = off, then
-    CAR_DIAG_UPDATE, then "update" in .car-diag.json; default and anything unknown: off. Keep in step with
-    update_mode() in pi/autostart.sh."""
-    if os.environ.get("CAR_DIAG_NO_PULL"):
+    """Pi boot-time update mode for pi/autostart.sh: (mode, source). CAR_DIAG_NO_PULL=1/true/yes = off, then
+    CAR_DIAG_UPDATE (if not empty), then "update" in the settings file; default and anything unknown: off.
+    source: CAR_DIAG_NO_PULL, CAR_DIAG_UPDATE (also when its value isn't recognised), saved, or default.
+    Keep in step with update_mode() in pi/autostart.sh (tests/test_autostart_update.py runs both on one table)."""
+    if no_pull():
         return "off", "CAR_DIAG_NO_PULL"
     env = os.environ.get("CAR_DIAG_UPDATE")
-    raw, src = (env, "CAR_DIAG_UPDATE") if env else (load_config().get("update", ""), "saved")
-    m = raw.strip().lower() if isinstance(raw, str) else ""
+    if env:
+        m = _trim_lower(env)
+        return (m if m in ("release", "main") else "off"), "CAR_DIAG_UPDATE"
+    raw = load_config().get("update", "")
+    m = _trim_lower(raw) if isinstance(raw, str) else ""
     if m in ("release", "main"):
-        return m, src
-    return "off", (src if m == "off" else "default")
+        return m, "saved"
+    return "off", ("saved" if m == "off" else "default")
 
 
 def speak(msg, wait=False):

@@ -21,7 +21,7 @@
   diag update-mode [off|release|main]        Pi boot-time update (pi/autostart.sh): off (default) never pulls,
                                              release = newest release tag vX.Y.Z, main = every commit on main
                                              (saved in .car-diag.json; env CAR_DIAG_UPDATE overrides,
-                                             CAR_DIAG_NO_PULL=1 = off). Update now: pi/autostart.sh update release
+                                             CAR_DIAG_NO_PULL=1/true/yes = off). Update now: pi/autostart.sh update release
 
 How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\diag.cmd ...`   any OS `python diag.py ...`
 <vehicle> is a name under vehicles/ (2012-ford-fusion, prospects/<dir>), or a path such as examples/2012-ford-fusion.
@@ -321,9 +321,16 @@ def main(argv):
         what = {"off": "never updates at boot (update by hand: pi/autostart.sh update release)",
                 "release": "moves to the newest release tag (vX.Y.Z) at boot",
                 "main": "pulls every new commit on main at boot (unreviewed)"}[mode]
-        note = {"CAR_DIAG_NO_PULL": " (CAR_DIAG_NO_PULL is set: it overrides the saved setting)",
-                "CAR_DIAG_UPDATE": f" (CAR_DIAG_UPDATE={os.environ.get('CAR_DIAG_UPDATE')} overrides the saved setting)"}
-        print(f"update mode {mode}: {what}" + note.get(src, ""))
+        note = ""
+        if src == "CAR_DIAG_NO_PULL":
+            note = f" (CAR_DIAG_NO_PULL={os.environ.get('CAR_DIAG_NO_PULL')} is set: it overrides the saved setting)"
+        elif src == "CAR_DIAG_UPDATE":
+            env = os.environ.get("CAR_DIAG_UPDATE")
+            note = f" (CAR_DIAG_UPDATE={env} overrides the saved setting"
+            if pu._trim_lower(env) not in pu.UPDATE_MODES:
+                note += "; that value isn't recognised (off, release or main), so the mode is off"
+            note += ")"
+        print(f"update mode {mode}: {what}" + note)
         return
     if argv[0] == "run":
         if len(argv) < 2:

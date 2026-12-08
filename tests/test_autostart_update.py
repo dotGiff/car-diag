@@ -8,6 +8,10 @@ runs the real script, with HOME pointed at a temp dir so the log and notice file
 2026-12-06: before the repo goes public, the boot update became opt-in (`./diag update-mode off|release|main`,
 default off), so nobody following the Pi guide runs unreviewed commits from main on a box in their car.
 AutostartUpdate covers mode main (the maintainer's Pi); UpdateModes covers off, release and the switches.
+
+2026-12-07 (PR #112 review): release mode takes only tags that contain HEAD and checks out the tag detached,
+takes moved tags and drops deleted ones, never calls a hotfix tag on another line a history rewrite, and says
+"offline" only when the network is down. Bash and Python read the mode from one table (UpdateModeParity).
 """
 import json
 import os
@@ -38,7 +42,7 @@ class Repos(unittest.TestCase):
         self.home.mkdir()
         self.env = {**os.environ, "HOME": str(self.home), "CAR_DIAG_VOICE": "0",
                     "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
-        for k in ("CAR_DIAG_NO_PULL", "CAR_DIAG_UPDATE"):
+        for k in ("CAR_DIAG_NO_PULL", "CAR_DIAG_UPDATE", "CAR_DIAG_CONFIG"):
             self.env.pop(k, None)
         if self.MODE:
             self.env["CAR_DIAG_UPDATE"] = self.MODE
@@ -85,6 +89,13 @@ class Repos(unittest.TestCase):
     def tag(self, name):
         self.g("tag", name, cwd=self.dev)
         self.g("push", "-q", "origin", name, cwd=self.dev)
+
+    def go_offline(self):
+        """No network: the name lookup fails (git: "Could not resolve host")."""
+        self.g("remote", "set-url", "origin", "https://github.invalid/car-diag.git", cwd=self.pi)
+
+    def go_online(self):
+        self.g("remote", "set-url", "origin", str(self.origin), cwd=self.pi)
 
     def notice(self):
         return subprocess.run(["bash", str(self.pi / "pi" / "autostart.sh"), "notice"], capture_output=True,
@@ -134,7 +145,7 @@ class AutostartUpdate(Repos):
         self.commit("CLAUDE.md", "rules\n", "new rules")
         self.push()
         before = self.head(self.pi)
-        self.origin.rename(self.tmp / "gone.git")
+        self.go_offline()
         r = self.update()
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.head(self.pi), before)
@@ -145,9 +156,19 @@ class AutostartUpdate(Repos):
         self.assertIn("offline", n)
         self.assertIn("Pi update FAILED", self.notice())   # shown every session until an update works
         # back online: the update works and the notice goes away
-        (self.tmp / "gone.git").rename(self.origin)
+        self.go_online()
         self.assertEqual(self.update().returncode, 0)
         self.assertEqual(self.notice(), "")
+
+    def test_fetch_failure_online_is_not_called_offline(self):
+        """GitHub answers but the fetch fails (here: the repo is gone): its own reason, never "offline"."""
+        self.origin.rename(self.tmp / "gone.git")
+        r = self.update()
+        self.assertEqual(r.returncode, 1)
+        n = self.notice()
+        self.assertIn("fetching from GitHub (origin) failed", n)
+        self.assertIn("does not appear to be a git repository", n)
+        self.assertNotIn("offline", n)
 
     def test_blocking_local_edit_names_the_file(self):
         self.commit("tools/cloud.py", "MAX_MB = 50\n", "upstream edit")
@@ -204,8 +225,17 @@ class AutostartUpdate(Repos):
         self.assertEqual(r.returncode, 1)
         self.assertIn("commits that aren't on GitHub", self.notice())
 
-    def test_detached_head_says_so(self):
+    def test_detached_head_off_github_says_so(self):
         self.g("checkout", "-q", "--detach", cwd=self.pi)
+        self.commit("tools/pi_fix.py", "x = 1\n", "Pi-only fix", repo=self.pi)
+        before = self.head(self.pi)
+        r = self.update()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.head(self.pi), before)
+        self.assertIn("detached at " + before[:7] + ", which isn't on GitHub", self.notice())
+
+    def test_no_tracking_branch_says_so(self):
+        self.g("checkout", "-q", "-b", "local-only", cwd=self.pi)
         r = self.update()
         self.assertEqual(r.returncode, 1)
         self.assertIn("isn't on a branch", self.notice())
@@ -257,10 +287,20 @@ class AutostartUpdate(Repos):
         self.assertEqual(self.notice(), "")
 
     def test_no_pull_switch(self):
-        env = {**self.env, "CAR_DIAG_NO_PULL": "1"}
-        r = subprocess.run(["bash", str(self.pi / "pi" / "autostart.sh"), "update"], capture_output=True,
-                           text=True, env=env, timeout=30)
-        self.assertEqual(r.returncode, 0)
+        before = self.head(self.pi)
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        for v in ("1", "true", " YES "):
+            r = subprocess.run(["bash", str(self.pi / "pi" / "autostart.sh"), "update"], capture_output=True,
+                               text=True, env={**self.env, "CAR_DIAG_NO_PULL": v}, timeout=30)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(self.head(self.pi), before, v)
+
+    def test_no_pull_zero_does_not_turn_updates_off(self):
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        r = self.update(env={**self.env, "CAR_DIAG_NO_PULL": "0"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.head(self.pi), self.head(self.dev))
 
     def test_no_pull_clears_an_old_failure_notice(self):
@@ -294,6 +334,17 @@ class UpdateModes(Repos):
         self.assertIn("boot updates are off", self.log())
         self.assertIn("pi/autostart.sh update release", r.stdout)   # how to update by hand
         self.assertEqual(self.notice(), "")
+
+    def test_config_env_points_at_another_settings_file(self):
+        """CAR_DIAG_CONFIG: the same settings file tools/platform_util.py reads."""
+        cfg = self.tmp / "elsewhere.json"
+        cfg.write_text(json.dumps({"update": "main"}))
+        self.save_mode("off")
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        r = self.update(env={**self.env, "CAR_DIAG_CONFIG": str(cfg)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
 
     def test_saved_off_and_unknown_values_are_off(self):
         for mode in ("off", "nightly"):
@@ -351,6 +402,7 @@ class UpdateModes(Repos):
 
     def test_release_moves_to_the_newest_tag_never_past_it(self):
         self.save_mode("release")
+        self.main_before = self.head(self.pi)
         self.commit("CLAUDE.md", "rules 1\n", "release 1")
         self.tag("v1.0.0")
         self.commit("CLAUDE.md", "rules 2\n", "release 1.10")
@@ -366,7 +418,10 @@ class UpdateModes(Repos):
         self.assertEqual(self.head(self.pi), tagged)
         self.assertNotEqual(self.head(self.pi), self.head(self.dev))
         self.assertIn("(release v1.10.0)", self.log())
-        self.assertEqual(self.g("symbolic-ref", "--short", "HEAD", cwd=self.pi), "main")   # still on main
+        # detached at the tag; the local main branch stays where it was, so it never follows a release line
+        detached = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=self.pi, env=self.env).returncode == 1
+        self.assertTrue(detached)
+        self.assertEqual(self.g("rev-parse", "main", cwd=self.pi), self.main_before)
         # nothing newer next boot: stays put
         self.assertEqual(self.update().returncode, 0)
         self.assertEqual(self.head(self.pi), tagged)
@@ -384,10 +439,122 @@ class UpdateModes(Repos):
         self.assertIn("no release newer than this checkout (newest: v1.0.0)", self.log())
 
     def test_release_offline_leaves_a_notice(self):
-        self.origin.rename(self.tmp / "gone.git")
+        self.go_offline()
         r = self.update("release")
         self.assertEqual(r.returncode, 1)
         self.assertIn("offline", self.notice())
+
+    def test_release_takes_a_force_moved_tag(self):
+        """A tag GitHub moved: plain `fetch --tags` refuses to update it and exits 1 on every boot."""
+        self.tag("v1.0.0")
+        self.assertEqual(self.update("release").returncode, 0)
+        self.commit("CLAUDE.md", "fixed\n", "fix the release")
+        self.push()
+        self.g("tag", "-f", "v1.0.0", cwd=self.dev)
+        self.g("push", "-q", "--force", "origin", "v1.0.0", cwd=self.dev)
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+        self.assertEqual(self.notice(), "")
+
+    def test_release_drops_a_deleted_tag(self):
+        self.tag("v1.0.0")
+        self.assertEqual(self.update("release").returncode, 0)
+        at = self.head(self.pi)
+        self.commit("CLAUDE.md", "oops\n", "bad release")
+        self.tag("v1.1.0")
+        self.push()
+        self.g("fetch", "-q", "--tags", "origin", cwd=self.pi)   # the Pi saw v1.1.0 before it was pulled
+        self.g("push", "-q", "origin", ":refs/tags/v1.1.0", cwd=self.dev)
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), at)
+        self.assertEqual(self.g("tag", "--list", "v1.1.0", cwd=self.pi), "")
+        self.assertIn("no release newer than this checkout (newest: v1.0.0); staying on v1.0.0", self.log())
+
+    def hotfix(self, cherry_pick):
+        """v1.0.0 on main; main moves on with a fix; v1.0.1 is cut on a hotfix branch from v1.0.0."""
+        self.tag("v1.0.0")
+        self.commit("tools/cloud.py", "MAX_MB = 50\n", "fix the upload limit")
+        fix = self.head(self.dev)
+        self.commit("CLAUDE.md", "rules\n", "more work on main")
+        self.push()
+        self.g("checkout", "-q", "-b", "hotfix-1.0", "v1.0.0", cwd=self.dev)
+        if cherry_pick:
+            self.t += 60
+            env = {**self.env, "GIT_COMMITTER_DATE": f"@{self.t}"}
+            subprocess.run(["git", "cherry-pick", fix], cwd=self.dev, check=True, env=env, capture_output=True)
+        else:
+            self.commit("tools/cloud.py", "MAX_MB = 60\n", "hotfix: own change")
+        self.g("tag", "v1.0.1", cwd=self.dev)
+        self.g("push", "-q", "origin", "hotfix-1.0", "v1.0.1", cwd=self.dev)
+        self.g("checkout", "-q", "main", cwd=self.dev)
+
+    def test_release_hotfix_tag_on_another_line_is_not_a_rewrite(self):
+        """Pi on main past v1.0.0 (cherry-picked hotfix v1.0.1): no reset, no failure, it says why it stays."""
+        self.hotfix(cherry_pick=True)
+        self.assertEqual(self.update("main").returncode, 0)
+        before = self.head(self.pi)
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), before)
+        self.assertIn(f"release v1.0.1 isn't on this line; staying on {before[:7]}", self.log())
+        self.assertEqual(self.notice(), "")
+        self.assertEqual(list((self.home / ".cache").glob("car-diag-local-edits-*")), [])
+
+    def test_release_pi_past_the_newest_tag_is_not_pi_only(self):
+        """Pi on main past every tag that contains it: its commits are on GitHub's main, not Pi-only."""
+        self.hotfix(cherry_pick=False)
+        self.assertEqual(self.update("main").returncode, 0)
+        before = self.head(self.pi)
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), before)
+        self.assertIn("isn't on this line", self.log())
+        self.assertNotIn("aren't on GitHub", self.log())
+        self.assertEqual(self.notice(), "")
+
+    def test_release_follows_its_own_line_then_update_main_returns_to_main(self):
+        """Pi at v1.0.0: v1.0.1 on the hotfix branch contains it, so that's a fast-forward; main stays put."""
+        self.tag("v1.0.0")
+        self.assertEqual(self.update("release").returncode, 0)
+        main_at = self.g("rev-parse", "main", cwd=self.pi)
+        self.hotfix_only()
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.g("rev-parse", "v1.0.1^{commit}", cwd=self.dev))
+        self.assertEqual(self.g("rev-parse", "main", cwd=self.pi), main_at)   # main not on the release line
+        r = self.update("main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.g("symbolic-ref", "--short", "HEAD", cwd=self.pi), "main")
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+        self.assertEqual(self.notice(), "")
+
+    def test_update_main_from_a_release_that_cannot_move_goes_back(self):
+        self.commit("CLAUDE.md", "rules\n", "release 1")
+        self.tag("v1.0.0")
+        self.push()
+        self.assertEqual(self.update("release").returncode, 0)
+        at = self.head(self.pi)
+        self.assertEqual(at, self.head(self.dev))
+        self.assertNotEqual(self.g("rev-parse", "main", cwd=self.pi), at)   # detached at the tag, main behind
+        self.commit("tools/new_tool.py", "x = 2\n", "add a tool")
+        self.push()
+        (self.pi / "tools" / "new_tool.py").write_text("mine\n")
+        r = self.update("main")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("would be overwritten (tools/new_tool.py)", self.notice())
+        self.assertEqual(self.head(self.pi), at)
+        self.assertEqual(subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=self.pi).returncode, 1)
+
+    def hotfix_only(self):
+        self.commit("CLAUDE.md", "rules\n", "more work on main")
+        self.push()
+        self.g("checkout", "-q", "-b", "hotfix-1.0", "v1.0.0", cwd=self.dev)
+        self.commit("tools/cloud.py", "MAX_MB = 60\n", "hotfix")
+        self.g("tag", "v1.0.1", cwd=self.dev)
+        self.g("push", "-q", "origin", "hotfix-1.0", "v1.0.1", cwd=self.dev)
+        self.g("checkout", "-q", "main", cwd=self.dev)
 
     def test_release_blocking_local_edit_names_the_file(self):
         self.commit("tools/cloud.py", "MAX_MB = 50\n", "upstream edit")
@@ -442,10 +609,150 @@ class UpdateModeSetting(unittest.TestCase):
     def test_order(self):
         self.assertEqual(self.mode({}), ("off", "default"))
         self.assertEqual(self.mode({}, {"update": "release"}), ("release", "saved"))
+        self.assertEqual(self.mode({}, {"update": "off"}), ("off", "saved"))
         self.assertEqual(self.mode({}, {"update": "bogus"}), ("off", "default"))
+        self.assertEqual(self.mode({}, ["update", "main"]), ("off", "default"))   # not an object: no exception
         self.assertEqual(self.mode({"CAR_DIAG_UPDATE": "Main"}, {"update": "off"}), ("main", "CAR_DIAG_UPDATE"))
+        self.assertEqual(self.mode({"CAR_DIAG_UPDATE": "nightly"}, {"update": "main"}), ("off", "CAR_DIAG_UPDATE"))
         self.assertEqual(self.mode({"CAR_DIAG_NO_PULL": "1", "CAR_DIAG_UPDATE": "main"}, {"update": "main"}),
                          ("off", "CAR_DIAG_NO_PULL"))
+        self.assertEqual(self.mode({"CAR_DIAG_NO_PULL": "0"}, {"update": "main"}), ("main", "saved"))
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "bash service script")
+class UpdateModeParity(unittest.TestCase):
+    """One table through both readers: `pi/autostart.sh mode` (what boots use) and platform_util.update_mode()
+    (what `./diag update-mode` shows). Settings file via CAR_DIAG_CONFIG, which both honour."""
+
+    CASES = [   # (env, settings file text or None, expected mode)
+        ({}, None, "off"),
+        ({}, '{"update": "release"}', "release"),
+        ({}, '{"update": " Main\\n\\t"}', "main"),        # ends trimmed, any case
+        ({}, '{"update": "ma in"}', "off"),               # inner whitespace is not trimmed
+        ({}, '{"update": "\\u00a0main"}', "off"),         # only ASCII whitespace is trimmed
+        ({}, '{"update": "off"}', "off"),
+        ({}, '{"update": 5}', "off"),
+        ({}, '["update", "main"]', "off"),                # JSON but not an object
+        ({}, '"main"', "off"),
+        ({}, "not json", "off"),
+        ({}, "", "off"),
+        ({"CAR_DIAG_UPDATE": "RELEASE"}, '{"update": "main"}', "release"),
+        ({"CAR_DIAG_UPDATE": "\tmain "}, None, "main"),
+        ({"CAR_DIAG_UPDATE": "nightly"}, '{"update": "main"}', "off"),
+        ({"CAR_DIAG_UPDATE": "   "}, '{"update": "main"}', "off"),   # set, not empty: overrides, unknown
+        ({"CAR_DIAG_UPDATE": ""}, '{"update": "main"}', "main"),     # empty = not set
+        ({"CAR_DIAG_NO_PULL": "1"}, '{"update": "main"}', "off"),
+        ({"CAR_DIAG_NO_PULL": "true"}, '{"update": "main"}', "off"),
+        ({"CAR_DIAG_NO_PULL": " YES "}, '{"update": "main"}', "off"),
+        ({"CAR_DIAG_NO_PULL": "0"}, '{"update": "main"}', "main"),
+        ({"CAR_DIAG_NO_PULL": "no"}, '{"update": "main"}', "main"),
+        ({"CAR_DIAG_NO_PULL": "false", "CAR_DIAG_UPDATE": "release"}, None, "release"),
+    ]
+
+    def test_bash_and_python_agree(self):
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            for env_add, text, want in self.CASES:
+                cfg = Path(d) / "settings.json"
+                if text is None:
+                    cfg.unlink(missing_ok=True)
+                else:
+                    cfg.write_text(text, encoding="utf-8")
+                env = {k: v for k, v in os.environ.items()
+                       if k not in ("CAR_DIAG_NO_PULL", "CAR_DIAG_UPDATE", "CAR_DIAG_CONFIG")}
+                env.update(env_add, CAR_DIAG_CONFIG=str(cfg), HOME=d)
+                sh = subprocess.run(["bash", str(SCRIPT), "mode"], capture_output=True, text=True, env=env,
+                                    timeout=30)
+                py = subprocess.run([sys.executable, "-c", "import platform_util as pu; print(pu.update_mode()[0])"],
+                                    capture_output=True, text=True, env=env, cwd=ROOT / "tools", timeout=30)
+                case = f"{env_add} {text!r}"
+                self.assertEqual(py.returncode, 0, case + py.stderr)
+                self.assertEqual(sh.stdout.strip(), want, case + sh.stderr)
+                self.assertEqual(py.stdout.strip(), want, case)
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "bash service script")
+class DiagUpdateModeCommand(unittest.TestCase):
+    """`./diag update-mode`: saves the mode, says what it does, and says when an env var overrides it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cfg = self.tmp / "settings.json"
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("CAR_DIAG_NO_PULL", "CAR_DIAG_UPDATE", "CAR_DIAG_CONFIG")}
+        self.env.update(CAR_DIAG_CONFIG=str(self.cfg), HOME=str(self.tmp), CAR_DIAG_VOICE="0")
+
+    def diag(self, *args, **env):
+        import sys
+        return subprocess.run([sys.executable, str(ROOT / "diag.py"), "update-mode", *args], capture_output=True,
+                              text=True, env={**self.env, **env}, timeout=30)
+
+    def test_default_is_off(self):
+        r = self.diag()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(),
+                         "update mode off: never updates at boot (update by hand: pi/autostart.sh update release)")
+        self.assertFalse(self.cfg.exists())   # showing it saves nothing
+
+    def test_saves_the_mode_and_keeps_other_settings(self):
+        self.cfg.write_text(json.dumps({"voice": False}))
+        r = self.diag("Release")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "update mode release: moves to the newest release tag (vX.Y.Z) at boot")
+        self.assertEqual(json.loads(self.cfg.read_text()), {"voice": False, "update": "release"})
+        r = self.diag("main")
+        self.assertIn("update mode main: pulls every new commit on main at boot (unreviewed)", r.stdout)
+        self.assertEqual(json.loads(self.cfg.read_text())["update"], "main")
+        self.assertEqual(self.diag().stdout, r.stdout)
+
+    def test_unknown_argument_is_refused_and_not_saved(self):
+        r = self.diag("nightly")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: diag update-mode [off|release|main]", r.stdout + r.stderr)
+        self.assertFalse(self.cfg.exists())
+
+    def test_settings_file_that_is_not_an_object(self):
+        self.cfg.write_text("[1, 2]")
+        r = self.diag()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("update mode off", r.stdout)
+
+    def test_env_update_overrides(self):
+        self.diag("off")
+        r = self.diag(CAR_DIAG_UPDATE="main")
+        self.assertIn("update mode main:", r.stdout)
+        self.assertIn("(CAR_DIAG_UPDATE=main overrides the saved setting)", r.stdout)
+
+    def test_env_update_unknown_value_says_so(self):
+        self.diag("main")
+        r = self.diag(CAR_DIAG_UPDATE="nightly")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("update mode off:", r.stdout)
+        self.assertIn("CAR_DIAG_UPDATE=nightly overrides the saved setting", r.stdout)
+        self.assertIn("that value isn't recognised (off, release or main), so the mode is off", r.stdout)
+        r = self.diag("release", CAR_DIAG_UPDATE="nightly")   # saving while the env var overrides: still said
+        self.assertEqual(json.loads(self.cfg.read_text())["update"], "release")
+        self.assertIn("update mode off:", r.stdout)
+        self.assertIn("isn't recognised", r.stdout)
+
+    def test_no_pull_note(self):
+        self.diag("main")
+        r = self.diag(CAR_DIAG_NO_PULL="1")
+        self.assertIn("update mode off:", r.stdout)
+        self.assertIn("(CAR_DIAG_NO_PULL=1 is set: it overrides the saved setting)", r.stdout)
+        r = self.diag(CAR_DIAG_NO_PULL="0")
+        self.assertIn("update mode main:", r.stdout)
+        self.assertNotIn("NO_PULL", r.stdout)
+
+    def test_autostart_status_shows_the_mode(self):
+        self.diag("release")
+        r = subprocess.run(["bash", str(SCRIPT), "status"], capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("boot updates: release (change: ./diag update-mode off|release|main)", r.stdout)
+        r = subprocess.run(["bash", str(SCRIPT), "status"], capture_output=True, text=True,
+                           env={**self.env, "CAR_DIAG_NO_PULL": "yes"}, timeout=30)
+        self.assertIn("boot updates: off (change:", r.stdout)
 
 
 if __name__ == "__main__":
