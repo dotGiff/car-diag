@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 IS_MAC = sys.platform == "darwin"
@@ -192,16 +193,34 @@ CONFIG = Path(os.environ.get("CAR_DIAG_CONFIG") or Path(__file__).resolve().pare
 
 
 def load_config():
+    """The settings dict; a missing, unreadable or non-JSON file, or JSON that isn't an object, is {}."""
     try:
-        return json.loads(CONFIG.read_text(encoding="utf-8"))
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def save_config(**kv):
     cfg = load_config()
     cfg.update(kv)
-    CONFIG.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    # atomic: write a temp file next to it, then rename over it, so a power cut never leaves half a file
+    path = CONFIG.resolve()   # a symlinked settings file stays a symlink
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(cfg, indent=2) + "\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def voice_enabled():
@@ -211,6 +230,48 @@ def voice_enabled():
     if env in ("1", "on", "true", "yes"):
         return True
     return bool(load_config().get("voice", True))
+
+
+UPDATE_MODES = ("off", "main")   # "release" (newest release tag only) is issue #113: unknown here, so off
+_WS = " \t\n\r\v\f"   # the whitespace pi/autostart.sh trims: ends only, ASCII
+
+
+def _trim_lower(v):
+    return v.strip(_WS).translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
+
+
+def no_pull():
+    """CAR_DIAG_NO_PULL=1/true/yes (any case, ends trimmed) turns boot updates off; any other value (0, no) doesn't."""
+    return _trim_lower(os.environ.get("CAR_DIAG_NO_PULL", "")) in ("1", "true", "yes")
+
+
+def update_mode():
+    """Pi boot-time update mode for pi/autostart.sh: (mode, source). CAR_DIAG_NO_PULL=1/true/yes = off, then
+    CAR_DIAG_UPDATE (if not empty), then "update" in the settings file; default and anything unknown: off.
+    source: CAR_DIAG_NO_PULL, CAR_DIAG_UPDATE (also when its value isn't recognised), saved, or default.
+    Keep in step with update_mode() in pi/autostart.sh (tests/test_autostart_update.py runs both on one table)."""
+    if no_pull():
+        return "off", "CAR_DIAG_NO_PULL"
+    env = os.environ.get("CAR_DIAG_UPDATE")
+    if env:
+        m = _trim_lower(env)
+        return (m if m == "main" else "off"), "CAR_DIAG_UPDATE"
+    raw = load_config().get("update", "")
+    m = _trim_lower(raw) if isinstance(raw, str) else ""
+    if m == "main":
+        return m, "saved"
+    return "off", ("saved" if m == "off" else "default")
+
+
+def config_is_object():
+    """False when the settings file exists but isn't a JSON object (unreadable, not JSON, a list...): saving would
+    replace whatever is in it, so callers refuse instead."""
+    if not CONFIG.exists():
+        return True
+    try:
+        return isinstance(json.loads(CONFIG.read_text(encoding="utf-8")), dict)
+    except (OSError, ValueError):
+        return False
 
 
 def speak(msg, wait=False):

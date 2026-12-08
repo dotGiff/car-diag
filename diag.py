@@ -18,6 +18,10 @@
   diag <vehicle> tail <glob> [-n N]          header + last N rows (default 5) of the newest match
   diag voice [on|off|test]                   spoken cues/alerts on or off (saved in .car-diag.json;
                                              env CAR_DIAG_VOICE=0/1 overrides); off = printed only
+  diag update-mode [off|main]                Pi boot-time update (pi/autostart.sh): off (default) never pulls,
+                                             main = every commit on main (saved in .car-diag.json; env
+                                             CAR_DIAG_UPDATE overrides, CAR_DIAG_NO_PULL=1/true/yes = boot update
+                                             off). Update now: pi/autostart.sh update main. Release mode: #113
 
 How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\diag.cmd ...`   any OS `python diag.py ...`
 <vehicle> is a name under vehicles/ (2012-ford-fusion, prospects/<dir>), or a path such as examples/2012-ford-fusion.
@@ -304,6 +308,35 @@ def main(argv):
         env = os.environ.get("CAR_DIAG_VOICE")
         print(f"voice {'on' if pu.voice_enabled() else 'off'}"
               + (f" (CAR_DIAG_VOICE={env} overrides the saved setting)" if env else ""))
+        return
+    if argv[0] == "update-mode":  # diag update-mode [off|main]: what pi/autostart.sh does at boot
+        sys.path.insert(0, str(TOOLS))
+        import platform_util as pu
+        arg = argv[1].lower() if len(argv) > 1 else ""
+        if arg == "release":
+            die("release mode isn't available yet (#113); use: diag update-mode off|main")
+        if arg in pu.UPDATE_MODES:
+            if not pu.config_is_object():
+                die(f"{pu.CONFIG} isn't a JSON object, so it wasn't changed: fix or remove it, then run "
+                    f"./diag update-mode {arg} again")
+            pu.save_config(update=arg)
+        elif arg:
+            die("usage: diag update-mode [off|main]")
+        mode, src = pu.update_mode()
+        what = {"off": "never updates at boot (update by hand: pi/autostart.sh update main)",
+                "main": "pulls every new commit on main at boot (unreviewed)"}[mode]
+        note = ""
+        if src == "CAR_DIAG_NO_PULL":
+            note = f" (CAR_DIAG_NO_PULL={os.environ.get('CAR_DIAG_NO_PULL')} is set: it overrides the saved setting)"
+        elif src == "CAR_DIAG_UPDATE":
+            env = os.environ.get("CAR_DIAG_UPDATE")
+            note = f" (CAR_DIAG_UPDATE={env} overrides the saved setting"
+            if pu._trim_lower(env) == "release":
+                note += "; release mode isn't available yet (#113), so the mode is off"
+            elif pu._trim_lower(env) not in pu.UPDATE_MODES:
+                note += "; that value isn't recognised (off or main), so the mode is off"
+            note += ")"
+        print(f"update mode {mode}: {what}" + note)
         return
     if argv[0] == "run":
         if len(argv) < 2:
