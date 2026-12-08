@@ -5,9 +5,10 @@ app, claude.ai, another computer) can pick a car up while the Pi or laptop is of
   ./diag <vehicle> cloud status       repo, last push, queue / last error, and per file: new or changed here
                                       (to push), changed elsewhere (to pull), conflicts, too big / audio-video
   ./diag <vehicle> cloud sync         push devlog/ and every car now (queued for later if it can't)
-  ./diag run cloud sync [--if-queued] [--background]
+  ./diag run cloud sync [--if-queued] [--background] [--max-seconds S]
                                       the same from anywhere; --if-queued only when a push is waiting (boot);
-                                      --background returns at once (drive stop), output in <clone>.log
+                                      --background returns at once (drive stop), output in <clone>.log;
+                                      --max-seconds: never start a push that can't finish in time, rest queued
   ./diag <vehicle> cloud pull         bring in files changed elsewhere (a phone session's car-file.md, a car
                                       only in the repo → vehicles/<slug>/) and merge text changed on both sides
   ./diag <vehicle> cloud resolve <file> --keep-local | --take-remote
@@ -24,19 +25,24 @@ app, claude.ai, another computer) can pick a car up while the Pi or laptop is of
 What goes where, on branch main (nothing is ever deleted from the repo; git keeps the history):
   devlog/<file>              ← devlog/ of this checkout (dated logs, todo.md, product-insights.md, ...)
   profiles/<slug>/<file>     ← vehicles/<slug>/ for every car with a profile.md (prospects are not synced)
+Only vehicles/<slug> and devlog/: never the folder a command runs in (examples/<slug> is tracked in the public
+repo and may share a real car's slug). Nothing is ever written to a path this public checkout tracks or doesn't
+git-ignore, and tracked files (devlog/README.md) are never synced.
 Skipped: dot-files and dot-dirs (.cloud.json, logs/.drive.json, ...), .gitkeep, .DS_Store; audio/video
 (.mka, .m4a, .wav, .mp4, .mov, ...) unless "include_media" is on; files over max_mb (default 10 MB). Those are
 listed as "copy by hand". Text files (.md, .csv, .json, ...) go in their own commit and push first, so a slow
-photo never holds up the devlog.
+photo never holds up the devlog; then other files in commits of at most 20 MB, each push with its own time
+limit (60 s + size at 20 kB/s). A git step that times out is killed with its whole process group.
 
 Who wins: this machine remembers the blob it last pushed (or pulled) per file (<clone>.state.json). A file
 changed here and not elsewhere is pushed; changed elsewhere and not here is pulled by `cloud pull`; changed on
 both sides is merged by `sync` / `pull` with `git merge-file` against that blob: devlog/*.md with --union (both
-machines' lines kept: the logs are append-style; also on a second machine's first sync, with no blob yet), other
-text normally. A clean merge is written here and pushed. Otherwise (overlapping edits, binary files) it's a
+machines' lines kept: the logs are append-style; also on a second machine's first sync, with no blob yet; a line
+edited on both machines is kept twice, so todo.md gets a normal merge instead), other text normally. A clean merge is written here and pushed. Otherwise (overlapping edits, binary files) it's a
 conflict: the repo's copy goes to <file>.remote (git-ignored, never synced), nothing is overwritten either way,
 `sync` exits 3 and `cloud resolve` settles it. Blobs being pushed are recorded first ("inflight"), so a push that
-reached GitHub but timed out here (or a power cut) is recognised next time instead of becoming a conflict.
+reached GitHub but timed out here (or a power cut) is recognised next time instead of becoming a conflict, also
+when the repo has moved on since (the in-flight blob in the path's history is then the base).
 
 Settings (env wins over .car-diag.json "sync"): CAR_DIAG_SYNC_REMOTE / "remote" (set by `cloud setup`; its
 default git@github.com:<owner>/car-diag-devlog.git), CAR_DIAG_SYNC_OWNER / "owner" (the GitHub account that
@@ -54,17 +60,22 @@ explicitly. The clone must be its own git repo, never this public checkout. SSH 
 (tools/github_known_hosts): ~/.ssh/config can't add another key or host. Before a push (and in setup) an
 anonymous `git ls-remote https://github.com/<owner>/car-diag-devlog` must FAIL: if it works the repo is public
 and nothing is pushed. The answer is cached for 20 h in the state file; offline, the last "private" is used.
-A sync writes a queue marker <clone>.queue.json when it starts and deletes it only when it finishes, so a
-sync that was cut off (no network, power cut, error) is retried by the next drive stop, boot (pi/autostart.sh)
-or `cloud sync`. Network steps have time limits; drive stop runs the sync in the background.
+A sync writes a queue marker <clone>.queue.json (atomically) when it starts and deletes it only when it
+finishes, so a sync that was cut off (no network, power cut, error, time limit) is retried by the next drive
+stop, boot (pi/autostart.sh: --if-queued --max-seconds 1500) or `cloud sync`; one asked for while pull or
+resolve held the lock runs when they finish. The lock <clone>.lock is stale only when its process is gone or
+it's from before the last boot (Windows: its heartbeat stopped 30 min ago); git in the clone runs without the
+global/system git config.
 """
 import argparse
 import hashlib
 import tempfile
+import threading
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -82,7 +93,11 @@ BRANCH = "main"
 MAX_MB = 10
 NET_TIMEOUT = 60            # seconds for a fetch / small push; pushes get more per byte (slow hotspot)
 BYTES_PER_S = 20_000        # worst-case upload rate assumed when scaling a push's time limit
-LOCK_STALE_S = 30 * 60
+LOCK_STALE_S = 30 * 60      # Windows only (no PID check): a lock whose heartbeat stopped this long ago is stale
+HEARTBEAT_S = 60            # the lock holder touches the lock this often
+GIT_LOCK_STALE_S = 10 * 60  # a .git/*.lock this old (or from before the boot) is from a sync that was cut off
+GROUP_BYTES = 20_000_000    # at most this much per commit/push, so one push's limit stays well under MAX_SECONDS
+MAX_SECONDS = 1500          # `sync --max-seconds` default for the boot retry (pi/autostart.sh backstop: 1800 s)
 PRIVATE_TTL = 20 * 3600     # re-check that the repo is private about once a day
 PENDING_EXIT = 3            # `cloud pending`: files are waiting (1 stays "the check itself failed")
 OVERSIZE_EXIT = 4           # only files never pushed (too big, audio/video) are left: shown, but don't block
@@ -188,7 +203,7 @@ def require(s):
     if rel is not None:   # inside this public checkout: only where .gitignore keeps it out of commits
         r = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", rel.as_posix()],
                            capture_output=True)
-        if r.returncode == 1:
+        if r.returncode != 0:
             raise StateError(f"the clone {s['clone']} is inside this repo but not git-ignored: move it or ignore it")
 
 
@@ -207,9 +222,9 @@ def devlog_root():
     return Path(os.environ.get("CAR_DIAG_DEVLOG") or ROOT / "devlog")
 
 
-def vehicle_dirs(root, extra=None):
-    """Owned cars: dirs right under root with a profile.md (symlinks followed; prospects/ skipped), plus
-    `extra` (the vehicle dir we run in, e.g. examples/...) when it has a profile.md and its name is new."""
+def vehicle_dirs(root):
+    """Owned cars: dirs right under vehicles/ with a profile.md (symlinks followed; prospects/ skipped). Never
+    the folder a command runs in: examples/<slug> is tracked in the public repo and may share a real car's slug."""
     out = {}
     root = Path(root)
     if root.is_dir():
@@ -218,17 +233,15 @@ def vehicle_dirs(root, extra=None):
                 continue
             if (d / "profile.md").is_file():
                 out[d.name] = d
-    if extra is not None and (Path(extra) / "profile.md").is_file():
-        out.setdefault(Path(extra).name, Path(extra))
     return out
 
 
-def targets(extra=None, tree=None):
-    """[(label, source dir, repo prefix)]: devlog first, then each car here, then each car only in the repo
-    (`tree`: profiles/<slug>/ with no vehicles/<slug>/profile.md here; `cloud pull` creates it)."""
+def targets(tree=None):
+    """[(label, source dir, repo prefix)]: devlog/ first, then each car under vehicles/, then each car only in
+    the repo (`tree`: profiles/<slug>/ with no vehicles/<slug>/profile.md here; `cloud pull` creates it)."""
     t = [("devlog", devlog_root(), "devlog")] if devlog_root().is_dir() or any(
         k.startswith("devlog/") for k in (tree or {})) else []
-    cars = vehicle_dirs(vehicles_root(), extra)
+    cars = vehicle_dirs(vehicles_root())
     for slug, d in cars.items():
         t.append((slug, d, f"profiles/{slug}"))
     for slug in sorted({k.split("/")[1] for k in (tree or {}) if k.startswith("profiles/") and k.count("/") >= 2}):
@@ -237,14 +250,50 @@ def targets(extra=None, tree=None):
     return t
 
 
+_TRACKED = []
+
+
+def _public_tracked():
+    """Real paths of the files this public checkout tracks (`git ls-files`), cached per process."""
+    if not _TRACKED:
+        names = set()
+        if (ROOT / ".git").exists():
+            r = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True)
+            if r.returncode != 0:
+                raise StateError("can't list the public checkout's tracked files (git ls-files failed)")
+            names = {os.path.realpath(ROOT / n) for n in r.stdout.decode("utf-8", "replace").split("\0") if n}
+        _TRACKED.append(names)
+    return _TRACKED[0]
+
+
+def writable(path):
+    """May sync write this path? Outside this checkout: yes. Inside: only if git doesn't track it and
+    .gitignore keeps it out (vehicles/*, devlog/*), so a pull can never put private files in the public repo."""
+    rp = os.path.realpath(path)
+    try:
+        rel = Path(rp).relative_to(os.path.realpath(ROOT))
+    except ValueError:
+        return True
+    if not (ROOT / ".git").exists():
+        return True
+    if rp in _public_tracked():
+        return False
+    r = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", rel.as_posix()],
+                       capture_output=True)
+    return r.returncode == 0
+
+
 def _skipped(rel_parts, name):
     return name in SKIP_NAMES or name.endswith(".remote") or any(x.startswith(".") for x in rel_parts)
 
 
 def files(src):
+    """Files to sync under src: no dot-files, no .remote side files, nothing the public checkout tracks
+    (devlog/README.md)."""
     src = Path(src)
+    tracked = _public_tracked()
     for p in sorted(src.rglob("*")):
-        if p.is_file() and not _skipped(p.relative_to(src).parts, p.name):
+        if p.is_file() and not _skipped(p.relative_to(src).parts, p.name) and os.path.realpath(p) not in tracked:
             yield p
 
 
@@ -260,7 +309,9 @@ def blob_sha(p):
 
 # ------------------------------------------------------------------------------------------ git
 def git_env(s):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    # No global or system git config: an insteadOf / pushInsteadOf, hooksPath or credential helper there can't
+    # redirect or run anything for the clone (its own .git/config is checked by check_clone).
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     ssh = ["ssh", "-F", f'"{os.devnull}"']   # no ~/.ssh/config: it can't add a personal key or remap the host
     if s.get("key"):
         ssh += ["-i", f'"{s["key"]}"', "-o", "IdentitiesOnly=yes"]
@@ -274,13 +325,49 @@ def git_env(s):
 GIT_C = ["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.quotepath=false"]
 
 
+def _kill_tree(proc):
+    try:
+        if IS_WIN:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run(argv, cwd=None, env=None, input=None, timeout=None, text=True):
+    """subprocess.run in its own process group: on a timeout (or Ctrl-C) the whole group is killed, so git's
+    children (ssh, git-remote-https, pack-objects) never outlive it. Raises TimeoutExpired."""
+    kw = dict(cwd=cwd, env=env, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text)
+    if IS_WIN:
+        kw["creationflags"] = 0x00000200 | 0x08000000   # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    else:
+        kw["start_new_session"] = True
+    proc = subprocess.Popen(argv, **kw)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        _kill_tree(proc)
+        try:
+            proc.communicate(timeout=10)
+        except (subprocess.TimeoutExpired, ValueError, OSError):
+            pass
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def git(s, *args, net=False, check=True, cwd=None, timeout=None, env=None, stdin=None):
     """Run git in the clone. net=True: a network step with a time limit; failure raises NetError."""
     e = git_env(s)
     e.update(env or {})
     try:
-        r = subprocess.run(["git", *GIT_C, *args], cwd=str(cwd or s["clone"]), env=e, capture_output=True,
-                           text=True, input=stdin, timeout=timeout or (NET_TIMEOUT if net else 120))
+        r = _run(["git", *GIT_C, *args], cwd=str(cwd or s["clone"]), env=e, input=stdin,
+                 timeout=timeout or (NET_TIMEOUT if net else 120))
     except subprocess.TimeoutExpired as ex:
         raise NetError(f"git {args[0]} timed out after {ex.timeout:.0f} s") from ex
     except OSError as ex:
@@ -300,8 +387,8 @@ def git(s, *args, net=False, check=True, cwd=None, timeout=None, env=None, stdin
 def _blob(s, sha):
     """A blob's bytes (fetched on demand in the partial clone: a network step)."""
     try:
-        r = subprocess.run(["git", *GIT_C, "cat-file", "blob", sha], cwd=str(s["clone"]), env=git_env(s),
-                           capture_output=True, timeout=NET_TIMEOUT * 5)
+        r = _run(["git", *GIT_C, "cat-file", "blob", sha], cwd=str(s["clone"]), env=git_env(s),
+                 timeout=NET_TIMEOUT * 5, text=False)
     except subprocess.TimeoutExpired as ex:
         raise NetError(f"git cat-file timed out after {ex.timeout:.0f} s") from ex
     except OSError as ex:
@@ -340,8 +427,8 @@ def anon_ls_remote(owner):
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="", SSH_ASKPASS="",
                    GCM_INTERACTIVE="never")
         try:
-            r = subprocess.run(["git", "-c", "credential.helper=", "-c", "core.askPass=", "ls-remote", url],
-                               cwd=home, env=env, capture_output=True, text=True, timeout=20)
+            r = _run(["git", "-c", "credential.helper=", "-c", "core.askPass=", "ls-remote", url],
+                     cwd=home, env=env, timeout=20)
         except subprocess.TimeoutExpired:
             return "offline", "timed out"
         except OSError as ex:
@@ -402,6 +489,19 @@ def remote_tree(s):
     return tree
 
 
+def path_blobs(s, repo):
+    """Every blob origin/main has had at `repo` (from tree history: no blob is fetched)."""
+    out = git(s, "log", "--format=", "--raw", "--no-abbrev", "--no-renames", f"origin/{BRANCH}", "--", repo,
+              check=False).stdout
+    blobs = set()
+    for line in out.splitlines():
+        if line.startswith(":"):
+            parts = line.split("\t", 1)[0].split()
+            if len(parts) >= 4:
+                blobs.add(parts[3])
+    return blobs
+
+
 # ------------------------------------------------------------------------------------------ state
 def load_state(paths):
     try:
@@ -442,11 +542,13 @@ def write_queue(paths, message=None, **kv):
     if message:
         q["message"] = message
     paths["queue"].parent.mkdir(parents=True, exist_ok=True)
-    paths["queue"].write_text(json.dumps(q, indent=2) + "\n", encoding="utf-8")
+    tmp = paths["queue"].with_name(f"{paths['queue'].name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(q, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, paths["queue"])
 
 
 # ------------------------------------------------------------------------------------------ check
-def classify(s, extra=None, tree=None):
+def classify(s, tree=None):
     """Per target, what differs between here and origin/main as last fetched (no network):
       pending   [{"rel", "reason": "new"|"changed", "path", "repo", "blob", "size"}]  changed here: push
       remote    [{"rel", "reason": "changed elsewhere"|"new elsewhere", "path", "repo", "blob"}]  pull
@@ -459,7 +561,7 @@ def classify(s, extra=None, tree=None):
     st = load_state(state_paths(s))
     base, inflight = st["base"], st.get("inflight") or {}
     out = []
-    for label, src, prefix in targets(extra, tree):
+    for label, src, prefix in targets(tree):
         it = {"label": label, "prefix": prefix, "src": src, "pending": [], "remote": [], "conflicts": [],
               "oversize": [], "synced": []}
         seen = set()
@@ -469,8 +571,11 @@ def classify(s, extra=None, tree=None):
             seen.add(repo)
             size = p.stat().st_size
             r, b = tree.get(repo), base.get(repo)
-            if r is not None and inflight.get(repo) == r:
+            f = inflight.get(repo)
+            if r is not None and f == r:
                 b = r   # our own push that got there though we never heard back (timeout, power cut)
+            elif r is not None and f and b != r and f != b and f in path_blobs(s, repo):
+                b = f   # it got there and the repo has moved on since: ours is the base, not a conflict
             media = p.suffix.lower() in MEDIA and not s["include_media"]
             if media or size > s["max_mb"] * 1e6:
                 if not (r and r == blob_sha(p)):
@@ -546,16 +651,38 @@ def _lock_stale(text, mtime):
     boot = _boot_time()
     if boot is not None and t < boot - 5:
         return True                       # from before the last boot: its PID may be someone else's now
-    if time.time() - t > LOCK_STALE_S:
-        return True
-    if not IS_WIN:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except OSError:
-            pass
-    return False
+    if IS_WIN:                            # no PID check here: a holder touches the lock every HEARTBEAT_S
+        return time.time() - mtime > LOCK_STALE_S
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True                       # its process is gone (killed, crashed)
+    except OSError:
+        pass                              # alive, someone else's
+    return False                          # alive: never stale by age alone (a slow push is still a push)
+
+
+_BEAT = {}
+
+
+def _heartbeat(f):
+    stop = threading.Event()
+
+    def beat():
+        while not stop.wait(HEARTBEAT_S):
+            try:
+                os.utime(f)
+            except OSError:
+                pass
+    threading.Thread(target=beat, daemon=True).start()
+    _BEAT[str(f)] = stop
+
+
+def _unlock(paths):
+    stop = _BEAT.pop(str(paths["lock"]), None)
+    if stop:
+        stop.set()
+    paths["lock"].unlink(missing_ok=True)
 
 
 def _lock(paths):
@@ -569,6 +696,7 @@ def _lock(paths):
             fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.write(fd, f"{os.getpid()} {time.time():.0f}\n".encode())
             os.close(fd)
+            _heartbeat(f)
             return True
         except FileExistsError:
             pass
@@ -605,14 +733,20 @@ def _lock(paths):
 
 
 def _clear_git_locks(s):
-    """With our own lock held nothing else uses the clone: a *.lock left in .git is from a sync that was cut off."""
+    """A .git/*.lock from a sync that was cut off (power cut, kill -9) would block every later one. Removed only
+    when it's from before the last boot or older than GIT_LOCK_STALE_S (our git steps take seconds; a push has
+    no lock file that lasts), never a live one."""
     g = s["clone"] / ".git"
-    if g.is_dir():
-        for p in g.rglob("*.lock"):
-            try:
+    if not g.is_dir():
+        return
+    boot = _boot_time()
+    for p in g.rglob("*.lock"):
+        try:
+            m = p.stat().st_mtime
+            if (boot is not None and m < boot - 5) or time.time() - m > GIT_LOCK_STALE_S:
                 p.unlink()
-            except OSError:
-                pass
+        except OSError:
+            pass
 
 
 def default_message(drive=None, now=None):
@@ -667,7 +801,10 @@ def _side(path):
 
 def _replace(path, data, expect):
     """Write `data` to `path` atomically, but only if the file is still what we read (`expect` = its blob id,
-    None = it must not exist): re-hashed right before the rename. Returns False if it changed meanwhile."""
+    None = it must not exist): re-hashed right before the rename. Returns False if it changed meanwhile.
+    Refuses (StateError) a path the public checkout tracks or doesn't ignore."""
+    if not writable(path):
+        raise StateError(f"refusing to write {path}: it's in the public car-diag checkout (tracked or not git-ignored)")
     if (blob_sha(path) if path.is_file() else None) != expect:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -690,14 +827,17 @@ def merge_file(local, base, remote, union=False):
             names.append(str(q))
         r = subprocess.run(["git", "merge-file", "-p", *(["--union"] if union else []),
                             "-L", "here", "-L", "last synced", "-L", "repo", *names],
-                           capture_output=True, timeout=60)
+                           capture_output=True, timeout=60,
+                           env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
     if r.returncode < 0 or r.returncode > 127:
         raise StateError(f"git merge-file: {r.stderr.decode(errors='replace').strip()}")
     return r.stdout, r.returncode == 0
 
 
 def _union_ok(it, x):
-    return it["prefix"] == "devlog" and x["path"].suffix.lower() == ".md"
+    """devlog/*.md are append-style logs: --union keeps both machines' lines. A line edited on both machines
+    is kept twice (both versions), so todo.md (check-offs) gets a normal merge instead."""
+    return it["prefix"] == "devlog" and x["path"].suffix.lower() == ".md" and x["path"].name != "todo.md"
 
 
 def merge_conflicts(s, items, st, paths, log=print):
@@ -707,6 +847,9 @@ def merge_conflicts(s, items, st, paths, log=print):
     for it in items:
         for x in it["conflicts"]:
             path, b, r = x["path"], x["base"], x["remote_blob"]
+            if not (writable(path) and writable(_side(path))):
+                log(f"  left {it['label']}/{x['rel']} alone: it's in the public checkout")
+                continue
             union = _union_ok(it, x)
             mergeable = path.suffix.lower() in TEXT and (b is not None or union)
             remote = _blob(s, r)
@@ -721,6 +864,7 @@ def merge_conflicts(s, items, st, paths, log=print):
                 merged, clean = merge_file(local, base, remote, union)
                 if clean and _replace(path, merged, x["local"]):
                     st["base"][x["repo"]] = r
+                    (st.get("inflight") or {}).pop(x["repo"], None)
                     save_state(paths, st)
                     _side(path).unlink(missing_ok=True)
                     n += 1
@@ -735,21 +879,44 @@ def merge_conflicts(s, items, st, paths, log=print):
     return n
 
 
-def _push_round(s, url, extra, message, st, paths, log):
-    """fetch → classify → push text, then the rest, each its own commit. Returns files pushed and conflicts."""
+class OutOfTime(Exception):
+    """`--max-seconds` would be passed by the next push: stop before it, leave the rest queued."""
+
+
+def push_groups(pend):
+    """[(is_text, [items])]: text first, then other files, each cut into groups of at most GROUP_BYTES (a file
+    is at most max_mb, so every group's push limit stays well under MAX_SECONDS)."""
+    out = []
+    for is_text in (True, False):
+        cur, size = [], 0
+        for x in pend:
+            if (x["path"].suffix.lower() in TEXT) != is_text:
+                continue
+            if cur and size + x["size"] > GROUP_BYTES:
+                out.append((is_text, cur))
+                cur, size = [], 0
+            cur.append(x)
+            size += x["size"]
+        if cur:
+            out.append((is_text, cur))
+    return out
+
+
+def _push_round(s, url, message, st, paths, log, deadline=None):
+    """fetch → classify → merge → push text, then the rest, in groups, each its own commit. Returns files pushed
+    and conflicts. Raises OutOfTime before a push that wouldn't finish by `deadline`."""
     git(s, "fetch", "-q", "origin", net=True)
-    items = classify(s, extra)
+    items = classify(s)
     if any(it["conflicts"] for it in items) and merge_conflicts(s, items, st, paths, log):
-        items = classify(s, extra)
+        items = classify(s)
     pend = [x for it in items for x in it["pending"]]
-    groups = [[x for x in pend if x["path"].suffix.lower() in TEXT],
-              [x for x in pend if x["path"].suffix.lower() not in TEXT]]
     n = 0
-    for i, group in enumerate(groups):
-        if not group:
-            continue
-        commit, blobs = _commit(s, group, message if i == 0 else f"{message} (other files)")
+    for i, (is_text, group) in enumerate(push_groups(pend)):
         limit = NET_TIMEOUT + sum(x["size"] for x in group) / BYTES_PER_S
+        if deadline and time.time() + limit > deadline:
+            raise OutOfTime(f"{_n(len(pend) - n)} left")
+        commit, blobs = _commit(s, group, message if i == 0 else
+                                f"{message} ({'more text' if is_text else 'other files'})")
         check_clone(s)   # once more, right before anything leaves this machine
         inflight = st.setdefault("inflight", {})
         inflight.update({x["repo"]: b for b, x in zip(blobs, group)})
@@ -761,7 +928,7 @@ def _push_round(s, url, extra, message, st, paths, log):
             inflight.pop(x["repo"], None)
         save_state(paths, st)
         n += len(group)
-        log(f"Repo sync: pushed {len(group)} {'text ' if i == 0 else ''}file{'' if len(group) == 1 else 's'}")
+        log(f"Repo sync: pushed {len(group)} {'text ' if is_text else ''}file{'' if len(group) == 1 else 's'}")
     for it in items:
         for repo, b in it["synced"]:
             st["base"][repo] = b
@@ -770,11 +937,11 @@ def _push_round(s, url, extra, message, st, paths, log):
     return n, [f"{it['label']}/{x['rel']}" for it in items for x in it["conflicts"]]
 
 
-def sync(s, extra=None, message=None, if_queued=False, log=print):
+def sync(s, message=None, if_queued=False, log=print, max_seconds=None):
     """Push devlog/ and every car. Returns "pushed" / "up to date" / "conflicts" (pushed what it could, some
     files need `cloud resolve`) / "queued" (network) / "failed" (local error, also queued) / "busy" / "idle"
-    (if_queued and nothing queued). Raises StateError when the settings
-    are unsafe (nothing is touched then)."""
+    (if_queued and nothing queued). max_seconds: never start a push that wouldn't finish in time (the boot
+    retry); what's left stays queued. Raises StateError when the settings are unsafe (nothing is touched then)."""
     require(s)
     paths = state_paths(s)
     q = read_queue(paths)
@@ -785,6 +952,7 @@ def sync(s, extra=None, message=None, if_queued=False, log=print):
         write_queue(paths, message, requested_at=time.time())
         log("Repo sync: another sync is running; queued, it pushes this too.")
         return "busy"
+    deadline = time.time() + max_seconds if max_seconds else None
     try:
         for _ in range(3):
             t0 = time.time()
@@ -795,9 +963,13 @@ def sync(s, extra=None, message=None, if_queued=False, log=print):
                 check_private(s, st, paths, log)
                 url = _ensure_clone(s)
                 try:
-                    n, conflicts = _push_round(s, url, extra, message, st, paths, log)
-                except Rejected:
-                    n, conflicts = _push_round(s, url, extra, message, st, paths, log)   # pushed elsewhere meanwhile
+                    n, conflicts = _push_round(s, url, message, st, paths, log, deadline)
+                except Rejected:   # pushed elsewhere meanwhile
+                    n, conflicts = _push_round(s, url, message, st, paths, log, deadline)
+            except OutOfTime as ex:
+                write_queue(paths, message, error=f"stopped at the time limit ({ex})")
+                log(f"Repo sync: stopped at the time limit, {ex}; queued for the next drive stop, boot or `cloud sync`.")
+                return "queued"
             except NetError as ex:
                 write_queue(paths, message, error=str(ex))
                 log(f"Repo sync: no connection ({ex}); queued, retried at the next drive stop, boot or `cloud sync`.")
@@ -818,17 +990,29 @@ def sync(s, extra=None, message=None, if_queued=False, log=print):
                 return "conflicts"
             log(f"Repo sync: {'done, ' + str(n) + ' pushed' if n else 'up to date'} ({REPO_NAME}, {message!r})")
             return "pushed" if n else "up to date"
-        return "pushed"
+        log("Repo sync: more was asked for while it ran, three times over; still queued (`cloud sync` again).")
+        return "queued"
     finally:
-        paths["lock"].unlink(missing_ok=True)
+        _unlock(paths)
 
 
-def pull(s, extra=None, log=print):
+def _after_lock(s, paths, t0):
+    """A sync asked for while pull / resolve held the lock went "busy" and queued: run it now."""
+    q = read_queue(paths)
+    if q and float(q.get("requested_at", 0) or 0) >= t0:
+        try:
+            spawn_background(s, q.get("message"), if_queued=True)
+        except OSError:
+            pass
+
+
+def pull(s, log=print):
     """Bring in files changed elsewhere where the local copy is unchanged since our last push or pull (cars only
     in the repo included), and merge text changed on both sides. Returns (pulled, conflicts). Raises NetError /
     StateError."""
     require(s)
     paths = state_paths(s)
+    t0 = time.time()
     if not _lock(paths):
         raise StateError("a sync is running; try again in a minute")
     try:
@@ -836,17 +1020,25 @@ def pull(s, extra=None, log=print):
         st = load_state(paths)
         _ensure_clone(s)
         git(s, "fetch", "-q", "origin", net=True)
-        items = classify(s, extra)
+        items = classify(s)
         merged = merge_conflicts(s, items, st, paths, log) if any(it["conflicts"] for it in items) else 0
         if merged:
-            items = classify(s, extra)
+            items = classify(s)
         pulled = 0
         for it in items:
             for x in it["remote"]:
-                if not _replace(x["path"], _blob(s, x["blob"]), x["local"]):
+                if not writable(x["path"]):
+                    log(f"  refused {it['label']}/{x['rel']}: {x['path']} is in the public checkout")
+                    continue
+                try:
+                    done = _replace(x["path"], _blob(s, x["blob"]), x["local"])
+                except subprocess.TimeoutExpired as ex:
+                    raise NetError(f"timed out reading {x['repo']}") from ex
+                if not done:
                     log(f"  skipped {it['label']}/{x['rel']}: changed here while pulling (next pull or sync merges it)")
                     continue
                 st["base"][x["repo"]] = x["blob"]
+                (st.get("inflight") or {}).pop(x["repo"], None)
                 pulled += 1
                 log(f"  pulled {it['label']}/{x['rel']} ({x['reason']})")
             for repo, b in it["synced"]:
@@ -857,10 +1049,11 @@ def pull(s, extra=None, log=print):
             log(f"  {_n(merged)} merged here: `cloud sync` pushes the result")
         return pulled, conflicts
     finally:
-        paths["lock"].unlink(missing_ok=True)
+        _unlock(paths)
+        _after_lock(s, paths, t0)
 
 
-def resolve(s, file, keep_local, extra=None, log=print):
+def resolve(s, file, keep_local, log=print):
     """Settle one file changed here and in the repo. keep_local: this copy wins (base = the repo's blob, so the
     next sync pushes it over the repo's). Else the repo's copy (as last fetched) replaces this one. Either way
     <file>.remote goes."""
@@ -870,12 +1063,13 @@ def resolve(s, file, keep_local, extra=None, log=print):
     if p.name.endswith(".remote"):
         p = p.with_name(p.name[:-len(".remote")])
     p = Path(os.path.abspath(p))
+    t0 = time.time()
     if not _lock(paths):
         raise StateError("a sync is running; try again in a minute")
     try:
         tree = remote_tree(s)
         repo = None
-        for _label, src, prefix in targets(extra, tree):
+        for _label, src, prefix in targets(tree):
             try:
                 rel = Path(os.path.realpath(p)).relative_to(os.path.realpath(src)).as_posix()
             except ValueError:
@@ -883,7 +1077,7 @@ def resolve(s, file, keep_local, extra=None, log=print):
             repo = f"{prefix}/{rel}"
             break
         if repo is None:
-            raise StateError(f"{file} isn't in devlog/ or a car folder that syncs")
+            raise StateError(f"{file} isn't in devlog/ or a car folder under vehicles/ that syncs")
         r = tree.get(repo)
         if r is None:
             raise StateError(f"{repo} isn't in the repo (as last fetched): nothing to resolve; `cloud sync` pushes it")
@@ -898,22 +1092,25 @@ def resolve(s, file, keep_local, extra=None, log=print):
                 raise StateError(f"{p} changed while resolving; run it again")
             st["base"][repo] = r
             msg = "took the repo's copy"
+        (st.get("inflight") or {}).pop(repo, None)
         save_state(paths, st)
         _side(p).unlink(missing_ok=True)
         log(f"Repo sync: {repo}: {msg}")
     finally:
-        paths["lock"].unlink(missing_ok=True)
+        _unlock(paths)
+        _after_lock(s, paths, t0)
 
 
-def spawn_background(s, message=None, extra=None):
+def spawn_background(s, message=None, if_queued=False):
     """Run `cloud sync` detached (survives drive stop and SSH drops); output appended to <clone>.log."""
     paths = state_paths(s)
     paths["log"].parent.mkdir(parents=True, exist_ok=True)
-    argv = [sys.executable, str(Path(__file__).resolve()), "sync"] + (["--message", message] if message else [])
+    argv = ([sys.executable, str(Path(__file__).resolve()), "sync"] + (["--message", message] if message else [])
+            + (["--if-queued"] if if_queued else []))
     with open(paths["log"], "ab") as out:
         out.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S} sync\n".encode())
         kw = dict(stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                  cwd=str(extra or os.getcwd()), env=dict(os.environ, PYTHONUNBUFFERED="1"))
+                  cwd=str(ROOT), env=dict(os.environ, PYTHONUNBUFFERED="1"))
         if not IS_WIN:
             return subprocess.Popen(argv, start_new_session=True, **kw).pid
         base = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
@@ -947,7 +1144,7 @@ def list_items(it, indent="  ", limit=20):
               + ", ".join(f"{x['rel']} ({_mb(x['size'])}, {x['why']})" for x in it["oversize"]) + "; copy by hand")
 
 
-def drive_stop_line(vdir, message=None):
+def drive_stop_line(message=None):
     """For the end of `drive stop`: start the background push of devlog/ and the cars and say so. Called for
     prospects too (devlog/ still goes); hashing and the network all happen in the background."""
     s = settings()
@@ -958,13 +1155,13 @@ def drive_stop_line(vdir, message=None):
     except StateError as ex:
         return f"Repo sync: not pushed: {ex}"
     try:
-        spawn_background(s, message or default_message(), vdir)
+        spawn_background(s, message or default_message())
     except OSError as ex:
         return f"Repo sync: couldn't start the push ({ex}); run `cloud sync`"
     return f"Repo sync: pushing devlog/ and the cars to {REPO_NAME} in the background (`cloud status` shows the result)"
 
 
-def status(s, extra):
+def status(s):
     if not s["setup"]:
         print(f"Repo sync: {NOT_SET_UP}")
         return
@@ -974,7 +1171,7 @@ def status(s, extra):
     if q:
         print(f"Queued:     since {q.get('since', '?')}"
               + (f", last error: {q['error']}" if q.get("error") else "") + "; `cloud sync` retries now")
-    c = classify(s, extra)
+    c = classify(s)
     if has_ref(s, f"refs/remotes/origin/{BRANCH}") if s["clone"].exists() else False:
         print("Last seen:  " + git(s, "log", "-1", "--format=%ci %s", f"origin/{BRANCH}").stdout.strip())
     else:
@@ -987,7 +1184,7 @@ def status(s, extra):
         list_items(it, indent="    ")
 
 
-def pending_cmd(a, s, extra):
+def pending_cmd(a, s, focus=None):
     """Exit PENDING_EXIT if anything is to push (or conflicts), OVERSIZE_EXIT if only never-pushed files are
     left, else 0. Not set up: a note, exit 0 (nothing is configured to check)."""
     if not s["setup"]:
@@ -996,9 +1193,9 @@ def pending_cmd(a, s, extra):
         else:
             print(f"Repo sync: {NOT_SET_UP}")
         return 0
-    c = classify(s, None if a.all else extra)
-    if not a.all and extra is not None:   # this car and devlog
-        c = [x for x in c if x["label"] in ("devlog", Path(extra).name)]
+    c = classify(s)
+    if not a.all and focus:   # run in vehicles/<slug>: this car and devlog
+        c = [x for x in c if x["label"] in ("devlog", focus)]
     total = sum(len(x["pending"]) + len(x["conflicts"]) for x in c)
     big = sum(len(x["oversize"]) for x in c)
     if a.json:
@@ -1081,6 +1278,8 @@ def main():
     ps.add_argument("--message", help="commit message (default: devlog: <date> <HHMM>)")
     ps.add_argument("--if-queued", action="store_true", help="only when an earlier push is waiting (boot)")
     ps.add_argument("--background", action="store_true", help="start it detached and return at once")
+    ps.add_argument("--max-seconds", type=float, help=f"don't start a push that wouldn't finish in time (boot: "
+                    f"{MAX_SECONDS}); the rest stays queued")
     pq = sub.add_parser("pending", help="files not in the repo yet; exit 3 if any")
     pq.add_argument("--all", action="store_true", help="every car under vehicles/ and devlog/")
     pq.add_argument("--quiet", action="store_true", help="print nothing when everything is pushed")
@@ -1095,16 +1294,18 @@ def main():
     a = ap.parse_args()
     if a.cmd == "setup":
         return setup_cmd(a)
-    extra = Path.cwd() if (Path.cwd() / "profile.md").exists() else None
+    cwd = Path.cwd()
+    focus = (cwd.name if (cwd / "profile.md").is_file()
+             and os.path.realpath(cwd.parent) == os.path.realpath(vehicles_root()) else None)
     s = settings()
     try:
         if a.cmd == "status":
-            status(s, extra)
+            status(s)
         elif a.cmd == "pending":
-            sys.exit(pending_cmd(a, s, extra))
+            sys.exit(pending_cmd(a, s, focus))
         elif a.cmd == "pull":
             try:
-                n, conflicts = pull(s, extra)
+                n, conflicts = pull(s)
             except NetError as ex:
                 sys.exit(f"cloud pull: no connection ({ex})")
             print(f"Repo sync: pulled {_n(n)}" + (f"; {len(conflicts)} CONFLICT (changed here and in the repo, "
@@ -1114,15 +1315,15 @@ def main():
             sys.exit(PENDING_EXIT if conflicts else 0)
         elif a.cmd == "resolve":
             try:
-                resolve(s, a.file, a.keep_local, extra)
+                resolve(s, a.file, a.keep_local)
             except NetError as ex:
                 sys.exit(f"cloud resolve: no connection ({ex})")
         elif a.background:
             require(s)
-            pid = spawn_background(s, a.message, extra)
+            pid = spawn_background(s, a.message, a.if_queued)
             print(f"Repo sync: started in the background (PID {pid}); log {state_paths(s)['log']}")
         else:
-            r = sync(s, extra, a.message, a.if_queued)
+            r = sync(s, a.message, a.if_queued, max_seconds=a.max_seconds)
             sys.exit({"queued": 2, "busy": 2, "failed": 1, "conflicts": PENDING_EXIT}.get(r, 0))
     except StateError as ex:   # never "up to date" from a check that couldn't run
         sys.exit(f"cloud {a.cmd}: {ex}")

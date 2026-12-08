@@ -527,7 +527,7 @@ def cloud_line(st):
     except ValueError:
         msg = cloud.default_message()
     try:
-        return cloud.drive_stop_line(Path.cwd(), msg)
+        return cloud.drive_stop_line(msg)
     except Exception as ex:  # noqa: BLE001  (a sync problem must not hide the drive summary)
         return f"Repo sync: couldn't start ({ex}); run `cloud status`"
 

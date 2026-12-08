@@ -184,7 +184,7 @@ class Queue(Base):
         self.assertEqual(r, "pushed")
 
     def test_background_sync_returns_at_once_and_pushes(self):
-        pid = cloud.spawn_background(self.s(), "devlog: 2099-01-01 drive 1200", self.car)
+        pid = cloud.spawn_background(self.s(), "devlog: 2099-01-01 drive 1200")
         self.assertGreater(pid, 0)
         os.waitpid(pid, 0) if os.name != "nt" else None
         self.assertIn("profiles/2099-test-car/profile.md", self.remote_files())
@@ -483,8 +483,10 @@ class Interrupted(Base):
         dead.wait()
         paths["lock"].write_text(f"{dead.pid} {__import__('time').time():.0f}\n")   # its process is gone
         paths["queue"].write_text(json.dumps({"since": "x", "message": "devlog: 2099-01-01 drive 1200"}))
-        (self.clone / ".git" / "index.lock").write_text("")
-        (self.clone / ".git" / "refs" / "remotes" / "origin" / "main.lock").write_text("")
+        old = __import__("time").time() - cloud.GIT_LOCK_STALE_S - 60
+        for f in (self.clone / ".git" / "index.lock", self.clone / ".git" / "refs" / "remotes" / "origin" / "main.lock"):
+            f.write_text("")
+            os.utime(f, (old, old))                            # left by the killed sync
         (self.devlog / "new.md").write_text("x\n")
         r, out = self.sync(if_queued=True)                     # what pi/autostart.sh runs at boot
         self.assertEqual(r, "pushed", out)
@@ -721,7 +723,7 @@ class Private(Base):
     def test_anon_ls_remote_reads_gits_answer_without_credentials(self):
         def run(rc, err):
             res = subprocess.CompletedProcess([], rc, "", err)
-            with mock.patch("cloud.subprocess.run", return_value=res) as m:
+            with mock.patch("cloud._run", return_value=res) as m:
                 out = cloud.anon_ls_remote("dotGiff")
             argv, kw = m.call_args[0][0], m.call_args[1]
             self.assertIn("credential.helper=", argv)
@@ -734,7 +736,7 @@ class Private(Base):
         self.assertEqual(run(128, "fatal: could not read Username for 'https://github.com': terminal prompts "
                                   "disabled"), "private")
         self.assertEqual(run(128, "fatal: unable to access '...': Could not resolve host: github.com"), "offline")
-        with mock.patch("cloud.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 20)):
+        with mock.patch("cloud._run", side_effect=subprocess.TimeoutExpired("git", 20)):
             self.assertEqual(cloud.anon_ls_remote("dotGiff")[0], "offline")
 
 
@@ -761,7 +763,7 @@ class Small(Base):
         self.assertFalse(cloud._replace(Path(self.tmp.name) / "g.md", b"x", "abc"))   # expected a file, none
 
     def test_pull_timeout_is_no_connection(self):
-        with mock.patch("cloud.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 300)), \
+        with mock.patch("cloud._run", side_effect=subprocess.TimeoutExpired("git", 300)), \
                 self.assertRaises(cloud.NetError):
             cloud._blob(self.s(), "0" * 40)
 
@@ -779,6 +781,177 @@ class Small(Base):
             self.assertFalse(cloud._lock(paths))
         paths["lock"].write_text("")                                     # being written right now: not stolen
         self.assertFalse(cloud._lock(paths))
+
+
+class ThirdReview(Elsewhere):
+    def examples_copy(self):
+        """examples/<slug> with the real car's slug, and no vehicles/<slug> on this machine."""
+        ex = Path(self.tmp.name) / "examples" / "2099-test-car"
+        shutil.move(str(self.car), str(ex))
+        return ex
+
+    def test_examples_folder_with_the_same_slug_is_never_synced_or_written(self):  # #1 privacy
+        self.sync()
+        before = self.show("profiles/2099-test-car/profile.md")
+        ex = self.examples_copy()
+        (ex / "profile.md").write_text("# example car, public\n")
+        (ex / "scans").mkdir()
+        (ex / "scans" / "scan_example.md").write_text("example\n")
+        rc, out = self.cli("sync", cwd=ex)
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), before)   # example not pushed over it
+        self.assertNotIn("profiles/2099-test-car/scans/scan_example.md", self.remote_files())
+        self.push_other({"profiles/2099-test-car/scans/scan_private.md": "private\n"})
+        rc, out = self.cli("pull", cwd=ex)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((ex / "scans" / "scan_private.md").exists())            # nothing written into examples/
+        self.assertEqual((ex / "profile.md").read_text(), "# example car, public\n")
+        self.assertEqual((self.vehicles / "2099-test-car" / "scans" / "scan_private.md").read_text(), "private\n")
+        self.assertEqual([t[0] for t in cloud.targets()], ["devlog"])
+
+    def test_public_checkout_files_are_never_written_or_synced(self):
+        readme = cloud.ROOT / "devlog" / "README.md"
+        if readme.exists():
+            self.assertFalse(cloud.writable(readme))                          # tracked
+            text = readme.read_bytes()
+            with self.assertRaises(cloud.StateError):
+                cloud._replace(readme, b"private\n", cloud.blob_sha(readme))
+            self.assertEqual(readme.read_bytes(), text)
+            self.assertNotIn(readme, list(cloud.files(cloud.ROOT / "devlog")))  # never a sync target
+        self.assertFalse(cloud.writable(cloud.ROOT / "tools" / "new.md"))      # not git-ignored
+        self.assertFalse(cloud.writable(cloud.ROOT / "examples" / "2012-ford-fusion" / "scans" / "x.md"))
+        self.assertTrue(cloud.writable(cloud.ROOT / "vehicles" / "2099-x" / "profile.md"))
+        self.assertTrue(cloud.writable(Path(self.tmp.name) / "anything"))
+
+    def test_inflight_blob_in_history_then_moved_on_is_changed_elsewhere(self):  # #3
+        self.sync()
+        (self.car / "profile.md").write_text("# test car\nv2\n")
+        real = cloud.git
+
+        def lost(s, *args, **kw):
+            r = real(s, *args, **kw)
+            if args[0] == "push":
+                raise cloud.NetError("git push timed out after 60 s")
+            return r
+        with mock.patch("cloud.git", side_effect=lost):
+            self.sync()
+        self.push_other({"profiles/2099-test-car/profile.md": "# test car\nv3 from the laptop\n"})
+        (n, conflicts), out = self.quiet(cloud.pull, self.s())   # fetches, then: ours was the base
+        self.assertEqual(conflicts, [])
+        self.assertIn("pulled 2099-test-car/profile.md (changed elsewhere)", out)
+        self.assertEqual((self.car / "profile.md").read_text(), "# test car\nv3 from the laptop\n")
+
+    def test_lock_is_not_stale_by_age_while_its_process_lives(self):  # #2
+        paths = cloud.state_paths(self.s())
+        paths["lock"].parent.mkdir(parents=True, exist_ok=True)
+        paths["lock"].write_text(f"{os.getpid()} {__import__('time').time() - 3 * cloud.LOCK_STALE_S:.0f}\n")
+        with mock.patch("cloud._boot_time", return_value=0):
+            self.assertFalse(cloud._lock(paths))
+        if os.name != "nt":
+            self.assertFalse(cloud._lock_stale(f"{os.getpid()} 1", 0) and cloud._boot_time() is None)
+
+    def test_lock_heartbeat_touches_the_lock(self):
+        paths = cloud.state_paths(self.s())
+        with mock.patch.object(cloud, "HEARTBEAT_S", 0.05):
+            self.assertTrue(cloud._lock(paths))
+            os.utime(paths["lock"], (1, 1))
+            __import__("time").sleep(0.3)
+            fresh = paths["lock"].stat().st_mtime
+            cloud._unlock(paths)
+        self.assertGreater(fresh, 1000)
+        self.assertFalse(paths["lock"].exists())
+
+    def test_fresh_git_lock_of_a_live_sync_is_never_deleted(self):
+        self.sync()
+        f = self.clone / ".git" / "index.lock"
+        f.write_text("")
+        cloud._clear_git_locks(self.s())
+        self.assertTrue(f.exists())
+
+    def test_non_text_split_into_groups_under_the_limit(self):
+        big = [{"path": Path(f"p{i}.jpg"), "size": 9_000_000} for i in range(5)]
+        groups = cloud.push_groups([{"path": Path("a.md"), "size": 10}] + big)
+        self.assertEqual([len(g) for _, g in groups], [1, 2, 2, 1])
+        for _, g in groups:
+            self.assertLess(cloud.NET_TIMEOUT + sum(x["size"] for x in g) / cloud.BYTES_PER_S, cloud.MAX_SECONDS)
+
+    def test_max_seconds_stops_before_a_push_and_leaves_it_queued(self):
+        (self.car / "photo.jpg").write_bytes(b"\1" * 1000)
+        with mock.patch.object(cloud, "BYTES_PER_S", 1):                  # the photo "needs" 1000 s
+            r, out = self.sync(max_seconds=500)
+        self.assertEqual(r, "queued", out)
+        self.assertIn("devlog/todo.md", self.remote_files())             # text went first
+        self.assertNotIn("profiles/2099-test-car/photo.jpg", self.remote_files())
+        self.assertTrue(cloud.state_paths(self.s())["queue"].exists())
+        self.assertEqual(self.sync(if_queued=True)[0], "pushed")
+
+    def test_timeout_kills_the_whole_process_group(self):
+        if os.name == "nt":
+            self.skipTest("POSIX process groups")
+        pidfile = Path(self.tmp.name) / "child.pid"
+        script = f"import subprocess,sys,time; c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); " \
+                 f"open({str(pidfile)!r},'w').write(str(c.pid)); time.sleep(60)"
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cloud._run([sys.executable, "-c", script], timeout=2)
+        child = int(pidfile.read_text())
+        __import__("time").sleep(0.3)
+        try:
+            os.kill(child, 0)
+            alive = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True,
+                                   text=True).stdout.strip()
+            self.assertTrue(alive == "" or alive.startswith("Z"), alive)    # gone (or a zombie awaiting reaping)
+        except ProcessLookupError:
+            pass
+
+    def test_background_passes_if_queued(self):
+        with mock.patch("cloud.subprocess.Popen") as m:
+            m.return_value.pid = 7
+            cloud.spawn_background(self.s(), "msg", if_queued=True)
+        self.assertIn("--if-queued", m.call_args[0][0])
+
+    def test_pull_runs_a_sync_that_was_asked_for_meanwhile(self):
+        self.sync()
+        paths = cloud.state_paths(self.s())
+        real = cloud._ensure_clone
+
+        def ask_meanwhile(s):
+            cloud.write_queue(paths, "devlog: 2099-01-01 drive 1200", requested_at=__import__("time").time())
+            return real(s)
+        with mock.patch("cloud._ensure_clone", side_effect=ask_meanwhile), \
+                mock.patch("cloud.spawn_background") as sp:
+            self.quiet(cloud.pull, self.s())
+        sp.assert_called_once()
+        self.assertTrue(sp.call_args[1].get("if_queued"))
+
+    def test_never_pushed_while_a_request_keeps_coming(self):
+        paths = cloud.state_paths(self.s())
+        real = cloud._push_round
+
+        def again(*a, **kw):
+            r = real(*a, **kw)
+            cloud.write_queue(paths, None, requested_at=__import__("time").time() + 1)
+            return r
+        with mock.patch("cloud._push_round", side_effect=again):
+            r, _ = self.sync()
+        self.assertEqual(r, "queued")
+        self.assertTrue(paths["queue"].exists())
+
+    def test_clone_git_ignores_global_config(self):
+        env = cloud.git_env(self.s())
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+
+    def test_require_needs_check_ignore_to_say_ignored(self):
+        with mock.patch("cloud.subprocess.run", return_value=subprocess.CompletedProcess([], 128, b"", b"")), \
+                self.assertRaises(cloud.StateError):
+            cloud.require(self.s(clone=cloud.ROOT / ".devlog-repo"))
+
+    def test_todo_md_gets_a_normal_merge_not_union(self):
+        self.sync()
+        self.push_other({"devlog/todo.md": "- [x] x (laptop)\n"})
+        (self.devlog / "todo.md").write_text("- [x] x (Pi)\n")
+        r, _ = self.sync()
+        self.assertEqual(r, "conflicts")                                  # not both lines kept
+        self.assertTrue((self.devlog / "todo.md.remote").exists())
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "pi/power.sh is bash on the Pi")
