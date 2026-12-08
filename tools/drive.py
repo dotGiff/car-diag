@@ -27,8 +27,9 @@ stop   Stops all three cleanly (the logger saves its file), says "Drive stopped"
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
        --apply also saves your remarks into scorecard.json; they set no check until Claude reads them with
        `drive_notes pending` / `decide`). Same clock for log and memo, so no --start time is needed.
-       Ends by pushing devlog/ and the cars to the private car-diag-devlog repo in the background (`cloud sync`;
-       queued if there's no network) and says how many files it's pushing.
+       Ends by starting a background push of devlog/ and the cars to the private car-diag-devlog repo
+       (`cloud sync`; queued if there's no network) and says so in one line; the files are counted and pushed
+       in the background (`cloud status` shows the result).
 status What's running, how long, and the latest log row.
 
 Mic DEVICE (or env CAR_DIAG_MIC): macOS an AVFoundation audio index (default 0), Linux an ALSA device

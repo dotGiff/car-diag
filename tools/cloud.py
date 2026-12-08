@@ -36,11 +36,16 @@ limit (60 s + size at 20 kB/s). A git step that times out is killed with its who
 
 Who wins: this machine remembers the blob it last pushed (or pulled) per file (<clone>.state.json). A file
 changed here and not elsewhere is pushed; changed elsewhere and not here is pulled by `cloud pull`; changed on
-both sides is merged by `sync` / `pull` with `git merge-file` against that blob: devlog/*.md with --union (both
-machines' lines kept: the logs are append-style; also on a second machine's first sync, with no blob yet; a line
-edited on both machines is kept twice, so todo.md gets a normal merge instead), other text normally. A clean merge is written here and pushed. Otherwise (overlapping edits, binary files) it's a
+both sides is merged by `sync` / `pull` against that blob: when both sides only added lines at the end (todo.md,
+repair-log.csv, a dated log), the result is that blob + the repo's additions + this machine's, for any text
+file; otherwise `git merge-file`, devlog/*.md with --union (both machines' lines kept; a line edited on both
+machines is kept twice, so todo.md gets a normal merge), other text normally. With no blob yet (a second
+machine's first sync, lost state) the oldest version in the path's history is tried as the base, if this copy
+still has most of its lines; failing that it merges only when one side is the other plus lines at the start or
+end. A clean merge is written here and pushed. Otherwise (overlapping edits, binary files) it's a
 conflict: the repo's copy goes to <file>.remote (git-ignored, never synced), nothing is overwritten either way,
-`sync` exits 3 and `cloud resolve` settles it. Blobs being pushed are recorded first ("inflight"), so a push that
+`sync` exits 3 and `cloud resolve` settles it (`--keep-local` only on a real conflict, so it can't push an old
+copy over a newer one in the repo). Blobs being pushed are recorded first ("inflight"), so a push that
 reached GitHub but timed out here (or a power cut) is recognised next time instead of becoming a conflict, also
 when the repo has moved on since (the in-flight blob in the path's history is then the base).
 
@@ -63,9 +68,11 @@ and nothing is pushed. The answer is cached for 20 h in the state file; offline,
 A sync writes a queue marker <clone>.queue.json (atomically) when it starts and deletes it only when it
 finishes, so a sync that was cut off (no network, power cut, error, time limit) is retried by the next drive
 stop, boot (pi/autostart.sh: --if-queued --max-seconds 1500) or `cloud sync`; one asked for while pull or
-resolve held the lock runs when they finish. The lock <clone>.lock is stale only when its process is gone or
-it's from before the last boot (Windows: its heartbeat stopped 30 min ago); git in the clone runs without the
-global/system git config.
+resolve held the lock runs when they finish, and one asked for while a sync was finishing is never lost (the
+queue is claimed by an atomic rename before it's cleared). The lock <clone>.lock is stale only when its process
+is gone or it's from before the last boot (Windows: its heartbeat stopped 30 min ago); SIGTERM (the boot
+retry's `timeout`) kills git's process group like Ctrl-C. git runs without the global/system git config and
+without inherited GIT_* variables (GIT_DIR, GIT_INDEX_FILE, ...). <clone>.log rotates to .log.1 at about 1 MB.
 """
 import argparse
 import hashlib
@@ -178,6 +185,15 @@ def settings():
             "max_mb": max_mb, "include_media": bool(cfg.get("include_media", False)), "setup": bool(remote)}
 
 
+def clean_env(**kv):
+    """os.environ without inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ... from a hook or
+    a shell would point git at another repo), without the global/system git config, no prompts; plus kv."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    env.update(kv)
+    return env
+
+
 NOT_SET_UP = ("not set up, so nothing here is backed up (one-time steps: docs/raspberry-pi.md, "
               "\"Back up to the private repo\")")
 
@@ -202,7 +218,7 @@ def require(s):
         rel = None
     if rel is not None:   # inside this public checkout: only where .gitignore keeps it out of commits
         r = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", rel.as_posix()],
-                           capture_output=True)
+                           capture_output=True, env=clean_env())
         if r.returncode != 0:
             raise StateError(f"the clone {s['clone']} is inside this repo but not git-ignored: move it or ignore it")
 
@@ -258,7 +274,7 @@ def _public_tracked():
     if not _TRACKED:
         names = set()
         if (ROOT / ".git").exists():
-            r = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True)
+            r = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, env=clean_env())
             if r.returncode != 0:
                 raise StateError("can't list the public checkout's tracked files (git ls-files failed)")
             names = {os.path.realpath(ROOT / n) for n in r.stdout.decode("utf-8", "replace").split("\0") if n}
@@ -279,7 +295,7 @@ def writable(path):
     if rp in _public_tracked():
         return False
     r = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", "--no-index", rel.as_posix()],
-                       capture_output=True)
+                       capture_output=True, env=clean_env())
     return r.returncode == 0
 
 
@@ -310,8 +326,9 @@ def blob_sha(p):
 # ------------------------------------------------------------------------------------------ git
 def git_env(s):
     # No global or system git config: an insteadOf / pushInsteadOf, hooksPath or credential helper there can't
-    # redirect or run anything for the clone (its own .git/config is checked by check_clone).
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    # redirect or run anything for the clone (its own .git/config is checked by check_clone). No inherited GIT_*
+    # variables: a GIT_DIR from a hook or shell would point every step at another repo (the public checkout).
+    env = clean_env()
     ssh = ["ssh", "-F", f'"{os.devnull}"']   # no ~/.ssh/config: it can't add a personal key or remap the host
     if s.get("key"):
         ssh += ["-i", f'"{s["key"]}"', "-o", "IdentitiesOnly=yes"]
@@ -436,8 +453,10 @@ def anon_ls_remote(owner):
     if r.returncode == 0:
         return "public", url
     err = (r.stderr or "").strip()
-    if re.search(r"could not read Username|Authentication failed|terminal prompts disabled|not found|"
-                 r"returned error: 40[134]", err, re.I):
+    # Only GitHub's clear answers count as private: "Repository not found" or a request for credentials. Anything
+    # else (DNS, TLS, proxy, 5xx, rate limit) is "offline": not cached, the push stays queued.
+    if re.search(r"Repository not found|could not read Username|Authentication failed|"
+                 r"requested URL returned error: 401", err, re.I):
         return "private", ""
     return "offline", (err.splitlines() or ["no answer"])[-1]
 
@@ -489,17 +508,22 @@ def remote_tree(s):
     return tree
 
 
-def path_blobs(s, repo):
-    """Every blob origin/main has had at `repo` (from tree history: no blob is fetched)."""
-    out = git(s, "log", "--format=", "--raw", "--no-abbrev", "--no-renames", f"origin/{BRANCH}", "--", repo,
-              check=False).stdout
-    blobs = set()
+def path_history(s, repo):
+    """The blobs origin/main has had at `repo`, oldest first (from tree history: no blob is fetched)."""
+    out = git(s, "log", "--format=", "--raw", "--no-abbrev", "--no-renames", "--reverse", f"origin/{BRANCH}",
+              "--", repo, check=False).stdout
+    blobs = []
     for line in out.splitlines():
         if line.startswith(":"):
             parts = line.split("\t", 1)[0].split()
-            if len(parts) >= 4:
-                blobs.add(parts[3])
+            if len(parts) >= 4 and set(parts[3]) != {"0"} and parts[3] not in blobs:
+                blobs.append(parts[3])
     return blobs
+
+
+def path_blobs(s, repo):
+    """Every blob origin/main has had at `repo`."""
+    return set(path_history(s, repo))
 
 
 # ------------------------------------------------------------------------------------------ state
@@ -545,6 +569,59 @@ def write_queue(paths, message=None, **kv):
     tmp = paths["queue"].with_name(f"{paths['queue'].name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(q, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, paths["queue"])
+
+
+def _read_json(path):
+    try:
+        q = json.loads(Path(path).read_text(encoding="utf-8"))
+        return q if isinstance(q, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def finish_queue(paths, t0):
+    """At the end of a sync round: clear the queue marker unless someone asked for a sync after `t0`. The marker
+    is first claimed by an atomic rename, so a request written meanwhile (write_queue from a "busy" sync) lands in
+    a fresh marker and is never deleted. True = cleared, done; False = asked again: run another round."""
+    claim = paths["queue"].with_name(f"{paths['queue'].name}.claimed.{os.getpid()}")
+    try:
+        os.replace(paths["queue"], claim)
+    except FileNotFoundError:
+        return not paths["queue"].exists()
+    q = _read_json(claim)
+    if float(q.get("requested_at", 0) or 0) > t0:
+        if not paths["queue"].exists():
+            os.replace(claim, paths["queue"])   # put it back: the next round's write_queue keeps the request
+        else:
+            claim.unlink(missing_ok=True)
+        return False
+    claim.unlink(missing_ok=True)
+    return not paths["queue"].exists()   # one written while we held the claim: go again
+
+
+TMP_STALE_S = 10 * 60
+
+
+def clean_tmp(s):
+    """Remove what a cut-off sync left behind: .<file>.sync-tmp in the synced folders (only lock holders write
+    those, and we hold the lock) and <clone>.*.tmp / .claimed.* older than 10 min (write_queue's run outside
+    the lock)."""
+    dirs = [src for _l, src, _p in targets()]
+    for d in dirs:
+        d = Path(d)
+        if d.is_dir():
+            for q in d.rglob(".*.sync-tmp"):
+                if writable(q):
+                    q.unlink(missing_ok=True)
+    c = s["clone"]
+    if c.parent.is_dir():
+        for q in c.parent.glob(c.name + ".*"):
+            if (q.name.endswith(".tmp") or ".claimed." in q.name) and q.is_file():
+                try:
+                    if time.time() - q.stat().st_mtime > TMP_STALE_S:
+                        q.unlink()
+                except OSError:
+                    pass
 
 
 # ------------------------------------------------------------------------------------------ check
@@ -827,11 +904,49 @@ def merge_file(local, base, remote, union=False):
             names.append(str(q))
         r = subprocess.run(["git", "merge-file", "-p", *(["--union"] if union else []),
                             "-L", "here", "-L", "last synced", "-L", "repo", *names],
-                           capture_output=True, timeout=60,
-                           env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+                           capture_output=True, timeout=60, env=clean_env())
     if r.returncode < 0 or r.returncode > 127:
         raise StateError(f"git merge-file: {r.stderr.decode(errors='replace').strip()}")
     return r.stdout, r.returncode == 0
+
+
+HISTORY_TRIES = 3      # no base: at most this many old versions are fetched and tried as one
+HISTORY_KEEP = 0.6     # ... and one is used only if this copy still has this share of its lines
+
+
+def _history_base(s, repo, local, r):
+    """No base blob (a second machine's first sync, lost state): the oldest version in the path's history that
+    this copy plausibly grew from (it still has most of that version's lines), else None. Never the repo's
+    current blob: that would make this copy win outright."""
+    have = set(local.splitlines())
+    for h in [b for b in path_history(s, repo) if b != r][:HISTORY_TRIES]:
+        old = _blob(s, h)
+        lines = [ln for ln in old.splitlines() if ln.strip()]
+        if b"\0" in old or not lines:
+            continue
+        if sum(ln in have for ln in lines) >= HISTORY_KEEP * len(lines):
+            return old
+    return None
+
+
+def merge_text(local, base, remote, union=False):
+    """Merge one text file changed on both sides. base None = no common version known. Returns (merged bytes,
+    how) or (None, None) when it can't be merged safely.
+      both appended:  base is a prefix of both sides → base + the repo's additions + this machine's
+      no base:        one side is the other plus lines at the start or end → the longer side; else no merge
+      otherwise:      git merge-file (--union for devlog logs), clean only"""
+    if base is None:
+        for a, b in ((local, remote), (remote, local)):
+            if a.startswith(b) or a.endswith(b):
+                return a, "one side had everything the other had"
+        return None, None
+    if (not base or base.endswith(b"\n")) and local.startswith(base) and remote.startswith(base):
+        add_r, add_l = remote[len(base):], local[len(base):]
+        if add_r and add_l and not add_r.endswith(b"\n"):
+            add_r += b"\n"
+        return base + add_r + add_l, "both added lines at the end, both kept"
+    merged, clean = merge_file(local, base, remote, union)
+    return (merged, "both kept" if union else "edits in different places") if clean else (None, None)
 
 
 def _union_ok(it, x):
@@ -850,27 +965,23 @@ def merge_conflicts(s, items, st, paths, log=print):
             if not (writable(path) and writable(_side(path))):
                 log(f"  left {it['label']}/{x['rel']} alone: it's in the public checkout")
                 continue
-            union = _union_ok(it, x)
-            mergeable = path.suffix.lower() in TEXT and (b is not None or union)
             remote = _blob(s, r)
-            if mergeable:
+            merged = None
+            if path.suffix.lower() in TEXT:
                 local = path.read_bytes()
                 if blob_sha(path) != x["local"]:
                     continue                                   # changed while we looked: next time
-                base = _blob(s, b) if b else b""
-                if b"\0" in local + base + remote:
-                    mergeable = False
-            if mergeable:
-                merged, clean = merge_file(local, base, remote, union)
-                if clean and _replace(path, merged, x["local"]):
-                    st["base"][x["repo"]] = r
-                    (st.get("inflight") or {}).pop(x["repo"], None)
-                    save_state(paths, st)
-                    _side(path).unlink(missing_ok=True)
-                    n += 1
-                    log(f"  merged {it['label']}/{x['rel']} (changed here and in the repo"
-                        + (", both kept" if union else "") + ")")
-                    continue
+                base = _blob(s, b) if b else _history_base(s, x["repo"], local, r)
+                if b"\0" not in local + (base or b"") + remote:
+                    merged, how = merge_text(local, base, remote, _union_ok(it, x))
+            if merged is not None and _replace(path, merged, x["local"]):
+                st["base"][x["repo"]] = r
+                (st.get("inflight") or {}).pop(x["repo"], None)
+                save_state(paths, st)
+                _side(path).unlink(missing_ok=True)
+                n += 1
+                log(f"  merged {it['label']}/{x['rel']} (changed here and in the repo: {how})")
+                continue
             side = _side(path)
             if not side.is_file() or blob_sha(side) != r:
                 tmp = side.with_name("." + side.name + ".sync-tmp")
@@ -953,11 +1064,13 @@ def sync(s, message=None, if_queued=False, log=print, max_seconds=None):
         log("Repo sync: another sync is running; queued, it pushes this too.")
         return "busy"
     deadline = time.time() + max_seconds if max_seconds else None
+    t0, done = time.time(), False
     try:
         for _ in range(3):
             t0 = time.time()
             write_queue(paths, message, started_at=t0)   # stays until this sync finishes: a cut-off one is retried
             _clear_git_locks(s)
+            clean_tmp(s)
             try:
                 st = load_state(paths)
                 check_private(s, st, paths, log)
@@ -978,11 +1091,10 @@ def sync(s, message=None, if_queued=False, log=print, max_seconds=None):
                 write_queue(paths, message, error=str(ex))
                 log(f"Repo sync: failed ({ex}); queued, retried at the next drive stop, boot or `cloud sync`.")
                 return "failed"
-            q2 = read_queue(paths) or {}
-            if q2.get("requested_at", 0) > t0:   # someone asked while we ran: go again
-                message = q2.get("message") or message
+            if not finish_queue(paths, t0):   # someone asked while we ran: go again
+                message = (read_queue(paths) or {}).get("message") or message
                 continue
-            paths["queue"].unlink(missing_ok=True)
+            done = True
             if conflicts:
                 log(f"Repo sync: pushed {n}; {len(conflicts)} conflict(s) left alone (changed here and in the repo, "
                     "couldn't merge): " + ", ".join(conflicts[:10]) + ". The repo's copy is next to each as "
@@ -994,6 +1106,8 @@ def sync(s, message=None, if_queued=False, log=print, max_seconds=None):
         return "queued"
     finally:
         _unlock(paths)
+        if done:
+            _after_lock(s, paths, t0)   # asked for after our last check, before the unlock: run it now
 
 
 def _after_lock(s, paths, t0):
@@ -1017,6 +1131,7 @@ def pull(s, log=print):
         raise StateError("a sync is running; try again in a minute")
     try:
         _clear_git_locks(s)
+        clean_tmp(s)
         st = load_state(paths)
         _ensure_clone(s)
         git(s, "fetch", "-q", "origin", net=True)
@@ -1085,6 +1200,14 @@ def resolve(s, file, keep_local, log=print):
         if keep_local:
             if not p.is_file():
                 raise StateError(f"{p} doesn't exist here: use --take-remote")
+            b, loc = st["base"].get(repo), blob_sha(p)
+            if loc == r:
+                raise StateError(f"{repo} is the same here and in the repo: nothing to resolve")
+            if not _side(p).is_file() and not (b != r and loc != b):
+                why = ("only the repo's copy changed since the last sync: `cloud pull` takes it" if loc == b else
+                       "only this copy changed: `cloud sync` pushes it")
+                raise StateError(f"{repo} isn't a conflict ({why}); --keep-local would push this copy over "
+                                 "the repo's")
             st["base"][repo] = r
             msg = "kept this copy: the next `cloud sync` pushes it"
         else:
@@ -1101,12 +1224,20 @@ def resolve(s, file, keep_local, log=print):
         _after_lock(s, paths, t0)
 
 
-def spawn_background(s, message=None, if_queued=False):
+LOG_MAX = 1_000_000   # <clone>.log rotates to <clone>.log.1 past this
+
+
+def spawn_background(s, message=None, if_queued=False, max_seconds=None):
     """Run `cloud sync` detached (survives drive stop and SSH drops); output appended to <clone>.log."""
     paths = state_paths(s)
     paths["log"].parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if paths["log"].stat().st_size > LOG_MAX:
+            os.replace(paths["log"], paths["log"].with_name(paths["log"].name + ".1"))
+    except OSError:
+        pass
     argv = ([sys.executable, str(Path(__file__).resolve()), "sync"] + (["--message", message] if message else [])
-            + (["--if-queued"] if if_queued else []))
+            + (["--if-queued"] if if_queued else []) + (["--max-seconds", str(max_seconds)] if max_seconds else []))
     with open(paths["log"], "ab") as out:
         out.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S} sync\n".encode())
         kw = dict(stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -1235,6 +1366,9 @@ def setup_cmd(a):
     key = os.path.expanduser(a.key) if a.key else cfg.get("key")
     if key and not Path(key).is_file():
         sys.exit(f"cloud setup: no such key file: {key} (create it first: docs/raspberry-pi.md)")
+    if key and Path(key).name.startswith("id_"):
+        sys.exit(f"cloud setup: refusing {key}: that looks like your personal SSH key, which can push to your "
+                 "other repos. Create a dedicated deploy key for car-diag-devlog only (docs/raspberry-pi.md)")
     if is_github(remote) and not key:
         sys.exit("cloud setup: a github.com remote needs --key (a deploy key for that repo only)")
     cfg.update(remote=remote, owner=owner)
@@ -1264,7 +1398,15 @@ def setup_cmd(a):
           + ". Next: ./diag run cloud sync")
 
 
+def _on_term(signum, _frame):
+    """SIGTERM (the boot retry's `timeout`, systemd) raises like Ctrl-C, so _run kills git's process group and
+    the lock is released instead of git, ssh or pack-objects outliving us."""
+    raise SystemExit(128 + signum)
+
+
 def main():
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_term)
     ap = argparse.ArgumentParser(prog="diag <vehicle> cloud", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
@@ -1320,7 +1462,7 @@ def main():
                 sys.exit(f"cloud resolve: no connection ({ex})")
         elif a.background:
             require(s)
-            pid = spawn_background(s, a.message, a.if_queued)
+            pid = spawn_background(s, a.message, a.if_queued, a.max_seconds)
             print(f"Repo sync: started in the background (PID {pid}); log {state_paths(s)['log']}")
         else:
             r = sync(s, a.message, a.if_queued, max_seconds=a.max_seconds)

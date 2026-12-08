@@ -443,15 +443,15 @@ class EditedElsewhere(Base):
 
     def test_changed_on_both_sides_is_a_conflict_never_overwritten(self):
         self.sync()
-        self.push_from_elsewhere("profiles/2099-test-car/profile.md", "# test car\nfrom the laptop\n")
-        (self.car / "profile.md").write_text("# test car\nfrom the Pi\n")
+        self.push_from_elsewhere("profiles/2099-test-car/profile.md", "# test car (laptop)\nfrom the laptop\n")
+        (self.car / "profile.md").write_text("# test car (Pi)\nfrom the Pi\n")   # same line edited on both
         (self.devlog / "todo.md").write_text("- [x] x\n")
         r, out = self.sync()
         self.assertEqual(r, "conflicts")
         self.assertIn("1 conflict(s) left alone", out)
         self.assertNotIn("up to date", out)
-        self.assertEqual((self.car / "profile.md.remote").read_text(), "# test car\nfrom the laptop\n")
-        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car\nfrom the laptop\n")
+        self.assertEqual((self.car / "profile.md.remote").read_text(), "# test car (laptop)\nfrom the laptop\n")
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car (laptop)\nfrom the laptop\n")
         self.assertEqual(self.show("devlog/todo.md"), "- [x] x\n")   # the others still go
         rc, out = self.cli("pending", "--all")
         self.assertEqual(rc, cloud.PENDING_EXIT)
@@ -459,10 +459,11 @@ class EditedElsewhere(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             n, conflicts = cloud.pull(self.s())
         self.assertEqual(conflicts, ["2099-test-car/profile.md"])
-        self.assertEqual((self.car / "profile.md").read_text(), "# test car\nfrom the Pi\n")
+        self.assertEqual((self.car / "profile.md").read_text(), "# test car (Pi)\nfrom the Pi\n")
 
     def test_never_pushed_from_here_but_different_in_the_repo_is_a_conflict(self):
         self.push_from_elsewhere("profiles/2099-test-car/profile.md", "# test car\nfrom the laptop\n")
+        (self.car / "profile.md").write_text("# test car\nfrom the Pi\n")   # neither copy contains the other
         r, out = self.sync()
         self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car\nfrom the laptop\n")
         self.assertIn("conflict", out)
@@ -547,15 +548,21 @@ class Merge(Elsewhere):
         self.assertEqual(self.sync()[0], "up to date")
         self.assertEqual(self.cli("pending", "--all")[0], 0)
 
-    def test_same_date_devlog_file_from_two_machines_first_sync_no_base(self):  # (d)
+    def test_same_date_devlog_file_from_two_machines_first_sync_no_base(self):  # (d), fourth review #1
         self.push_other({"devlog/2099-01-01.md": "# devlog\n## laptop entry\n"})
         (self.devlog / "2099-01-01.md").write_text("# devlog\n## Pi entry\n")
         r, out = self.sync()                                    # this machine never synced: no base blob
+        self.assertEqual(r, "conflicts", out)                   # no common version: never glued together
+        self.assertEqual(self.show("devlog/2099-01-01.md"), "# devlog\n## laptop entry\n")
+        self.assertEqual((self.devlog / "2099-01-01.md").read_text(), "# devlog\n## Pi entry\n")
+        self.assertEqual((self.devlog / "2099-01-01.md.remote").read_text(), "# devlog\n## laptop entry\n")
+
+    def test_no_base_merges_when_one_copy_is_the_other_plus_lines(self):  # fourth review #1
+        self.push_other({"devlog/2099-01-01.md": "# devlog\n## laptop entry\n"})
+        (self.devlog / "2099-01-01.md").write_text("# devlog\n## laptop entry\n## Pi entry\n")
+        r, out = self.sync()
         self.assertEqual(r, "pushed", out)
-        text = self.show("devlog/2099-01-01.md")
-        self.assertEqual(text.count("# devlog\n"), 1)
-        self.assertIn("## laptop entry", text)
-        self.assertIn("## Pi entry", text)
+        self.assertEqual(self.show("devlog/2099-01-01.md"), "# devlog\n## laptop entry\n## Pi entry\n")
 
     def test_other_text_merges_when_edits_dont_overlap(self):
         prof = "".join(f"line {i}\n" for i in range(12))
@@ -952,6 +959,243 @@ class ThirdReview(Elsewhere):
         r, _ = self.sync()
         self.assertEqual(r, "conflicts")                                  # not both lines kept
         self.assertTrue((self.devlog / "todo.md.remote").exists())
+
+
+class FourthReview(Elsewhere):
+    PROF = "".join(f"line {i}\n" for i in range(20))
+
+    def lose_state(self):
+        st = cloud.state_paths(self.s())["state"]
+        st.unlink()
+
+    # 1. no-base merge never duplicates
+    def test_no_base_edits_in_several_places_use_the_oldest_history_version(self):
+        (self.car / "profile.md").write_text(self.PROF)
+        self.sync()
+        self.lose_state()                                                 # a second machine's first sync
+        laptop = self.PROF.replace("line 1\n", "line 1 (laptop)\n").replace("line 15\n", "line 15 (laptop)\n")
+        self.push_other({"profiles/2099-test-car/profile.md": laptop})
+        pi = self.PROF.replace("line 5\n", "line 5 (Pi)\n").replace("line 18\n", "line 18 (Pi)\n")
+        (self.car / "profile.md").write_text(pi)
+        r, out = self.sync()
+        self.assertEqual(r, "pushed", out)
+        merged = self.show("profiles/2099-test-car/profile.md")
+        for want in ("line 1 (laptop)", "line 15 (laptop)", "line 5 (Pi)", "line 18 (Pi)"):
+            self.assertEqual(merged.count(want), 1, merged)
+        self.assertEqual(merged.count("line 10\n"), 1, merged)            # nothing duplicated
+        self.assertEqual(len(merged.splitlines()), 20)
+
+    def test_no_base_and_no_history_edits_in_several_places_is_a_conflict(self):
+        laptop = self.PROF.replace("line 1\n", "line 1 (laptop)\n").replace("line 15\n", "line 15 (laptop)\n")
+        self.push_other({"profiles/2099-test-car/profile.md": laptop})   # its only version: no older base
+        pi = self.PROF.replace("line 5\n", "line 5 (Pi)\n").replace("line 18\n", "line 18 (Pi)\n")
+        (self.car / "profile.md").write_text(pi)
+        r, out = self.sync()
+        self.assertEqual(r, "conflicts", out)
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), laptop)
+        self.assertEqual((self.car / "profile.md").read_text(), pi)
+        self.assertEqual((self.car / "profile.md.remote").read_text(), laptop)
+
+    def test_history_version_this_copy_never_had_is_not_used_as_base(self):
+        self.push_other({"profiles/2099-test-car/profile.md": "a\nb\nc\nd\n"})
+        self.push_other({"profiles/2099-test-car/profile.md": "a\nb (laptop)\nc\nd\n"})
+        (self.car / "profile.md").write_text("w\nx\ny\nz (Pi)\n")         # unrelated: no line of "a b c d"
+        self.assertEqual(self.sync()[0], "conflicts")
+
+    def test_merge_text_rules(self):
+        self.assertEqual(cloud.merge_text(b"a\nb\n", None, b"a\n")[0], b"a\nb\n")      # suffix added here
+        self.assertEqual(cloud.merge_text(b"b\n", None, b"a\nb\n")[0], b"a\nb\n")      # prefix added there
+        self.assertIsNone(cloud.merge_text(b"h\nx\n", None, b"h\ny\n")[0])             # no base, no glue
+        m, _ = cloud.merge_text(b"h\nmine\n", b"h\n", b"h\ntheirs\n")
+        self.assertEqual(m, b"h\ntheirs\nmine\n")
+        m, _ = cloud.merge_text(b"h\nmine\n", b"h\n", b"h\ntheirs")                     # no final newline there
+        self.assertEqual(m, b"h\ntheirs\nmine\n")
+
+    # 3. both appended at the end
+    def test_both_append_to_todo_md(self):
+        self.sync()
+        self.push_other({"devlog/todo.md": "- [ ] x\n- [ ] laptop item\n"})
+        (self.devlog / "todo.md").write_text("- [ ] x\n- [ ] Pi item\n")
+        r, out = self.sync()
+        self.assertEqual(r, "pushed", out)
+        self.assertEqual(self.show("devlog/todo.md"), "- [ ] x\n- [ ] laptop item\n- [ ] Pi item\n")
+        self.assertEqual((self.devlog / "todo.md").read_text(), "- [ ] x\n- [ ] laptop item\n- [ ] Pi item\n")
+
+    def test_both_append_to_repair_log_csv(self):
+        log = self.car / "repair-log.csv"
+        head = "date,odometer,work_done\n2099-01-01,100,oil\n"
+        log.write_text(head)
+        self.sync()
+        self.push_other({"profiles/2099-test-car/repair-log.csv": head + "2099-02-01,200,plugs (laptop)\n"})
+        log.write_text(head + "2099-02-02,201,coil (Pi)\n")
+        r, out = self.sync()
+        self.assertEqual(r, "pushed", out)
+        self.assertEqual(self.show("profiles/2099-test-car/repair-log.csv"),
+                         head + "2099-02-01,200,plugs (laptop)\n2099-02-02,201,coil (Pi)\n")
+
+    # 2. resolve --keep-local only on a real conflict
+    def test_keep_local_refused_when_only_the_repo_changed(self):
+        self.sync()
+        self.push_other({"profiles/2099-test-car/profile.md": "# test car\nnewer (laptop)\n"})
+        self.quiet(cloud.sync, self.s())                                  # fetched: changed elsewhere, not here
+        rc, out = self.cli("resolve", "profile.md", "--keep-local")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("isn't a conflict", out)
+        self.assertIn("cloud pull", out)
+        self.assertEqual(self.sync()[0], "up to date")
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car\nnewer (laptop)\n")
+
+    def test_keep_local_refused_when_only_this_copy_changed(self):
+        self.sync()
+        (self.car / "profile.md").write_text("# test car\nmine\n")
+        rc, out = self.cli("resolve", "profile.md", "--keep-local")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("cloud sync", out)
+
+    # 4. a request written while the queue is being cleared is never lost
+    def test_finish_queue_claims_before_clearing(self):
+        import time as _t
+        paths = cloud.state_paths(self.s())
+        paths["queue"].parent.mkdir(parents=True, exist_ok=True)
+        t0 = _t.time()
+        cloud.write_queue(paths, "m", started_at=t0)
+        self.assertTrue(cloud.finish_queue(paths, t0))                    # nobody asked: cleared
+        self.assertFalse(paths["queue"].exists())
+        cloud.write_queue(paths, "m", started_at=t0, requested_at=t0 + 1)
+        self.assertFalse(cloud.finish_queue(paths, t0))                   # asked meanwhile: kept, go again
+        self.assertEqual(cloud.read_queue(paths)["requested_at"], t0 + 1)
+        cloud.write_queue(paths, "m", started_at=t0 + 2)
+        real = cloud._read_json
+
+        def busy_writes_now(p):                                           # the request lands mid-claim
+            cloud.write_queue(paths, "drive", requested_at=t0 + 5)
+            return real(p)
+        with mock.patch("cloud._read_json", side_effect=busy_writes_now):
+            self.assertFalse(cloud.finish_queue(paths, t0 + 2))
+        self.assertEqual(cloud.read_queue(paths)["requested_at"], t0 + 5)
+        self.assertEqual([x.name for x in paths["queue"].parent.iterdir() if ".claimed." in x.name], [])
+
+    def test_request_after_the_last_check_is_run_after_unlock(self):
+        paths = cloud.state_paths(self.s())
+        real = cloud.finish_queue
+
+        def late(p, t0):
+            r = real(p, t0)
+            cloud.write_queue(paths, "late", requested_at=__import__("time").time())
+            return r
+        with mock.patch("cloud.finish_queue", side_effect=late), mock.patch("cloud.spawn_background") as sp:
+            self.assertEqual(self.sync()[0], "pushed")
+        sp.assert_called_once()
+        self.assertTrue(sp.call_args[1].get("if_queued"))
+
+    # 5. SIGTERM kills git's process group
+    def test_sigterm_kills_the_process_group_and_releases(self):
+        if os.name == "nt":
+            self.skipTest("POSIX signals")
+        import signal as _sig
+        import time as _t
+        pidfile = Path(self.tmp.name) / "grandchild.pid"
+        code = (f"import sys,signal; sys.path.insert(0, {str(ROOT / 'tools')!r}); import cloud; "
+                f"signal.signal(signal.SIGTERM, cloud._on_term); "
+                f"cloud._run(['sh', '-c', 'echo $$ > {pidfile}; exec sleep 60'])")
+        proc = subprocess.Popen([sys.executable, "-c", code])
+        for _ in range(100):
+            if pidfile.exists() and pidfile.read_text().strip():
+                break
+            _t.sleep(0.05)
+        child = int(pidfile.read_text())
+        proc.send_signal(_sig.SIGTERM)
+        self.assertEqual(proc.wait(timeout=20), 128 + _sig.SIGTERM)
+        _t.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_main_installs_the_sigterm_handler(self):
+        if not hasattr(__import__("signal"), "SIGTERM"):
+            self.skipTest("no SIGTERM")
+        with mock.patch("cloud.signal.signal") as sg, mock.patch.object(sys, "argv", ["cloud", "status"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cloud.main()
+        sg.assert_any_call(cloud.signal.SIGTERM, cloud._on_term)
+
+    # 6. inherited GIT_* never reach git
+    def test_git_dir_in_the_environment_is_ignored(self):
+        env = dict(GIT_DIR=str(ROOT / ".git"), GIT_WORK_TREE=str(ROOT), GIT_INDEX_FILE="/nonexistent/index")
+        with mock.patch.dict(os.environ, env):
+            e = cloud.git_env(self.s())
+            for k in env:
+                self.assertNotIn(k, e)
+            r, out = self.sync()
+            self.assertEqual(r, "pushed", out)
+            self.assertTrue(cloud.writable(cloud.ROOT / "vehicles" / "2099-x" / "profile.md"))
+        self.assertIn("devlog/todo.md", self.remote_files())
+
+    # 7. smaller items
+    def test_background_passes_max_seconds(self):
+        with mock.patch("cloud.subprocess.Popen") as m:
+            m.return_value.pid = 7
+            cloud.spawn_background(self.s(), "msg", if_queued=True, max_seconds=1500)
+        argv = m.call_args[0][0]
+        self.assertEqual(argv[argv.index("--max-seconds") + 1], "1500")
+        with mock.patch("cloud.spawn_background", return_value=7) as sp, \
+                mock.patch.object(sys, "argv", ["cloud", "sync", "--background", "--max-seconds", "900"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cloud.main()
+        self.assertEqual(sp.call_args[0][3], 900)
+
+    def test_setup_refuses_a_personal_ssh_key(self):
+        k = Path(self.tmp.name) / "id_ed25519"
+        k.write_text("not a real key")
+        args = dict(remote=None, key=str(k), clone=None, max_mb=None, owner=None, include_media=False)
+        with mock.patch("cloud.anon_ls_remote") as m, self.assertRaises(SystemExit) as ex:
+            cloud.setup_cmd(mock.Mock(**args))
+        self.assertIn("deploy key", str(ex.exception.code))
+        m.assert_not_called()
+        self.assertFalse(cloud.pu.CONFIG.exists())
+
+    def test_only_clear_answers_count_as_private(self):
+        def run(rc, err):
+            with mock.patch("cloud._run", return_value=subprocess.CompletedProcess([], rc, "", err)):
+                return cloud.anon_ls_remote("dotGiff")[0]
+        self.assertEqual(run(128, "remote: Repository not found.\nfatal: repository '...' not found"), "private")
+        self.assertEqual(run(128, "fatal: Authentication failed for 'https://github.com/x/y/'"), "private")
+        self.assertEqual(run(128, "fatal: unable to access '...': The requested URL returned error: 403"),
+                         "offline")
+        self.assertEqual(run(128, "fatal: unable to access '...': The requested URL returned error: 404"),
+                         "offline")
+        self.assertEqual(run(128, "fatal: unable to access '...': SSL certificate problem"), "offline")
+        k = Path(self.tmp.name) / "key"
+        k.write_text("x")
+        s = self.s(remote="git@github.com:dotGiff/car-diag-devlog.git", key=str(k))
+        st, paths = {"base": {}}, cloud.state_paths(s)
+        with mock.patch("cloud.anon_ls_remote", return_value=("offline", "503")), \
+                self.assertRaises(cloud.NetError):
+            cloud.check_private(s, st, paths)
+        self.assertNotIn("private_check", st)                              # other errors aren't cached
+
+    def test_stale_sync_tmp_files_are_cleaned(self):
+        self.sync()
+        left = self.car / ".profile.md.sync-tmp"
+        left.write_text("half written")
+        old = cloud.state_paths(self.s())["queue"].with_name(".devlog-repo.queue.json.99999.tmp")
+        old.write_text("{}")
+        os.utime(old, (1, 1))
+        fresh = old.with_name(".devlog-repo.queue.json.99998.tmp")
+        fresh.write_text("{}")
+        self.sync()
+        self.assertFalse(left.exists())
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())                                   # may be a live write_queue
+
+    def test_background_log_rotates(self):
+        log = cloud.state_paths(self.s())["log"]
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_bytes(b"x" * (cloud.LOG_MAX + 1))
+        with mock.patch("cloud.subprocess.Popen") as m:
+            m.return_value.pid = 7
+            cloud.spawn_background(self.s(), "msg")
+        self.assertEqual(log.with_name(log.name + ".1").stat().st_size, cloud.LOG_MAX + 1)
+        self.assertLess(log.stat().st_size, 1000)
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "pi/power.sh is bash on the Pi")
