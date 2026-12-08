@@ -18,10 +18,15 @@ start  Checks the adapter is plugged in, then starts (in the background, so they
        --enhanced: the logger also reads the make profile's enhanced values (Ford PCM: per-cylinder misfire,
        transmission and head temp, ...) as extra columns on its slow rows (`obd_log --enhanced`; only those
        `module probe` found supported on this car). Off by default.
+       --drive-cue MIN: the watcher says once "MIN minutes driven. Park when safe." (car_checks: 15).
+       --no-ready-cue: the watcher doesn't say "Drive when ready" (car_checks gives its own prompts).
        Returns right away; nobody needs to touch the computer until you park.
        Why and when it started goes in logs/<date>_test_drive_<HHMM>_start.json and `drive status`:
        --trigger key_on / engine_running / booted_running / car_on come from auto_drive (the Pi's key-on watcher);
-       without --trigger the drive is marked "manual".
+       without --trigger the drive is marked "manual". Logging can start before the drive (at key on, or
+       parked at idle) and run on after parking: drive time runs from the first sustained movement (speed above
+       0 for 20 s) to the last (traffic stops count; stops over 3 min and parked idle don't), and `status` / `stop` report it with moving time
+       and logging time apart, and add those to <stem>_start.json.
 stop   Stops all three cleanly (the logger saves its file), says "Drive stopped", prints a short summary
        (alerts, and any captures: logs/<drive>_capture_*.json, saved when a new engine code appeared),
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
@@ -30,7 +35,7 @@ stop   Stops all three cleanly (the logger saves its file), says "Drive stopped"
        Ends by starting a background push of devlog/ and the cars to the private car-diag-devlog repo
        (`cloud sync`; queued if there's no network) and says so in one line; the files are counted and pushed
        in the background (`cloud status` shows the result).
-status What's running, how long, and the latest log row.
+status What's running, drive (moving) time since the car first moved (logging time apart), the latest log row.
 
 Mic DEVICE (or env CAR_DIAG_MIC): macOS an AVFoundation audio index (default 0), Linux an ALSA device
 (default "default"; a USB mic on a Pi is usually plughw:<card>,0, see `drive mics`), Windows a DirectShow
@@ -56,6 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import platform_util as pu  # noqa: E402
 import capture  # noqa: E402
 import cloud  # noqa: E402
+import drive_clock  # noqa: E402
 
 STATE = Path("logs") / ".drive.json"   # cwd is the vehicle dir (diag runs us there)
 IS_WIN = os.name == "nt"
@@ -359,8 +365,11 @@ def start(a):
     st["trigger"] = {"reason": reason, "at": getattr(a, "trigger_at", None) or st["started"],
                      "note": getattr(a, "trigger_note", None) or ("started by hand" if reason == "manual" else reason)}
     # the drive's own record of why/when it started (state.json is overwritten by the next drive)
+    # two clocks (#99): logging starts now; the drive clock starts at the first sustained movement
     Path(str(stem) + "_start.json").write_text(json.dumps({**st["trigger"], "started": st["started"],
-                                                           "log": st["log"]}, indent=2), encoding="utf-8")
+                                                           "logging_started": st["started"], "log": st["log"],
+                                                           "drive_clock": DRIVE_CLOCK_RULE,
+                                                           "first_moving_wall": None}, indent=2), encoding="utf-8")
     py = sys.executable
     # --out: the logger writes exactly the file the watcher, status and stop read (it never renames it)
     st["log_pid"] = spawn([py, str(ROOT / "diag.py"), os.getcwd(), "obd_log", name, str(int(a.hours * 3600)),
@@ -369,7 +378,10 @@ def start(a):
     if not a.no_watch:
         st["watch"] = str(stem) + "_watch.txt"
         argv = [py, str(ROOT / "tools" / "drive_watch.py"), str(csv_path), "--speak", "--every", "300"]
-        st["watch_pid"] = spawn(argv + (["--evap"] if a.evap else []), st["watch"])
+        argv += ["--evap"] if a.evap else []
+        argv += ["--drive-cue", str(a.drive_cue)] if getattr(a, "drive_cue", None) else []
+        argv += ["--no-ready-cue"] if getattr(a, "no_ready_cue", False) else []
+        st["watch_pid"] = spawn(argv, st["watch"])
     if a.mic is not None:
         dev = a.mic or os.environ.get("CAR_DIAG_MIC", "")
         st["memo"] = str(stem) + "_memo.mka"
@@ -435,6 +447,32 @@ def csv_stats(path):
     return {"rows": len(lines) - 1, "from": g(first, "wall"), "to": g(last, "wall"), "last": dict(zip(hdr, last))}
 
 
+DRIVE_CLOCK_RULE = ("drive time = first sustained movement (speed above 0 for 20 s) to the last, traffic stops "
+                    "included, stops over 3 min left out; logging may start earlier and run on after parking")
+
+
+def start_json(st):
+    log = str(st.get("log") or "")
+    return Path(log[:-4] + "_start.json") if log.endswith(".csv") else None
+
+
+def clock_line(st):
+    """Drive time from the first sustained movement (#99), logging time apart; once the car has moved, when it
+    first moved goes into <stem>_start.json. Never raises: a summary line must not break status or stop."""
+    try:
+        p = start_json(st)
+        rec = json.loads(p.read_text(encoding="utf-8")) if p and p.exists() else None
+        c = drive_clock.clock(st["log"])
+        if c and c["moved"] and rec is not None:
+            new = {**rec, **drive_clock.record(c)}
+            new.setdefault("drive_clock", DRIVE_CLOCK_RULE)
+            if new != rec:   # only when a value changed: `status` is run often
+                p.write_text(json.dumps(new, indent=2), encoding="utf-8")
+        return drive_clock.describe(c) if c else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def trigger_line(st):
     t = st.get("trigger")
     return f"Why it started: {t['note']} ({t['reason']}, {t['at']})" if t else None
@@ -462,6 +500,9 @@ def status(_a):
         v = lambda k: L.get(k) or "?"
         print(f"  {s['rows']} rows {s['from']}–{s['to']}; latest: {mph}, rpm {v('rpm')}, "
               f"coolant {v('coolant_C')} °C, {v('module_V')} V")
+        cl = clock_line(st)
+        if cl:
+            print(f"  {cl[0].upper()}{cl[1:]}")
     if st.get("watch"):
         alerts = alerts_in(st["watch"])
         print("  Alerts: " + ("; ".join(alerts[-3:]) if alerts else "none"))
@@ -486,6 +527,9 @@ def stop(a):
     s = csv_stats(st["log"]) or {"rows": 0}
     print(f"Drive {st['started']} stopped: " + ", ".join(f"{k} {v}" for k, v in res.items()))
     print(f"  Log {st['log']}: {s['rows']} rows" + (f", {s['from']}–{s['to']}" if s.get("rows") else ""))
+    cl = clock_line(st) if s.get("rows") else None
+    if cl:
+        print(f"  {cl[0].upper()}{cl[1:]}")
     if trigger_line(st):
         print("  " + trigger_line(st))
     if st.get("watch"):
@@ -544,6 +588,10 @@ def main():
     s.add_argument("--trigger", help="why it started (auto_drive: key_on, engine_running, booted_running, car_on)")
     s.add_argument("--trigger-at", help="when the trigger happened, YYYY-MM-DD HH:MM:SS")
     s.add_argument("--trigger-note", help="the reason in words, for the report")
+    s.add_argument("--drive-cue", type=float, metavar="MIN",
+                   help="the watcher says once \"MIN minutes driven. Park when safe.\" (drive time, #99)")
+    s.add_argument("--no-ready-cue", action="store_true",
+                   help="the watcher doesn't say \"Drive when ready\" (car_checks gives its own prompts)")
     s.add_argument("--enhanced", action="store_true",
                    help="also log the make profile's enhanced values (obd_log --enhanced)")
     sub.add_parser("status")
