@@ -45,9 +45,10 @@ run() {
 }
 
 retry_sync() {
-  # A push to car-diag-devlog that was queued (no network at drive stop): retry it in the background, with
-  # a time limit, so it never holds up the session. Does nothing when nothing is queued or sync isn't set up.
-  (cd "$REPO" && _timeout 300 ./diag run cloud sync --if-queued >>"$LOG" 2>&1 &) || true
+  # A push to car-diag-devlog that was queued (no network at drive stop): retry it in the background, so it
+  # never holds up the session. Does nothing when nothing is queued or sync isn't set up. Each git step has its
+  # own limit (a 10 MB push gets ~10 min on a slow hotspot); 1800 s is only a backstop above those.
+  (cd "$REPO" && _timeout 1800 ./diag run cloud sync --if-queued >>"$LOG" 2>&1 &) || true
 }
 
 announce() {

@@ -1518,6 +1518,8 @@ class Session:
             if planned.get(rel) == "oversize":
                 state[rel] = (why.get(rel) if why.get(rel) and why.get(rel) != "too big" else
                               f"over {mb:g} MB" if isinstance(mb, (int, float)) else "too big") + ": copy by hand"
+            elif planned.get(rel) in ("changed elsewhere", "new elsewhere"):
+                state[rel] = "newer in the repo: run `cloud pull`"
             elif rel in planned:
                 state[rel] = f"pending ({planned[rel]})"
             else:

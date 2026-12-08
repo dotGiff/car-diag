@@ -1702,6 +1702,18 @@ class Round3(Base):
         rc, st = self.run_("pi")
         self.assertEqual(self.grades(st)["84.upload"], cc.FAIL)
 
+    def test_changed_elsewhere_is_not_unchanged(self):  # newer in the repo: say pull, never "unchanged"
+        (self.vdir / "scans").mkdir()
+        rel = f"scans/scan_{cc.DEC2}_1830.json"
+        (self.vdir / rel).write_text("x")
+        t = self.vdir.name
+        self.car.cplan = lambda args: (0, json.dumps({"target": t, "rel": rel, "reason": "changed elsewhere"})
+                                       + "\n" + json.dumps({"done": True, "setup": True, "pending": 0,
+                                                            "oversize": 0, "max_mb": 10.0}) + "\n")
+        rc, st = self.run_("pi")
+        self.assertEqual(self.grades(st)["84.upload"], cc.LOOK)
+        self.assertIn("newer in the repo: run `cloud pull`", st["items"]["84.upload"]["reason"])
+
     def test_sync_not_set_up_is_not_uploaded(self):  # `cloud pending` exits 0 with a note: never a pass
         (self.vdir / "scans").mkdir()
         (self.vdir / f"scans/scan_{cc.DEC2}_1830.json").write_text("x")

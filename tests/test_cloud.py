@@ -35,6 +35,8 @@ class Base(unittest.TestCase):
         self.remote = t / "car-diag-devlog.git"
         git("init", "-q", "--bare", str(self.remote))
         git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.remote)
+        git("config", "uploadpack.allowFilter", "true", cwd=self.remote)   # file:// so --filter=blob:none is real
+        self.url = self.remote.as_uri()
         self.clone = t / "work" / ".devlog-repo"
         self.vehicles = t / "vehicles"
         self.devlog = t / "devlog"
@@ -49,7 +51,7 @@ class Base(unittest.TestCase):
         self.devlog.mkdir()
         (self.devlog / "2099-01-01.md").write_text("# devlog\n", encoding="utf-8")   # no profile.md here
         (self.devlog / "todo.md").write_text("- [ ] x\n", encoding="utf-8")
-        self.env = {"CAR_DIAG_SYNC_REMOTE": str(self.remote), "CAR_DIAG_SYNC_CLONE": str(self.clone),
+        self.env = {"CAR_DIAG_SYNC_REMOTE": self.url, "CAR_DIAG_SYNC_CLONE": str(self.clone),
                     "CAR_DIAG_SYNC_KEY": "", "CAR_DIAG_VEHICLES": str(self.vehicles),
                     "CAR_DIAG_DEVLOG": str(self.devlog), "CAR_DIAG_CONFIG": str(t / "car-diag.json")}
         self.p = mock.patch.dict(os.environ, self.env)
@@ -92,6 +94,7 @@ class FirstSync(Base):
     def test_first_sync_pushes_devlog_and_profiles(self):
         r, out = self.sync()
         self.assertEqual(r, "pushed", out)
+        self.assertEqual(git("config", "remote.origin.partialclonefilter", cwd=self.clone).strip(), "blob:none")
         self.assertEqual(self.remote_files(), [
             "devlog/2099-01-01.md", "devlog/todo.md",
             "profiles/2099-test-car/logs/2099-01-01_test_drive_1200.csv", "profiles/2099-test-car/profile.md"])
@@ -194,13 +197,27 @@ class Guard(Base):
                     "git@github.com:someone-else/car-diag-devlog.git", ""):
             with self.subTest(url=url), self.assertRaises(cloud.StateError):
                 cloud.sync(self.s(remote=url, setup=bool(url), key=str(self.fake_key())))
-        self.assertTrue(cloud.is_devlog_remote("git@github.com:dotGiff/car-diag-devlog.git"))
-        self.assertTrue(cloud.is_devlog_remote("https://github.com/dotGiff/car-diag-devlog"))
-        self.assertTrue(cloud.is_devlog_remote("ssh://git@github.com/dotgiff/car-diag-devlog.git"))
-        self.assertFalse(cloud.is_devlog_remote("git@github.com:someone-else/car-diag-devlog.git"))
-        self.assertTrue(cloud.is_devlog_remote("git@github.com:me/car-diag-devlog.git", owner="me"))
-        self.assertTrue(cloud.is_devlog_remote("/srv/git/car-diag-devlog.git"))   # local / test remotes: name only
         self.assertEqual(self.remote_files(), [])
+
+    def test_only_ssh_on_exactly_github_com_or_a_local_path(self):
+        ok = ("git@github.com:dotGiff/car-diag-devlog.git", "git@github.com:dotGiff/car-diag-devlog",
+              "ssh://git@github.com/dotgiff/car-diag-devlog.git", "/srv/git/car-diag-devlog.git",
+              "file:///srv/git/car-diag-devlog.git", "C:\\git\\car-diag-devlog.git", "../car-diag-devlog")
+        bad = ("https://github.com/dotGiff/car-diag-devlog",            # HTTPS: a credential helper could push
+               "http://github.com/dotGiff/car-diag-devlog",
+               "git@github-devlog:dotGiff/car-diag-devlog.git",          # ssh-config alias
+               "github.com:dotGiff/car-diag-devlog.git",                 # user from ~/.ssh/config
+               "git@github.com.evil.example:dotGiff/car-diag-devlog.git",
+               "git@gitlab.com:dotGiff/car-diag-devlog.git", "git@myserver:car-diag-devlog.git",
+               "ssh://git@github.com.evil.example/dotGiff/car-diag-devlog.git",
+               "ssh://git@ssh.github.com:443/dotGiff/car-diag-devlog.git",
+               "file://otherhost/srv/car-diag-devlog.git", "git@github.com:someone-else/car-diag-devlog.git",
+               "git@github.com:dotGiff/car-diag.git", "/srv/git/car-diag.git")
+        for url in ok:
+            self.assertTrue(cloud.is_devlog_remote(url), url)
+        for url in bad:
+            self.assertFalse(cloud.is_devlog_remote(url), url)
+        self.assertTrue(cloud.is_devlog_remote("git@github.com:me/car-diag-devlog.git", owner="me"))
 
     def fake_key(self):
         k = Path(self.tmp.name) / "key"
@@ -259,6 +276,8 @@ class Guard(Base):
 
     def test_setup_refuses_a_non_devlog_remote_and_saves_a_good_one(self):
         args = dict(remote=None, key=None, clone=None, max_mb=None, owner=None, include_media=False)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch("cloud.anon_ls_remote", return_value=("private", "")).start()
         with self.assertRaises(SystemExit):
             cloud.setup_cmd(mock.Mock(**{**args, "remote": "git@github.com:dotGiff/car-diag.git"}))
         with self.assertRaises(SystemExit):   # github.com needs a deploy key
@@ -270,11 +289,18 @@ class Guard(Base):
         self.assertEqual(cfg, {"remote": "git@github.com:someone/car-diag-devlog.git", "owner": "someone",
                                "key": str(key)})
 
+    def test_setup_key_again_keeps_a_custom_remote(self):
+        args = dict(remote=None, key=None, clone=None, max_mb=None, owner=None, include_media=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cloud.setup_cmd(mock.Mock(**{**args, "remote": self.url}))
+            cloud.setup_cmd(mock.Mock(**{**args, "key": str(self.fake_key())}))
+        self.assertEqual(json.loads(cloud.pu.CONFIG.read_text())["sync"]["remote"], self.url)
+
     def test_ssh_is_batch_mode_with_the_deploy_key_and_pinned_host_keys(self):
         gh = "git@github.com:dotGiff/car-diag-devlog.git"
         env = cloud.git_env(self.s(key="/k/deploy", remote=gh))["GIT_SSH_COMMAND"]
-        for part in ('-i "/k/deploy"', "IdentitiesOnly=yes", "BatchMode=yes", "StrictHostKeyChecking=yes",
-                     f'UserKnownHostsFile="{cloud.KNOWN_HOSTS}"'):
+        for part in (f'-F "{os.devnull}"', '-i "/k/deploy"', "IdentitiesOnly=yes", "BatchMode=yes",
+                     "StrictHostKeyChecking=yes", f'UserKnownHostsFile="{cloud.KNOWN_HOSTS}"'):
             self.assertIn(part, env)
         self.assertNotIn("accept-new", env)
         self.assertIn("BatchMode=yes", cloud.git_env(self.s(key=None))["GIT_SSH_COMMAND"])
@@ -421,7 +447,10 @@ class EditedElsewhere(Base):
         (self.car / "profile.md").write_text("# test car\nfrom the Pi\n")
         (self.devlog / "todo.md").write_text("- [x] x\n")
         r, out = self.sync()
+        self.assertEqual(r, "conflicts")
         self.assertIn("1 conflict(s) left alone", out)
+        self.assertNotIn("up to date", out)
+        self.assertEqual((self.car / "profile.md.remote").read_text(), "# test car\nfrom the laptop\n")
         self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car\nfrom the laptop\n")
         self.assertEqual(self.show("devlog/todo.md"), "- [x] x\n")   # the others still go
         rc, out = self.cli("pending", "--all")
@@ -469,6 +498,287 @@ class Interrupted(Base):
         self.assertEqual(r, "failed")
         rc, out = self.cli("status")
         self.assertIn("last error: git write-tree: disk full", out)
+
+
+class Elsewhere(Base):
+    def other(self):
+        o = Path(self.tmp.name) / "other"
+        if not o.exists():
+            git("clone", "-q", str(self.remote), str(o))
+        subprocess.run(["git", "pull", "-q"], cwd=o, capture_output=True)
+        return o
+
+    def push_other(self, files):
+        o = self.other()
+        for rel, text in files.items():
+            f = o / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text) if isinstance(text, str) else f.write_bytes(text)
+        git("add", "-A", cwd=o)
+        git("commit", "-qm", "elsewhere", cwd=o)
+        git("push", "-q", "origin", "HEAD:main", cwd=o)
+
+    def quiet(self, fn, *a, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            r = fn(*a, **kw)
+        return r, out.getvalue()
+
+
+class Merge(Elsewhere):
+    """Second review #1: text changed on both sides is merged, not left as a conflict nobody can clear."""
+
+    def test_two_machines_append_to_product_insights_the_same_day(self):
+        pi = self.devlog / "product-insights.md"
+        pi.write_text("# Product insights\n\n- old\n")
+        self.sync()
+        self.push_other({"devlog/product-insights.md": "# Product insights\n\n- old\n- from the laptop\n"})
+        pi.write_text("# Product insights\n\n- old\n- from the Pi\n")
+        r, out = self.sync()
+        self.assertEqual(r, "pushed", out)
+        self.assertIn("merged devlog/product-insights.md", out)
+        both = self.show("devlog/product-insights.md")
+        self.assertEqual(both.count("# Product insights"), 1)
+        self.assertIn("- from the laptop\n", both)
+        self.assertIn("- from the Pi\n", both)
+        self.assertEqual(pi.read_text(), both)                 # the merge is written here too
+        self.assertEqual(self.sync()[0], "up to date")
+        self.assertEqual(self.cli("pending", "--all")[0], 0)
+
+    def test_same_date_devlog_file_from_two_machines_first_sync_no_base(self):  # (d)
+        self.push_other({"devlog/2099-01-01.md": "# devlog\n## laptop entry\n"})
+        (self.devlog / "2099-01-01.md").write_text("# devlog\n## Pi entry\n")
+        r, out = self.sync()                                    # this machine never synced: no base blob
+        self.assertEqual(r, "pushed", out)
+        text = self.show("devlog/2099-01-01.md")
+        self.assertEqual(text.count("# devlog\n"), 1)
+        self.assertIn("## laptop entry", text)
+        self.assertIn("## Pi entry", text)
+
+    def test_other_text_merges_when_edits_dont_overlap(self):
+        prof = "".join(f"line {i}\n" for i in range(12))
+        (self.car / "profile.md").write_text(prof)
+        self.sync()
+        self.push_other({"profiles/2099-test-car/profile.md": prof.replace("line 1\n", "line 1 (laptop)\n")})
+        (self.car / "profile.md").write_text(prof.replace("line 10\n", "line 10 (Pi)\n"))
+        r, out = self.sync()
+        self.assertEqual(r, "pushed", out)
+        merged = self.show("profiles/2099-test-car/profile.md")
+        self.assertIn("line 1 (laptop)", merged)
+        self.assertIn("line 10 (Pi)", merged)
+        self.assertFalse((self.car / "profile.md.remote").exists())
+
+    def test_pull_merges_too(self):
+        prof = "".join(f"line {i}\n" for i in range(12))
+        (self.car / "profile.md").write_text(prof)
+        self.sync()
+        self.push_other({"profiles/2099-test-car/profile.md": prof.replace("line 1\n", "line 1 (laptop)\n")})
+        (self.car / "profile.md").write_text(prof.replace("line 10\n", "line 10 (Pi)\n"))
+        (n, conflicts), out = self.quiet(cloud.pull, self.s())
+        self.assertEqual(conflicts, [])
+        self.assertIn("line 1 (laptop)", (self.car / "profile.md").read_text())
+        self.assertEqual(self.sync()[0], "pushed")
+
+    def overlap(self):
+        self.sync()
+        self.push_other({"profiles/2099-test-car/profile.md": "# test car (laptop)\n"})
+        (self.car / "profile.md").write_text("# test car (Pi)\n")
+
+    def test_overlap_writes_remote_side_file_and_sync_exits_3(self):  # (b) (c)
+        self.overlap()
+        rc, out = self.cli("sync")
+        self.assertEqual(rc, cloud.PENDING_EXIT, out)
+        self.assertNotIn("up to date", out)
+        side = self.car / "profile.md.remote"
+        self.assertEqual(side.read_text(), "# test car (laptop)\n")
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car (laptop)\n")
+        self.assertNotIn("profiles/2099-test-car/profile.md.remote", self.remote_files())
+        rc, out = self.cli("pending", "--all")
+        self.assertEqual(rc, cloud.PENDING_EXIT)
+        self.assertNotIn("profile.md.remote (new)", out)        # never synced itself
+
+    def test_resolve_keep_local_pushes_this_copy(self):
+        self.overlap()
+        self.sync()
+        rc, out = self.cli("resolve", "profile.md", "--keep-local")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((self.car / "profile.md.remote").exists())
+        self.assertEqual(self.sync()[0], "pushed")
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car (Pi)\n")
+        self.assertEqual(self.cli("pending", "--all")[0], 0)
+
+    def test_resolve_take_remote_writes_the_repo_copy(self):
+        self.overlap()
+        self.sync()
+        rc, out = self.cli("resolve", str(self.car / "profile.md.remote"), "--take-remote")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.car / "profile.md").read_text(), "# test car (laptop)\n")
+        self.assertFalse((self.car / "profile.md.remote").exists())
+        self.assertEqual(self.sync()[0], "up to date")
+
+    def test_binary_changed_on_both_sides_is_a_conflict(self):
+        (self.car / "photo.jpg").write_bytes(b"\0\1")
+        self.sync()
+        self.push_other({"profiles/2099-test-car/photo.jpg": b"\0\2"})
+        (self.car / "photo.jpg").write_bytes(b"\0\3")
+        r, _ = self.sync()
+        self.assertEqual(r, "conflicts")
+        self.assertEqual((self.car / "photo.jpg.remote").read_bytes(), b"\0\2")
+        self.assertEqual((self.car / "photo.jpg").read_bytes(), b"\0\3")
+
+    def test_merge_file_union_and_conflict(self):
+        m, clean = cloud.merge_file(b"a\nb\n", b"a\n", b"a\nc\n", union=True)
+        self.assertTrue(clean)
+        self.assertEqual(m, b"a\nb\nc\n")
+        m, clean = cloud.merge_file(b"x\n", b"a\n", b"y\n")
+        self.assertFalse(clean)
+
+
+class InFlight(Elsewhere):
+    """Second review #2: a push that reached the repo but timed out here is ours, not a conflict."""
+
+    def lost_reply(self):
+        real = cloud.git
+
+        def push_then_timeout(s, *args, **kw):
+            r = real(s, *args, **kw)
+            if args[0] == "push":
+                raise cloud.NetError("git push timed out after 60 s")
+            return r
+        return mock.patch("cloud.git", side_effect=push_then_timeout)
+
+    def test_push_landed_but_timed_out_is_not_a_conflict(self):
+        self.sync()
+        (self.car / "profile.md").write_text("# test car\nv2\n")
+        with self.lost_reply():
+            r, _ = self.sync()
+        self.assertEqual(r, "queued")
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car\nv2\n")   # it got there
+        r, out = self.sync(if_queued=True)
+        self.assertEqual(r, "up to date", out)
+        self.assertNotIn("conflict", out)
+        self.assertEqual(self.cli("pending", "--all")[0], 0)
+
+    def test_changed_again_after_the_lost_reply_is_pushed(self):
+        self.sync()
+        (self.car / "profile.md").write_text("# test car\nv2\n")
+        with self.lost_reply():
+            self.sync()
+        (self.car / "profile.md").write_text("# test car\nv3\n")
+        r, _ = self.sync()
+        self.assertEqual(r, "pushed")
+        self.assertEqual(self.show("profiles/2099-test-car/profile.md"), "# test car\nv3\n")
+
+
+class Private(Base):
+    """Second review #4: a public car-diag-devlog is never pushed to."""
+
+    GH = "git@github.com:dotGiff/car-diag-devlog.git"
+
+    def gh(self):
+        k = Path(self.tmp.name) / "key"
+        k.write_text("not a real key")
+        return self.s(remote=self.GH, key=str(k))
+
+    def test_public_repo_is_refused_before_anything_is_cloned(self):
+        with mock.patch("cloud.anon_ls_remote", return_value=("public", "https://github.com/dotGiff/car-diag-devlog")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                r = cloud.sync(self.gh())
+        self.assertEqual(r, "failed")
+        self.assertIn("PUBLIC", out.getvalue())
+        self.assertFalse(self.clone.exists())
+
+    def test_private_answer_is_cached_and_offline_uses_it(self):
+        s = self.gh()
+        paths = cloud.state_paths(s)
+        st = {"base": {}}
+        with mock.patch("cloud.anon_ls_remote", return_value=("private", "")) as m:
+            cloud.check_private(s, st, paths)
+            cloud.check_private(s, st, paths)
+        self.assertEqual(m.call_count, 1)                      # cached
+        st["private_check"]["at"] -= cloud.PRIVATE_TTL + 1     # a day later, offline
+        with mock.patch("cloud.anon_ls_remote", return_value=("offline", "no route")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cloud.check_private(s, st, paths)                  # last answer stands
+        with mock.patch("cloud.anon_ls_remote", return_value=("offline", "no route")), \
+                self.assertRaises(cloud.NetError):
+            cloud.check_private(s, {"base": {}}, paths)        # never checked: queued, not pushed
+        with mock.patch("cloud.anon_ls_remote", return_value=("public", "x")), self.assertRaises(cloud.StateError):
+            cloud.check_private(s, st, paths)                  # went public since: refused despite the cache
+
+    def test_local_remotes_are_not_checked(self):
+        with mock.patch("cloud.anon_ls_remote") as m:
+            cloud.check_private(self.s(), {"base": {}}, cloud.state_paths(self.s()))
+        m.assert_not_called()
+
+    def test_setup_refuses_a_public_repo(self):
+        args = dict(remote=None, key=str(self.gh()["key"]), clone=None, max_mb=None, owner=None, include_media=False)
+        with mock.patch("cloud.anon_ls_remote", return_value=("public", "x")), self.assertRaises(SystemExit):
+            cloud.setup_cmd(mock.Mock(**args))
+        self.assertFalse(cloud.pu.CONFIG.exists())
+
+    def test_anon_ls_remote_reads_gits_answer_without_credentials(self):
+        def run(rc, err):
+            res = subprocess.CompletedProcess([], rc, "", err)
+            with mock.patch("cloud.subprocess.run", return_value=res) as m:
+                out = cloud.anon_ls_remote("dotGiff")
+            argv, kw = m.call_args[0][0], m.call_args[1]
+            self.assertIn("credential.helper=", argv)
+            self.assertEqual(argv[-1], "https://github.com/dotGiff/car-diag-devlog")
+            self.assertEqual(kw["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(kw["env"]["GIT_CONFIG_GLOBAL"], os.devnull)
+            self.assertIn("timeout", kw)
+            return out[0]
+        self.assertEqual(run(0, ""), "public")
+        self.assertEqual(run(128, "fatal: could not read Username for 'https://github.com': terminal prompts "
+                                  "disabled"), "private")
+        self.assertEqual(run(128, "fatal: unable to access '...': Could not resolve host: github.com"), "offline")
+        with mock.patch("cloud.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 20)):
+            self.assertEqual(cloud.anon_ls_remote("dotGiff")[0], "offline")
+
+
+class PullNewCar(Elsewhere):
+    def test_pull_creates_a_car_that_is_only_in_the_repo(self):  # #5
+        self.sync()
+        self.push_other({"profiles/2100-other-car/profile.md": "# other\n",
+                         "profiles/2100-other-car/scans/scan_x.md": "x\n"})
+        (n, conflicts), _ = self.quiet(cloud.pull, self.s())
+        self.assertEqual((n, conflicts), (2, []))
+        self.assertEqual((self.vehicles / "2100-other-car" / "profile.md").read_text(), "# other\n")
+        self.assertEqual(self.sync()[0], "up to date")
+
+
+class Small(Base):
+    def test_replace_rehashes_right_before_writing(self):
+        f = Path(self.tmp.name) / "f.md"
+        f.write_text("a\n")
+        expect = cloud.blob_sha(f)
+        f.write_text("changed meanwhile\n")
+        self.assertFalse(cloud._replace(f, b"new\n", expect))
+        self.assertEqual(f.read_text(), "changed meanwhile\n")
+        self.assertTrue(cloud._replace(f, b"new\n", cloud.blob_sha(f)))
+        self.assertFalse(cloud._replace(Path(self.tmp.name) / "g.md", b"x", "abc"))   # expected a file, none
+
+    def test_pull_timeout_is_no_connection(self):
+        with mock.patch("cloud.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 300)), \
+                self.assertRaises(cloud.NetError):
+            cloud._blob(self.s(), "0" * 40)
+
+    def test_lock_from_before_the_last_boot_is_stale_even_if_the_pid_lives(self):
+        paths = cloud.state_paths(self.s())
+        paths["lock"].parent.mkdir(parents=True, exist_ok=True)
+        now = __import__("time").time()
+        paths["lock"].write_text(f"{os.getpid()} {now - 120:.0f}\n")   # our own (live) PID, 2 min old
+        with mock.patch("cloud._boot_time", return_value=now - 60):
+            self.assertTrue(cloud._lock(paths))
+        self.assertEqual(paths["lock"].read_text().split()[0], str(os.getpid()))
+        self.assertEqual([x.name for x in paths["lock"].parent.iterdir() if ".stale." in x.name], [])
+        paths["lock"].write_text(f"{os.getpid()} {now:.0f}\n")         # live and after the boot: busy
+        with mock.patch("cloud._boot_time", return_value=now - 60):
+            self.assertFalse(cloud._lock(paths))
+        paths["lock"].write_text("")                                     # being written right now: not stolen
+        self.assertFalse(cloud._lock(paths))
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "pi/power.sh is bash on the Pi")

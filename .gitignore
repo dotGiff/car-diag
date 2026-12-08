@@ -24,6 +24,8 @@ devlog/*
 
 # Local clone of the private car-diag-devlog repo (cloud sync) and its queue/lock/log files
 .devlog-repo*
+# The repo's copy of a file changed here and there that cloud sync couldn't merge (cloud resolve removes it)
+*.remote
 
 # Agent worktrees
 .claude/worktrees/
