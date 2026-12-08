@@ -292,6 +292,168 @@ class AutostartUpdate(Repos):
         self.assertIn("the reset to origin/main failed", self.notice())
         self.assertEqual(self.g("for-each-ref", "refs/car-diag", cwd=self.pi), "")
 
+    # --- a file where the Pi has a directory, or the reverse (round 5) -----------------------------------------
+    def fake_git(self, script):
+        """A `git` on PATH that runs `script` (sh) first, then the real git; returns the env to use it."""
+        fake = self.tmp / "bin"
+        fake.mkdir(exist_ok=True)
+        (fake / "git").write_text(f'#!/bin/sh\n{script}\nexec "{shutil.which("git")}" "$@"\n')
+        (fake / "git").chmod(0o755)
+        return {**self.env, "PATH": f"{fake}:{self.env['PATH']}"}
+
+    def collide(self, github_file_pi_dir):
+        """GitHub gains vehicles/fusion and notes; the Pi has an ignored vehicles/... and an untracked notes...
+        at the same place, one level apart. github_file_pi_dir: GitHub has the files, the Pi directories under
+        them; else GitHub has directories where the Pi has files. Returns the Pi's paths and their contents."""
+        (self.pi / ".git" / "info" / "exclude").write_text("vehicles/\n")
+        if github_file_pi_dir:
+            theirs, mine = ["vehicles/fusion", "notes"], ["vehicles/fusion/profile.md", "notes/today.md"]
+        else:
+            theirs, mine = ["vehicles/fusion/profile.md", "notes/x"], ["vehicles/fusion", "notes"]
+        for t in theirs:
+            self.commit(t, "from GitHub\n", f"add {t}")
+        self.push()
+        kept = {}
+        for m in mine:
+            f = self.pi / m
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(f"the owner's {m}\n")
+            kept[m] = f.read_text()
+        return kept
+
+    def assert_kept(self, kept, before, r):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), before)
+        n = self.notice()
+        for m, text in kept.items():
+            self.assertEqual((self.pi / m).read_text(), text, m)
+            self.assertIn(m, n)
+        self.assertNotIn("(see ", n)   # the files are named, never "see the log"
+
+    def test_fast_forward_never_deletes_a_directory_for_a_file(self):
+        kept, before = self.collide(True), self.head(self.pi)
+        self.assert_kept(kept, before, self.update())
+
+    def test_fast_forward_never_deletes_a_file_for_a_directory(self):
+        kept, before = self.collide(False), self.head(self.pi)
+        self.assert_kept(kept, before, self.update())
+
+    def test_rewrite_reset_never_deletes_a_directory_for_a_file(self):
+        self.rewrite_history()
+        kept, before = self.collide(True), self.head(self.pi)
+        self.assert_kept(kept, before, self.update())
+        self.assertIn("resetting to it would overwrite files", self.notice() or self.log())
+
+    def test_rewrite_reset_never_deletes_a_file_for_a_directory(self):
+        self.rewrite_history()
+        kept, before = self.collide(False), self.head(self.pi)
+        self.assert_kept(kept, before, self.update())
+
+    def test_stale_local_main_never_overwrites_an_ignored_file(self):
+        """Detached at GitHub's main, local main old: it still tracks vehicles/notes.md, which GitHub has since
+        dropped and the Pi now ignores and fills with the owner's notes. Switching to main would overwrite it."""
+        self.commit("vehicles/notes.md", "template\n", "add notes")
+        self.push()
+        self.g("pull", "-q", cwd=self.pi)
+        self.g("rm", "-q", "vehicles/notes.md", cwd=self.dev)
+        self.g("commit", "-q", "-m", "drop notes", cwd=self.dev)
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        self.g("fetch", "-q", cwd=self.pi)
+        self.g("checkout", "-q", "--detach", "origin/main", cwd=self.pi)
+        (self.pi / ".git" / "info" / "exclude").write_text("vehicles/\n")
+        notes = self.pi / "vehicles" / "notes.md"
+        notes.parent.mkdir(exist_ok=True)
+        notes.write_text("the owner's notes\n")
+        before = self.head(self.pi)
+        r = self.update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(notes.read_text(), "the owner's notes\n")
+        self.assertEqual(self.head(self.pi), before)
+        n = self.notice()
+        self.assertIn("switching from the detached checkout", n)
+        self.assertIn("(vehicles/notes.md)", n)
+
+    def test_switch_back_never_overwrites_an_untracked_file(self):
+        """The update fails after switching to main, and by then a file the detached commit tracks exists
+        untracked (written here by a fake git right after the switch): it doesn't switch back over it."""
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        self.g("fetch", "-q", cwd=self.pi)
+        self.g("checkout", "-q", "--detach", "origin/main", cwd=self.pi)
+        before = self.head(self.pi)
+        env = self.fake_git('case " $* " in *" checkout -q main "*) '
+                            f'"{shutil.which("git")}" "$@" || exit 1; printf mine > "{self.pi}/CLAUDE.md"; exit 0 ;; esac')
+        r = self.update(env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual((self.pi / "CLAUDE.md").read_text(), "mine")
+        n = self.notice()
+        self.assertIn("would be overwritten (CLAUDE.md)", n)
+        self.assertIn(f"not back on {before[:7]} (switching back would overwrite files git doesn't track: CLAUDE.md)", n)
+
+    def test_safety_ref_ignores_a_stale_remote_branch(self):
+        """A remote-tracking branch from before (never pruned) is no safe place: the old commit still gets a ref."""
+        before = self.head(self.pi)
+        self.g("update-ref", "refs/remotes/origin/old-feature", "HEAD", cwd=self.pi)
+        self.g("update-ref", "refs/stash", "HEAD", cwd=self.pi)   # the stash doesn't count either
+        self.rewrite_history()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        left = self.g("for-each-ref", "--format=%(objectname)", "refs/car-diag/left", cwd=self.pi)
+        self.assertEqual(left, before)
+
+    def test_a_local_tag_keeps_the_old_commit(self):
+        self.g("tag", "mine", cwd=self.pi)
+        self.rewrite_history()
+        self.assertEqual(self.update().returncode, 0)
+        self.assertEqual(self.g("for-each-ref", "refs/car-diag", cwd=self.pi), "")
+        self.assertNotIn("kept as", self.notice())
+
+    def test_fetch_timeout_is_not_called_offline(self):
+        fake = self.tmp / "tbin"
+        fake.mkdir()
+        (fake / "timeout").write_text("#!/bin/sh\nexit 124\n")
+        (fake / "timeout").chmod(0o755)
+        r = self.update(env={**self.env, "PATH": f"{fake}:{self.env['PATH']}"})
+        self.assertEqual(r.returncode, 1)
+        n = self.notice()
+        self.assertIn("fetching from GitHub (origin) timed out after 60 s (slow connection?)", n)
+        self.assertNotIn("offline", n)
+
+    def test_fetch_never_waits_for_a_prompt(self):
+        seen = self.tmp / "fetch-env"
+        env = self.fake_git(f'case " $* " in *" fetch "*) echo "$GIT_TERMINAL_PROMPT|$GIT_SSH_COMMAND" >> "{seen}" ;; esac')
+        self.assertEqual(self.update(env=env).returncode, 0)
+        self.assertEqual(seen.read_text().splitlines(), ["0|ssh -oBatchMode=yes"])
+        seen.unlink()
+        self.assertEqual(self.update(env={**env, "GIT_SSH_COMMAND": "ssh -i key"}).returncode, 0)
+        self.assertEqual(seen.read_text().splitlines(), ["0|ssh -i key"])   # an existing one is kept
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores permissions")
+    def test_saved_patch_is_named_when_the_reset_stops(self):
+        self.rewrite_history()
+        (self.pi / "tools" / "cloud.py").write_text("MAX_MB = 10\n")
+        left = self.pi / ".git" / "refs" / "car-diag" / "left"
+        left.mkdir(parents=True)
+        left.chmod(0o555)
+        self.addCleanup(left.chmod, 0o755)
+        for _ in range(2):
+            self.assertEqual(self.update().returncode, 1)
+        patches = sorted((self.home / ".cache").glob("car-diag-local-edits-*.patch"))
+        self.assertEqual(len(patches), 2)   # one per run, never overwritten
+        n = self.notice()
+        self.assertTrue(any(f"the uncommitted edits were also saved to {p}" in n for p in patches), n)
+        self.assertEqual((self.pi / "tools" / "cloud.py").read_text(), "MAX_MB = 10\n")
+
+    def test_a_local_branch_named_like_the_remote_one_is_not_used(self):
+        """The target is refs/remotes/origin/main, never a local branch someone named origin/main."""
+        self.g("branch", "origin/main", "HEAD~1", cwd=self.pi)
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+
     def test_pi_only_commit_is_never_reset(self):
         self.rewrite_history()
         self.commit("tools/pi_fix.py", "x = 1\n", "Pi-only fix", repo=self.pi)
@@ -302,6 +464,10 @@ class AutostartUpdate(Repos):
         n = self.notice()
         self.assertIn("commits that aren't on GitHub", n)
         self.assertIn(before[:7], n)
+        self.assertIn("If they're the Pi's own work, push them from a computer; if GitHub dropped them on purpose, "
+                      "reset the Pi to GitHub: git -C", n)
+        self.assertIn("reset --keep origin/main", n)
+        self.assertNotIn("push or drop", n)
 
     def test_pi_ahead_only_is_reported(self):
         self.commit("tools/pi_fix.py", "x = 1\n", "Pi-only fix", repo=self.pi)
@@ -678,6 +844,20 @@ class DiagUpdateModeCommand(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("release mode isn't available yet (#113)", r.stderr)
         self.assertEqual(json.loads(self.cfg.read_text())["update"], "main")
+
+    def test_save_is_atomic_and_keeps_the_file(self):
+        """Written to a temp file and renamed over it: no half-written settings, no temp left, same permissions,
+        and a symlinked settings file stays a symlink."""
+        real = self.tmp / "real.json"
+        real.write_text(json.dumps({"voice": False}))
+        real.chmod(0o600)
+        self.cfg.symlink_to(real)
+        r = self.diag("main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.cfg.is_symlink())
+        self.assertEqual(json.loads(real.read_text()), {"voice": False, "update": "main"})
+        self.assertEqual(real.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(f.name for f in self.tmp.iterdir() if f.name.endswith(".tmp")), [])
 
     def test_unknown_argument_is_refused_and_not_saved(self):
         r = self.diag("nightly")
