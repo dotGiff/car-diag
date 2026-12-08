@@ -31,8 +31,8 @@ from test_module_discover import Car, f188, frames  # noqa: E402
 FORD = ford.PROFILE
 DET = tmc.DET
 REQ = tmc.REQ
-RESTORE = ["ATCRA", "ATSH 7DF", "ATH0"]
-RESTORE_MS = RESTORE + ["STP 33", "STPR"]
+RESTORE = ["ATCRA", "ATTP 6", "ATSH 7DF", "ATH0"]
+RESTORE_MS = ["ATCRA", "ATSH 7DF", "ATH0", "STP 33", "STPR"]   # on MS-CAN: STP 33 re-arms the filter, no ATTP
 ENTER = ["STP 53", "STPR"]  # the profile's enter, then its enter_confirm (STPR = 53)
 MS_NAMES = ["SJB", "ACM", "IPC-MS", "APIM-MS", "FCIM", "FDIM", "HVAC", "PAM"]
 

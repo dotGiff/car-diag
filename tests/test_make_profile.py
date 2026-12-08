@@ -66,7 +66,7 @@ def dummy_profile(services=("22",), buses=None, **kw):
         services=tuple(services), **kw)
 
 
-RESTORE = ["ATCRA", "ATSH 7DF", "ATH0"]
+RESTORE = ["ATCRA", "ATTP 6", "ATSH 7DF", "ATH0"]
 
 
 # ----------------------------------------------------------------------------------------------- registry
@@ -292,8 +292,8 @@ class Transport(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             with mp.ModuleLink(e, prof) as link:
                 link.request(prof.module("BODY"), "22 ABCD")
-        self.assertEqual(e.sent, ["STP 53", "ATH1", "ATSH 726", "ATCRA 72E", "22 ABCD"] + RESTORE
-                         + ["STP 33", "STPR"])
+        self.assertEqual(e.sent, ["STP 53", "ATH1", "ATSH 726", "ATCRA 72E", "22 ABCD", "ATCRA", "ATSH 7DF",
+                                  "ATH0", "STP 33", "STPR"])   # off the default bus: STP 33 re-arms the filter
         self.assertTrue(link.restored)
 
 
@@ -414,7 +414,7 @@ class ModuleCommand(unittest.TestCase):
         # every 22 request was one named DID; the run ended restored
         reqs = [c for c in e.sent if c.startswith("22")]
         self.assertEqual(len(reqs), len(FORD.dids))
-        self.assertEqual(e.sent[-3:], RESTORE)
+        self.assertEqual(e.sent[-len(RESTORE):], RESTORE)
 
     def test_read_asks_only_supported_dids_after_a_probe(self):
         modcmd.run(self.elm(), FORD, self.vdir, "probe", today="2026-12-02", stamp="2026-12-02_1000")
@@ -439,7 +439,7 @@ class ModuleCommand(unittest.TestCase):
         self.assertTrue(rec["adapter_restored"])
         self.assertEqual(rec["modules"]["PCM"]["dids"]["1E1C"]["value"], 81.6875)
         self.assertNotIn("0388", rec["modules"]["PCM"]["dids"])
-        self.assertEqual(e.sent[-3:], RESTORE)
+        self.assertEqual(e.sent[-len(RESTORE):], RESTORE)
         self.assertNotIn("0388", json.loads((self.vdir / mp.SUPPORT_FILE).read_text())["modules"]["PCM"]["dids"])
 
     def test_not_can_11bit_refuses_before_any_header(self):
@@ -496,7 +496,7 @@ class ReviewRound1(unittest.TestCase):
 
     def test_restore_needs_ok_replies(self):
         for bad, shown in ((["?"], "?"), ([], "no reply"), (["NO DATA"], "NO DATA")):
-            for step in ("ATCRA", "ATSH 7DF", "ATH0"):
+            for step in ("ATCRA", "ATTP 6", "ATSH 7DF", "ATH0"):
                 with self.subTest(step=step, reply=bad):
                     e = FakeElm({"22 1E1C": ["7E8 05 62 1E 1C 05 1B"], step: bad})
                     with mp.ModuleLink(e, FORD) as link:
@@ -505,7 +505,7 @@ class ReviewRound1(unittest.TestCase):
                     self.assertEqual(len(link.restore_problems), 1)
                     self.assertIn(step, link.restore_problems[0])
                     self.assertIn(shown, link.restore_problems[0])
-                    self.assertEqual(e.sent[-3:], RESTORE)
+                    self.assertEqual(e.sent[-len(RESTORE):], RESTORE)
 
     def test_bus_leave_and_confirm_checked(self):
         prof = self.two_bus()

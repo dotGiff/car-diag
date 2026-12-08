@@ -21,7 +21,7 @@ this car" once it answered here, otherwise with the profile's source (e.g. "from
 
 The make comes from the vehicle's profile.md (`- Make: Ford`) or the VIN's WMI. No make profile: generic
 OBD-II only, and the adapter is not opened. Needs ISO 15765-4 CAN 11-bit (ATDPN 6) on the default bus.
-Ctrl-C, errors and refusals all end with the adapter restored (ATCRA, ATSH 7DF, ATH0); if that can't be
+Ctrl-C, errors and refusals all end with the adapter restored (ATCRA, ATTP 6, ATSH 7DF, ATH0); if that can't be
 confirmed the command says so: unplug and replug the adapter before the next tool.
 """
 import datetime as dt
@@ -117,7 +117,7 @@ def run(elm, profile, vehicle_dir, kind, dids=None, today=None, stamp=None, chos
     if results:
         print(f"Saved {vehicle_dir / mp.SUPPORT_FILE}")
     if link.restored:
-        print("Adapter restored (receive filter off, header 7DF, headers off).")
+        print("Adapter restored (receive filter reset and re-armed, header 7DF, headers off).")
     else:
         print("WARNING: couldn't confirm the adapter was restored "
               f"({'; '.join(link.restore_problems) or 'unknown'}). Unplug and replug the adapter before "

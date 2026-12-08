@@ -346,7 +346,7 @@ def restored_line(ok, problems, switched=(), default="HS-CAN"):
 
 def _say_restored(ok, problems, switched=(), default="HS-CAN"):
     if ok:
-        print("Adapter restored: yes (receive filter off, header 7DF, headers off"
+        print("Adapter restored: yes (receive filter reset and re-armed, header 7DF, headers off"
               + (f", back on {default} confirmed by STPR" if switched else "") + ").")
     else:
         print(f"Adapter restored: NO ({'; '.join(problems) or 'unknown'}). Unplug and replug the adapter before "

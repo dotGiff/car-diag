@@ -109,7 +109,14 @@ class BusError(LinkError):
 
 UNAVAILABLE = "not available on this adapter or firmware"
 # Everything ModuleLink may write, as sent (one space where the adapter expects it). A request passes guard() first.
-LINK_CMDS = re.compile(r"ATH[01]|ATSH [0-9A-F]{3}|ATCRA( [0-9A-F]{3})?|STP 33|STP 53|STPR|[0-9A-F]{2}( [0-9A-F]+)?")
+LINK_CMDS = re.compile(r"ATH[01]|ATSH [0-9A-F]{3}|ATCRA( [0-9A-F]{3})?|ATTP [6-9]|STP 33|STP 53|STPR|"
+                       r"[0-9A-F]{2}( [0-9A-F]+)?")
+# After ATCRA (no argument) the OBDLink's CAN hardware filter is back in its default state, but it is only re-armed
+# for OBD replies (the J1979 response IDs) "whenever ATSP, ATTP, or STP is issued" (OBDLink FRPM Rev F, ATCRA/ATCF,
+# p. 13). Without that, every other module's broadcast frames pass straight through to the
+# next request's reply (#101). restore() re-selects the default bus's own protocol with ATTP (try protocol: not
+# saved to the adapter's memory). CAN protocols only: 6/7 ISO 15765-4 500k 11/29-bit, 8/9 250k.
+REARM_PROTOCOLS = "6789"
 
 
 # ----------------------------------------------------------------------------------------------- interface
@@ -266,6 +273,9 @@ def validate(p):
             bad(f"service {s} is not one core allows a profile to enable ({', '.join(ENABLEABLE)})")
     if sum(1 for b in p.buses if b.default) != 1:
         bad("needs exactly one default bus")
+    elif p.default_bus().protocol not in REARM_PROTOCOLS or len(p.default_bus().protocol) != 1:
+        bad(f"default bus {p.default_bus().name}: protocol {p.default_bus().protocol!r} isn't a CAN protocol the "
+            f"link can re-select after a read (ATTP {'/'.join(REARM_PROTOCOLS)})")
     for b in p.buses:
         cmds = (list(b.enter) + list(b.leave) + ([b.confirm[0]] if b.confirm else [])
                 + ([b.enter_confirm[0]] if b.enter_confirm else []))
@@ -516,7 +526,7 @@ class ModuleLink:
     went through (each restore command answered OK, the bus confirm answered as expected).
 
     A caller that shares the adapter with its own setup (obd_log runs with ATH1 on) must re-send that setup
-    after the link closes: restore leaves headers off, receive filter off and header 7DF."""
+    after the link closes: restore leaves headers off, the receive filter reset and re-armed, and header 7DF."""
 
     def __init__(self, elm, profile, wait=2.0):
         self.elm, self.profile, self.wait = elm, validate(profile), wait
@@ -661,7 +671,10 @@ class ModuleLink:
         filter off, header 7DF and ATH1 (sent, not assumed: an adapter that reset mid-batch comes back with headers off).
         before_step(): called before each step (obd_log's heartbeat while it retries a silent adapter)."""
         self.restore_problems = []
-        steps = [("ATCRA", "OK"), (f"ATSH {DEFAULT_HEADER}", "OK"), ("ATH1" if headers_on else "ATH0", "OK")]
+        steps = [("ATCRA", "OK")]
+        if self._bus.default:   # re-arm the hardware filter (REARM_PROTOCOLS); `leave` (STP 33) does it otherwise
+            steps.append((f"ATTP {self.default.protocol}", "OK"))
+        steps += [(f"ATSH {DEFAULT_HEADER}", "OK"), ("ATH1" if headers_on else "ATH0", "OK")]
         if not self._bus.default:
             steps += self._leave_steps()
         stop = None
