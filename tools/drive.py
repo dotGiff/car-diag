@@ -22,15 +22,15 @@ start  Checks the adapter is plugged in, then starts (in the background, so they
        Why and when it started goes in logs/<date>_test_drive_<HHMM>_start.json and `drive status`:
        --trigger key_on / engine_running / booted_running / car_on come from auto_drive (the Pi's key-on watcher);
        without --trigger the drive is marked "manual". Logging can start before the drive (at key on, or
-       parked at idle): the drive clock starts at the first moving row (speed above 0), and `status` / `stop`
-       report drive time from there, logging time apart, and add when the car first moved to <stem>_start.json.
+       parked at idle) and run on after parking: drive time is moving time (speed above 0), and `status` /
+       `stop` report it with when the car first moved, logging time apart, and add those to <stem>_start.json.
 stop   Stops all three cleanly (the logger saves its file), says "Drive stopped", prints a short summary
        (alerts, and any captures: logs/<drive>_capture_*.json, saved when a new engine code appeared),
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
        --apply also saves your remarks into scorecard.json; they set no check until Claude reads them with
        `drive_notes pending` / `decide`). Same clock for log and memo, so no --start time is needed.
        Ends with the Drive upload line: how many files (the new log among them) aren't in Google Drive yet.
-status What's running, drive time since the car first moved (logging time apart), and the latest log row.
+status What's running, drive (moving) time since the car first moved (logging time apart), the latest log row.
 
 Mic DEVICE (or env CAR_DIAG_MIC): macOS an AVFoundation audio index (default 0), Linux an ALSA device
 (default "default"; a USB mic on a Pi is usually plughw:<card>,0, see `drive mics`), Windows a DirectShow
@@ -439,7 +439,8 @@ def csv_stats(path):
     return {"rows": len(lines) - 1, "from": g(first, "wall"), "to": g(last, "wall"), "last": dict(zip(hdr, last))}
 
 
-DRIVE_CLOCK_RULE = "starts at the first moving row (speed above 0); logging may start earlier"
+DRIVE_CLOCK_RULE = ("drive time = moving time (speed above 0), from the first moving row; logging may start earlier "
+                    "and run on after parking")
 
 
 def start_json(st):
@@ -451,13 +452,15 @@ def clock_line(st):
     """Drive time from the first moving row (#99), logging time apart; once the car has moved, when it first moved
     goes into <stem>_start.json. Never raises: a summary line must not break status or stop."""
     try:
-        c = drive_clock.clock(st["log"])
         p = start_json(st)
-        if c and c["moved"] and p and p.exists():
-            rec = json.loads(p.read_text(encoding="utf-8"))
-            rec.update(drive_clock.record(c))
-            rec.setdefault("drive_clock", DRIVE_CLOCK_RULE)
-            p.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+        rec = json.loads(p.read_text(encoding="utf-8")) if p and p.exists() else None
+        said = str((rec or {}).get("owner_said_driving_at") or "").split(" ")[-1] or None   # car_checks' Enter
+        c = drive_clock.clock(st["log"], said_wall=said)
+        if c and c["moved"] and rec is not None:
+            new = {**rec, **drive_clock.record(c)}
+            new.setdefault("drive_clock", DRIVE_CLOCK_RULE)
+            if new != rec:   # only when a value changed: `status` is run often
+                p.write_text(json.dumps(new, indent=2), encoding="utf-8")
         return drive_clock.describe(c) if c else None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None

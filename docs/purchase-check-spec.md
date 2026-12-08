@@ -215,7 +215,7 @@ Claude reads each photo; the tool records typed results and never judges a photo
 ### tools/drive_watch.py (`./diag run drive_watch <csv> [--every 300] [--watch k=v...]`)
 Run under the Monitor tool. Starts at the current end of the file. Prints one line per event:
 - `ALERT ...` immediately: coolant > 108 °C, module_V < 12.8 or > 15.0 while running, wideband λ > 1.10 sustained 10 s at > 30 mph, no new rows for 60 s (then exits after 180 s with `ENDED ...`).
-- `SUMMARY ...` every `--every` seconds (default 300): time, drive time since the first moving row ("not moving yet" before it; a `MOVING` line marks that row once), speed min/avg/max, rpm avg/max, total trim B1/B2 by idle vs moving, λ medians, coolant, volts, downstream O2 crossings B1/B2.
+- `SUMMARY ...` every `--every` seconds (default 300): time, moving time (speed > 0) since the first moving row ("not moving yet" before it; a `MOVING` line marks that row once, not repeated when the watcher is re-armed), speed min/avg/max, rpm avg/max, total trim B1/B2 by idle vs moving, λ medians, coolant, volts, downstream O2 crossings B1/B2.
 Forward-fills slow PIDs (speed, coolant, etc.) before analysis.
 
 ### tools/drive_notes.py (`./diag run drive_notes transcribe|analyze|run|pending|decide ...`)

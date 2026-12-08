@@ -12,10 +12,11 @@ Each stdout line is one notification, so output is sparse and flushed per line:
   WATCHING ...  once at start
   ALERT ...     immediately: coolant hot, charging voltage out of range while running, sustained lean
                 at speed, log stalled (no new rows for 60 s)
-  MOVING ...    once, at the first row with speed above 0: the drive clock starts there (#99). Logging may
-                start earlier (key on, parked idle); that time is never counted as drive time
-  SUMMARY ...   every --every seconds: drive time since the car first moved ("drive 12min", or "not moving
-                yet"), then speed, rpm, total fuel trim (idle vs moving), wideband λ medians,
+  MOVING ...    once, at the first row of the log with speed above 0: the drive clock starts there (#99).
+                Logging may start earlier (key on, parked idle) and run on after parking; that time is never
+                drive time. A watcher re-armed on a log that already moved reads the saved rows first: no MOVING
+  SUMMARY ...   every --every seconds: drive time = moving time (speed above 0) since the car first moved
+                ("drive 12min moving", or "not moving yet"), then speed, rpm, total fuel trim (idle vs moving), wideband λ medians,
                 coolant, volts, downstream O2 0.45 V crossings, for the rows since the last summary
   WATCH ...     (--evap only) once, when fuel level leaves 25–75%: the evap monitor won't run this drive
   ALERT ... capture   a capture trigger fired (new engine code / check engine light): the logger saved
@@ -52,6 +53,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import platform_util as pu  # noqa: E402
 import capture  # noqa: E402
+import drive_clock  # noqa: E402
 
 KPH_MPH = 0.621371
 DEFAULTS = {"coolant_max": 108.0, "volts_min": 12.8, "volts_max": 15.0, "lambda_max": 1.10,
@@ -150,9 +152,16 @@ class Watch:
         self.tot = {"mph": 0.0, "rpm": 0.0, "cool": None, "vmin": None, "vmax": None}
         self.alerts = 0
         self.running_since = None
-        self.move_t, self.move_wall, self.last_t = None, None, None   # the drive clock: first moving row (#99)
+        # the drive clock (#99): first moving row, and moving seconds (speed above 0, forward-filled)
+        self.move_t, self.move_wall, self.last_t, self.moving_s, self.prev_mph = None, None, None, 0.0, None
         self.ep = {"hot": Episode(2), "vlow": Episode(3), "vhigh": Episode(3),
                    "leanB1": Episode(th["lambda_secs"]), "leanB2": Episode(th["lambda_secs"])}
+
+    def seed(self, c):
+        """A watcher started at the end of a saved log: take the drive clock from the saved rows
+        (drive_clock.clock), so a re-arm neither says MOVING again nor restarts drive time at 0."""
+        if c and c.get("moved"):
+            self.move_t, self.move_wall, self.moving_s = c["move_t"], c["move_wall"], c["moving_s"]
 
     def say(self, words):
         if self.speak:
@@ -184,7 +193,9 @@ class Watch:
         self.first_wall = self.first_wall or r["wall"]
         self.last_wall = r["wall"]
         if r.get("t_s") is not None:
-            self.last_t = r["t_s"]
+            if self.last_t is not None and self.prev_mph and self.prev_mph > 0 and r["t_s"] > self.last_t:
+                self.moving_s += r["t_s"] - self.last_t
+            self.last_t, self.prev_mph = r["t_s"], r["mph"]
             if self.move_t is None and r["mph"] is not None and r["mph"] > 0:
                 self.move_t, self.move_wall = r["t_s"], r["wall"]
                 emit(f"MOVING {r['wall']} the car first moved: the drive clock starts now")
@@ -245,10 +256,10 @@ class Watch:
                            f"Bank {bank[1]} running lean at speed.")
 
     def drive_clock(self):
-        """Drive time from the first moving row, never from the first logged row (#99)."""
-        if self.move_t is None or self.last_t is None:
+        """Drive time = moving time (speed above 0), never logging time: parked idle before or after (#99)."""
+        if self.move_t is None:
             return "not moving yet"
-        return f"drive {max(0.0, self.last_t - self.move_t) / 60:.0f}min"
+        return f"drive {self.moving_s / 60:.0f}min moving"
 
     def summary(self, period):
         w, self.win = self.win, []
@@ -321,7 +332,8 @@ def main():
     a = ap.parse_args()
     th = parse_overrides(a.watch)
     tail, w = Tail(a.csv), Watch(th, evap=a.evap, speak=a.speak)
-    tail.ready()
+    if tail.ready() and tail.from_end:   # re-armed on a saved log: its drive clock comes from the saved rows
+        w.seed(drive_clock.clock(a.csv))
     caps = capture.CaptureWatch(a.csv)  # only captures written after the watch starts
     emit(f"WATCHING {a.csv} ({'from current end' if tail.header else 'waiting for file'}); "
          f"SUMMARY every {a.every:.0f}s, ENDED after {th['end']:.0f}s without rows "

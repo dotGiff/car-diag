@@ -57,6 +57,9 @@ class Car:
         self.drive_rate = 2.0       # rows per second of the drive the fake logs
         self.drive_s = 900          # logging length (start to stop)
         self.idle_s = 0             # #99: parked at idle (speed 0) this long before the car moves
+        self.park_s = 0             # #99: parked at idle at the end, logger still running
+        self.log_lag_s = 15         # the logger's first row comes this long after `drive start`
+        self.wall0 = None
         self.drive_cols = ["dtc_mil", "dtc_count"]   # the drive logger's code-watch columns
         self.logger_out = "Logging 12 PIDs to logs/x.csv\n"   # what the drive's logger printed (<stem>_obd.out)
         self.captures = []          # (trigger, new_codes)
@@ -220,8 +223,9 @@ class Car:
         return self._enhanced("enhanced_read", {"1E1C": self.tft, **{d: m for d, m in zip(ENH[1:], misf)}})
 
     # -------------------------------------------------------------- logs
-    def write_csv(self, path, rows, rate, cols=(), filled=None, idle_s=None):
-        """idle_s (drive logs): a speed_kph column, 0 for the first idle_s seconds (parked at idle), then 48."""
+    def write_csv(self, path, rows, rate, cols=(), filled=None, idle_s=None, park_after=None, wall0=None):
+        """idle_s (drive logs): a speed_kph column, 0 for the first idle_s seconds (parked at idle), then 48, and 0
+        again after park_after seconds (parked, logger still running). wall0: the wall clock of t_s 0."""
         path.parent.mkdir(exist_ok=True)
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
@@ -229,8 +233,15 @@ class Car:
             for i in range(rows):
                 v = "3" if filled is None or i < filled else ""
                 t = round(i / rate, 2)
-                w.writerow([t, "10:00:00", 750, *([v] * len(cols))]
-                           + ([0 if t < idle_s else 48] if idle_s is not None else []))
+                wall = (wall0 + dt.timedelta(seconds=t)).strftime("%H:%M:%S") if wall0 else "10:00:00"
+                moving = idle_s is not None and t >= idle_s and (park_after is None or t < park_after)
+                w.writerow([t, wall, 750, *([v] * len(cols))]
+                           + ([48 if moving else 0] if idle_s is not None else []))
+
+    def drive_rows(self, rows):
+        park = self.drive_s - self.park_s if self.park_s else None
+        self.write_csv(self.drive_csv, rows, self.drive_rate, self.drive_cols, idle_s=self.idle_s,
+                       park_after=park, wall0=self.wall0)
 
     def obd_log(self, args):
         name = args[1]
@@ -266,7 +277,11 @@ class Car:
         assert "--enhanced" not in args
         rel = f"logs/{DAY}_test_drive_1100.csv"
         self.drive_csv = self.vdir / rel
-        self.write_csv(self.drive_csv, 1, self.drive_rate, self.drive_cols, idle_s=self.idle_s)
+        # the logger's t_s 0 is after `drive start` (it connects first): its wall clock starts log_lag_s later
+        self.wall0 = dt.datetime.now() + dt.timedelta(seconds=self.log_lag_s)
+        self.drive_rows(1)
+        (self.vdir / "logs" / f"{self.drive_csv.stem}_start.json").write_text(
+            json.dumps({"reason": "manual", "log": rel}), encoding="utf-8")
         out = self.vdir / "logs" / f"{self.drive_csv.stem}_obd.out"
         out.write_text(self.logger_out, encoding="utf-8")
         (self.vdir / "logs" / ".drive.json").write_text(json.dumps(
@@ -275,8 +290,7 @@ class Car:
         return 0, f"Starting drive {DAY} 11:00\n  Logger running → {rel}\nStop after parking: drive stop\n"
 
     def dstop(self, args):
-        self.write_csv(self.drive_csv, int(self.drive_rate * self.drive_s) + 1, self.drive_rate, self.drive_cols,
-                       idle_s=self.idle_s)
+        self.drive_rows(int(self.drive_rate * self.drive_s) + 1)
         st = json.loads((self.vdir / "logs" / ".drive.json").read_text())
         if self.stop_rc:
             return self.stop_rc, "Traceback (most recent call last):\nOSError: disk full\n"
@@ -636,7 +650,7 @@ class PhaseC(Base):
         self.assertEqual(g["86.rate"], cc.SKIP)
         self.assertIn("no baseline", st["items"]["86.rate"]["reason"])
         self.assertEqual(g["86.captures"], cc.SKIP)
-        self.assertIn("Logging. Press Enter as you pull away.", self.said)
+        self.assertIn("Logging. Press Enter when you're ready to drive, still parked.", self.said)
         self.assertEqual(self.car.calls[-2:], ["drive start", "drive stop"])
 
     def test_short_earlier_drive_is_no_baseline(self):
@@ -822,7 +836,7 @@ class NoTerminal(Base):
         self.assertEqual(self.asked, [])
         self.assertEqual(st["phases"]["drive"]["status"], "driving")
         self.assertIn("car_checks parked", st["phases"]["drive"]["reason"])
-        self.assertIn("Logging. The 15 minutes start when the car moves. Park, then run car checks parked.", self.said)
+        self.assertIn("Logging. The 15 minutes count only while the car moves. Park, then run car checks parked.", self.said)
         self.assertEqual(self.car.calls[-1], "drive start")
         self.assertNotIn("cloud plan", self.car.calls)     # nothing after the drive starts
         rc, st = self.run_(interactive=False, resume=True)  # a resume while driving keeps driving
@@ -1046,8 +1060,8 @@ class DriveStopConfirmed(Base):
 
 
 class DriveClock(Base):
-    """#99: logging may start long before the drive (parked at idle); the 15 minutes count from the first moving
-    row (speed > 0) or the owner's "I'm driving", never from `drive start`."""
+    """#99: logging may start long before the drive (parked at idle) and run on after parking; the 15 minutes are
+    moving time (speed > 0) from the log, never time since `drive start`."""
 
     def test_20_min_idle_then_3_min_drive_is_short(self):
         """The Dec 5 case, no terminal: 20 min parked at idle, then 3 min of driving = 3 min, not 23."""
@@ -1056,20 +1070,29 @@ class DriveClock(Base):
         rc, st = self.run_(parked=True, interactive=False)
         r = st["items"]["86.drive"]
         self.assertEqual(r["grade"], cc.LOOK)
-        self.assertIn("drive was 3.0 min from the first moving row (logging ran 23.0 min, 20.0 of it before)",
-                      r["reason"])
-        self.assertTrue(any("driving 3.0 min since the car first moved" in e for e in r["evidence"]))
+        self.assertIn("drive was 3.0 min moving (logging ran 23.0 min, 20.0 of it parked or stopped)", r["reason"])
+        self.assertTrue(any("driving 3.0 min moving since the car first moved" in e for e in r["evidence"]))
         self.assertEqual(st["items"]["86.rate"]["grade"], cc.LOOK)
         clk = st["context"]["drive_clock"]
-        self.assertEqual((clk["first_moving_t_s"], clk["drive_s"], clk["logging_before_drive_s"]),
+        self.assertEqual((clk["first_moving_t_s"], clk["moving_s"], clk["logging_before_drive_s"]),
                          (1200.0, 180.0, 1200.0))
 
-    def test_20_min_idle_then_16_min_drive_passes_on_drive_time(self):
+    def test_20_min_idle_then_16_min_drive_passes_on_moving_time(self):
         self.car.idle_s, self.car.drive_s = 1200, 1200 + 960
         self.run_("drive", interactive=False)
         rc, st = self.run_(parked=True, interactive=False)
         self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
-        self.assertIn("drove 16.0 min from the first moving row", st["items"]["86.drive"]["reason"])
+        self.assertIn("drove 16.0 min moving", st["items"]["86.drive"]["reason"])
+
+    def test_idling_after_parking_is_not_drive_time(self):
+        """3 min of driving, then 13 min parked with the logger still running: 3 min, not 16."""
+        self.car.idle_s, self.car.drive_s, self.car.park_s = 0, 960, 780
+        self.run_("drive", interactive=False)
+        rc, st = self.run_(parked=True, interactive=False)
+        self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
+        self.assertIn("drive was 3.0 min moving", st["items"]["86.drive"]["reason"])
+        clk = st["context"]["drive_clock"]
+        self.assertEqual((clk["drive_s"], clk["logging_after_drive_s"]), (180.0, 780.0))
 
     def test_never_moved_is_not_a_drive(self):
         """Speed 0 the whole time: the drive clock never started, whatever the logging time."""
@@ -1080,6 +1103,27 @@ class DriveClock(Base):
         self.assertIn("the car never moved in the log (speed 0 for all 30.0 min of logging)",
                       st["items"]["86.drive"]["reason"])
 
+    def test_enter_then_30_min_idle_without_moving_is_not_a_drive(self):
+        """The owner pressed Enter ("ready to drive") but the car idled 30 min and never moved: no drive."""
+        self.car.idle_s, self.car.drive_s = 10 ** 6, 1800
+        self.answers = ["", "", ""]
+        rc, st = self.run_("drive")
+        self.assertTrue(st["context"]["driving_at"])
+        self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
+        self.assertIn("the car never moved", st["items"]["86.drive"]["reason"])
+
+    def test_owner_lead_is_capped_before_the_first_move(self):
+        """Enter at drive start, then 20 min parked idle, then 16 min of driving: passes on moving time, and the
+        owner's start counts at most 2 min before the first moving row (matched on the log's wall clock)."""
+        self.car.idle_s, self.car.drive_s = 1200, 1200 + 960
+        self.answers = ["", "", ""]
+        rc, st = self.run_("drive")
+        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
+        self.assertIn("drove 16.0 min moving", st["items"]["86.drive"]["reason"])
+        clk = st["context"]["drive_clock"]
+        self.assertEqual((clk["drive_clock_start"], clk["logging_before_drive_s"], clk["drive_s"]),
+                         ("owner", 1080.0, 1080.0))
+
     def test_no_speed_column_is_never_a_pass(self):
         self.car.idle_s = None
         self.run_("drive", interactive=False)
@@ -1087,35 +1131,37 @@ class DriveClock(Base):
         self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
         self.assertIn("can't tell when the drive began", st["items"]["86.drive"]["reason"])
 
-    def test_interactive_asks_pull_away_before_parked(self):
-        """The terminal path: drive start, then "Press Enter as you pull away", then "after you've parked"."""
+    def test_interactive_asks_ready_while_parked_then_parked(self):
+        """The terminal path: drive start, then "ready to drive, car still parked", then "after you've parked".
+        Nobody is asked to touch the laptop while the car moves."""
         self.answers = ["", "", ""]
         rc, st = self.run_("drive")
-        asked = [a for a in self.asked if "pull away" in a or "parked" in a]
+        asked = [a for a in self.asked if "ready to drive" in a or "parked" in a]
         self.assertEqual(len(asked), 2)
-        self.assertIn("Press Enter as you pull away", asked[0])
+        self.assertIn("Press Enter when you're ready to drive, car still parked (or have a passenger press it)",
+                      asked[0])
         self.assertIn("after you've parked", asked[1])
-        self.assertIn("Logging. Press Enter as you pull away.", self.said)
+        self.assertFalse(any("pull away" in a for a in self.asked + self.said))
+        self.assertIn("Logging. Press Enter when you're ready to drive, still parked.", self.said)
         self.assertNotIn("Drive 15 minutes", self.said[0])   # nothing counts until the owner drives
         self.assertTrue(st["context"]["driving_at"])
 
+    def test_owner_driving_time_goes_into_start_json(self):
+        self.answers = ["", "", ""]
+        rc, st = self.run_("drive")
+        rec = json.loads((self.vdir / "logs" / f"{DAY}_test_drive_1100_start.json").read_text())
+        self.assertEqual(rec["owner_said_driving_at"], st["context"]["driving_at"])
+        self.assertEqual(rec["reason"], "manual")
+
     def test_interactive_idle_with_p_counts_from_first_move(self):
-        """The owner idled 20 min, drove 3, and answered 'p' (already parked): the clock is the first moving row."""
+        """The owner idled 20 min, drove 3, and answered 'p' (already parked): moving time from the log."""
         self.car.idle_s, self.car.drive_s = 1200, 1380
         self.answers = ["", "p"]
         rc, st = self.run_("drive")
         self.assertEqual(sum("after you've parked" in a for a in self.asked), 0)
         self.assertIsNone(st["context"]["driving_at"])
         self.assertEqual(self.grades(st)["86.drive"], cc.LOOK)
-        self.assertIn("drive was 3.0 min from the first moving row", st["items"]["86.drive"]["reason"])
-
-    def test_said_driving_starts_the_clock_before_movement(self):
-        """An explicit "I'm driving" (Enter at pull-away) counts from then, even before the first moving row."""
-        self.car.idle_s, self.car.drive_s = 60, 960
-        self.answers = ["", "", ""]
-        rc, st = self.run_("drive")
-        self.assertEqual(self.grades(st)["86.drive"], cc.PASS)
-        self.assertIn("from when you said you were driving", st["items"]["86.drive"]["reason"])
+        self.assertIn("drive was 3.0 min moving", st["items"]["86.drive"]["reason"])
 
 
 class Round5(Base):
@@ -1128,7 +1174,7 @@ class Round5(Base):
         rc, st = self.run_("drive")
         for k in ("86.drive", "86.rate"):
             self.assertEqual(st["items"][k]["grade"], cc.LOOK, k)
-            self.assertIn("drive was 2.0 min from the first moving row, the check needs 15+; drive again", st["items"][k]["reason"])
+            self.assertIn("drive was 2.0 min moving, the check needs 15+; drive again", st["items"][k]["reason"])
 
     def test_hand_stop_is_never_a_pass(self):
         self.run_("drive", interactive=False)
