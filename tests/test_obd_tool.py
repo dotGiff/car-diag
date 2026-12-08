@@ -327,13 +327,21 @@ class RawGuardAllowList(unittest.TestCase):
 class FakeElm:
     """Adapter stand-in for `raw`: replies[cmd] is a list of successive replies (the last repeats)."""
 
-    def __init__(self, replies):
+    def __init__(self, replies, late=None, clock=None, cmd_s=1.0):
         self.replies, self.sent, self.closed = {k: list(v) for k, v in replies.items()}, [], False
+        self.late = list(late or [])     # successive Elm.more() replies ([] = nothing more)
+        self.clock, self.cmd_s = clock, cmd_s
 
     def cmd(self, c, wait=5.0):
         self.sent.append(c)
+        if self.clock is not None:
+            self.clock[0] += self.cmd_s
         seq = self.replies.get(c, [["OK"]])
         return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    def more(self, wait=1.0):
+        self.sent.append("<more>")
+        return self.late.pop(0) if self.late else []
 
     def close(self):
         self.closed = True
@@ -346,12 +354,18 @@ KEY_OFF = ["SEARCHING...", "UNABLE TO CONNECT"]
 class RawKeyOff(unittest.TestCase):
     """#103: a key-off batch says "key off" once, not UNABLE TO CONNECT per PID."""
 
-    def run_raw(self, args, replies):
+    def run_raw(self, args, replies, late=None, cmd_s=1.0):
         import io
         from unittest import mock
-        e, out, slept = FakeElm(replies), io.StringIO(), []
+        clock = [1000.0]   # fake monotonic clock: each request takes cmd_s, each sleep its seconds
+
+        def sleep(s):
+            slept.append(s)
+            clock[0] += s
+        e, out, slept = FakeElm(replies, late, clock, cmd_s), io.StringIO(), []
         with mock.patch.object(obd_tool, "open_adapter", return_value=e), \
-                mock.patch.object(obd_tool.time, "sleep", side_effect=slept.append), mock.patch("sys.stdout", out):
+                mock.patch.object(obd_tool.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(obd_tool.time, "sleep", side_effect=sleep), mock.patch("sys.stdout", out):
             try:
                 obd_tool.raw(args)
                 rc = 0
@@ -393,10 +407,43 @@ class RawKeyOff(unittest.TestCase):
         self.assertIn("010C: ['41 0C 00 00']", out)
         self.assertIn("0105: ['41 05 3C']", out)
 
-    def test_wait_gives_up(self):
-        rc, out, e, slept = self.run_raw(["--wait", "4", "010C", "0105"], {"010C": [KEY_OFF]})
+    def test_wait_gives_up_on_a_wall_clock_deadline(self):
+        """Review: each re-ask takes up to 10 s with the key off, so --wait counts real time, not just sleeps."""
+        rc, out, e, slept = self.run_raw(["--wait", "60", "010C", "0105"], {"010C": [KEY_OFF]}, cmd_s=10.0)
         self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
-        self.assertEqual(sum(slept), 4)
+        self.assertEqual(out.count("KEY OFF:"), 1)
+        self.assertNotIn("0105", e.sent)
+        asks = e.sent.count("010C")
+        # 60 s at 12 s per (2 s sleep + 10 s ask): 1 first ask + 5 re-asks, not 30 re-asks (sleep sum = 60)
+        self.assertLessEqual(asks, 6)
+        self.assertLess(sum(slept), 60)
+
+    def test_wait_short_deadline(self):
+        rc, out, e, slept = self.run_raw(["--wait", "4", "010C"], {"010C": [KEY_OFF]})
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertLessEqual(sum(slept), 4)
+        self.assertEqual(out.count("KEY OFF:"), 1)
+
+    def test_searching_only_reads_the_late_reply(self):
+        """Review: a reply that is only SEARCHING... (search outlasted the wait) is read on, so a late UNABLE TO
+        CONNECT isn't lost and 0105 never goes to a busy adapter."""
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["SEARCHING..."]]}, late=[["UNABLE TO CONNECT"]])
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertEqual(e.sent, ["010C", "<more>"])
+        self.assertEqual(out.count("KEY OFF:"), 1)
+        self.assertIn("Skipped (key off): 0105", out)
+
+    def test_searching_only_late_data_is_printed(self):
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["SEARCHING..."]], "0105": [["41 05 7B"]]},
+                                     late=[["41 0C 00 00"]])
+        self.assertEqual(rc, 0)
+        self.assertIn("010C: ['SEARCHING...', '41 0C 00 00']", out)
+        self.assertIn("0105: ['41 05 7B']", out)
+
+    def test_searching_with_nothing_late_asks_once_more_then_key_off(self):
+        rc, out, e, _ = self.run_raw(["010C", "0105"], {"010C": [["SEARCHING..."]]})
+        self.assertEqual(rc, obd_tool.KEY_OFF_EXIT)
+        self.assertEqual(e.sent, ["010C", "<more>", "010C"])   # one retry, then the key-off check
         self.assertEqual(out.count("KEY OFF:"), 1)
         self.assertNotIn("0105", e.sent)
 

@@ -252,7 +252,7 @@ def main(argv=None):
         import contextlib
         import platform_util as pu
         with contextlib.redirect_stdout(sys.stderr if a.json else sys.stdout):  # keep --json output clean
-            pu.speak(r["say"][a.audience], wait=True)
+            pu.say_cue(r["say"][a.audience], wait=True)
     return r
 
 

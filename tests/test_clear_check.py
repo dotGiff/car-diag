@@ -173,11 +173,14 @@ class Cli(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             r = json.loads(self.run_cli("--json", "--speak"))
         self.assertEqual(r["verdict"], "recent")
-        self.assertIn(">> Codes were cleared recently. Ask the seller why.", err.getvalue())
+        # #103: the spoken line is printed as a CUE line (on stderr with --json, so the JSON stays clean)
+        self.assertRegex(err.getvalue(), r"CUE \d\d:\d\d:\d\d Codes were cleared recently\. Ask the seller why\.")
 
     def test_speak_prints_when_voice_off(self):
         text = self.run_cli("--speak")
-        self.assertTrue(text.rstrip().endswith(">> Codes were cleared recently. Ask the seller why."))
+        self.assertRegex(text.rstrip().splitlines()[-1],
+                         r"^CUE \d\d:\d\d:\d\d Codes were cleared recently\. Ask the seller why\.$")
+        self.assertNotIn(">>", text)   # printed once, not again by platform_util.speak
 
     def test_runs_through_diag(self):
         env = dict(os.environ, CAR_DIAG_VOICE="0")

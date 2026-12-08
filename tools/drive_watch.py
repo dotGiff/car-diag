@@ -153,11 +153,7 @@ class Watch:
         """--speak: print `CUE HH:MM:SS words` (the same line `cue` prints, so the session can write the spoken
         words in chat), then say them; a speech failure never stops the watch."""
         if self.speak:
-            emit(f"CUE {time.strftime('%H:%M:%S')} {words}")
-            try:
-                pu.speak(words)
-            except Exception as ex:  # noqa: BLE001
-                emit(f"(not spoken: {ex})")
+            pu.say_cue(words)
 
     def alert(self, msg, words=None):
         self.alerts += 1

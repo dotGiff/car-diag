@@ -56,13 +56,34 @@ class CuePrintsAlways(unittest.TestCase):
         lines = [l.split(" ", 2)[2] for l in out.splitlines() if l.startswith("CUE ")]
         self.assertEqual(lines, ["Hold 2,500", "2", "1", "Let go"])
 
+    def test_drive_watch_voice_off_prints_once(self):
+        """Review: with voice off, platform_util.speak prints `>> words` itself; say_cue never calls it then."""
+        w = drive_watch.Watch(dict(drive_watch.DEFAULTS), speak=True)
+        with mock.patch.dict(os.environ, {"CAR_DIAG_VOICE": "0"}):
+            _, out, _ = run(w.alert, "12:00:00 coolant 112 °C", "Engine overheating.")
+        self.assertEqual(out.count("Engine overheating."), 1)
+        self.assertNotIn(">>", out)
+        self.assertRegex(out, CUE_LINE.format(r"Engine overheating\."))
+
+    def test_other_spoken_lines_print_cue(self):
+        """Review: drive, clear_check, leak_hunt and obd_log's --cue speak only through say_cue."""
+        root = Path(__file__).resolve().parent.parent / "tools"
+        for name in ("drive.py", "clear_check.py", "leak_hunt.py", "obd_log.py", "drive_watch.py", "cue.py"):
+            src = (root / name).read_text(encoding="utf-8")
+            with self.subTest(name):
+                self.assertNotRegex(src, r"(?<![\w.])speak\(|pu\.speak\(")   # say_cue only
+        with mock.patch.dict(os.environ, {"CAR_DIAG_VOICE": "0"}):
+            _, out, _ = run(cue.pu.say_cue, "Drive stopped.")
+        self.assertRegex(out, CUE_LINE.format(r"Drive stopped\."))
+
     def test_drive_watch_speak_prints_the_spoken_words(self):
         w = drive_watch.Watch(dict(drive_watch.DEFAULTS), speak=True)
-        with mock.patch("drive_watch.pu.speak") as sp:
+        with mock.patch("drive_watch.pu.voice_enabled", return_value=True), mock.patch("drive_watch.pu.speak") as sp:
             _, out, _ = run(w.say, "Data back.")
         sp.assert_called_once_with("Data back.")
         self.assertRegex(out, CUE_LINE.format(r"Data back\."))
-        with mock.patch("drive_watch.pu.speak", side_effect=OSError("x")):
+        with mock.patch("drive_watch.pu.voice_enabled", return_value=True), \
+                mock.patch("drive_watch.pu.speak", side_effect=OSError("x")):
             _, out, _ = run(w.say, "Logging. Drive when ready.")   # never stops the watch
         self.assertRegex(out, CUE_LINE.format(r"Logging\. Drive when ready\."))
 
@@ -101,6 +122,21 @@ class Stats(unittest.TestCase):
         self.assertEqual(t, "Last scan 12/05 at 10:14. Check engine light off. 1 stored code: P0456. "
                             "No pending codes. 2 permanent codes: P0456, P0442. 2 monitors not ready. "
                             "Battery 12.4 volts.")
+
+    def test_prefers_newest_key_on_scan(self):
+        self.save("2026-12-05_0900", mil=False, pids={"RPM": {"value": 0, "units": "rpm"}},
+                  codes={"stored": ["P0456"], "pending": [], "permanent": []})
+        self.save("2026-12-05_0930", mil=False, pids={"RPM": {"value": 780.0, "units": "rpm"}},
+                  codes={"stored": [], "pending": [], "permanent": []})
+        t = cue.stats_text(self.v)
+        self.assertTrue(t.startswith("Last scan 12/05 at 09:00."), t)
+        self.assertIn("1 stored code: P0456.", t)
+
+    def test_falls_back_to_newest_when_no_key_on_scan(self):
+        for stamp, rpm in (("2026-12-04_0900", 700.0), ("2026-12-05_0930", 780.0)):
+            self.save(stamp, mil=False, pids={"RPM": {"value": rpm, "units": "rpm"}},
+                      codes={"stored": [], "pending": [], "permanent": []})
+        self.assertTrue(cue.stats_text(self.v).startswith("Last scan 12/05 at 09:30."))
 
     def test_unknowns_are_never_none(self):
         self.save("2026-12-05_1014", mil=None, dtc_undecoded=["03"], not_read=["readiness", "pids"],

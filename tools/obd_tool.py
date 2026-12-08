@@ -586,6 +586,29 @@ def key_off_reply(lines):
     return False
 
 
+def searching_only(lines):
+    """True when the reply is only `SEARCHING...` (or nothing): the protocol search outlasted the wait, so the
+    answer (data or UNABLE TO CONNECT) is still coming and the adapter is busy."""
+    return all("SEARCHING" in l.upper() for l in lines or [])
+
+
+def no_ecu(lines):
+    """Key off / no ECU: UNABLE TO CONNECT or BUS INIT ERROR, or a search that never finished (see raw_ask)."""
+    return key_off_reply(lines) or searching_only(lines)
+
+
+def raw_ask(e, n, wait=10):
+    """Send one request; a SEARCHING...-only reply gets its late lines read (Elm.more), and if there are still none
+    the request is asked once more, so a late UNABLE TO CONNECT isn't lost and the next request never goes to a
+    busy adapter."""
+    r = e.cmd(n, wait=wait)
+    if searching_only(r):
+        r = r + e.more(wait=wait)
+        if searching_only(r):
+            r = e.cmd(n, wait=wait)
+    return r
+
+
 def raw_args(args):
     """(commands, wait seconds) from `raw [--wait S] cmd ...`."""
     cmds, wait, i = [], 0.0, 0
@@ -605,7 +628,8 @@ def raw_args(args):
 def raw(args):
     """Send read-only commands. Key off (UNABLE TO CONNECT): one KEY OFF line, the remaining OBD requests are
     skipped (AT/ST commands still run) and the exit code is KEY_OFF_EXIT; `--wait S` first re-asks that request
-    every KEY_OFF_POLL_S seconds for up to S seconds for the key to come on."""
+    every KEY_OFF_POLL_S seconds until S seconds (wall clock) have passed for the key to come on; a re-ask under
+    way at the deadline may finish past it. A SEARCHING...-only reply is read on / asked once more (raw_ask)."""
     cmds, wait = raw_args(args)
     bad = [(c, blocked(c)) for c in cmds if blocked(c)]
     if bad:  # refuse before touching the adapter
@@ -622,18 +646,19 @@ def raw(args):
             if obd and key_off:
                 skipped.append(c)
                 continue
-            r = e.cmd(n, wait=10)
-            if obd and key_off_reply(r) and wait > 0:
+            r = raw_ask(e, n) if obd else e.cmd(n, wait=10)
+            if obd and no_ecu(r) and wait > 0:
                 print(f"No ECU answered {c} (key off?): waiting up to {wait:.0f} s for the key to come on...",
                       flush=True)
-                waited = 0.0
-                while key_off_reply(r) and waited < wait:
-                    time.sleep(KEY_OFF_POLL_S)
-                    waited += KEY_OFF_POLL_S
-                    r = e.cmd(n, wait=10)
-            if obd and key_off_reply(r):
+                deadline = time.monotonic() + wait   # a real deadline: each re-ask can itself take 10-30 s
+                while no_ecu(r) and time.monotonic() < deadline:
+                    time.sleep(max(0.0, min(KEY_OFF_POLL_S, deadline - time.monotonic())))
+                    if time.monotonic() >= deadline:
+                        break
+                    r = raw_ask(e, n)
+            if obd and no_ecu(r):
                 key_off = c
-                print(f"{KEY_OFF_MARK} no ECU answered {c} (adapter: {' / '.join(r)}). Turn the key on "
+                print(f"{KEY_OFF_MARK} no ECU answered {c} (adapter: {' / '.join(r) or 'no reply'}). Turn the key on "
                       "(engine off is fine), then retry. If the key is on, no engine computer is answering on "
                       "this port.", flush=True)
                 continue

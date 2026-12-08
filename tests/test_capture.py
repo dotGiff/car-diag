@@ -453,7 +453,8 @@ class AroundTheLogger(unittest.TestCase):
         _, p = write_capture(self.v, name="d_test_drive")
         w = drive_watch.Watch(dict(drive_watch.DEFAULTS), speak=True)
         out = io.StringIO()
-        with mock.patch("drive_watch.pu.speak") as sp, contextlib.redirect_stdout(out):
+        with mock.patch("drive_watch.pu.voice_enabled", return_value=True), mock.patch("drive_watch.pu.speak") as sp, \
+                contextlib.redirect_stdout(out):
             for c in seen.new():
                 w.capture(c)
             for c in seen.new():  # second poll: nothing again

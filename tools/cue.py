@@ -17,7 +17,7 @@ Then say TEXT, and optionally:
                        meets COND, then say --then if given (e.g. confirm 'rpm>=2300' after "Raise to 2,500")
 
 Or, instead of TEXT:
-  --stats              say a short summary of the newest saved scan (scans/scan_*): check engine light,
+  --stats              say a short summary of the newest key-on scan (RPM 0 or none; else the newest scan): light,
                        stored/pending/permanent codes, monitors not ready, battery volts. Files only, no adapter.
 
 Prints `CUE HH:MM:SS <text>` for every cue, before speaking (also when voice is off or speech fails), so the
@@ -40,12 +40,7 @@ COUNT_MARKS = (60, 30, 20, 10, 5, 4, 3, 2, 1)
 
 def cue(text):
     """Print `CUE HH:MM:SS text` (always, first, so the session can write it in chat), then speak it."""
-    print(f"CUE {dt.datetime.now():%H:%M:%S} {text}", flush=True)
-    if pu.voice_enabled():  # when off, the CUE line above is the whole output
-        try:
-            pu.speak(text, wait=True)
-        except Exception as ex:  # noqa: BLE001  (speech is extra: the printed line already carries the cue)
-            print(f"cue: not spoken ({ex}); write it in chat", file=sys.stderr, flush=True)
+    pu.say_cue(text, wait=True, stamp=f"{dt.datetime.now():%H:%M:%S}")  # when voice is off, the CUE line is all
 
 
 def _n(n, word):
@@ -53,13 +48,22 @@ def _n(n, word):
 
 
 def stats_text(vdir):
-    """Short spoken summary of the newest saved scan (scans/scan_*): check engine light, codes, monitors not
-    ready, battery volts. Read-only: files only, never the adapter. None when there's no scan."""
+    """Short spoken summary of the newest key-on scan (engine off: RPM 0 or not read), else the newest scan
+    (scans/scan_*): check engine light, codes, monitors not ready, battery volts. Read-only: files only, never
+    the adapter. None when there's no scan."""
     import scan_data as sd
     files = sd.scan_files(vdir)
     if not files:
         return None
-    rec = sd.load_scan(files[-1]) or {}
+    rec = None
+    for p in reversed(files):
+        r = sd.load_scan(p) or {}
+        rpm = ((r.get("pids") or {}).get("RPM") or {}).get("value")
+        if rec is None:
+            rec = r                     # the newest scan: the fallback
+        if rpm in (None, 0, 0.0):
+            rec = r
+            break
     taken = str(rec.get("taken_at") or "")
     parts = [f"Last scan {taken[5:10].replace('-', '/')} at {taken[11:16]}." if len(taken) >= 16 else "Last scan."]
     nr, bad = sd.not_read(rec), sd.unreadable(rec)
@@ -130,7 +134,7 @@ def countdown(secs, then):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="diag <vehicle> cue", description=__doc__.split("\n")[0])
     ap.add_argument("text", nargs="?")
-    ap.add_argument("--stats", action="store_true", help="say a summary of the newest saved scan (read-only)")
+    ap.add_argument("--stats", action="store_true", help="say a summary of the newest key-on scan (read-only)")
     ap.add_argument("--when", metavar="GLOB")
     ap.add_argument("--active", action="store_true")
     ap.add_argument("--until", action="append", default=[], metavar="COND")
