@@ -18,12 +18,15 @@ start  Checks the adapter is plugged in, then starts (in the background, so they
        --enhanced: the logger also reads the make profile's enhanced values (Ford PCM: per-cylinder misfire,
        transmission and head temp, ...) as extra columns on its slow rows (`obd_log --enhanced`; only those
        `module probe` found supported on this car). Off by default.
+       --drive-cue MIN: the watcher says once "MIN minutes driven. Park when safe." (car_checks: 15).
+       --no-ready-cue: the watcher doesn't say "Drive when ready" (car_checks gives its own prompts).
        Returns right away; nobody needs to touch the computer until you park.
        Why and when it started goes in logs/<date>_test_drive_<HHMM>_start.json and `drive status`:
        --trigger key_on / engine_running / booted_running / car_on come from auto_drive (the Pi's key-on watcher);
        without --trigger the drive is marked "manual". Logging can start before the drive (at key on, or
-       parked at idle) and run on after parking: drive time is moving time (speed above 0), and `status` /
-       `stop` report it with when the car first moved, logging time apart, and add those to <stem>_start.json.
+       parked at idle) and run on after parking: drive time runs from the first moving row (speed above 0) to
+       the last (traffic stops count, parked idle doesn't), and `status` / `stop` report it with moving time
+       and logging time apart, and add those to <stem>_start.json.
 stop   Stops all three cleanly (the logger saves its file), says "Drive stopped", prints a short summary
        (alerts, and any captures: logs/<drive>_capture_*.json, saved when a new engine code appeared),
        then, if there's a recording, transcribes it and lines it up with the log (tools/drive_notes.py;
@@ -373,7 +376,10 @@ def start(a):
     if not a.no_watch:
         st["watch"] = str(stem) + "_watch.txt"
         argv = [py, str(ROOT / "tools" / "drive_watch.py"), str(csv_path), "--speak", "--every", "300"]
-        st["watch_pid"] = spawn(argv + (["--evap"] if a.evap else []), st["watch"])
+        argv += ["--evap"] if a.evap else []
+        argv += ["--drive-cue", str(a.drive_cue)] if getattr(a, "drive_cue", None) else []
+        argv += ["--no-ready-cue"] if getattr(a, "no_ready_cue", False) else []
+        st["watch_pid"] = spawn(argv, st["watch"])
     if a.mic is not None:
         dev = a.mic or os.environ.get("CAR_DIAG_MIC", "")
         st["memo"] = str(stem) + "_memo.mka"
@@ -439,8 +445,8 @@ def csv_stats(path):
     return {"rows": len(lines) - 1, "from": g(first, "wall"), "to": g(last, "wall"), "last": dict(zip(hdr, last))}
 
 
-DRIVE_CLOCK_RULE = ("drive time = moving time (speed above 0), from the first moving row; logging may start earlier "
-                    "and run on after parking")
+DRIVE_CLOCK_RULE = ("drive time = first moving row (speed above 0) to the last, traffic stops included; logging may "
+                    "start earlier and run on after parking")
 
 
 def start_json(st):
@@ -575,6 +581,10 @@ def main():
     s.add_argument("--trigger", help="why it started (auto_drive: key_on, engine_running, booted_running, car_on)")
     s.add_argument("--trigger-at", help="when the trigger happened, YYYY-MM-DD HH:MM:SS")
     s.add_argument("--trigger-note", help="the reason in words, for the report")
+    s.add_argument("--drive-cue", type=float, metavar="MIN",
+                   help="the watcher says once \"MIN minutes driven. Park when safe.\" (drive time, #99)")
+    s.add_argument("--no-ready-cue", action="store_true",
+                   help="the watcher doesn't say \"Drive when ready\" (car_checks gives its own prompts)")
     s.add_argument("--enhanced", action="store_true",
                    help="also log the make profile's enhanced values (obd_log --enhanced)")
     sub.add_parser("status")
