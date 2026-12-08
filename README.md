@@ -9,11 +9,12 @@ It grew out of fixing a 2012 Ford Fusion: two intake vacuum leaks found by spray
 > **Read-only by default.** The tools only read data (OBD modes 01/02/03/05/06/07/09/0A). Clearing codes needs an explicit `--yes` and only runs key-on, engine-off. Nothing writes to the car's computer. This is a helper, not a mechanic. Check safety-critical work with a professional.
 
 ## What you need
-- **An OBD-II adapter.** Built and tested with an **OBDLink EX** (USB, STN2232, ELM327-compatible). Other ELM327/STN USB adapters should work. Bluetooth adapters are untested.
-- **A car from 1996 or later** (US OBD-II). Built on a CAN car (2008+). Older protocols should work through the adapter's auto-detect but are untested.
-- **macOS** (tested with a car), **Linux** or **Windows** (should work, untested with hardware). See [Platforms](#platforms).
-- **Python 3.10+**, and **Claude Code** for the skills. The tools also work on their own from the command line.
-- Optional: **ffmpeg** for voice-recording drive narration.
+- **Claude Code** for the skills. It needs a paid Claude plan (a subscription or API billing). The tools also work on their own from the command line, no Claude needed: see [Try it without a car](#try-it-without-a-car).
+- **An OBD-II adapter.** Built and tested with an **OBDLink EX** (USB, FTDI, STN2232, ELM327-compatible). Other USB ELM327/STN adapters should work: port detection picks up FTDI, CH340, CP210x and Prolific USB serial chips, or a port whose name says OBDLink, STN, ELM327 or OBD. **Bluetooth and Wi-Fi adapters are untested.** The tools open a serial port only, so a Wi-Fi (TCP) adapter won't connect; a Bluetooth adapter paired as a serial port might, with `--port`.
+- **A computer:** macOS (tested with a car), Linux or Windows (should work, untested with hardware). See [Platforms](#platforms). Or a **Raspberry Pi** in the car ([docs/raspberry-pi.md](docs/raspberry-pi.md)): the tools run offline, but talking to Claude needs internet, e.g. your phone's hotspot.
+- **A car from 1996 or later** (US OBD-II). Built on a CAN car (2008+). Older protocols should work through the adapter's auto-detect but are untested. EU (EOBD) cars: the generic modes will likely work, but that's untested.
+- **Ford for the extras.** Manufacturer-enhanced data (Mode 22 values, other modules' codes) has a Ford profile only so far. Every other make gets generic OBD-II. NHTSA recall and complaint lookups are US-only.
+- **Python 3.10+.** Optional: **ffmpeg** for voice-recording drive narration.
 
 ## Setup
 ```sh
@@ -22,6 +23,20 @@ git clone <this repo> car-diag && cd car-diag
 claude                     # start Claude Code here; CLAUDE.md and the skills load automatically
 ```
 Then just talk to it: *"New car: 2015 Honda Civic, check engine light is on, adapter's plugged in."* For a new vehicle, Claude creates `vehicles/<year-make-model>/` with a profile and does a baseline scan.
+
+## Try it without a car
+`examples/2012-ford-fusion/` is a real car's data (VIN masked). After `./setup.sh`, these run with no adapter and change no files:
+```sh
+./diag list                                              # vehicles, examples and tools
+./diag run lean_check trims examples/2012-ford-fusion    # idle vs 2,500 trims → "vacuum leak, both banks"
+./diag run cat_check examples/2012-ford-fusion           # bank 2 converter failing, but fix the vacuum leak first
+./diag run trend examples/2012-ford-fusion               # Mode 06 results over time: catalyst bank 2 getting worse
+./diag run clear_check examples/2012-ford-fusion         # were the codes cleared recently? (no: 1,212 mi ago)
+./diag examples/2012-ford-fusion module info             # the Ford make profile: modules and Mode 22 values
+```
+To grade it as a purchase and render its HTML report, see [examples/README.md](examples/README.md). `scorecard grade` and `render` write into the example folder (`scorecard.json`, `reports/`); `git checkout examples/` undoes that.
+
+**Without Claude:** every tool runs from the shell the same way. `./diag help` lists the commands.
 
 ## Skills (`.claude/skills/`)
 | Skill | When | What it does |
@@ -199,6 +214,8 @@ Triggers are a data-only list in `tools/triggers.json`, so a later trigger is a 
 ## Your data stays local
 `vehicles/` (VINs, logs, photos, reports), `devlog/` entries and session handoffs are git-ignored. Only the tools, skills and docs are tracked. `cloud sync` copies `devlog/` and owned cars from `vehicles/` (not prospects, audio/video or files over 10 MB) to a repo named `car-diag-devlog` (on GitHub over SSH, owned by the account you set up; create it private), refuses remotes with any other name, host or HTTPS, and refuses to push if the repo can be read anonymously (public). It never pushes to this public repo. Drive narration is transcribed on your machine. `nhtsa.py` sends only the VIN or make/model/year to NHTSA's public API.
 
+When you use Claude, the commands it runs and their output (VIN, codes, logs) go to Anthropic as part of the conversation. The optional backup (`cloud sync`: devlog, car files, scans, logs) goes only to your own private GitHub repo `car-diag-devlog`, and only if you set it up.
+
 ## Layout
 ```
 CLAUDE.md            playbook: process, ground rules, analysis rules, tooling lessons
@@ -223,15 +240,14 @@ devlog/              optional decision log (format in devlog/README.md; entries 
 | **Linux** | Should work, untested with hardware | `sudo apt install python3-venv ffmpeg espeak-ng`, then `./setup.sh`. The adapter is `/dev/ttyUSB0` (or `ttyACM0`); add yourself to the `dialout` group (`sudo usermod -aG dialout $USER`, then log out and in) to open it without sudo. Speech uses `spd-say` or `espeak-ng`/`espeak`; keep-awake uses `systemd-inhibit` when present. |
 | **Windows** | Should work, untested with hardware | Install Python 3.10+ (`winget install Python.Python.3.12`) and optionally `winget install Gyan.FFmpeg`. In PowerShell in the repo folder: `powershell -ExecutionPolicy Bypass -File .\setup.ps1` (or allow local scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then `.\setup.ps1`). Then `.\diag.cmd list`. The adapter is `COMn` in Device Manager → Ports (COM & LPT); if it's under "Other devices", install the FTDI VCP driver. Where Claude Code runs commands in Git Bash (its usual shell on Windows), `./diag` works as on macOS. |
 
+Adapters: tested over USB only. **Bluetooth and Wi-Fi adapters are untested** (a Wi-Fi adapter won't connect: the tools open serial ports only).
+
 On every OS: `./diag <vehicle> obd_tool ports` lists the serial ports it found and marks the adapter candidates (it never opens a port); `--port <port>` or the `OBD_PORT` environment variable overrides detection.
 Optional HEIC photo conversion off macOS: `pip install -r requirements-optional.txt` into the venv (Pillow + pillow-heif).
 
 **Raspberry Pi (in the car, no laptop):** see [docs/raspberry-pi.md](docs/raspberry-pi.md).
 
 **WSL:** not recommended. USB serial devices need `usbipd-win` to be passed through to WSL, and speech and keep-awake don't reach Windows from there. Use native Windows instead.
-
-## Try it without a car
-`examples/2012-ford-fusion/` is a real, sanitized case. See [examples/README.md](examples/README.md) to grade it, render its report, or replay its drive log through the tools.
 
 ## Safety
 - Nobody touches the laptop while driving. Start logging before you move, or have a passenger handle it.

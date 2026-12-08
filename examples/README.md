@@ -17,4 +17,5 @@ Try the tools on it without a car:
 ./diag run scorecard render examples/2012-ford-fusion    # HTML report
 ./diag run evap_check scan examples/2012-ford-fusion
 ```
+`grade` rewrites `scorecard.json` and `render` writes a new report into `reports/`; `git checkout examples/` undoes both.
 Windows cmd/PowerShell: `.\diag.cmd` instead of `./diag`.
