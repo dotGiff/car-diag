@@ -6,10 +6,18 @@
 #   pi/autostart.sh uninstall   remove it
 #   pi/autostart.sh status      is it installed, is the session running
 #   pi/autostart.sh run         what the service runs (also fine by hand): wait for internet, update the repo
-#                               (log: ~/.cache/car-diag-autostart.log), retry a queued push to the private
-#                               car-diag-devlog repo in the background, start the session, say "Car diag ready."
-#   pi/autostart.sh update      update the repo now (exit 1 and the reason if it can't)
+#                               if the update mode says so (log: ~/.cache/car-diag-autostart.log), retry a queued
+#                               push to the private car-diag-devlog repo in the background, start the session,
+#                               say "Car diag ready."
+#   pi/autostart.sh update [release|main]
+#                               update the repo now (exit 1 and the reason if it can't); no mode = the saved one
 #   pi/autostart.sh notice      a failed update's reason, for Claude's SessionStart hook (prints nothing if fine)
+#
+# Update mode (`./diag update-mode off|release|main`, saved in .car-diag.json; env CAR_DIAG_UPDATE overrides it,
+# and CAR_DIAG_NO_PULL=1 always means off):
+#   off      (default) never fetch or pull at boot: nothing changes on the Pi unless you update it yourself
+#   release  fast-forward to the newest release tag vX.Y.Z that comes after this checkout; never an untagged commit
+#   main     pull the newest main (--ff-only): every commit as it lands, unreviewed. For the maintainer's own Pi
 #
 # Attach any time: tmux attach -t car   (leave without stopping Claude: Ctrl-b, then d)
 set -euo pipefail
@@ -92,54 +100,124 @@ blocking_files() {
   comm -12 <(sort -u <<<"$theirs") <(printf '%s\n' "$mine") | paste -sd' ' -
 }
 
+config_value() {
+  # One string value from .car-diag.json (the file ./diag writes), or nothing.
+  local py="$REPO/.venv/bin/python"
+  [ -x "$py" ] || py=python3
+  [ -f "$REPO/.car-diag.json" ] || return 0
+  "$py" -I -c 'import json, sys
+try:
+    v = json.load(open(sys.argv[1], encoding="utf-8")).get(sys.argv[2], "")
+except Exception:
+    v = ""
+print(v if isinstance(v, str) else "")' "$REPO/.car-diag.json" "$1" 2>/dev/null || true
+}
+
+update_mode() {
+  # off | release | main: CAR_DIAG_NO_PULL (any value) = off, then CAR_DIAG_UPDATE, then "update" in .car-diag.json.
+  # Default and anything unknown: off. Keep in step with tools/platform_util.py update_mode().
+  local m
+  if [ -n "${CAR_DIAG_NO_PULL:-}" ]; then m=off
+  elif [ -n "${CAR_DIAG_UPDATE:-}" ]; then m="$CAR_DIAG_UPDATE"
+  else m=$(config_value update)
+  fi
+  m=$(printf '%s' "$m" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  case "$m" in release|main) echo "$m" ;; *) echo off ;; esac
+}
+
+RELEASE_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'   # release tags; anything else (v1.2.0-rc1, nightly) is never picked
+
 update_repo() {
   # Bring the tools/skills up to date before Claude starts (so it loads the new CLAUDE.md and settings).
+  # $1 = release|main from the command line, else the saved update mode (off by default: no fetch at all).
   # Never merges; committed work is never reset away and uncommitted edits are saved before any reset.
   # vehicles/ and devlog/ are git-ignored, so updates never touch car data.
-  #   behind GitHub          fast-forward (fails, and names the files, if local edits would be overwritten)
+  # The target is GitHub's main (main) or the newest release tag after HEAD (release; none = nothing to do).
+  #   behind the target      fast-forward (fails, and names the files, if local edits would be overwritten)
   #   diverged, nothing lost GitHub's history was rewritten and every Pi commit is already there under a new
-  #                          hash: save any uncommitted edits to a patch, then reset to GitHub
+  #                          hash: save any uncommitted edits to a patch, then reset to the target
   #   diverged, Pi-only work leave it alone
   # Returns 1 on failure, after logging the real reason and writing $FAILED_NOTICE, which Claude's
-  # SessionStart hook shows (`pi/autostart.sh notice`) until an update works. CAR_DIAG_NO_PULL=1 skips it.
+  # SessionStart hook shows (`pi/autostart.sh notice`) until an update works.
   mkdir -p "$(dirname "$LOG")"
-  if [ -n "${CAR_DIAG_NO_PULL:-}" ]; then rm -f "$FAILED_NOTICE"; return 0; fi   # updates are off on purpose
-  local before after up reason="" note="" own patch files changed
+  local mode="${1:-}"
+  [ -n "$mode" ] || mode=$(update_mode)
+  if [ "$mode" = off ]; then   # updates are off on purpose: an old failure no longer applies
+    rm -f "$FAILED_NOTICE"
+    log_line "boot updates are off; update now: pi/autostart.sh update release (or main); at every boot: ./diag update-mode release (or main)"
+    return 0
+  fi
+  local before after target="" label="" up remote branch tags newer newest info="" reason="" note="" own patch files changed
   before=$(_git rev-parse HEAD 2>/dev/null || echo none)
-  up=$(_git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
-  if [ -z "$up" ]; then
-    reason="the checkout isn't on a branch that tracks GitHub (run: git -C $REPO switch main)"
-  elif ! _timeout 60 git -C "$REPO" fetch -q >>"$LOG" 2>&1; then   # the branch's own remote, whatever its name
-    reason="offline: couldn't reach GitHub"
-  elif _git merge-base --is-ancestor HEAD "$up"; then
-    if ! _git merge --ff-only -q "$up" >>"$LOG" 2>&1; then
-      files=$(blocking_files "$up")
-      reason="local files on the Pi would be overwritten (${files:-see $LOG}); commit the changes from a dev machine, then remove them on the Pi and run: pi/autostart.sh update"
-    fi
-  else
-    own=$(pi_only_commits "$up")
-    if [ -n "$own" ]; then
-      reason="the Pi has commits that aren't on GitHub (${own% }); push or drop them, then: pi/autostart.sh update"
+  if [ "$mode" = main ]; then
+    up=$(_git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+    if [ -z "$up" ]; then
+      reason="the checkout isn't on a branch that tracks GitHub (run: git -C $REPO switch main)"
+    elif ! _timeout 60 git -C "$REPO" fetch -q >>"$LOG" 2>&1; then   # the branch's own remote, whatever its name
+      reason="offline: couldn't reach GitHub"
     else
-      patch=""
-      if [ -n "$(_git status --porcelain --untracked-files=no)" ]; then
-        patch="$HOME/.cache/car-diag-local-edits-$(date +%Y%m%d-%H%M%S).patch"
-        if ! _git diff --binary HEAD >"$patch" 2>>"$LOG" || [ ! -s "$patch" ]; then
-          reason="GitHub's history was rewritten, but the Pi's uncommitted edits couldn't be saved to $patch, so nothing was reset"
-        fi
+      target="$up"; label="$up"
+    fi
+  else   # release: on a branch or a detached HEAD; fetch from the branch's remote, else origin
+    branch=$(_git symbolic-ref -q --short HEAD 2>/dev/null || true)
+    remote=""
+    [ -n "$branch" ] && remote=$(_git config "branch.$branch.remote" 2>/dev/null || true)
+    [ -n "$remote" ] || remote=origin
+    if ! _git remote get-url "$remote" >/dev/null 2>&1; then
+      reason="the checkout has no remote '$remote' to fetch releases from"
+    elif ! _timeout 60 git -C "$REPO" fetch -q --tags "$remote" >>"$LOG" 2>&1; then
+      reason="offline: couldn't reach GitHub"
+    else
+      tags=$(_git tag --list 'v[0-9]*' --sort=-v:refname | grep -E "$RELEASE_RE" || true)
+      newer=$(_git tag --list 'v[0-9]*' --contains HEAD --sort=-v:refname | grep -E "$RELEASE_RE" | sed -n 1p || true)
+      newest=$(sed -n 1p <<<"$tags")
+      if [ -z "$tags" ]; then
+        info="no release tags (vX.Y.Z) on GitHub yet; staying on ${before:0:7}"
+      elif [ -n "$newer" ] && [ "$(_git rev-parse "$newer^{commit}")" != "$before" ]; then
+        target="$newer^{commit}"; label="$newer"
+      elif _git merge-base --is-ancestor "$newest^{commit}" HEAD; then
+        info="no release newer than this checkout (newest: $newest); staying on ${before:0:7}"
+      else   # the newest release isn't on this history (a rewrite): handled like main below
+        target="$newest^{commit}"; label="$newest"
       fi
-      if [ -z "$reason" ]; then
-        if _git reset -q --hard "$up" >>"$LOG" 2>&1; then
-          note="GitHub's history was rewritten; every Pi commit was already there, so the Pi was reset from ${before:0:7} to $up"
-          [ -n "$patch" ] && note="$note. Uncommitted Pi edits were saved to $patch: commit what's worth keeping from a dev machine"
-        else
-          reason="GitHub's history was rewritten and the reset to $up failed (see $LOG)"
+    fi
+  fi
+  if [ -z "$reason" ] && [ -n "$info" ]; then
+    rm -f "$FAILED_NOTICE"
+    log_line "$info"
+    return 0
+  fi
+  if [ -z "$reason" ]; then
+    if _git merge-base --is-ancestor HEAD "$target"; then
+      if ! _git merge --ff-only -q "$target" >>"$LOG" 2>&1; then
+        files=$(blocking_files "$target")
+        reason="local files on the Pi would be overwritten (${files:-see $LOG}); commit the changes from a dev machine, then remove them on the Pi and run: pi/autostart.sh update $mode"
+      fi
+    else
+      own=$(pi_only_commits "$target")
+      if [ -n "$own" ]; then
+        reason="the Pi has commits that aren't on GitHub (${own% }); push or drop them, then: pi/autostart.sh update $mode"
+      else
+        patch=""
+        if [ -n "$(_git status --porcelain --untracked-files=no)" ]; then
+          patch="$HOME/.cache/car-diag-local-edits-$(date +%Y%m%d-%H%M%S).patch"
+          if ! _git diff --binary HEAD >"$patch" 2>>"$LOG" || [ ! -s "$patch" ]; then
+            reason="GitHub's history was rewritten, but the Pi's uncommitted edits couldn't be saved to $patch, so nothing was reset"
+          fi
+        fi
+        if [ -z "$reason" ]; then
+          if _git reset -q --hard "$target" >>"$LOG" 2>&1; then
+            note="GitHub's history was rewritten; every Pi commit was already there, so the Pi was reset from ${before:0:7} to $label"
+            [ -n "$patch" ] && note="$note. Uncommitted Pi edits were saved to $patch: commit what's worth keeping from a dev machine"
+          else
+            reason="GitHub's history was rewritten and the reset to $label failed (see $LOG)"
+          fi
         fi
       fi
     fi
   fi
   if [ -n "$reason" ]; then
-    log_line "update FAILED: $reason; still on ${before:0:7}"
+    log_line "update ($mode) FAILED: $reason; still on ${before:0:7}"
     printf 'Pi update FAILED (%s): %s. This checkout is still on %s, so CLAUDE.md, skills and tools may be out of date. Tell the owner before anything else.\n' \
       "$(stamp)" "$reason" "${before:0:7}" >"$FAILED_NOTICE"
     return 1
@@ -150,7 +228,8 @@ update_repo() {
     log_line "$note"
     printf 'Pi update (%s): %s.\n' "$(stamp)" "$note" >"$ONE_TIME_NOTE"
   elif [ "$before" != "$after" ]; then
-    log_line "updated ${before:0:7} -> ${after:0:7}"
+    if [ "$mode" = release ]; then log_line "updated ${before:0:7} -> ${after:0:7} (release $label)"
+    else log_line "updated ${before:0:7} -> ${after:0:7}"; fi
   else
     echo "$(stamp) already up to date (${after:0:7})" >>"$LOG"
   fi
@@ -209,6 +288,7 @@ uninstall() {
 
 status() {
   echo "service: $(systemctl --user is-enabled "$UNIT" 2>/dev/null || echo not installed), $(systemctl --user is-active "$UNIT" 2>/dev/null || true)"
+  echo "boot updates: $(update_mode) (change: ./diag update-mode off|release|main)"
   echo "last update: $(tail -n1 "$HOME/.cache/car-diag-autostart.log" 2>/dev/null || echo none)"
   [ -f "$FAILED_NOTICE" ] && cat "$FAILED_NOTICE"
   echo "linger:  $(loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo unknown)"
@@ -220,7 +300,9 @@ case "${1:-}" in
   install) install ;;
   uninstall) uninstall ;;
   status) status ;;
-  update) update_repo || { cat "$FAILED_NOTICE"; exit 1; } ;;
+  update)
+    case "${2:-}" in ""|release|main) ;; *) echo "usage: pi/autostart.sh update [release|main]"; exit 2 ;; esac
+    update_repo "${2:-}" || { cat "$FAILED_NOTICE"; exit 1; } ;;
   notice) notice ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  *) sed -n '2,21p' "$0"; exit 2 ;;
 esac

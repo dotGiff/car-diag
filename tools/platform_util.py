@@ -213,6 +213,23 @@ def voice_enabled():
     return bool(load_config().get("voice", True))
 
 
+UPDATE_MODES = ("off", "release", "main")
+
+
+def update_mode():
+    """Pi boot-time update mode for pi/autostart.sh: (mode, source). CAR_DIAG_NO_PULL (any value) = off, then
+    CAR_DIAG_UPDATE, then "update" in .car-diag.json; default and anything unknown: off. Keep in step with
+    update_mode() in pi/autostart.sh."""
+    if os.environ.get("CAR_DIAG_NO_PULL"):
+        return "off", "CAR_DIAG_NO_PULL"
+    env = os.environ.get("CAR_DIAG_UPDATE")
+    raw, src = (env, "CAR_DIAG_UPDATE") if env else (load_config().get("update", ""), "saved")
+    m = raw.strip().lower() if isinstance(raw, str) else ""
+    if m in ("release", "main"):
+        return m, src
+    return "off", (src if m == "off" else "default")
+
+
 def speak(msg, wait=False):
     """Say msg out loud (returns at once unless wait=True). Falls back to printing it with a terminal bell.
     With voice turned off it only prints, silently."""

@@ -4,7 +4,12 @@
 failed on every boot until 2026-12-04, logged only as "offline or local changes", and nobody heard about it.
 Each case here builds a throwaway "GitHub" (bare repo), a dev clone that pushes to it and a Pi clone that
 runs the real script, with HOME pointed at a temp dir so the log and notice files stay inside it.
+
+2026-12-06: before the repo goes public, the boot update became opt-in (`./diag update-mode off|release|main`,
+default off), so nobody following the Pi guide runs unreviewed commits from main on a box in their car.
+AutostartUpdate covers mode main (the maintainer's Pi); UpdateModes covers off, release and the switches.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -22,7 +27,10 @@ def git(cwd, *args, env=None, check=True):
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash") or not shutil.which("git"), "bash service script")
-class AutostartUpdate(unittest.TestCase):
+class Repos(unittest.TestCase):
+    """Throwaway GitHub + dev clone + Pi clone (no test cases of its own)."""
+    MODE = None   # CAR_DIAG_UPDATE for the run; None = not set
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -30,6 +38,10 @@ class AutostartUpdate(unittest.TestCase):
         self.home.mkdir()
         self.env = {**os.environ, "HOME": str(self.home), "CAR_DIAG_VOICE": "0",
                     "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
+        for k in ("CAR_DIAG_NO_PULL", "CAR_DIAG_UPDATE"):
+            self.env.pop(k, None)
+        if self.MODE:
+            self.env["CAR_DIAG_UPDATE"] = self.MODE
         (self.tmp / "gitconfig").write_text(
             "[user]\n\tname = T\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n"
             "[advice]\n\tdetachedHead = false\n")
@@ -66,9 +78,13 @@ class AutostartUpdate(unittest.TestCase):
     def push(self):
         self.g("push", "-q", "origin", "main", cwd=self.dev)
 
-    def update(self):
-        return subprocess.run(["bash", str(self.pi / "pi" / "autostart.sh"), "update"], capture_output=True,
-                              text=True, env=self.env, timeout=60)
+    def update(self, *args, env=None):
+        return subprocess.run(["bash", str(self.pi / "pi" / "autostart.sh"), "update", *args], capture_output=True,
+                              text=True, env=env or self.env, timeout=60)
+
+    def tag(self, name):
+        self.g("tag", name, cwd=self.dev)
+        self.g("push", "-q", "origin", name, cwd=self.dev)
 
     def notice(self):
         return subprocess.run(["bash", str(self.pi / "pi" / "autostart.sh"), "notice"], capture_output=True,
@@ -96,7 +112,10 @@ class AutostartUpdate(unittest.TestCase):
         self.g("branch", "-q", "-M", "main", cwd=self.dev)
         self.g("push", "-q", "--force", "origin", "main", cwd=self.dev)
 
-    # --- cases -------------------------------------------------------------------------------------------
+
+class AutostartUpdate(Repos):
+    MODE = "main"   # the pull-main behaviour from PR #98 (the maintainer's Pi)
+
     def test_up_to_date(self):
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -249,8 +268,184 @@ class AutostartUpdate(unittest.TestCase):
         self.update()
         self.assertIn("FAILED", self.notice())
         env = {**self.env, "CAR_DIAG_NO_PULL": "1"}
-        subprocess.run(["bash", str(self.pi / "pi" / "autostart.sh"), "update"], env=env, timeout=30, check=True)
+        subprocess.run(["bash", str(self.pi / "pi" / "autostart.sh"), "update"], env=env, timeout=30, check=True,
+                       capture_output=True)
         self.assertEqual(self.notice(), "")
+
+
+class UpdateModes(Repos):
+    """No CAR_DIAG_UPDATE unless a case sets one: what someone who followed the Pi guide gets."""
+
+    def origin_ref(self):
+        return self.g("rev-parse", "refs/remotes/origin/main", cwd=self.pi)
+
+    def save_mode(self, mode):
+        (self.pi / ".car-diag.json").write_text(json.dumps({"voice": False, "update": mode}, indent=2) + "\n")
+
+    def test_default_is_off_and_touches_no_network(self):
+        before, ref = self.head(self.pi), self.origin_ref()
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        self.origin.rename(self.tmp / "gone.git")   # a fetch would fail: off mustn't even try
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), before)
+        self.assertEqual(self.origin_ref(), ref)    # no fetch happened
+        self.assertIn("boot updates are off", self.log())
+        self.assertIn("pi/autostart.sh update release", r.stdout)   # how to update by hand
+        self.assertEqual(self.notice(), "")
+
+    def test_saved_off_and_unknown_values_are_off(self):
+        for mode in ("off", "nightly"):
+            self.save_mode(mode)
+            before = self.head(self.pi)
+            self.commit("CLAUDE.md", f"rules {mode}\n", f"rules {mode}")
+            self.push()
+            self.assertEqual(self.update().returncode, 0)
+            self.assertEqual(self.head(self.pi), before)
+
+    def test_saved_main_pulls(self):
+        """The owner's one-liner, ./diag update-mode main, writes this; the script reads it without the env."""
+        self.save_mode("main")
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+
+    def test_no_pull_beats_a_saved_mode(self):
+        self.save_mode("main")
+        before = self.head(self.pi)
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        r = self.update(env={**self.env, "CAR_DIAG_NO_PULL": "1", "CAR_DIAG_UPDATE": "main"})
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.head(self.pi), before)
+
+    def test_env_mode_beats_the_saved_one(self):
+        self.save_mode("off")
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        self.assertEqual(self.update(env={**self.env, "CAR_DIAG_UPDATE": "main"}).returncode, 0)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+
+    def test_manual_update_with_a_mode_works_while_off(self):
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.tag("v1.0.0")
+        self.push()
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+        self.assertEqual(self.update("nightly").returncode, 2)
+
+    # --- release ---------------------------------------------------------------------------------------
+    def test_release_without_tags_does_nothing_and_says_so(self):
+        before = self.head(self.pi)
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), before)
+        self.assertIn("no release tags", self.log())
+        self.assertEqual(self.notice(), "")
+
+    def test_release_moves_to_the_newest_tag_never_past_it(self):
+        self.save_mode("release")
+        self.commit("CLAUDE.md", "rules 1\n", "release 1")
+        self.tag("v1.0.0")
+        self.commit("CLAUDE.md", "rules 2\n", "release 1.10")
+        self.tag("v1.10.0")   # version order, not text order: v1.10.0 > v1.9.0
+        tagged = self.head(self.dev)
+        self.commit("CLAUDE.md", "rules 1.9\n", "older-numbered tag on a newer commit")
+        self.tag("v1.9.0")
+        self.commit("CLAUDE.md", "rules 3\n", "work in progress")
+        self.tag("v2.0.0-rc1")   # not a release
+        self.push()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), tagged)
+        self.assertNotEqual(self.head(self.pi), self.head(self.dev))
+        self.assertIn("(release v1.10.0)", self.log())
+        self.assertEqual(self.g("symbolic-ref", "--short", "HEAD", cwd=self.pi), "main")   # still on main
+        # nothing newer next boot: stays put
+        self.assertEqual(self.update().returncode, 0)
+        self.assertEqual(self.head(self.pi), tagged)
+        self.assertIn("no release newer", self.log())
+
+    def test_release_never_moves_back_when_ahead_of_the_tag(self):
+        """Switching from main to release: the Pi is past the newest release and stays where it is."""
+        self.tag("v1.0.0")
+        self.commit("CLAUDE.md", "rules\n", "new rules")
+        self.push()
+        self.assertEqual(self.update("main").returncode, 0)
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+        self.assertIn("no release newer than this checkout (newest: v1.0.0)", self.log())
+
+    def test_release_offline_leaves_a_notice(self):
+        self.origin.rename(self.tmp / "gone.git")
+        r = self.update("release")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("offline", self.notice())
+
+    def test_release_blocking_local_edit_names_the_file(self):
+        self.commit("tools/cloud.py", "MAX_MB = 50\n", "upstream edit")
+        self.tag("v1.0.0")
+        self.push()
+        (self.pi / "tools" / "cloud.py").write_text("MAX_MB = 10\n")
+        r = self.update("release")
+        self.assertEqual(r.returncode, 1)
+        n = self.notice()
+        self.assertIn("would be overwritten (tools/cloud.py)", n)
+        self.assertIn("pi/autostart.sh update release", n)
+        self.assertEqual((self.pi / "tools" / "cloud.py").read_text(), "MAX_MB = 10\n")
+
+    def test_release_heals_a_rewritten_history_to_the_tag(self):
+        self.rewrite_history()
+        self.commit("CLAUDE.md", "rules\n", "new rules after the rewrite")
+        self.tag("v1.0.0")
+        self.commit("CLAUDE.md", "rules 2\n", "untagged")
+        self.push()
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.g("rev-parse", "v1.0.0^{commit}", cwd=self.dev))
+        self.assertIn("history was rewritten", self.notice())
+
+    def test_release_never_resets_pi_only_work(self):
+        self.rewrite_history()
+        self.tag("v1.0.0")
+        self.commit("tools/pi_fix.py", "x = 1\n", "Pi-only fix", repo=self.pi)
+        before = self.head(self.pi)
+        r = self.update("release")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.head(self.pi), before)
+        self.assertIn("commits that aren't on GitHub", self.notice())
+
+
+class UpdateModeSetting(unittest.TestCase):
+    """tools/platform_util.update_mode(), what `./diag update-mode` shows; same order as the shell's."""
+
+    def mode(self, env, cfg=None):
+        import sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        import platform_util as pu
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / ".car-diag.json"
+            if cfg is not None:
+                path.write_text(json.dumps(cfg))
+            clean = {k: v for k, v in os.environ.items() if k not in ("CAR_DIAG_NO_PULL", "CAR_DIAG_UPDATE")}
+            with mock.patch.object(pu, "CONFIG", path), mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+                return pu.update_mode()
+
+    def test_order(self):
+        self.assertEqual(self.mode({}), ("off", "default"))
+        self.assertEqual(self.mode({}, {"update": "release"}), ("release", "saved"))
+        self.assertEqual(self.mode({}, {"update": "bogus"}), ("off", "default"))
+        self.assertEqual(self.mode({"CAR_DIAG_UPDATE": "Main"}, {"update": "off"}), ("main", "CAR_DIAG_UPDATE"))
+        self.assertEqual(self.mode({"CAR_DIAG_NO_PULL": "1", "CAR_DIAG_UPDATE": "main"}, {"update": "main"}),
+                         ("off", "CAR_DIAG_NO_PULL"))
 
 
 if __name__ == "__main__":

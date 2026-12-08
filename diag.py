@@ -18,6 +18,10 @@
   diag <vehicle> tail <glob> [-n N]          header + last N rows (default 5) of the newest match
   diag voice [on|off|test]                   spoken cues/alerts on or off (saved in .car-diag.json;
                                              env CAR_DIAG_VOICE=0/1 overrides); off = printed only
+  diag update-mode [off|release|main]        Pi boot-time update (pi/autostart.sh): off (default) never pulls,
+                                             release = newest release tag vX.Y.Z, main = every commit on main
+                                             (saved in .car-diag.json; env CAR_DIAG_UPDATE overrides,
+                                             CAR_DIAG_NO_PULL=1 = off). Update now: pi/autostart.sh update release
 
 How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\diag.cmd ...`   any OS `python diag.py ...`
 <vehicle> is a name under vehicles/ (2012-ford-fusion, prospects/<dir>), or a path such as examples/2012-ford-fusion.
@@ -304,6 +308,22 @@ def main(argv):
         env = os.environ.get("CAR_DIAG_VOICE")
         print(f"voice {'on' if pu.voice_enabled() else 'off'}"
               + (f" (CAR_DIAG_VOICE={env} overrides the saved setting)" if env else ""))
+        return
+    if argv[0] == "update-mode":  # diag update-mode [off|release|main]: what pi/autostart.sh does at boot
+        sys.path.insert(0, str(TOOLS))
+        import platform_util as pu
+        arg = argv[1].lower() if len(argv) > 1 else ""
+        if arg in pu.UPDATE_MODES:
+            pu.save_config(update=arg)
+        elif arg:
+            die("usage: diag update-mode [off|release|main]")
+        mode, src = pu.update_mode()
+        what = {"off": "never updates at boot (update by hand: pi/autostart.sh update release)",
+                "release": "moves to the newest release tag (vX.Y.Z) at boot",
+                "main": "pulls every new commit on main at boot (unreviewed)"}[mode]
+        note = {"CAR_DIAG_NO_PULL": " (CAR_DIAG_NO_PULL is set: it overrides the saved setting)",
+                "CAR_DIAG_UPDATE": f" (CAR_DIAG_UPDATE={os.environ.get('CAR_DIAG_UPDATE')} overrides the saved setting)"}
+        print(f"update mode {mode}: {what}" + note.get(src, ""))
         return
     if argv[0] == "run":
         if len(argv) < 2:
