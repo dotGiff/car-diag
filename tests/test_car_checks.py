@@ -861,6 +861,7 @@ class NoTerminal(Base):
         self.assertEqual(rc, 2)
         self.assertEqual(self.asked, [])
         self.assertIn("engine OFF", st["phases"]["keyon"]["reason"])
+        self.assertIn("car_checks run --resume --phase warm", st["phases"]["keyon"]["reason"])
         self.assertNotIn("module discover", self.car.calls)
 
     def test_eof_at_ready_prompt_halts_cleanly(self):
@@ -1947,6 +1948,35 @@ class OnePassOneReport(Base):
         self.assertIn("--resume --redo warm", str(ex.exception))
         self.assertEqual(self.reports(), [f"{DAY}_car-checks.md"])
 
+    def test_finished_pass_terminal_yes_starts_a_second_pass(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = ["", ""]
+        rc, first = self.run_()
+        self.answers = ["y"]
+        rc, st = self.run_("pi")
+        self.assertEqual(rc, 0)
+        self.assertIn("Start a second pass with its own report? [y/N]", self.asked[-1])
+        self.assertNotEqual(st["report"], first["report"])
+        self.assertEqual(self.reports(), [f"{DAY}_car-checks.md", f"{DAY}_car-checks_2.md"])
+
+    def test_finished_pass_terminal_default_is_no(self):
+        self.car.rpm = [0, 0, 750]
+        self.answers = ["", ""]
+        self.run_()
+        self.answers = [""]
+        with self.assertRaises(cc.Stop):
+            self.run_("pi")
+        self.assertEqual(self.reports(), [f"{DAY}_car-checks.md"])
+
+    def test_new_while_the_drive_is_ungraded_stops(self):
+        rc, st = self.run_("drive", interactive=False)
+        self.assertEqual(st["phases"]["drive"]["status"], "driving")
+        with self.assertRaises(cc.Stop) as ex:
+            self.run_("pi", interactive=False, new=True)
+        self.assertIn("grade the drive first", str(ex.exception))
+        self.assertIn("car_checks parked", str(ex.exception))
+        self.assertNotIn("drive stop", self.car.calls)
+
     def test_new_starts_a_second_pass_on_purpose(self):
         self.open_pass()
         rc, st = self.run_("pi", interactive=False, new=True)
@@ -2027,9 +2057,49 @@ class ResumeFitsTheEngine(Base):
         rc, st = self.run_("keyon", resume=True, interactive=True)
         self.assertEqual(rc, 0)
         self.assertEqual(self.asked, [])
-        self.assertNotIn("Turn the engine off. Key stays on.", self.said)
+        for cue in self.KEYOFF:
+            self.assertNotIn(cue, self.said)
         self.assertEqual(st["phases"]["keyon"]["status"], "skipped")
         self.assertEqual(self.car.calls[n:], ["obd_tool raw 010C 0105", "obd_tool probe", "obd_tool raw 010C 0105"])
+
+    def no_answer_high_volts(self, interactive):
+        self.start_pass()
+        self.car.rpm, self.car.volts = [None], 14.0                    # e.g. CAN ERROR just after a replug
+        n = len(self.car.calls)
+        rc, st = self.run_("keyon", resume=True, interactive=interactive)
+        self.assertEqual(rc, 0)                                        # not a stop: A is left for later
+        self.assertEqual(self.asked, [])
+        for cue in self.KEYOFF:
+            self.assertNotIn(cue, self.said)
+        self.assertEqual(st["phases"]["keyon"]["status"], "skipped")
+        self.assertIn("no RPM answer, 14.0 V", st["phases"]["keyon"]["reason"])
+        self.assertIn("--resume --phase keyon", st["phases"]["keyon"]["reason"])
+        self.assertNotIn("module discover", self.car.calls[n:])
+        return st
+
+    def test_no_rpm_answer_and_14_volts_terminal(self):
+        self.no_answer_high_volts(True)
+
+    def test_no_rpm_answer_and_14_volts_no_terminal(self):
+        self.no_answer_high_volts(False)
+
+    def test_failed_rpm_read_is_no_answer(self):
+        self.start_pass()
+        self.car.volts = 14.0
+        self.car.raw = lambda args: (1, "010C: ['41 0C 00 00']\nUNABLE TO CONNECT\n")   # exit != 0: not RPM 0
+        rc, st = self.run_("keyon", resume=True, interactive=False)
+        self.assertEqual(rc, 0)
+        for cue in self.KEYOFF:
+            self.assertNotIn(cue, self.said)
+        self.assertEqual(st["phases"]["keyon"]["status"], "skipped")
+
+    def test_no_rpm_answer_low_volts_runs_phase_a_then_cues(self):
+        self.start_pass()
+        self.car.rpm, self.car.volts = [None], 12.4
+        rc, st = self.run_("keyon", resume=True, interactive=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(st["phases"]["keyon"]["status"], "done")
+        self.assertEqual(self.said, ["Key on. Engine off."])          # only after the gate saw the engine off
 
     def test_engine_off_resume_runs_phase_a(self):
         self.start_pass()
@@ -2092,9 +2162,8 @@ class WarmGateScales(Base):
         self.assertLessEqual(sum(self.slept), cc.warm_gate_s(3) + cc.GATE_EVERY_S)
         self.assertIn("engine not warm yet (coolant 3 °C", st["phases"]["warm"]["reason"])
 
-    def test_no_coolant_answer_then_cold_sizes_from_the_first_answer(self):
-        self.car.rpm, self.car.coolant = [750], [None, 5]
+    def test_no_coolant_answer_then_cold_times_from_the_first_answer(self):
+        self.car.rpm, self.car.coolant = [750], [None] * 4 + [5]      # first coolant answer after 2 min
         rc, st = self.run_("warm", interactive=False)
         self.assertEqual(rc, 2)
-        self.assertGreater(sum(self.slept), cc.GATE_MAX_S)
-        self.assertLessEqual(sum(self.slept), cc.warm_gate_s(5) + cc.GATE_EVERY_S)
+        self.assertEqual(sum(self.slept), 4 * cc.GATE_EVERY_S + cc.warm_gate_s(5))

@@ -111,9 +111,12 @@ the adapter, then `--resume`. The warm-up wait depends on the coolant at the sta
 °C below 80 °C, 15 to 45 minutes (about 39 minutes from 3 °C in winter). If the engine isn't warm by then it asks
 whether to keep waiting (or, with no terminal, stops); `--resume` picks up the skipped or stopped phases in the same
 report. One pass makes one report: a plain `run` while today's pass is still open stops and prints the `--resume`
-command (on a terminal it asks whether to continue it); `--new` starts a second pass on purpose. `--resume` reads
-RPM first: with the engine running it leaves phase A for later without asking you to switch off, runs the rest, and
-prints `car_checks run --resume --phase keyon` to finish A with the engine off. When a check says to
+command (on a terminal it asks whether to continue it). A finished pass from today also blocks a plain `run`: use
+`--resume --redo <phase>` to re-do part of it, or `--new` for a second pass with its own report (`--new` waits until
+the pass's drive is graded with `parked`). `--resume` reads RPM first and speaks nothing until the engine is seen off
+(RPM 0, or no RPM answer and under 13.0 V): with the engine running, or no RPM answer at 13.0 V or more, it leaves
+phase A for later without asking you to switch off, runs the rest, and prints `car_checks run --resume --phase
+keyon` to finish A with the engine off. When a check says to
 rerun or drive again, it prints the command: `car_checks run --resume --redo warm --only 82` re-does only the warm
 idle steps for #82 and re-grades those items, keeping the rest of the pass (`--redo drive` for a new drive, once
 the last one is graded). A drive won't start while the last drive's logger may still be running (its log was
