@@ -42,8 +42,8 @@ GOLDEN = json.loads((FIX / "golden_off.json").read_text(encoding="utf-8"))
 sys.path.insert(0, str(FIX))
 import make_golden  # noqa: E402
 
-RESTORE = ["ATCRA", "ATSH 7DF", "ATH0"]        # module's restore: end of run
-BACK = ["ATCRA", "ATSH 7DF", "ATH1"]           # the logger's state after each batch (ATH1 sent, not assumed)
+RESTORE = ["ATCRA", "ATTP 6", "ATSH 7DF", "ATH0"]        # module's restore: end of run
+BACK = ["ATCRA", "ATTP 6", "ATSH 7DF", "ATH1"]           # the logger's state after each batch (ATH1 sent, not assumed)
 OBDB = {"1E1C": [0x05, 0x1B], "0382": [0x01], "0398": [0xF9], "0334": [0x18, 0x53], "1166": [0x0E, 0xF4],
         "0345": [0, 0, 0, 0]}  # OBDb 2010 samples: 81.6875 °C, 0.015625, -0.109375, 97.296875 °C, 11.682 %
 
@@ -405,7 +405,7 @@ class HeaderHandling(unittest.TestCase):
         self.assertEqual(len(n07), sum(1 for c in GOLDEN["drive_fusion_codes"]["sent"] if c == "07"))
 
     def assert_restored_at_end(self, car, out):
-        self.assertEqual(car.sent[-3:], RESTORE)
+        self.assertEqual(car.sent[-len(RESTORE):], RESTORE)
         self.assertIn("Adapter restored", out)
 
     def test_restored_after_a_normal_run(self):
@@ -419,7 +419,7 @@ class HeaderHandling(unittest.TestCase):
         log, car, out, err = run(self.d, secs=60, car=car)
         self.assertIsNone(err)
         i = len(car.sent) - 1 - car.sent[::-1].index("22 1E1C")
-        self.assertEqual(car.sent[i + 1:i + 4], BACK)              # the batch restored at once
+        self.assertEqual(car.sent[i + 1:i + 1 + len(BACK)], BACK)              # the batch restored at once
         self.assert_restored_at_end(car, out)
         self.assertLess(float(rows(log)[-1]["t_s"]), 15)           # stopped there, file kept
         self.assertEqual(car.bad, [])
@@ -466,7 +466,7 @@ class HeaderHandling(unittest.TestCase):
         caps = [json.loads(p.read_text()) for p in capture.captures_for(log)]
         self.assertEqual([c["new_codes"] for c in caps], [["P0301", "U0100"]])  # the code at 60 s, after it
         self.assertNotIn("wasn't answering", caps[0].get("codes_note") or "")
-        self.assertEqual(car.sent[-3:], RESTORE)
+        self.assertEqual(car.sent[-len(RESTORE):], RESTORE)
 
 
 # ------------------------------------------------------------------------------------------ review round 1
@@ -504,12 +504,12 @@ class Rotation(unittest.TestCase):
         on, car, _, _ = run(self.d, secs=300)
         off, _, _, _ = run(ford_dir(tempfile.mkdtemp(dir=self.d)), secs=300, enhanced=False)
         n_on, n_off = len(rows(on)), len(rows(off))
-        # every command costs the fake 0.12 s: 8 more per slow row (3 identifiers + 5 framing) on top of ~15
+        # every command costs the fake 0.12 s: 9 more per slow row (3 identifiers + 6 framing) on top of ~15
         self.assertGreater(n_on / n_off, 0.55, (n_on, n_off))
         extra = [c for c in car.sent
-                 if c.startswith("22") or c in ("ATSH 7E0", "ATCRA 7E8", "ATCRA", "ATSH 7DF", "ATH1", "ATH0")]
+                 if c.startswith("22") or c in ("ATSH 7E0", "ATCRA 7E8", "ATCRA", "ATTP 6", "ATSH 7DF", "ATH1", "ATH0")]
         slow = (n_on + 3) // 4
-        self.assertLessEqual(len(extra), 8 * slow + 5)  # + obd_log's and the link's ATH1, the end-of-run restore
+        self.assertLessEqual(len(extra), 9 * slow + 6)  # + obd_log's and the link's ATH1, the end-of-run restore
 
     def test_failed_read_blanks_only_its_own_column(self):
         ford_dir(self.d, supported=FORD.log_dids)
@@ -627,7 +627,7 @@ class HeadersLostMidRun(unittest.TestCase):
         self.assertEqual(car.sent.count("ATSH 7E0"), 2)   # enhanced reads stopped
         after = [r for r in rs if float(r["t_s"]) > ts[gaps.index(max(gaps))]]
         self.assertTrue(after and all(r["tft_C"] == "" for r in after))
-        self.assertEqual(car.sent[-3:], RESTORE)
+        self.assertEqual(car.sent[-len(RESTORE):], RESTORE)
 
     def test_adapter_reset_between_two_reads_is_put_right_by_the_batch_restore(self):
         """Review round 2, finding 2: a power dip resets the adapter (headers off) between two 22 reads. The
@@ -654,13 +654,13 @@ class HeadersLostMidRun(unittest.TestCase):
         self.assertIn("1 batch(es) ended early", out)
         bs = batches(car.sent)
         i = car.sent.index("22 1E1C")
-        self.assertEqual(car.sent[i + 1:i + 4], BACK)     # straight to the restore: no further 22 in that batch
+        self.assertEqual(car.sent[i + 1:i + 1 + len(BACK)], BACK)     # straight to the restore: no further 22 in that batch
         cut = [b for b in bs if "22 1E1C" in b][0]
         nxt = bs[bs.index(cut) + 1]
         self.assertEqual(nxt, ["ATSH 7E0", "ATCRA 7E8", "22 0334", "22 0403", "22 0404"] + BACK)   # normal again
         self.assertGreater(len(bs), 3)                    # enhanced reads carried on after the reset
         self.assertNotEqual(rs[-1]["misf_c1"], "")
-        self.assertEqual(car.sent[-3:], RESTORE)
+        self.assertEqual(car.sent[-len(RESTORE):], RESTORE)
 
 
 class CapturesAcrossAnOutage(unittest.TestCase):
@@ -739,7 +739,7 @@ class CapturesAcrossAnOutage(unittest.TestCase):
             if holder.get("lo") is not None and t > holder["lo"] + 2:
                 return {"pending": ["P0302"], "stored": ["P0302"], "mil": True, "count": 1}
             return {"pending": ["P0302"]} if t > 3 else {}
-        holder["lo"] = 41.0   # the 14th batch's restore: after the 30 s code read that captured P0302
+        holder["lo"] = 43.0   # the 14th batch's restore: after the 30 s code read that captured P0302
         log, out, caps, st = self.drive(sc, outage=(6.0,), nth=14)
         self.assertLess(abs(st["lost_at"] - holder["lo"]), 1.5, st)
         self.assertEqual(len(caps), 1)
@@ -1112,3 +1112,81 @@ class Docs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ----------------------------------------------------------------------------------------------- #101
+BROADCAST = ["215 27 10 27 10 27 10 27 10", "200 26 B6 27 5F 27 5F 00 00", "073 1C 21 17 53 18 6B FF FE",
+             "255 20 00 81 1E 7F 0C 00 00"]   # the Dec 5 log: other modules' frames, not OBD replies
+
+
+class FilterCar(PcmCar):
+    """The OBDLink's CAN hardware filter (FRPM Rev F p. 13): `ATCRA` with no argument resets it to its default
+    state, which is only re-armed for OBD replies when ATSP, ATTP or STP is sent. While it's open the bus never
+    goes quiet: a request reads broadcast frames until the host's wait runs out, and the next command interrupts
+    that output, so its reply is the tail of the frames plus STOPPED (what ATSH 7E0 got on Dec 5)."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.open = False          # armed by the adapter's ATSP0 at startup
+        self.streaming = False     # the previous request is still printing broadcast frames
+        self.flooded = []          # requests that went out while the filter was open
+
+    def cmd(self, c, wait=5.0):
+        if self.streaming:   # this command interrupts it: its own reply is lost
+            self.streaming = False
+            self.sent.append(c)
+            self.clock.t += 0.12
+            if c.startswith("ATSH "):
+                self.hdr = None   # never took effect
+            return BROADCAST[:2] + ["STOPPED"]
+        if c == "ATCRA":
+            self.open = True
+        elif re.fullmatch(r"AT(SP|TP) ?[0-9A-C]|STP \d+", c):
+            self.open = False
+        if self.open and c[:2] in ("01", "03", "07", "22"):
+            self.flooded.append(c)
+            self.sent.append(c)
+            self.clock.t += wait            # never quiet: the host waits its full time
+            self.streaming = True
+            return BROADCAST * 3
+        return super().cmd(c, wait)
+
+
+class Issue101BroadcastFlood(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        ford_dir(self.d, supported=FORD.log_dids)
+
+    def test_restore_rearms_the_filter_so_every_column_fills_and_no_reply_is_flooded(self):
+        log, car, out, err = run(self.d, secs=120, car=FilterCar(tc.Clock(), lambda t: {}, tc.FUSION))
+        self.assertIsNone(err)
+        self.assertEqual(car.flooded, [])
+        self.assertNotIn("adapter setup failed", out)
+        rs = rows(log)
+        for c in (d.column for d in FORD.dids if d.did in FORD.log_dids):
+            self.assertTrue(any(r[c] for r in rs), c)
+        for c in ("b1s1_lambda", "coolant_C"):   # the Mode 01 group that went blank on Dec 5
+            self.assertTrue(sum(1 for r in rs if r[c]) > len(rs) // 8, c)
+
+    def test_without_the_rearm_the_fake_shows_the_dec_5_failure(self):
+        # proves the fake models the car: drop ATTP from the restore and the Dec 5 symptoms come back
+        orig = mp.ModuleLink._step
+
+        def no_attp(link, cmd, want):
+            return None if cmd.startswith("ATTP") else orig(link, cmd, want)
+        with mock.patch.object(mp.ModuleLink, "_step", no_attp):
+            log, car, out, err = run(self.d, secs=120, car=FilterCar(tc.Clock(), lambda t: {}, tc.FUSION))
+        self.assertTrue(car.flooded)
+        self.assertRegex(out, r"ATSH 7E0: expected OK, got .*STOPPED")
+        on, _, _, _ = run(ford_dir(tempfile.mkdtemp(dir=self.d), supported=FORD.log_dids), secs=120,
+                          car=FilterCar(tc.Clock(), lambda t: {}, tc.FUSION))
+        self.assertLess(len(rows(log)), len(rows(on)) * 0.6)   # the row rate collapses, as it did (0.3 vs 1.8 Hz)
+
+    def test_attp_is_the_default_bus_protocol_and_only_can(self):
+        self.assertTrue(mp.LINK_CMDS.fullmatch("ATTP 6"))
+        for bad in ("ATTP 1", "ATTP 0", "ATTPA6", "ATSP 6", "ATTP 66"):
+            self.assertFalse(mp.LINK_CMDS.fullmatch(bad), bad)
+        p = FORD
+        with self.assertRaises(mp.ProfileError):
+            mp.validate(mp.MakeProfile(**dict(p.__dict__, buses=(
+                mp.Bus(name="K-LINE", protocol="3", default=True),))))
