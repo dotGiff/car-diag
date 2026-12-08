@@ -30,9 +30,9 @@ halt with what to do; the drive is two commands: `run` starts it and exits, `par
 --resume re-runs skipped, stopped or unfinished phases of the same pass into the same report. One pass, one
 report: `run` without --resume while today's pass is open stops with the --resume command (on a terminal it asks
 "Continue it?"); a finished one points to --redo; a second pass the same day only with --new (after the drive is
-graded; the earlier pass is archived, never overwritten). --resume (also with no saved pass) reads RPM first and
-speaks nothing until the engine is seen off: running, no RPM answer at 13.0 V or more, or no RPM and no volts
-answer, phase A is left for later (the note says `--resume --phase keyon` with the engine off) and the
+graded; the earlier pass is archived, never overwritten). --resume (also with no saved pass) and a new pass over
+saved state read RPM first and speak nothing unless RPM 0 was read: running, no RPM answer at 13.0 V or more, or
+no RPM and no volts answer, phase A is left for later (the note says `--resume --phase keyon` with the engine off) and the
 other phases go on. A finished
 phase is re-done with --redo (e.g. `--redo warm --only 82` after "rerun"): only its steps for those issues run
 again and only their items are re-graded; the rest of the pass and the report stay. A drive redo follows the
@@ -488,7 +488,9 @@ class Session:
         self.force_drive = force_drive   # --force-drive: skip only the saved-PID check when its program is unknown
         self.parked = False
         self.prev = {}        # phase -> its status before this invocation
-        self.resuming = False  # continuing a saved pass: phase A never runs or asks for key-off at RPM > 0 (#100)
+        # a resume, or a new pass over saved state (--new, a terminal "y", yesterday's open pass replaced): phase A
+        # reads RPM before anything is spoken and never runs or asks for key-off at RPM > 0 (#100)
+        self.read_first = False
 
     # ------------------------------------------------------------------ state
     def new_state(self):
@@ -659,14 +661,14 @@ class Session:
                 f"engine maybe running (no RPM answer, {volts:.1f} V at the OBD port" if volts is not None else
                 "engine maybe running (no RPM or volts answer")
         why = (seen + (f", coolant {cool:.0f} °C" if cool is not None else "")
-               + f") when resumed: phase A needs the engine off, {LATER}; after the other phases, engine off "
+               + f"): phase A needs the engine off, {LATER}; after the other phases, engine off "
                f"and key on, then `{self.diag()} {self.vdir.name} car_checks run --resume --phase keyon`")
         print(f"\n{PHASE_TITLE['keyon']}: not now, {why}.", flush=True)
         return why
 
     def phase_keyon(self):
         print("\n== A. Key on, engine off ==")
-        if self.resuming:   # read the engine before anything is spoken (#100)
+        if self.read_first:   # read the engine before anything is spoken (#100)
             _rc, _out, rpm, cool, _log = self.poll_gate("gate_resume")
             if rpm:
                 return "skipped", self.keyon_later(rpm, cool)
@@ -675,7 +677,7 @@ class Session:
         data = self.gate_keyon()   # always re-checked after probe, also on --resume (the car may have changed)
         if data.get("later"):
             return "skipped", data["later"]
-        if self.resuming:   # the gate saw the engine off: an informational cue, never an instruction
+        if self.read_first and data.get("rpm") == 0:   # RPM 0 read: an informational cue, never an instruction
             self.say("Phase A. Scanning, engine off.")
         if data.get("skipped"):
             self.skip_phase_items("keyon", data["skipped"])
@@ -794,7 +796,7 @@ class Session:
             why = (f"engine running ({rpm:.0f} rpm)" if rpm else
                    f"battery {volts:.1f} V (13.0 V or more: engine running?)" if volts is not None else
                    "couldn't read RPM or volts")
-            if self.resuming:   # running or can't tell: never a key-off prompt on a resume (#100)
+            if self.read_first:   # running or can't tell: never a key-off prompt on a resume (#100)
                 return {"later": self.keyon_later(rpm, cool, volts)}
             self.say("Turn the engine off. Key stays on.")
             if not self.interactive:
@@ -1646,7 +1648,10 @@ class Session:
         cont = bool(old) and (resume or parked or pending)
         if old and not cont and not new and old.get("date") == self.today:
             cont = resume = self.same_day_pass(old, phase)   # never a second pass (and report) by accident
-        self.resuming = cont or resume   # an explicit --resume always reads the engine first
+        # an explicit --resume, and any new pass that replaces saved state (--new, a terminal "y", yesterday's open
+        # pass), read the engine first; only a plain run with no saved pass (or after a finished earlier day's) doesn't
+        self.read_first = bool(cont or resume or new or (old and (old.get("date") == self.today
+                                                                   or self.open_phases(old))))
         if resume and not cont:
             print("--resume: no saved car checks pass here (logs/.car_checks.json), so a new one starts.")
         phases = ["drive", "pi"] if parked else [phase] if phase else list(PHASES)
@@ -1744,6 +1749,18 @@ class Session:
         left = self.open_phases(old)
         base = f"{self.diag()} {self.vdir.name} car_checks run"
         ph = f" --phase {phase}" if phase else ""
+        pass_only = set(old["only"]) if old.get("only") else None
+        outside = bool(pass_only and self.only and not self.only <= pass_only)   # --redo would refuse these
+        if left and phase in PHASES and phase not in left and not outside:
+            # --resume --phase X on a done phase does nothing: say how to re-do it
+            raise Stop(f"Today's car checks pass (started {old['started']}) already did {PHASE_TITLE[phase]}. To "
+                       f"re-do it: {base} --resume --redo {phase}; for a second pass with its own report: "
+                       f"{base} --new{ph}")
+        if outside:
+            raise Stop(f"Today's car checks pass (started {old['started']}) covers issue(s) "
+                       f"{', '.join('#' + str(i) for i in sorted(pass_only))}, not "
+                       f"{', '.join('#' + str(i) for i in sorted(self.only - pass_only))}. For those, a second pass "
+                       f"with its own report: {base} --new{ph}" + (f" --only {','.join(map(str, sorted(self.only)))}"))
         if left:
             what = (f"Today's car checks pass (started {old['started']}, report {old.get('report') or 'not yet'}) "
                     f"is still open: {', '.join(PHASE_TITLE[p] for p in left)} not done.")
