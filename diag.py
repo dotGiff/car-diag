@@ -19,9 +19,9 @@
   diag voice [on|off|test]                   spoken cues/alerts on or off (saved in .car-diag.json;
                                              env CAR_DIAG_VOICE=0/1 overrides); off = printed only
   diag update-mode [off|release|main]        Pi boot-time update (pi/autostart.sh): off (default) never pulls,
-                                             release = newest release tag vX.Y.Z, main = every commit on main
+                                             release = GitHub's highest release tag vX.Y.Z, main = every commit on main
                                              (saved in .car-diag.json; env CAR_DIAG_UPDATE overrides,
-                                             CAR_DIAG_NO_PULL=1/true/yes = off). Update now: pi/autostart.sh update release
+                                             CAR_DIAG_NO_PULL=1/true/yes = boot update off). Update now: pi/autostart.sh update release
 
 How to call it:  macOS/Linux/Git Bash `./diag ...`   Windows cmd/PowerShell `.\\diag.cmd ...`   any OS `python diag.py ...`
 <vehicle> is a name under vehicles/ (2012-ford-fusion, prospects/<dir>), or a path such as examples/2012-ford-fusion.
@@ -331,6 +331,10 @@ def main(argv):
                 note += "; that value isn't recognised (off, release or main), so the mode is off"
             note += ")"
         print(f"update mode {mode}: {what}" + note)
+        if mode == "release":
+            hint = pu.release_hint(ROOT)
+            if hint:
+                print(hint)
         return
     if argv[0] == "run":
         if len(argv) < 2:

@@ -390,6 +390,26 @@ class UpdateModes(Repos):
         self.assertEqual(self.update("nightly").returncode, 2)
 
     # --- release ---------------------------------------------------------------------------------------
+    def tag_at(self, name, ref="HEAD", force=False):
+        """Tag `ref` in dev and push it (force: move it on GitHub)."""
+        self.g("tag", *(["-f"] if force else []), name, ref, cwd=self.dev)
+        self.g("push", "-q", *(["--force"] if force else []), "origin", f"refs/tags/{name}", cwd=self.dev)
+
+    def rev(self, ref, repo=None):
+        return self.g("rev-parse", f"{ref}^{{commit}}", cwd=repo or self.dev)
+
+    def detached(self):
+        return subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=self.pi, env=self.env).returncode == 1
+
+    def side_branch(self, name, start, path, text, msg):
+        """A commit on a new GitHub branch `name` from `start`; dev goes back to main."""
+        self.g("checkout", "-q", "-b", name, start, cwd=self.dev)
+        self.commit(path, text, msg)
+        self.g("push", "-q", "origin", name, cwd=self.dev)
+        sha = self.head(self.dev)
+        self.g("checkout", "-q", "main", cwd=self.dev)
+        return sha
+
     def test_release_without_tags_does_nothing_and_says_so(self):
         before = self.head(self.pi)
         self.commit("CLAUDE.md", "rules\n", "new rules")
@@ -397,12 +417,12 @@ class UpdateModes(Repos):
         r = self.update("release")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.head(self.pi), before)
-        self.assertIn("no release tags", self.log())
+        self.assertIn(f"no release yet; staying on {before[:7]}", self.log())
         self.assertEqual(self.notice(), "")
 
-    def test_release_moves_to_the_newest_tag_never_past_it(self):
+    def test_release_moves_to_the_highest_tag_never_past_it(self):
         self.save_mode("release")
-        self.main_before = self.head(self.pi)
+        main_before = self.head(self.pi)
         self.commit("CLAUDE.md", "rules 1\n", "release 1")
         self.tag("v1.0.0")
         self.commit("CLAUDE.md", "rules 2\n", "release 1.10")
@@ -416,27 +436,24 @@ class UpdateModes(Repos):
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.head(self.pi), tagged)
-        self.assertNotEqual(self.head(self.pi), self.head(self.dev))
         self.assertIn("(release v1.10.0)", self.log())
-        # detached at the tag; the local main branch stays where it was, so it never follows a release line
-        detached = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=self.pi, env=self.env).returncode == 1
-        self.assertTrue(detached)
-        self.assertEqual(self.g("rev-parse", "main", cwd=self.pi), self.main_before)
-        # nothing newer next boot: stays put
-        self.assertEqual(self.update().returncode, 0)
+        self.assertTrue(self.detached())   # the local main branch never follows a release
+        self.assertEqual(self.g("rev-parse", "main", cwd=self.pi), main_before)
+        self.assertEqual(self.update().returncode, 0)   # next boot: nothing newer
         self.assertEqual(self.head(self.pi), tagged)
-        self.assertIn("no release newer", self.log())
+        self.assertIn("up to date (v1.10.0)", self.log())
 
-    def test_release_never_moves_back_when_ahead_of_the_tag(self):
-        """Switching from main to release: the Pi is past the newest release and stays where it is."""
+    def test_release_untagged_main_checkout_goes_to_the_newest_release(self):
+        """A Pi left on main past the newest tag (it used mode main) goes to the release: not Pi-only work."""
         self.tag("v1.0.0")
-        self.commit("CLAUDE.md", "rules\n", "new rules")
+        tagged = self.head(self.dev)
+        self.commit("CLAUDE.md", "rules\n", "unreleased work")
         self.push()
         self.assertEqual(self.update("main").returncode, 0)
         r = self.update("release")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.head(self.pi), self.head(self.dev))
-        self.assertIn("no release newer than this checkout (newest: v1.0.0)", self.log())
+        self.assertEqual(self.head(self.pi), tagged)
+        self.assertEqual(self.notice(), "")
 
     def test_release_offline_leaves_a_notice(self):
         self.go_offline()
@@ -444,86 +461,114 @@ class UpdateModes(Repos):
         self.assertEqual(r.returncode, 1)
         self.assertIn("offline", self.notice())
 
-    def test_release_takes_a_force_moved_tag(self):
+    def test_release_takes_a_tag_moved_forward(self):
         """A tag GitHub moved: plain `fetch --tags` refuses to update it and exits 1 on every boot."""
         self.tag("v1.0.0")
         self.assertEqual(self.update("release").returncode, 0)
         self.commit("CLAUDE.md", "fixed\n", "fix the release")
         self.push()
-        self.g("tag", "-f", "v1.0.0", cwd=self.dev)
-        self.g("push", "-q", "--force", "origin", "v1.0.0", cwd=self.dev)
+        self.tag_at("v1.0.0", force=True)
         r = self.update("release")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.head(self.pi), self.head(self.dev))
         self.assertEqual(self.notice(), "")
 
-    def test_release_drops_a_deleted_tag(self):
+    def test_release_takes_a_tag_moved_sideways(self):
+        """v1.0.0 re-pointed to a commit on another branch that doesn't contain the old one."""
+        self.commit("CLAUDE.md", "rules\n", "release 1")
         self.tag("v1.0.0")
+        self.push()
         self.assertEqual(self.update("release").returncode, 0)
-        at = self.head(self.pi)
+        old = self.head(self.pi)
+        side = self.side_branch("release-1.0", old + "~1", "CLAUDE.md", "rules, redone\n", "release 1, redone")
+        self.tag_at("v1.0.0", side, force=True)
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), side)
+        self.assertEqual(self.notice(), "")
+
+    def test_release_withdrawn_is_not_pi_work(self):
+        """The Pi is on v1.1.0; GitHub force-pushes main without it and re-points v1.1.0. Its commit is GitHub's
+        (seen in a release before the fetch), never "commits that aren't on GitHub"."""
+        self.commit("CLAUDE.md", "bad\n", "bad release")
+        self.tag("v1.1.0")
+        self.push()
+        self.assertEqual(self.update("release").returncode, 0)
+        withdrawn = self.head(self.pi)
+        self.g("reset", "-q", "--hard", "HEAD~1", cwd=self.dev)
+        self.commit("CLAUDE.md", "good\n", "good release")
+        self.g("push", "-q", "--force", "origin", "main", cwd=self.dev)
+        self.tag_at("v1.1.0", force=True)
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+        self.assertNotEqual(self.head(self.pi), withdrawn)
+        self.assertEqual(self.notice(), "")
+        self.assertNotIn("aren't on GitHub", self.log())
+
+    def test_release_deleted_tag_falls_back_to_a_lower_one(self):
+        self.tag("v1.0.0")
+        first = self.head(self.dev)
         self.commit("CLAUDE.md", "oops\n", "bad release")
         self.tag("v1.1.0")
         self.push()
-        self.g("fetch", "-q", "--tags", "origin", cwd=self.pi)   # the Pi saw v1.1.0 before it was pulled
-        self.g("push", "-q", "origin", ":refs/tags/v1.1.0", cwd=self.dev)
-        r = self.update("release")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.head(self.pi), at)
-        self.assertEqual(self.g("tag", "--list", "v1.1.0", cwd=self.pi), "")
-        self.assertIn("no release newer than this checkout (newest: v1.0.0); staying on v1.0.0", self.log())
-
-    def hotfix(self, cherry_pick):
-        """v1.0.0 on main; main moves on with a fix; v1.0.1 is cut on a hotfix branch from v1.0.0."""
-        self.tag("v1.0.0")
-        self.commit("tools/cloud.py", "MAX_MB = 50\n", "fix the upload limit")
-        fix = self.head(self.dev)
-        self.commit("CLAUDE.md", "rules\n", "more work on main")
-        self.push()
-        self.g("checkout", "-q", "-b", "hotfix-1.0", "v1.0.0", cwd=self.dev)
-        if cherry_pick:
-            self.t += 60
-            env = {**self.env, "GIT_COMMITTER_DATE": f"@{self.t}"}
-            subprocess.run(["git", "cherry-pick", fix], cwd=self.dev, check=True, env=env, capture_output=True)
-        else:
-            self.commit("tools/cloud.py", "MAX_MB = 60\n", "hotfix: own change")
-        self.g("tag", "v1.0.1", cwd=self.dev)
-        self.g("push", "-q", "origin", "hotfix-1.0", "v1.0.1", cwd=self.dev)
-        self.g("checkout", "-q", "main", cwd=self.dev)
-
-    def test_release_hotfix_tag_on_another_line_is_not_a_rewrite(self):
-        """Pi on main past v1.0.0 (cherry-picked hotfix v1.0.1): no reset, no failure, it says why it stays."""
-        self.hotfix(cherry_pick=True)
-        self.assertEqual(self.update("main").returncode, 0)
-        before = self.head(self.pi)
-        r = self.update("release")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.head(self.pi), before)
-        self.assertIn(f"release v1.0.1 isn't on this line; staying on {before[:7]}", self.log())
-        self.assertEqual(self.notice(), "")
-        self.assertEqual(list((self.home / ".cache").glob("car-diag-local-edits-*")), [])
-
-    def test_release_pi_past_the_newest_tag_is_not_pi_only(self):
-        """Pi on main past every tag that contains it: its commits are on GitHub's main, not Pi-only."""
-        self.hotfix(cherry_pick=False)
-        self.assertEqual(self.update("main").returncode, 0)
-        before = self.head(self.pi)
-        r = self.update("release")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.head(self.pi), before)
-        self.assertIn("isn't on this line", self.log())
-        self.assertNotIn("aren't on GitHub", self.log())
-        self.assertEqual(self.notice(), "")
-
-    def test_release_follows_its_own_line_then_update_main_returns_to_main(self):
-        """Pi at v1.0.0: v1.0.1 on the hotfix branch contains it, so that's a fast-forward; main stays put."""
-        self.tag("v1.0.0")
         self.assertEqual(self.update("release").returncode, 0)
-        main_at = self.g("rev-parse", "main", cwd=self.pi)
-        self.hotfix_only()
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+        self.g("push", "-q", "origin", ":refs/tags/v1.1.0", cwd=self.dev)   # withdrawn (still on main)
         r = self.update("release")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.head(self.pi), self.g("rev-parse", "v1.0.1^{commit}", cwd=self.dev))
-        self.assertEqual(self.g("rev-parse", "main", cwd=self.pi), main_at)   # main not on the release line
+        self.assertEqual(self.head(self.pi), first)
+        self.assertEqual(self.g("tag", "--list", "v1.1.0", cwd=self.pi), "")
+        self.assertIn("(release v1.0.0)", self.log())
+
+    def test_release_hotfix_pi_moves_to_a_newer_main_release(self):
+        self.tag("v1.0.0")
+        self.commit("CLAUDE.md", "rules\n", "work on main")
+        self.push()
+        hotfix = self.side_branch("hotfix-1.0", "v1.0.0", "tools/cloud.py", "MAX_MB = 60\n", "hotfix")
+        self.tag_at("v1.0.1", hotfix)
+        self.assertEqual(self.update("release").returncode, 0)
+        self.assertEqual(self.head(self.pi), hotfix)
+        self.tag("v1.1.0")   # on main, which doesn't contain the hotfix
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
+        self.assertEqual(self.notice(), "")
+
+    def test_release_keeps_other_local_tags(self):
+        self.g("tag", "pi-experiment", cwd=self.pi)
+        self.g("tag", "v0.0.1-local", cwd=self.pi)   # a v* tag GitHub doesn't have: pruned with the releases
+        self.tag("v1.0.0")
+        self.commit("CLAUDE.md", "rules\n", "release 2")
+        self.tag("v2.0.0")
+        self.push()
+        r = self.update("release")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.g("tag", "--list", "pi-experiment", cwd=self.pi), "pi-experiment")
+        self.assertEqual(self.g("tag", "--list", "v0.0.1-local", cwd=self.pi), "")
+
+    def test_release_pi_only_commit_blocks(self):
+        self.commit("tools/pi_fix.py", "x = 1\n", "Pi-only fix", repo=self.pi)
+        before = self.head(self.pi)
+        self.commit("CLAUDE.md", "rules\n", "release 1")
+        self.tag("v1.0.0")
+        self.push()
+        r = self.update("release")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.head(self.pi), before)
+        n = self.notice()
+        self.assertIn(f"commits that aren't on GitHub ({before[:7]})", n)
+        self.assertIn("pi/autostart.sh update release", n)
+
+    def test_release_then_update_main_returns_to_main(self):
+        self.commit("CLAUDE.md", "rules\n", "release 1")
+        self.tag("v1.0.0")
+        self.commit("CLAUDE.md", "rules 2\n", "more work on main")
+        self.push()
+        main_at = self.head(self.pi)
+        self.assertEqual(self.update("release").returncode, 0)
+        self.assertTrue(self.detached())
+        self.assertEqual(self.g("rev-parse", "main", cwd=self.pi), main_at)
         r = self.update("main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.g("symbolic-ref", "--short", "HEAD", cwd=self.pi), "main")
@@ -545,16 +590,7 @@ class UpdateModes(Repos):
         self.assertEqual(r.returncode, 1)
         self.assertIn("would be overwritten (tools/new_tool.py)", self.notice())
         self.assertEqual(self.head(self.pi), at)
-        self.assertEqual(subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=self.pi).returncode, 1)
-
-    def hotfix_only(self):
-        self.commit("CLAUDE.md", "rules\n", "more work on main")
-        self.push()
-        self.g("checkout", "-q", "-b", "hotfix-1.0", "v1.0.0", cwd=self.dev)
-        self.commit("tools/cloud.py", "MAX_MB = 60\n", "hotfix")
-        self.g("tag", "v1.0.1", cwd=self.dev)
-        self.g("push", "-q", "origin", "hotfix-1.0", "v1.0.1", cwd=self.dev)
-        self.g("checkout", "-q", "main", cwd=self.dev)
+        self.assertTrue(self.detached())
 
     def test_release_blocking_local_edit_names_the_file(self):
         self.commit("tools/cloud.py", "MAX_MB = 50\n", "upstream edit")
@@ -568,18 +604,22 @@ class UpdateModes(Repos):
         self.assertIn("pi/autostart.sh update release", n)
         self.assertEqual((self.pi / "tools" / "cloud.py").read_text(), "MAX_MB = 10\n")
 
-    def test_release_heals_a_rewritten_history_to_the_tag(self):
+    def test_release_after_a_history_rewrite_moves_to_the_tag(self):
+        """GitHub's main rewritten: the Pi's commits came from GitHub (its branches before the fetch), so it just
+        moves to the newest release; a non-colliding uncommitted edit is carried over."""
         self.rewrite_history()
         self.commit("CLAUDE.md", "rules\n", "new rules after the rewrite")
         self.tag("v1.0.0")
         self.commit("CLAUDE.md", "rules 2\n", "untagged")
         self.push()
+        (self.pi / "tools" / "cloud.py").write_text("MAX_MB = 10\n")
         r = self.update("release")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.head(self.pi), self.g("rev-parse", "v1.0.0^{commit}", cwd=self.dev))
-        self.assertIn("history was rewritten", self.notice())
+        self.assertEqual(self.head(self.pi), self.rev("v1.0.0"))
+        self.assertEqual((self.pi / "tools" / "cloud.py").read_text(), "MAX_MB = 10\n")
+        self.assertEqual(self.notice(), "")
 
-    def test_release_never_resets_pi_only_work(self):
+    def test_release_never_moves_pi_only_work_after_a_rewrite(self):
         self.rewrite_history()
         self.tag("v1.0.0")
         self.commit("tools/pi_fix.py", "x = 1\n", "Pi-only fix", repo=self.pi)
@@ -588,6 +628,14 @@ class UpdateModes(Repos):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.head(self.pi), before)
         self.assertIn("commits that aren't on GitHub", self.notice())
+
+    def test_no_pull_does_not_stop_an_explicit_update(self):
+        self.commit("CLAUDE.md", "rules\n", "release 1")
+        self.tag("v1.0.0")
+        self.push()
+        r = self.update("release", env={**self.env, "CAR_DIAG_NO_PULL": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.head(self.pi), self.head(self.dev))
 
 
 class UpdateModeSetting(unittest.TestCase):
@@ -699,7 +747,9 @@ class DiagUpdateModeCommand(unittest.TestCase):
         self.cfg.write_text(json.dumps({"voice": False}))
         r = self.diag("Release")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "update mode release: moves to the newest release tag (vX.Y.Z) at boot")
+        first, hint = r.stdout.strip().split("\n")
+        self.assertEqual(first, "update mode release: moves to the newest release tag (vX.Y.Z) at boot")
+        self.assertRegex(hint, r"^(No release yet|The next boot \(or pi/autostart.sh update release\) moves|This checkout is on)")
         self.assertEqual(json.loads(self.cfg.read_text()), {"voice": False, "update": "release"})
         r = self.diag("main")
         self.assertIn("update mode main: pulls every new commit on main at boot (unreviewed)", r.stdout)
@@ -744,6 +794,37 @@ class DiagUpdateModeCommand(unittest.TestCase):
         r = self.diag(CAR_DIAG_NO_PULL="0")
         self.assertIn("update mode main:", r.stdout)
         self.assertNotIn("NO_PULL", r.stdout)
+
+    def test_release_hint(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        import platform_util as pu
+        repo = self.tmp / "repo"
+        env = {**self.env, "GIT_CONFIG_GLOBAL": str(self.tmp / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
+        (self.tmp / "gitconfig").write_text("[user]\n\tname = T\n\temail = t@example.invalid\n")
+        from unittest import mock
+
+        def git(*a):
+            subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, env=env)
+        repo.mkdir()
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "one")
+        with mock.patch.dict(os.environ, env):
+            head = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=7", "HEAD"], capture_output=True,
+                                  text=True, env=env).stdout.strip()
+            self.assertIn("No release yet", pu.release_hint(repo))
+            self.assertIn(f"stays on {head}", pu.release_hint(repo))
+            git("tag", "v1.9.0")
+            git("tag", "pi-experiment")
+            self.assertEqual(pu.release_hint(repo), "This checkout is on v1.9.0, the newest release known here.")
+            git("commit", "-q", "--allow-empty", "-m", "two")
+            git("tag", "v1.10.0")
+            git("tag", "v2.0.0-rc1")
+            git("checkout", "-q", "v1.9.0")
+            hint = pu.release_hint(repo)
+            self.assertIn("moves this checkout (v1.9.0) to v1.10.0", hint)
+            self.assertIn("pi/autostart.sh update release", hint)
+        self.assertEqual(pu.release_hint(self.tmp / "not-a-repo"), "")
 
     def test_autostart_status_shows_the_mode(self):
         self.diag("release")

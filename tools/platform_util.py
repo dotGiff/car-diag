@@ -246,6 +246,38 @@ def update_mode():
     return "off", ("saved" if m == "off" else "default")
 
 
+def _release_key(tag):
+    parts = tag[1:].split(".") if tag.startswith("v") else []
+    if len(parts) == 3 and all(p.isascii() and p.isdigit() for p in parts):
+        return tuple(int(p) for p in parts)
+    return None
+
+
+def release_hint(repo):
+    """For `./diag update-mode release`: where the next release update takes this checkout, from the release tags
+    (vX.Y.Z) this checkout knows (pi/autostart.sh fetches GitHub's list first). "" when git can't tell."""
+    def git(*args):
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=15)
+        return r.stdout.split() if r.returncode == 0 else None
+    try:
+        head, tags, here = git("rev-parse", "HEAD"), git("tag", "--list", "v*"), git("tag", "--points-at", "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if not head or tags is None:
+        return ""
+    releases = sorted((t for t in tags if _release_key(t)), key=_release_key)
+    current = sorted((t for t in here or [] if _release_key(t)), key=_release_key)
+    where = current[-1] if current else head[0][:7]
+    if not releases:
+        return (f"No release yet (no vX.Y.Z tag known here): the next boot (or pi/autostart.sh update release) "
+                f"stays on {where} until there is one.")
+    newest = releases[-1]
+    if newest in current:
+        return f"This checkout is on {newest}, the newest release known here."
+    return (f"The next boot (or pi/autostart.sh update release) moves this checkout ({where}) to {newest}, "
+            f"the newest release known here (it checks GitHub's list first).")
+
+
 def speak(msg, wait=False):
     """Say msg out loud (returns at once unless wait=True). Falls back to printing it with a terminal bell.
     With voice turned off it only prints, silently."""
