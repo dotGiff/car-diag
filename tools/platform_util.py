@@ -215,7 +215,7 @@ def voice_enabled():
     return bool(load_config().get("voice", True))
 
 
-UPDATE_MODES = ("off", "release", "main")
+UPDATE_MODES = ("off", "main")   # "release" (newest release tag only) is issue #113: unknown here, so off
 _WS = " \t\n\r\v\f"   # the whitespace pi/autostart.sh trims: ends only, ASCII
 
 
@@ -238,22 +238,12 @@ def update_mode():
     env = os.environ.get("CAR_DIAG_UPDATE")
     if env:
         m = _trim_lower(env)
-        return (m if m in ("release", "main") else "off"), "CAR_DIAG_UPDATE"
+        return (m if m == "main" else "off"), "CAR_DIAG_UPDATE"
     raw = load_config().get("update", "")
     m = _trim_lower(raw) if isinstance(raw, str) else ""
-    if m in ("release", "main"):
+    if m == "main":
         return m, "saved"
     return "off", ("saved" if m == "off" else "default")
-
-
-def _release_key(tag):
-    parts = tag[1:].split(".") if tag.startswith("v") else []
-    if len(parts) == 3 and all(p.isascii() and p.isdigit() for p in parts):
-        return tuple(int(p) for p in parts)
-    return None
-
-
-RELEASES_NS = "refs/car-diag/releases/"   # where pi/autostart.sh fetches GitHub's release tags (never refs/tags)
 
 
 def config_is_object():
@@ -265,34 +255,6 @@ def config_is_object():
         return isinstance(json.loads(CONFIG.read_text(encoding="utf-8")), dict)
     except (OSError, ValueError):
         return False
-
-
-def release_hint(repo):
-    """For `./diag update-mode release`: where the next release update takes this checkout, from GitHub's release
-    tags (vX.Y.Z) as last fetched into refs/car-diag/releases/ (the update fetches the list first). Local tags
-    don't count. "" when git can't tell."""
-    def git(*args):
-        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=15)
-        return r.stdout.split() if r.returncode == 0 else None
-    try:
-        head = git("rev-parse", "HEAD")
-        tags = git("for-each-ref", "--format=%(refname:lstrip=3)", RELEASES_NS)
-        here = git("for-each-ref", "--points-at", "HEAD", "--format=%(refname:lstrip=3)", RELEASES_NS)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if not head or tags is None:
-        return ""
-    releases = sorted((t for t in tags if _release_key(t)), key=_release_key)
-    current = sorted((t for t in here or [] if _release_key(t)), key=_release_key)
-    where = current[-1] if current else head[0][:7]
-    if not releases:
-        return (f"No release known here yet: the next boot (or pi/autostart.sh update release) checks GitHub and "
-                f"moves to its highest vX.Y.Z, or stays on {where} if there is none.")
-    newest = releases[-1]
-    if newest in current:
-        return f"This checkout is on {newest}, the newest release known here."
-    return (f"The next boot (or pi/autostart.sh update release) moves this checkout ({where}) to {newest}, "
-            f"the newest release known here (it checks GitHub's list first).")
 
 
 def speak(msg, wait=False):
