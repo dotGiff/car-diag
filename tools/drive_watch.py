@@ -2,18 +2,30 @@
 """Watch a growing obd_log CSV during a test drive and print one line per event (for Claude Code's Monitor).
 
   ./diag run drive_watch <log.csv> [--every 300] [--watch key=value ...] [--evap] [--speak]
+      [--drive-cue MIN] [--no-ready-cue]
 
 --speak also says ALERT/WATCH lines out loud in a few words (macOS say, Linux spd-say/espeak-ng,
 Windows System.Speech; printed with a bell if there's no voice), plus "Logging" once data first flows
-and "Data stopped" on a stall. For drives with no screen: a Pi in the footwell, or the passenger seat.
+and "Data stopped" on a stall (--no-ready-cue: no "Logging. Drive when ready.", for a tool that asks
+the driver itself, e.g. car_checks). For drives with no screen: a Pi in the footwell, or the passenger seat.
 `./diag <vehicle> drive start` runs it this way.
 
 Each stdout line is one notification, so output is sparse and flushed per line:
   WATCHING ...  once at start
   ALERT ...     immediately: coolant hot, charging voltage out of range while running, sustained lean
                 at speed, log stalled (no new rows for 60 s)
-  SUMMARY ...   every --every seconds: speed, rpm, total fuel trim (idle vs moving), wideband λ medians,
-                coolant, volts, downstream O2 0.45 V crossings, for the rows since the last summary
+  MOVING ...    once, after the first sustained movement (speed above 0 for 20 s of logged time; a one-row spike
+                or a short reposition doesn't count), with its start time: the drive clock starts there (#99).
+                Logging may start earlier (key on, parked idle) and run on after parking; that time is never
+                drive time. A watcher re-armed on a log that already moved reads the saved rows first (up to where
+                it starts tailing): no MOVING again, and drive time carries on. Moving time counts only intervals
+                of 5 s or less between rows (a logging gap is not driving)
+  SUMMARY ...   every --every seconds: drive time since the car first moved, to its latest movement (traffic
+                stops count; a stop over 3 min inside the drive and parked idle before or after don't) and the total moving time ("drive 16min (12min moving)", or
+                "not moving yet"), then for the rows since the last summary: speed, rpm, total fuel trim (idle vs
+                moving), wideband λ medians, coolant, volts, downstream O2 0.45 V crossings
+  CUE ...       (--drive-cue MIN only) once, when drive time reaches MIN minutes: "CUE HH:MM:SS MIN minutes
+                driven. Park when safe." (--speak says it; car_checks' 15-minute drive)
   WATCH ...     (--evap only) once, when fuel level leaves 25–75%: the evap monitor won't run this drive
   ALERT ... capture   a capture trigger fired (new engine code / check engine light): the logger saved
                 <log stem>_capture_*.json next to the log (tools/capture.py); --speak says its line once,
@@ -22,7 +34,8 @@ Each stdout line is one notification, so output is sparse and flushed per line:
                 (<log stem>_codewatch_off.json): codes after that time aren't captured; --speak says
                 "Code watch off. Codes after HH:MM aren't captured."
   RESUMED ...   rows started arriving again after a stall alert
-  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals, then exit 0. Not while the logger
+  ENDED ...     no new rows for 180 s (logger stopped): whole-watch totals (drive and moving time
+                from the first moving row), then exit 0. Not while the logger
                 is alive and retrying an adapter that isn't answering (its heartbeat file, capture.logger_paused)
 
 Starts at the current end of the file (only rows written after start are analysed); waits for the
@@ -48,6 +61,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import platform_util as pu  # noqa: E402
 import capture  # noqa: E402
+import drive_clock  # noqa: E402
 
 KPH_MPH = 0.621371
 DEFAULTS = {"coolant_max": 108.0, "volts_min": 12.8, "volts_max": 15.0, "lambda_max": 1.10,
@@ -138,16 +152,42 @@ def fmt_trim(vals):
 
 
 class Watch:
-    def __init__(self, th, evap=False, speak=False):
+    def __init__(self, th, evap=False, speak=False, drive_cue=None):
         self.th, self.evap, self.evap_warned, self.speak = th, evap, False, speak
+        self.drive_cue, self.cue_said = drive_cue, False   # minutes of drive time for the one "park" cue
         self.last = {}            # forward-fill state
         self.win = []             # rows since last summary (numeric, filled)
         self.n_all, self.first_wall, self.last_wall = 0, None, None
         self.tot = {"mph": 0.0, "rpm": 0.0, "cool": None, "vmin": None, "vmax": None}
         self.alerts = 0
         self.running_since = None
+        # the drive clock (#99): drive_clock.Tracker, the same rules as `drive status` (first sustained move to
+        # the last, short stops in, stops over 3 min out; a logging gap over GAP_MAX_S never counts)
+        self.trk = drive_clock.Tracker()
         self.ep = {"hot": Episode(2), "vlow": Episode(3), "vhigh": Episode(3),
                    "leanB1": Episode(th["lambda_secs"]), "leanB2": Episode(th["lambda_secs"])}
+
+    def seed(self, c):
+        """A watcher started at the end of a saved log: take the drive clock from the saved rows
+        (drive_clock.clock, read up to where the tail starts), so a re-arm neither says MOVING again nor
+        restarts drive time at 0, and the first new row's interval is counted from the last saved row."""
+        if not c or not c.get("tracker"):
+            return
+        self.trk = c["tracker"]   # carries on exactly where the saved rows left off
+        if self.trk.last_speed is not None:
+            self.last.setdefault(drive_clock.SPEED_COL, self.trk.last_speed)
+        if self.drive_cue and self.trk.moved and self.drive_s() >= self.drive_cue * 60:
+            self.cue_said = True   # already said (or past it) before the re-arm
+
+    # the drive clock's values, read from the tracker
+    move_t = property(lambda self: self.trk.move_t)
+    move_wall = property(lambda self: self.trk.move_wall)
+    moving_s = property(lambda self: self.trk.moving_s)
+    last_move_t = property(lambda self: self.trk.last_move_t)
+    last_t = property(lambda self: self.trk.last_t)
+
+    def drive_s(self):
+        return self.trk.drive_s()
 
     def say(self, words):
         """--speak: print `CUE HH:MM:SS words` (the same line `cue` prints, so the session can write the spoken
@@ -180,6 +220,10 @@ class Watch:
         self.n_all += 1
         self.first_wall = self.first_wall or r["wall"]
         self.last_wall = r["wall"]
+        if r.get("t_s") is not None:
+            if self.trk.add(r["t_s"], r.get("speed_kph"), r["wall"]):   # the first sustained movement
+                emit(f"MOVING {self.trk.move_wall or r['wall']} the car first moved: the drive clock starts there")
+            self.drive_cue_check(r["wall"])
         self.check(r)
         self.totals(r)
 
@@ -236,6 +280,24 @@ class Watch:
                            f"{r['mph']:.0f} mph (closed loop wants 0.97–1.03)",
                            f"Bank {bank[1]} running lean at speed.")
 
+    def drive_clock(self):
+        """Drive time (drive_clock.Tracker, #99) = first sustained movement (20 s) to the latest movement: traffic
+        stops count; stops and logging gaps over 3 min, and parked idle before the start or after the last
+        movement, don't. Never logging time. Moving time alongside. Whole minutes, floored (14.9 is "14min")."""
+        if self.move_t is None:
+            return "not moving yet"
+        return f"drive {int(self.drive_s() // 60)}min ({int(self.moving_s // 60)}min moving)"
+
+    def drive_cue_check(self, wall):
+        """--drive-cue MIN: once, when drive time reaches MIN minutes, tell the driver to park."""
+        if self.drive_cue and not self.cue_said and self.move_t is not None and self.drive_s() >= self.drive_cue * 60:
+            self.cue_said = True
+            words = f"{self.drive_cue:g} minutes driven. Park when safe."
+            if self.speak:   # say_cue prints the one CUE line (stamped with the log row's time), then speaks
+                pu.say_cue(words, stamp=wall)
+            else:
+                emit(f"CUE {wall} {words}")
+
     def summary(self, period):
         w, self.win = self.win, []
         if not w:
@@ -264,7 +326,7 @@ class Watch:
         cool, volts = col("coolant_C"), [r["module_V"] for r in w
                                           if r.get("module_V") is not None and (r.get("rpm") or 0) > 500]
         span = f"{period / 60:.0f}min" if period >= 120 else f"{period:.0f}s"
-        parts = [f"SUMMARY {w[-1]['wall']} last {span} n={len(w)}",
+        parts = [f"SUMMARY {w[-1]['wall']} {self.drive_clock()}, last {span} n={len(w)}",
                  f"mph {min(mph):.0f}/{statistics.mean(mph):.0f}/{max(mph):.0f}" if mph else "mph -",
                  f"rpm avg {statistics.mean(rpm):.0f} max {max(rpm):.0f}" if rpm else "rpm -",
                  f"trim idle {trims(idle)} moving {trims(moving)}",
@@ -280,7 +342,9 @@ class Watch:
             return f"ENDED no rows arrived in {quiet:.0f}s (logger never started?)"
         v = f"{T['vmin']:.1f}-{T['vmax']:.1f} V" if T["vmin"] is not None else "V -"
         cool = f"{T['cool']:.0f}" if T["cool"] is not None else "-"
-        return (f"ENDED no new rows for {quiet:.0f}s; watched {self.first_wall}-{self.last_wall}, "
+        moved = (f"{self.drive_clock()} from the first move at {self.move_wall}" if self.move_t is not None
+                 else "never moved")
+        return (f"ENDED no new rows for {quiet:.0f}s; watched {self.first_wall}-{self.last_wall}, {moved}, "
                 f"{self.n_all} rows, max {T['mph']:.0f} mph, max {T['rpm']:.0f} rpm, "
                 f"coolant max {cool}C, {v}, {self.alerts} alerts")
 
@@ -302,10 +366,15 @@ def main():
     ap.add_argument("--watch", nargs="*", metavar="KEY=VALUE", help="threshold overrides (see above)")
     ap.add_argument("--evap", action="store_true", help="WATCH line once if fuel level leaves 25–75%%")
     ap.add_argument("--speak", action="store_true", help="say alerts out loud")
+    ap.add_argument("--drive-cue", type=float, metavar="MIN",
+                    help="CUE line (spoken with --speak) once, when drive time reaches MIN minutes: park when safe")
+    ap.add_argument("--no-ready-cue", action="store_true",
+                    help="don't say \"Logging. Drive when ready.\" (another tool, e.g. car_checks, owns the prompts)")
     a = ap.parse_args()
     th = parse_overrides(a.watch)
-    tail, w = Tail(a.csv), Watch(th, evap=a.evap, speak=a.speak)
-    tail.ready()
+    tail, w = Tail(a.csv), Watch(th, evap=a.evap, speak=a.speak, drive_cue=a.drive_cue)
+    if tail.ready() and tail.from_end:   # re-armed on a saved log: its drive clock comes from the saved rows,
+        w.seed(drive_clock.clock(a.csv, upto=tail.pos))   # only those before the tail's start (no row twice)
     caps = capture.CaptureWatch(a.csv)  # only captures written after the watch starts
     emit(f"WATCHING {a.csv} ({'from current end' if tail.header else 'waiting for file'}); "
          f"SUMMARY every {a.every:.0f}s, ENDED after {th['end']:.0f}s without rows "
@@ -326,7 +395,8 @@ def main():
             last_row = now
             if not flowing:
                 flowing = True
-                w.say("Logging. Drive when ready.")
+                if not a.no_ready_cue:
+                    w.say("Logging. Drive when ready.")
             for r in new:
                 w.add(r)
         for rec in caps.new():
