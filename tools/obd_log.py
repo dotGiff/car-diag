@@ -69,7 +69,7 @@ import capture
 import make_profile as mp
 from obd_tool import open_adapter, wait_for_adapter
 from scan_data import ecu_messages, header_kind, pcm_payload
-from platform_util import open_new, speak, take_port_arg
+from platform_util import open_new, say_cue, take_port_arg
 
 ECU_OK = re.compile(r"41\s?00")  # positive reply to 0100
 
@@ -662,8 +662,7 @@ def main():
                 if n == 1:
                     print(f"\nFirst row saved {row['wall']}.", flush=True)
                     if cue:
-                        print(f"CUE {row['wall']} {cue}", flush=True)
-                        speak(cue)
+                        say_cue(cue, stamp=row["wall"])   # CUE line, then speech when voice is on
                 t1 = row.get("stft1_pct", 0) + row.get("ltft1_pct", 0)
                 t2 = row.get("stft2_pct", 0) + row.get("ltft2_pct", 0)
                 print(f"  {row['t_s']:6.0f}s rpm {row.get('rpm', '?'):>6}  maf {row.get('maf_gps', '?'):>5}  "
