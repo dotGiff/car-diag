@@ -24,8 +24,8 @@ start  Checks the adapter is plugged in, then starts (in the background, so they
        Why and when it started goes in logs/<date>_test_drive_<HHMM>_start.json and `drive status`:
        --trigger key_on / engine_running / booted_running / car_on come from auto_drive (the Pi's key-on watcher);
        without --trigger the drive is marked "manual". Logging can start before the drive (at key on, or
-       parked at idle) and run on after parking: drive time runs from the first moving row (speed above 0) to
-       the last (traffic stops count, parked idle doesn't), and `status` / `stop` report it with moving time
+       parked at idle) and run on after parking: drive time runs from the first sustained movement (speed above
+       0 for 20 s) to the last (traffic stops count; stops over 3 min and parked idle don't), and `status` / `stop` report it with moving time
        and logging time apart, and add those to <stem>_start.json.
 stop   Stops all three cleanly (the logger saves its file), says "Drive stopped", prints a short summary
        (alerts, and any captures: logs/<drive>_capture_*.json, saved when a new engine code appeared),
@@ -363,7 +363,7 @@ def start(a):
     st["trigger"] = {"reason": reason, "at": getattr(a, "trigger_at", None) or st["started"],
                      "note": getattr(a, "trigger_note", None) or ("started by hand" if reason == "manual" else reason)}
     # the drive's own record of why/when it started (state.json is overwritten by the next drive)
-    # two clocks (#99): logging starts now; the drive clock starts at the first moving row (status/stop add it)
+    # two clocks (#99): logging starts now; the drive clock starts at the first sustained movement
     Path(str(stem) + "_start.json").write_text(json.dumps({**st["trigger"], "started": st["started"],
                                                            "logging_started": st["started"], "log": st["log"],
                                                            "drive_clock": DRIVE_CLOCK_RULE,
@@ -445,8 +445,8 @@ def csv_stats(path):
     return {"rows": len(lines) - 1, "from": g(first, "wall"), "to": g(last, "wall"), "last": dict(zip(hdr, last))}
 
 
-DRIVE_CLOCK_RULE = ("drive time = first moving row (speed above 0) to the last, traffic stops included; logging may "
-                    "start earlier and run on after parking")
+DRIVE_CLOCK_RULE = ("drive time = first sustained movement (speed above 0 for 20 s) to the last, traffic stops "
+                    "included, stops over 3 min left out; logging may start earlier and run on after parking")
 
 
 def start_json(st):
@@ -455,7 +455,7 @@ def start_json(st):
 
 
 def clock_line(st):
-    """Drive time from the first moving row (#99), logging time apart; once the car has moved, when it first moved
+    """Drive time from the first sustained movement (#99), logging time apart; once the car has moved, when it first moved
     goes into <stem>_start.json. Never raises: a summary line must not break status or stop."""
     try:
         p = start_json(st)

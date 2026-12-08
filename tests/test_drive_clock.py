@@ -36,7 +36,8 @@ def idle_then_drive(path, idle_s=1200, drive_s=600, park_s=0, rate=2.0, every=4,
         for i in range(n):
             t = i / rate
             d = t - idle_s
-            kph = 50 if drive_s > 0 and 0 <= d < drive_s and not light[0] <= d < light[1] else 0
+            lights = light if isinstance(light, list) else [light]
+            kph = 50 if drive_s > 0 and 0 <= d < drive_s and not any(a <= d < b for a, b in lights) else 0
             hh, rem = divmod(int(36000 + t), 3600)
             row = [f"{t:.2f}", f"{hh:02d}:{rem // 60:02d}:{rem % 60:02d}", 750 if kph == 0 else 2000]
             if speed_col:
@@ -74,10 +75,10 @@ class Clock(unittest.TestCase):
 
     def test_forward_fill_between_slow_speed_reads(self):
         """Speed only every 4th row: a blank after a moving read is still moving (rows 1-3 after the first move)."""
-        idle_then_drive(self.p, idle_s=10, drive_s=10, light=(99, 99), every=4)
+        idle_then_drive(self.p, idle_s=10, drive_s=30, light=(99, 99), every=4)
         c = drive_clock.clock(self.p)
         self.assertEqual(c["move_t"], 10.0)
-        self.assertEqual(c["moving_s"], 10.0)
+        self.assertEqual(c["moving_s"], 30.0)
 
     def test_never_moved(self):
         idle_then_drive(self.p, idle_s=1200, drive_s=0)
@@ -116,7 +117,8 @@ class Clock(unittest.TestCase):
         self.assertEqual(c["said_t"], 3.0)
 
     def test_logging_gap_while_moving_is_not_moving_time(self):
-        """Moving rows with a 10-min hole between them (adapter dropped out): only intervals of 5 s or less count."""
+        """Moving rows with a 10-min hole between them (adapter dropped out): only intervals of 5 s or less count,
+        and the hole, over 3 min, is left out of drive time too."""
         with open(self.p, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["t_s", "wall", "speed_kph"])
@@ -126,12 +128,54 @@ class Clock(unittest.TestCase):
                 w.writerow([t, f"10:{t // 60:02d}:{t % 60:02d}", 50])
         c = drive_clock.clock(self.p)
         self.assertEqual(c["moving_s"], 120.0)
-        self.assertEqual(c["drive_s"], 720.0)         # the span still runs first move to last move
+        self.assertEqual((c["drive_s"], c["stops_parked_s"]), (120.0, 600.0))
         w = drive_watch.Watch(dict(drive_watch.DEFAULTS))
         with open(self.p, newline="", encoding="utf-8") as f, contextlib.redirect_stdout(io.StringIO()):
             for r in csv.DictReader(f):
                 w.add(r)
-        self.assertEqual(w.moving_s, 120.0)
+        self.assertEqual((w.moving_s, w.drive_s()), (120.0, 120.0))
+
+    def test_reposition_then_idle_then_drive(self):
+        """15 s of creeping at 5 km/h (moving the car), 10 min of idle, then a 6-min drive: 6 min, not 16.3."""
+        with open(self.p, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["t_s", "wall", "speed_kph"])
+            for i in range(0, 2 * (15 + 600 + 360) + 1):
+                t = i / 2
+                kph = 5 if t < 15 else 0 if t < 615 else 50 if t < 975 else 0
+                w.writerow([t, f"10:{int(t) // 60:02d}:{int(t) % 60:02d}", kph])
+        c = drive_clock.clock(self.p)
+        self.assertEqual((c["move_t"], c["drive_s"], c["moving_s"]), (615.0, 360.0, 360.0))
+        w = drive_watch.Watch(dict(drive_watch.DEFAULTS), drive_cue=15)
+        buf = io.StringIO()
+        with open(self.p, newline="", encoding="utf-8") as f, contextlib.redirect_stdout(buf):
+            for r in csv.DictReader(f):
+                w.add(r)
+        self.assertIn("MOVING 10:10:15 ", buf.getvalue())
+        self.assertNotIn("CUE", buf.getvalue())
+        self.assertEqual(w.drive_s(), 360.0)
+
+    def test_one_row_speed_spike_is_not_a_drive(self):
+        idle_then_drive(self.p, idle_s=1200, drive_s=0)
+        rows = self.p.read_text().splitlines()
+        rows[400] = rows[400].rsplit(",", 1)[0] + ",12"   # one stray speed read at t 199.5, then 0 again
+        self.p.write_text("\n".join(rows) + "\n")
+        c = drive_clock.clock(self.p)
+        self.assertFalse(c["moved"])
+        self.assertEqual(c["drive_s"], 0.0)
+        self.assertIn("drive clock not started", drive_clock.describe(c))
+
+    def test_4_min_stop_is_parked_2_min_light_counts(self):
+        idle_then_drive(self.p, idle_s=0, drive_s=1200, light=[(200, 320), (600, 840)])   # 2-min light, 4-min stop
+        c = drive_clock.clock(self.p)
+        self.assertEqual((c["drive_s"], c["stops_parked_s"], c["moving_s"]), (960.0, 240.0, 840.0))
+        self.assertIn("4.0 min parked mid-drive left out", drive_clock.describe(c))
+        self.assertEqual(drive_clock.record(c)["stops_parked_s"], 240.0)
+        w = drive_watch.Watch(dict(drive_watch.DEFAULTS))
+        with open(self.p, newline="", encoding="utf-8") as f, contextlib.redirect_stdout(io.StringIO()):
+            for r in csv.DictReader(f):
+                w.add(r)
+        self.assertEqual((w.drive_s(), w.trk.stops_parked_s), (960.0, 240.0))
 
     def test_upto_reads_only_rows_before_the_offset(self):
         idle_then_drive(self.p, idle_s=60, drive_s=600, light=(999, 999))
@@ -294,11 +338,11 @@ class Watcher(unittest.TestCase):
         self.assertIn("from the first move at 10:01:00", out)
 
     def test_drive_cue_fires_once_at_15_min_of_drive_time_with_stops(self):
-        """15 min from first move to last with 4 min of stops (11 moving): one CUE, said once, at 15 min of drive
+        """Two 2-min lights (4 min stopped, each under 3 min, so they count): one CUE, said once, at 15 min of drive
         time, not of moving time and not of logging time (10 min of parked idle first)."""
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "x_test_drive.csv"
-            idle_then_drive(p, idle_s=600, drive_s=1200, light=(300, 540))   # 4 min at a light, 20 min span
+            idle_then_drive(p, idle_s=600, drive_s=1200, light=[(300, 420), (540, 660)])
             spoken = []
             real = drive_watch.pu.say_cue
             with mock.patch("drive_watch.pu.say_cue", lambda m, **k: (spoken.append(m), real(m, **k))):
@@ -339,7 +383,7 @@ class Watcher(unittest.TestCase):
             self.assertEqual((c["last_t"], c["last_speed"]), (600.0, 50.0))
             w = drive_watch.Watch(dict(drive_watch.DEFAULTS))
             w.seed(c)
-            self.assertEqual((w.last_t, w.prev_mph is not None and w.prev_mph > 0), (c["last_t"], True))
+            self.assertEqual((w.last_t, w.trk.last_speed), (c["last_t"], 50.0))
             with contextlib.redirect_stdout(io.StringIO()):
                 w.add({"t_s": str(c["last_t"] + 0.5), "wall": "10:10:02", "speed_kph": ""})
         self.assertAlmostEqual(w.moving_s, c["moving_s"] + 0.5)

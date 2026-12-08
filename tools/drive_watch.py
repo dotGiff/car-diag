@@ -14,13 +14,14 @@ Each stdout line is one notification, so output is sparse and flushed per line:
   WATCHING ...  once at start
   ALERT ...     immediately: coolant hot, charging voltage out of range while running, sustained lean
                 at speed, log stalled (no new rows for 60 s)
-  MOVING ...    once, at the first row of the log with speed above 0: the drive clock starts there (#99).
+  MOVING ...    once, after the first sustained movement (speed above 0 for 20 s of logged time; a one-row spike
+                or a short reposition doesn't count), with its start time: the drive clock starts there (#99).
                 Logging may start earlier (key on, parked idle) and run on after parking; that time is never
                 drive time. A watcher re-armed on a log that already moved reads the saved rows first (up to where
                 it starts tailing): no MOVING again, and drive time carries on. Moving time counts only intervals
                 of 5 s or less between rows (a logging gap is not driving)
   SUMMARY ...   every --every seconds: drive time since the car first moved, to its latest movement (traffic
-                stops count, parked idle doesn't) and the total moving time ("drive 16min (12min moving)", or
+                stops count; a stop over 3 min inside the drive and parked idle before or after don't) and the total moving time ("drive 16min (12min moving)", or
                 "not moving yet"), then for the rows since the last summary: speed, rpm, total fuel trim (idle vs
                 moving), wideband λ medians, coolant, volts, downstream O2 0.45 V crossings
   CUE ...       (--drive-cue MIN only) once, when drive time reaches MIN minutes: "CUE HH:MM:SS MIN minutes
@@ -160,10 +161,9 @@ class Watch:
         self.tot = {"mph": 0.0, "rpm": 0.0, "cool": None, "vmin": None, "vmax": None}
         self.alerts = 0
         self.running_since = None
-        # the drive clock (#99): first and latest moving row (drive time = the span between, stops included)
-        # and moving seconds (speed above 0, forward-filled; a logging gap over GAP_MAX_S never counts)
-        self.move_t, self.move_wall, self.last_t, self.moving_s, self.prev_mph = None, None, None, 0.0, None
-        self.last_move_t = None
+        # the drive clock (#99): drive_clock.Tracker, the same rules as `drive status` (first sustained move to
+        # the last, short stops in, stops over 3 min out; a logging gap over GAP_MAX_S never counts)
+        self.trk = drive_clock.Tracker()
         self.ep = {"hot": Episode(2), "vlow": Episode(3), "vhigh": Episode(3),
                    "leanB1": Episode(th["lambda_secs"]), "leanB2": Episode(th["lambda_secs"])}
 
@@ -171,22 +171,23 @@ class Watch:
         """A watcher started at the end of a saved log: take the drive clock from the saved rows
         (drive_clock.clock, read up to where the tail starts), so a re-arm neither says MOVING again nor
         restarts drive time at 0, and the first new row's interval is counted from the last saved row."""
-        if not c:
+        if not c or not c.get("tracker"):
             return
-        if c.get("last_t") is not None:
-            self.last_t = c["last_t"]
-            sp = c.get("last_speed")
-            self.prev_mph = sp * KPH_MPH if sp is not None else None
-            if sp is not None:
-                self.last.setdefault(drive_clock.SPEED_COL, sp)
-        if c.get("moved"):
-            self.move_t, self.move_wall, self.moving_s = c["move_t"], c["move_wall"], c["moving_s"]
-            self.last_move_t = c.get("last_move_t", c["move_t"])
-            if self.drive_cue and self.drive_s() >= self.drive_cue * 60:
-                self.cue_said = True   # already said (or past it) before the re-arm
+        self.trk = c["tracker"]   # carries on exactly where the saved rows left off
+        if self.trk.last_speed is not None:
+            self.last.setdefault(drive_clock.SPEED_COL, self.trk.last_speed)
+        if self.drive_cue and self.trk.moved and self.drive_s() >= self.drive_cue * 60:
+            self.cue_said = True   # already said (or past it) before the re-arm
+
+    # the drive clock's values, read from the tracker
+    move_t = property(lambda self: self.trk.move_t)
+    move_wall = property(lambda self: self.trk.move_wall)
+    moving_s = property(lambda self: self.trk.moving_s)
+    last_move_t = property(lambda self: self.trk.last_move_t)
+    last_t = property(lambda self: self.trk.last_t)
 
     def drive_s(self):
-        return (self.last_move_t - self.move_t) if self.move_t is not None and self.last_move_t is not None else 0.0
+        return self.trk.drive_s()
 
     def say(self, words):
         """--speak: print `CUE HH:MM:SS words` (the same line `cue` prints, so the session can write the spoken
@@ -220,19 +221,8 @@ class Watch:
         self.first_wall = self.first_wall or r["wall"]
         self.last_wall = r["wall"]
         if r.get("t_s") is not None:
-            t = r["t_s"]
-            if self.last_t is not None and self.prev_mph and self.prev_mph > 0:
-                dt = t - self.last_t
-                if 0 < dt <= drive_clock.GAP_MAX_S:   # a logging gap is not driving we saw
-                    self.moving_s += dt
-                    self.last_move_t = t
-            self.last_t, self.prev_mph = t, r["mph"]
-            if r["mph"] is not None and r["mph"] > 0:
-                if self.move_t is None:
-                    self.move_t, self.move_wall = t, r["wall"]
-                    emit(f"MOVING {r['wall']} the car first moved: the drive clock starts now")
-                if self.last_move_t is None or t > self.last_move_t:
-                    self.last_move_t = t
+            if self.trk.add(r["t_s"], r.get("speed_kph"), r["wall"]):   # the first sustained movement
+                emit(f"MOVING {self.trk.move_wall or r['wall']} the car first moved: the drive clock starts there")
             self.drive_cue_check(r["wall"])
         self.check(r)
         self.totals(r)
