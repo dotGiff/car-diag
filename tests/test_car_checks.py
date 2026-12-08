@@ -309,7 +309,7 @@ class Car:
         lines.append(json.dumps({"target": "devlog", "rel": f"scans/scan_{cc.DEC2}_1830.json", "reason": "new"}))
         rc = 3 if len(lines) > 1 else 0
         return rc, "\n".join(lines + [json.dumps({"done": True, "pending": len(lines), "oversize": 0,
-                                                   "max_mb": 50.0})]) + "\n"
+                                                   "setup": True, "max_mb": 10.0})]) + "\n"
 
 
 class Base(unittest.TestCase):
@@ -758,7 +758,7 @@ class PhaseD(Base):
         rc, st = self.run_("pi")
         r = st["items"]["84.upload"]
         self.assertEqual(r["grade"], cc.LOOK)
-        self.assertIn(f"{log} (over 50 MB: copy by hand)", r["reason"])
+        self.assertIn(f"{log} (over 10 MB: copy by hand)", r["reason"])
         self.assertNotIn("scan_", r["reason"].split("not done:")[1])
 
 
@@ -1701,6 +1701,14 @@ class Round3(Base):
         self.car.cplan = lambda args: (0, "Traceback: something odd\n")
         rc, st = self.run_("pi")
         self.assertEqual(self.grades(st)["84.upload"], cc.FAIL)
+
+    def test_sync_not_set_up_is_not_uploaded(self):  # `cloud pending` exits 0 with a note: never a pass
+        (self.vdir / "scans").mkdir()
+        (self.vdir / f"scans/scan_{cc.DEC2}_1830.json").write_text("x")
+        self.car.cplan = lambda args: (0, json.dumps({"done": True, "setup": False}) + "\n")
+        rc, st = self.run_("pi")
+        self.assertEqual(self.grades(st)["84.upload"], cc.FAIL)
+        self.assertIn("not set up", st["items"]["84.upload"]["reason"])
 
 
 class KeepAwake(unittest.TestCase):

@@ -21,7 +21,7 @@ say() {  # spoken if voice is on and a speaker is attached; always printed
   echo "$1"
 }
 
-check_uploads() {  # sets CHECK_RC / CHECK_OUT from `cloud pending --all` (0 ok, 3 pending, 4 only too big, 1 can't check)
+check_uploads() {  # CHECK_RC / CHECK_OUT from `cloud pending --all` (0 ok or not set up, 3 pending, 4 only never-pushed files, 1 can't check)
   CHECK_RC=0
   CHECK_OUT="$(cd "$REPO" && ./diag run cloud pending --all --quiet 2>&1)" || CHECK_RC=$?
 }
@@ -36,7 +36,7 @@ case "${1:-}" in
     fi
     check_uploads
     case "$CHECK_RC" in
-      0|4)  # nothing to push; too-big files are never pushed (copy by hand), so show them but don't block
+      0|4)  # nothing to push (or sync not set up: a note); audio/video and too-big files are never pushed, so show them but don't block
         if [ -n "$CHECK_OUT" ]; then printf '%s\n' "$CHECK_OUT"; fi ;;
       3)
         if [ -n "$anyway" ]; then

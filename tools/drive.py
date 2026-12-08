@@ -513,7 +513,7 @@ def stop(a):
     elif memo:
         print(f"  Recording {memo}: {'skipped (--no-notes)' if a.no_notes else 'empty or missing'}")
     line = cloud_line(st)  # last, so the push includes the finished log and drive notes (#84, #104)
-    if line:  # None: a prospect (no profile.md); the repo copy is for owned cars
+    if line:  # a prospect too: devlog/ still goes (the prospect itself is never synced)
         print(line)
     if rc:
         sys.exit(rc)

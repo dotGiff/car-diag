@@ -145,9 +145,10 @@ class DriveStopCloudLine(InTempDir):  # drive stop pushes to the private repo on
             x.stop()
         super().tearDown()
 
-    def test_stop_starts_the_push_and_ends_with_its_count(self):
-        last = self.stop_output()[-1]
-        self.assertIn("Repo sync: pushing 2 files", last)   # profile.md + the new log; logs/.drive.json never
+    def test_stop_starts_the_push_in_the_background(self):
+        with mock.patch("cloud.blob_sha", side_effect=AssertionError("no hashing in drive stop")):
+            last = self.stop_output()[-1]
+        self.assertIn("Repo sync: pushing devlog/ and the cars", last)
         self.assertEqual(len(self.spawned), 1)
         self.assertEqual(self.spawned[0][1], "devlog: 2026-12-02 drive 1700")   # the commit message (#104)
 
@@ -155,7 +156,7 @@ class DriveStopCloudLine(InTempDir):  # drive stop pushes to the private repo on
         with mock.patch.dict(os.environ, {"CAR_DIAG_SYNC_REMOTE": ""}), \
                 mock.patch("cloud.pu.load_config", return_value={}):
             last = self.stop_output()[-1]
-        self.assertIn("Repo sync: not pushed: repo sync is not set up", last)
+        self.assertIn("Repo sync: not set up, nothing is backed up", last)
         self.assertEqual(self.spawned, [])
 
     def test_wrong_remote_is_refused_not_pushed(self):  # never the public repo
@@ -164,10 +165,10 @@ class DriveStopCloudLine(InTempDir):  # drive stop pushes to the private repo on
         self.assertIn("refusing to sync", last)
         self.assertEqual(self.spawned, [])
 
-    def test_prospect_without_profile_is_not_synced(self):  # review minor
+    def test_prospect_still_pushes_devlog(self):  # the prospect itself is never a target (no profile.md)
         out = self.stop_output(profile=False)
-        self.assertFalse(any("Repo sync" in l for l in out), out)
-        self.assertEqual(self.spawned, [])
+        self.assertIn("Repo sync: pushing devlog/", out[-1])
+        self.assertEqual(len(self.spawned), 1)
 
 
 # ------------------------------------------------------------------------------------------- #54

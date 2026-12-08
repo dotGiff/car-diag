@@ -1505,13 +1505,19 @@ class Session:
             self.grade("84.dec2", FAIL, "couldn't read: cloud pending printed no summary line", _tail(out2), files)
             self.grade("84.upload", FAIL, "couldn't read the sync state", [], files)
             return {}
+        if done_line.get("setup") is False:
+            self.grade("84.dec2", FAIL, "couldn't check: repo sync is not set up (docs/raspberry-pi.md)", [], files)
+            self.grade("84.upload", FAIL, "repo sync is not set up", [], files)
+            return {}
         planned = {x.get("rel"): x.get("reason") for x in plan}
+        why = {x.get("rel"): x.get("why") for x in plan}
         mb = done_line.get("max_mb")
         state, rows = {}, []
         for p in dec2:
             rel = self.rel(p)
             if planned.get(rel) == "oversize":
-                state[rel] = (f"over {mb:g} MB" if isinstance(mb, (int, float)) else "too big") + ": copy by hand"
+                state[rel] = (why.get(rel) if why.get(rel) and why.get(rel) != "too big" else
+                              f"over {mb:g} MB" if isinstance(mb, (int, float)) else "too big") + ": copy by hand"
             elif rel in planned:
                 state[rel] = f"pending ({planned[rel]})"
             else:
